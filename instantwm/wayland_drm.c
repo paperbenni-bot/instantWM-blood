@@ -337,38 +337,9 @@ static int g_test_drm_active = 0;
 
 /* --- Blood policy hooks ---------------------------------------------------
  * The host reports raw mode/layout/lid/connector/path data and Blood owns the
- * policy (wayland_drm.blood). Slots start NULL; every caller keeps a correct
- * C fallback for that window, and native tests cross-check both sides. */
-WmwlDrmAssignCrtcsFn g_wmwl_drm_assign_crtcs = NULL;
-WmwlDrmBestModeFn g_wmwl_drm_best_mode = NULL;
-WmwlDrmRelayoutFn g_wmwl_drm_relayout = NULL;
-WmwlDrmLidAggregateFn g_wmwl_drm_lid_aggregate = NULL;
-WmwlDrmConnectorNameFn g_wmwl_drm_connector_name = NULL;
-WmwlDrmConnectorInternalFn g_wmwl_drm_connector_internal = NULL;
-WmwlDrmCardNameFn g_wmwl_drm_card_name = NULL;
-WmwlDrmSortPathsFn g_wmwl_drm_sort_paths = NULL;
-
-void wmwl_set_drm_hooks(WmwlDrmAssignCrtcsFn assign_crtcs,
-                        WmwlDrmBestModeFn best_mode,
-                        WmwlDrmRelayoutFn relayout,
-                        WmwlDrmLidAggregateFn lid_aggregate,
-                        WmwlDrmConnectorNameFn connector_name,
-                        WmwlDrmConnectorInternalFn connector_internal,
-                        WmwlDrmCardNameFn card_name,
-                        WmwlDrmSortPathsFn sort_paths) {
-    g_wmwl_drm_assign_crtcs = assign_crtcs;
-    g_wmwl_drm_best_mode = best_mode;
-    g_wmwl_drm_relayout = relayout;
-    g_wmwl_drm_lid_aggregate = lid_aggregate;
-    g_wmwl_drm_connector_name = connector_name;
-    g_wmwl_drm_connector_internal = connector_internal;
-    g_wmwl_drm_card_name = card_name;
-    g_wmwl_drm_sort_paths = sort_paths;
-}
-
-/* Blood @c_fn entries (wayland_drm.blood). Installed as defaults before the
- * first probe so production runs the Blood policy; the NULL fallbacks remain
- * for hosts/tests that never install hooks. */
+ * policy (drm_*.blood). The function pointers default to the generated Blood
+ * entries; passing NULL to wmwl_set_drm_hooks restores that default. Native
+ * tests keep independent C reference oracles in wayland_drm_tests.c. */
 extern uint32_t wmwl_drm_assign_crtcs(uint32_t crtc_count,
     const uint32_t *cand_masks, size_t cand_masks_len,
     const int32_t *preferred, size_t preferred_len,
@@ -383,15 +354,31 @@ extern uint32_t wmwl_drm_card_name(const uint8_t *name, size_t len);
 extern uint32_t wmwl_drm_sort_paths(uint8_t *paths, size_t paths_len,
                                     uint32_t stride, uint32_t count);
 
-static void drm_install_default_hooks(void) {
-    if (g_wmwl_drm_assign_crtcs == NULL) g_wmwl_drm_assign_crtcs = wmwl_drm_assign_crtcs;
-    if (g_wmwl_drm_best_mode == NULL) g_wmwl_drm_best_mode = wmwl_drm_best_mode;
-    if (g_wmwl_drm_relayout == NULL) g_wmwl_drm_relayout = wmwl_drm_relayout;
-    if (g_wmwl_drm_lid_aggregate == NULL) g_wmwl_drm_lid_aggregate = wmwl_drm_lid_aggregate;
-    if (g_wmwl_drm_connector_name == NULL) g_wmwl_drm_connector_name = wmwl_drm_connector_name;
-    if (g_wmwl_drm_connector_internal == NULL) g_wmwl_drm_connector_internal = wmwl_drm_connector_internal;
-    if (g_wmwl_drm_card_name == NULL) g_wmwl_drm_card_name = wmwl_drm_card_name;
-    if (g_wmwl_drm_sort_paths == NULL) g_wmwl_drm_sort_paths = wmwl_drm_sort_paths;
+WmwlDrmAssignCrtcsFn g_wmwl_drm_assign_crtcs = wmwl_drm_assign_crtcs;
+WmwlDrmBestModeFn g_wmwl_drm_best_mode = wmwl_drm_best_mode;
+WmwlDrmRelayoutFn g_wmwl_drm_relayout = wmwl_drm_relayout;
+WmwlDrmLidAggregateFn g_wmwl_drm_lid_aggregate = wmwl_drm_lid_aggregate;
+WmwlDrmConnectorNameFn g_wmwl_drm_connector_name = wmwl_drm_connector_name;
+WmwlDrmConnectorInternalFn g_wmwl_drm_connector_internal = wmwl_drm_connector_internal;
+WmwlDrmCardNameFn g_wmwl_drm_card_name = wmwl_drm_card_name;
+WmwlDrmSortPathsFn g_wmwl_drm_sort_paths = wmwl_drm_sort_paths;
+
+void wmwl_set_drm_hooks(WmwlDrmAssignCrtcsFn assign_crtcs,
+                        WmwlDrmBestModeFn best_mode,
+                        WmwlDrmRelayoutFn relayout,
+                        WmwlDrmLidAggregateFn lid_aggregate,
+                        WmwlDrmConnectorNameFn connector_name,
+                        WmwlDrmConnectorInternalFn connector_internal,
+                        WmwlDrmCardNameFn card_name,
+                        WmwlDrmSortPathsFn sort_paths) {
+    g_wmwl_drm_assign_crtcs = assign_crtcs ? assign_crtcs : wmwl_drm_assign_crtcs;
+    g_wmwl_drm_best_mode = best_mode ? best_mode : wmwl_drm_best_mode;
+    g_wmwl_drm_relayout = relayout ? relayout : wmwl_drm_relayout;
+    g_wmwl_drm_lid_aggregate = lid_aggregate ? lid_aggregate : wmwl_drm_lid_aggregate;
+    g_wmwl_drm_connector_name = connector_name ? connector_name : wmwl_drm_connector_name;
+    g_wmwl_drm_connector_internal = connector_internal ? connector_internal : wmwl_drm_connector_internal;
+    g_wmwl_drm_card_name = card_name ? card_name : wmwl_drm_card_name;
+    g_wmwl_drm_sort_paths = sort_paths ? sort_paths : wmwl_drm_sort_paths;
 }
 
 static WmDrm *drm_of(uint64_t handle) {
@@ -567,17 +554,9 @@ static void drm_close_node(WmDrm *d, int fd) {
 
 /* --- lid switch helpers -------------------------------------------------- */
 
-static int32_t drm_lid_aggregate_ref(uint32_t known_mask, uint32_t closed_mask) {
-    if (known_mask == 0u) return -1;
-    return (closed_mask & known_mask) != 0u ? 1 : 0;
-}
-
-static int32_t drm_lid_aggregate_check(int use_hook, uint32_t known_mask, uint32_t closed_mask) {
-    if (use_hook && g_wmwl_drm_lid_aggregate != NULL) {
-        int32_t v = g_wmwl_drm_lid_aggregate(known_mask, closed_mask);
-        if (v >= -1 && v <= 1) return v;
-    }
-    return drm_lid_aggregate_ref(known_mask, closed_mask);
+static int32_t drm_lid_aggregate_check(uint32_t known_mask, uint32_t closed_mask) {
+    int32_t v = g_wmwl_drm_lid_aggregate(known_mask, closed_mask);
+    return (v >= -1 && v <= 1) ? v : -1;
 }
 
 static void drm_lid_aggregate(WmDrm *d) {
@@ -588,7 +567,7 @@ static void drm_lid_aggregate(WmDrm *d) {
         known |= 1u << i;
         if (d->lids[i].closed) closed |= 1u << i;
     }
-    d->lid = (int)drm_lid_aggregate_check(1, known, closed);
+    d->lid = (int)drm_lid_aggregate_check(known, closed);
 }
 
 static WmDrmLid *drm_lid_by_sysname(WmDrm *d, const char *sysname) {
@@ -1108,79 +1087,18 @@ static uint32_t drm_prop_id(int fd, uint32_t obj, uint32_t obj_type, const char 
 
 /* --- connector / CRTC / plane discovery ---------------------------------- */
 
-/* The connector name table and internal-panel predicate live in Blood
- * (drm_connector_type_name / drm_connector_internal in wayland_drm.blood);
- * these fallbacks keep the host correct while the hooks are NULL. */
-static const char *drm_connector_type_name_fallback(uint32_t type) {
-    switch (type) {
-    case DRM_MODE_CONNECTOR_VGA: return "VGA";
-    case DRM_MODE_CONNECTOR_DVII: return "DVI-I";
-    case DRM_MODE_CONNECTOR_DVID: return "DVI-D";
-    case DRM_MODE_CONNECTOR_DVIA: return "DVI-A";
-    case DRM_MODE_CONNECTOR_Composite: return "Composite";
-    case DRM_MODE_CONNECTOR_LVDS: return "LVDS";
-    case DRM_MODE_CONNECTOR_Component: return "Component";
-    case DRM_MODE_CONNECTOR_DisplayPort: return "DP";
-    case DRM_MODE_CONNECTOR_HDMIA: return "HDMI-A";
-    case DRM_MODE_CONNECTOR_HDMIB: return "HDMI-B";
-    case DRM_MODE_CONNECTOR_eDP: return "eDP";
-    case DRM_MODE_CONNECTOR_DSI: return "DSI";
-    case DRM_MODE_CONNECTOR_DPI: return "DPI";
-    default: return "Unknown";
-    }
+static uint32_t drm_connector_internal_check(uint32_t type) {
+    return g_wmwl_drm_connector_internal(type) != 0u ? 1u : 0u;
 }
 
-static int drm_connector_internal_fallback(uint32_t type) {
-    return type == DRM_MODE_CONNECTOR_eDP || type == DRM_MODE_CONNECTOR_LVDS
-        || type == DRM_MODE_CONNECTOR_DSI;
-}
-
-static uint32_t drm_connector_internal_check(int use_hook, uint32_t type) {
-    if (use_hook && g_wmwl_drm_connector_internal != NULL) {
-        return g_wmwl_drm_connector_internal(type) != 0u ? 1u : 0u;
-    }
-    return drm_connector_internal_fallback(type) ? 1u : 0u;
-}
-
-static int32_t drm_connector_name_write(int use_hook, uint32_t type, uint32_t id,
+static int32_t drm_connector_name_write(uint32_t type, uint32_t id,
                                         char *out, size_t cap) {
     if (out == NULL || cap == 0u) return -1;
-    if (use_hook && g_wmwl_drm_connector_name != NULL) {
-        int32_t n = g_wmwl_drm_connector_name(type, id, (uint8_t *)out, cap - 1u);
-        if (n >= 0) {
-            if ((size_t)n >= cap) n = (int32_t)(cap - 1u);
-            out[n] = 0;
-            return n;
-        }
-    }
-    int n = snprintf(out, cap, "%s-%u", drm_connector_type_name_fallback(type), id);
-    if (n < 0) n = 0;
+    int32_t n = g_wmwl_drm_connector_name(type, id, (uint8_t *)out, cap - 1u);
+    if (n < 0) return -1;
     if ((size_t)n >= cap) n = (int32_t)(cap - 1u);
-    return (int32_t)n;
-}
-
-static int32_t drm_best_mode_ref(const WmDrmModeInfo *modes, size_t count) {
-    if (modes == NULL || count == 0u) return -1;
-    size_t best = 0u;
-    for (size_t i = 1u; i < count; i++) {
-        const WmDrmModeInfo *a = &modes[i];
-        const WmDrmModeInfo *b = &modes[best];
-        int ap = a->preferred != 0u;
-        int bp = b->preferred != 0u;
-        unsigned long long aa = (unsigned long long)a->width * (unsigned long long)a->height;
-        unsigned long long ba = (unsigned long long)b->width * (unsigned long long)b->height;
-        if (ap > bp || (ap == bp && (aa > ba || (aa == ba && a->refresh_mhz > b->refresh_mhz)))) best = i;
-    }
-    return (int32_t)best;
-}
-
-static int32_t drm_best_mode_apply(int use_hook, const WmDrmModeInfo *modes, size_t count) {
-    if (modes == NULL || count == 0u) return -1;
-    if (use_hook && g_wmwl_drm_best_mode != NULL) {
-        int32_t idx = g_wmwl_drm_best_mode(modes, count);
-        if (idx >= 0 && (size_t)idx < count) return idx;
-    }
-    return drm_best_mode_ref(modes, count);
+    out[n] = 0;
+    return n;
 }
 
 static int drm_best_mode_index(const WmDrmConn *c) {
@@ -1197,100 +1115,12 @@ static int drm_best_mode_index(const WmDrmConn *c) {
         modes[i].index = (uint32_t)i;
         modes[i].pad = 0u;
     }
-    return (int)drm_best_mode_apply(1, modes, (size_t)count);
+    if (count <= 0) return -1;
+    int32_t idx = g_wmwl_drm_best_mode(modes, (size_t)count);
+    return (idx >= 0 && idx < count) ? idx : -1;
 }
 
-/* Breadth-first augmenting path from start, mirroring drm_augment in
- * wayland_drm.blood. Iterative and bounded by the head/CRTC tables. */
-static void drm_match_augment(int start,
-                              const uint32_t cand[WMDRM_MAX_OUTPUTS][WMDRM_MAX_CRTCS],
-                              const int cand_n[WMDRM_MAX_OUTPUTS],
-                              int assigned[WMDRM_MAX_OUTPUTS],
-                              uint32_t head_count) {
-    int parent[WMDRM_MAX_OUTPUTS];
-    int via[WMDRM_MAX_OUTPUTS];
-    uint8_t visited[WMDRM_MAX_CRTCS];
-    int queue[WMDRM_MAX_OUTPUTS];
-    for (uint32_t i = 0u; i < head_count; i++) { parent[i] = -1; via[i] = -1; }
-    memset(visited, 0, sizeof visited);
-    int qh = 0, qt = 0;
-    queue[qt++] = start;
-    int found_head = -1, found_res = -1;
-    while (qh < qt && found_head < 0) {
-        int h = queue[qh++];
-        for (int k = 0; k < cand_n[h]; k++) {
-            int r = (int)cand[h][k];
-            if (visited[r]) continue;
-            visited[r] = 1u;
-            int owner = -1;
-            for (uint32_t j = 0u; j < head_count; j++) {
-                if (assigned[j] == r) { owner = (int)j; break; }
-            }
-            if (owner < 0) {
-                found_head = h;
-                found_res = r;
-                break;
-            }
-            if (owner != start && parent[owner] < 0) {
-                parent[owner] = h;
-                via[owner] = r;
-                queue[qt++] = owner;
-            }
-        }
-    }
-    if (found_head < 0) return;
-    int cur = found_head;
-    int res = found_res;
-    for (;;) {
-        assigned[cur] = res;
-        if (parent[cur] < 0) break;
-        int next_res = via[cur];
-        cur = parent[cur];
-        res = next_res;
-    }
-}
-
-/* C fallback for connector -> CRTC maximum matching, keeping previous
- * assignments when they are still valid. The live path asks Blood
- * (drm_assign_crtcs in wayland_drm.blood); this fallback mirrors it BFS for
- * BFS so both produce the same preferred-preserving assignment. */
-static void drm_match_crtcs_ref(uint32_t crtc_count, uint32_t head_count,
-                                const uint32_t *cand_masks,
-                                const int32_t *preferred,
-                                int32_t *out) {
-    if (head_count > WMDRM_MAX_OUTPUTS) head_count = WMDRM_MAX_OUTPUTS;
-    if (crtc_count > WMDRM_MAX_CRTCS) crtc_count = WMDRM_MAX_CRTCS;
-    uint32_t cand[WMDRM_MAX_OUTPUTS][WMDRM_MAX_CRTCS];
-    int cand_n[WMDRM_MAX_OUTPUTS];
-    int assigned[WMDRM_MAX_OUTPUTS];
-    for (uint32_t i = 0u; i < head_count; i++) {
-        cand_n[i] = 0;
-        assigned[i] = -1;
-        for (uint32_t k = 0u; k < crtc_count && cand_n[i] < WMDRM_MAX_CRTCS; k++) {
-            if ((cand_masks[i] & (1u << k)) != 0u) {
-                cand[i][cand_n[i]++] = (int)k;
-            }
-        }
-    }
-    /* Keep an existing compatible assignment first. */
-    for (uint32_t i = 0u; i < head_count; i++) {
-        int old = preferred[i];
-        if (old < 0 || (uint32_t)old >= crtc_count) continue;
-        int valid = 0;
-        for (int k = 0; k < cand_n[i]; k++) if ((int)cand[i][k] == old) valid = 1;
-        if (!valid) continue;
-        int taken = 0;
-        for (uint32_t j = 0u; j < head_count; j++) if (assigned[j] == old) taken = 1;
-        if (!taken) assigned[i] = old;
-    }
-    for (uint32_t i = 0u; i < head_count; i++) {
-        if (assigned[i] >= 0) continue;
-        drm_match_augment((int)i, cand, cand_n, assigned, head_count);
-    }
-    for (uint32_t i = 0u; i < head_count; i++) out[i] = assigned[i];
-}
-
-static uint32_t drm_match_crtcs_apply(int use_hook, uint32_t crtc_count, uint32_t head_count,
+static uint32_t drm_match_crtcs_apply(uint32_t crtc_count, uint32_t head_count,
                                       const uint32_t *cand_masks, size_t cand_masks_len,
                                       const int32_t *preferred, size_t preferred_len,
                                       int32_t *out, size_t out_len) {
@@ -1300,18 +1130,14 @@ static uint32_t drm_match_crtcs_apply(int use_hook, uint32_t crtc_count, uint32_
     if (head_count > WMDRM_MAX_OUTPUTS) head_count = WMDRM_MAX_OUTPUTS;
     if (crtc_count > WMDRM_MAX_CRTCS) crtc_count = WMDRM_MAX_CRTCS;
     if (head_count == 0u) return 0u;
-    if (use_hook && g_wmwl_drm_assign_crtcs != NULL) {
-        uint32_t got = g_wmwl_drm_assign_crtcs(crtc_count, cand_masks, (size_t)head_count,
-                                               preferred, (size_t)head_count,
-                                               out, (size_t)head_count);
-        int ok = got == head_count;
-        for (uint32_t i = 0u; ok && i < head_count; i++) {
-            if (out[i] < -1 || out[i] >= (int32_t)crtc_count) ok = 0;
-        }
-        if (ok) return got;
+    uint32_t got = g_wmwl_drm_assign_crtcs(crtc_count, cand_masks, (size_t)head_count,
+                                           preferred, (size_t)head_count,
+                                           out, (size_t)head_count);
+    if (got != head_count) return 0u;
+    for (uint32_t i = 0u; i < head_count; i++) {
+        if (out[i] < -1 || out[i] >= (int32_t)crtc_count) return 0u;
     }
-    drm_match_crtcs_ref(crtc_count, head_count, cand_masks, preferred, out);
-    return head_count;
+    return got;
 }
 
 /* Primary planes also form a one-to-one matching. Prefer live KMS
@@ -1359,7 +1185,7 @@ static int drm_discover_planes(WmDrm *d) {
         drmModeFreePlane(plane);
     }
     drmModeFreePlaneResources(pres);
-    drm_match_crtcs_apply(1, d->crtc_count, count, masks, count, preferred, count, assigned, count);
+    drm_match_crtcs_apply(d->crtc_count, count, masks, count, preferred, count, assigned, count);
     for (uint32_t i = 0; i < count; ++i) {
         if (assigned[i] < 0) continue;
         WmDrmCrtc *c = &d->crtcs[assigned[i]];
@@ -1380,7 +1206,7 @@ static int drm_discover_planes(WmDrm *d) {
 
 /* Maximum matching between connectors and CRTCs, keeping previous
  * assignments when they are still valid. Blood owns the decision through
- * g_wmwl_drm_assign_crtcs (drm_assign_crtcs); the C fallback stays here. */
+ * g_wmwl_drm_assign_crtcs (drm_assign_crtcs); reference oracles live in tests. */
 static void drm_match_crtcs(WmDrm *d) {
     uint32_t cand_masks[WMDRM_MAX_OUTPUTS];
     int32_t preferred[WMDRM_MAX_OUTPUTS];
@@ -1395,7 +1221,7 @@ static void drm_match_crtcs(WmDrm *d) {
         cand_masks[i] = mask;
         preferred[i] = d->conns[i].crtc_index;
     }
-    (void)drm_match_crtcs_apply(1, (uint32_t)d->crtc_count, (uint32_t)d->conn_count,
+    (void)drm_match_crtcs_apply((uint32_t)d->crtc_count, (uint32_t)d->conn_count,
                                 cand_masks, (size_t)d->conn_count,
                                 preferred, (size_t)d->conn_count,
                                 out, (size_t)d->conn_count);
@@ -1450,7 +1276,7 @@ static int drm_discover(WmDrm *d, const WmDrm *old) {
         uint64_t non_desktop = 0;
         drm_prop_id(d->drm_fd, c->id, DRM_MODE_OBJECT_CONNECTOR, "non-desktop", &non_desktop);
         c->non_desktop = non_desktop != 0;
-        c->internal = (int)drm_connector_internal_check(1, conn->connector_type);
+        c->internal = (int)drm_connector_internal_check(conn->connector_type);
         c->mode_count = conn->count_modes > WMDRM_MAX_MODES ? WMDRM_MAX_MODES : conn->count_modes;
         for (int m = 0; m < c->mode_count; m++) c->modes[m] = conn->modes[m];
         c->mode_index = drm_best_mode_index(c);
@@ -1462,7 +1288,7 @@ static int drm_discover(WmDrm *d, const WmDrm *old) {
             drmModeFreeEncoder(enc);
         }
         c->crtc_prop = drm_prop_id(d->drm_fd, c->id, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID", NULL);
-        (void)drm_connector_name_write(1, conn->connector_type, conn->connector_type_id,
+        (void)drm_connector_name_write(conn->connector_type, conn->connector_type_id,
                                        c->name, sizeof c->name);
         if (!c->non_desktop) c->crtc_index = drm_previous_controller(old, d, c->id);
         d->conn_count++;
@@ -1546,33 +1372,14 @@ static int drm_reset_state(WmDrm *d) {
 
 /* --- output surfaces ----------------------------------------------------- */
 
-static uint64_t drm_relayout_ref(const WmDrmRelayoutInput *in, size_t count,
-                                 int32_t *out_x, size_t out_x_len) {
-    int32_t x = 0;
-    int32_t maxh = 0;
-    size_t n = count < out_x_len ? count : out_x_len;
-    for (size_t i = 0u; i < n; i++) {
-        if (out_x != NULL) out_x[i] = x;
-        if (in == NULL || in[i].enabled == 0u) continue;
-        x += in[i].width;
-        if (in[i].height > maxh) maxh = in[i].height;
-    }
-    int32_t w = x > 0 ? x : 1280;
-    int32_t h = maxh > 0 ? maxh : 720;
-    return ((uint64_t)(uint32_t)w << 32) | (uint64_t)(uint32_t)h;
-}
-
-static uint64_t drm_relayout_apply(int use_hook, const WmDrmRelayoutInput *in,
+static uint64_t drm_relayout_apply(const WmDrmRelayoutInput *in,
                                    size_t count, int32_t *out_x, size_t out_x_len) {
     if (count > out_x_len) count = out_x_len;
     if (count > 0u && (in == NULL || out_x == NULL)) return 0u;
-    if (use_hook && g_wmwl_drm_relayout != NULL) {
-        uint64_t packed = g_wmwl_drm_relayout(in, count, out_x, count);
-        uint32_t w = (uint32_t)(packed >> 32);
-        uint32_t h = (uint32_t)(packed & 0xFFFFFFFFu);
-        if (w > 0u && h > 0u) return packed;
-    }
-    return drm_relayout_ref(in, count, out_x, count);
+    uint64_t packed = g_wmwl_drm_relayout(in, count, out_x, count);
+    uint32_t w = (uint32_t)(packed >> 32);
+    uint32_t h = (uint32_t)(packed & 0xFFFFFFFFu);
+    return (w > 0u && h > 0u) ? packed : 0u;
 }
 
 static void drm_relayout(WmDrm *d) {
@@ -1584,7 +1391,7 @@ static void drm_relayout(WmDrm *d) {
             o->enabled ? 1u : 0u, (int32_t)o->width, (int32_t)o->height, 0
         };
     }
-    uint64_t packed = drm_relayout_apply(1, inputs, (size_t)d->out_count,
+    uint64_t packed = drm_relayout_apply(inputs, (size_t)d->out_count,
                                          out_x, (size_t)d->out_count);
     for (int i = 0; i < d->out_count && i < WMDRM_MAX_OUTPUTS; i++) {
         d->outs[i].x = out_x[i];
@@ -2613,26 +2420,9 @@ static int drm_li_dispatch(int fd, uint32_t mask, void *data) {
 
 /* --- device discovery ---------------------------------------------------- */
 
-static uint32_t drm_card_name_ref(const char *sysname) {
-    if (sysname == NULL) return 0u;
-    if (strncmp(sysname, "card", 4) != 0) return 0u;
-    if (sysname[4] == 0) return 0u;
-    for (const char *p = sysname + 4; *p != 0; p++) {
-        if (*p < '0' || *p > '9') return 0u;
-    }
-    return 1u;
-}
-
-static uint32_t drm_card_name_apply(int use_hook, const uint8_t *name, size_t len) {
+static uint32_t drm_card_name_apply(const uint8_t *name, size_t len) {
     if (name == NULL) return 0u;
-    if (use_hook && g_wmwl_drm_card_name != NULL) {
-        return g_wmwl_drm_card_name(name, len) != 0u ? 1u : 0u;
-    }
-    char buf[64];
-    size_t n = len < sizeof buf - 1u ? len : sizeof buf - 1u;
-    memcpy(buf, name, n);
-    buf[n] = 0;
-    return drm_card_name_ref(buf);
+    return g_wmwl_drm_card_name(name, len) != 0u ? 1u : 0u;
 }
 
 static int drm_cstr_cmp_n(const char *a, const char *b, size_t cap) {
@@ -2645,34 +2435,16 @@ static int drm_cstr_cmp_n(const char *a, const char *b, size_t cap) {
     return 0;
 }
 
-static uint32_t drm_sort_paths_apply(int use_hook, uint8_t *buf, size_t buf_len,
+static uint32_t drm_sort_paths_apply(uint8_t *buf, size_t buf_len,
                                      uint32_t stride, uint32_t count) {
     if (buf == NULL || stride == 0u || count == 0u) return 0u;
     if ((size_t)count * (size_t)stride > buf_len) return 0u;
-    if (use_hook && g_wmwl_drm_sort_paths != NULL) {
-        uint32_t got = g_wmwl_drm_sort_paths(buf, buf_len, stride, count);
-        int sorted = got == count ? 1 : 0;
-        for (uint32_t i = 1u; sorted && i < count; i++) {
-            const char *a = (const char *)buf + (size_t)(i - 1u) * stride;
-            const char *b = (const char *)buf + (size_t)i * stride;
-            if (drm_cstr_cmp_n(a, b, stride) > 0) sorted = 0;
-        }
-        if (sorted) return count;
-    }
-    /* Insertion sort by NUL-terminated path field. */
-    for (uint32_t a = 1u; a < count; a++) {
-        uint32_t j = a;
-        while (j > 0u) {
-            uint8_t *prev = buf + (size_t)(j - 1u) * stride;
-            uint8_t *cur = buf + (size_t)j * stride;
-            if (drm_cstr_cmp_n((const char *)prev, (const char *)cur, stride) <= 0) break;
-            for (size_t k = 0u; k < stride; k++) {
-                uint8_t tmp = prev[k];
-                prev[k] = cur[k];
-                cur[k] = tmp;
-            }
-            j--;
-        }
+    uint32_t got = g_wmwl_drm_sort_paths(buf, buf_len, stride, count);
+    if (got != count) return 0u;
+    for (uint32_t i = 1u; i < count; i++) {
+        const char *a = (const char *)buf + (size_t)(i - 1u) * stride;
+        const char *b = (const char *)buf + (size_t)i * stride;
+        if (drm_cstr_cmp_n(a, b, stride) > 0) return 0u;
     }
     return count;
 }
@@ -2773,14 +2545,14 @@ static int drm_card_paths(WmDrm *d, char paths[][PATH_MAX]) {
         const char *node = udev_device_get_devnode(dev);
         const char *seat = udev_device_get_property_value(dev, "ID_SEAT");
         if (sysname != NULL && node != NULL && !strcmp(seat ? seat : "seat0", d->seat_name)
-            && drm_card_name_apply(1, (const uint8_t *)sysname, strlen(sysname)) != 0u) {
+            && drm_card_name_apply((const uint8_t *)sysname, strlen(sysname)) != 0u) {
             snprintf(paths[n], PATH_MAX, "%s", node);
             n++;
         }
         udev_device_unref(dev);
     }
     udev_enumerate_unref(en);
-    (void)drm_sort_paths_apply(1, (uint8_t *)paths, (size_t)n * sizeof paths[0],
+    (void)drm_sort_paths_apply((uint8_t *)paths, (size_t)n * sizeof paths[0],
                                (uint32_t)sizeof paths[0], (uint32_t)n);
     return n;
 }
@@ -2941,7 +2713,6 @@ int32_t wmwl_drm_set_output_enabled(uint64_t handle, uint32_t index, int32_t ena
 
 uint64_t wmwl_drm_open(const uint8_t *seat_name, size_t seat_len) {
     if (g_drm.open) wmwl_drm_close(host_handle());
-    drm_install_default_hooks();
     WmDrm *d = &g_drm;
     WmwlHost *h = &g_host;
     memset(d, 0, sizeof *d);
@@ -3341,83 +3112,10 @@ int32_t wmwl_drm_set_output_enabled(uint64_t handle, uint32_t index, int32_t ena
     return 1;
 }
 
-/* --- Pure C entry points and live/fallback hooks for native tests ------- */
-
-uint32_t wmwl_test_drm_match_crtcs(uint32_t crtc_count, uint32_t head_count,
-    const uint32_t *cand_masks, size_t cand_masks_len,
-    const int32_t *preferred, size_t preferred_len,
-    int32_t *out, size_t out_len) {
-    return drm_match_crtcs_apply(1, crtc_count, head_count,
-                                 cand_masks, cand_masks_len,
-                                 preferred, preferred_len, out, out_len);
-}
-
-uint32_t wmwl_test_drm_match_crtcs_fallback(uint32_t crtc_count, uint32_t head_count,
-    const uint32_t *cand_masks, size_t cand_masks_len,
-    const int32_t *preferred, size_t preferred_len,
-    int32_t *out, size_t out_len) {
-    return drm_match_crtcs_apply(0, crtc_count, head_count,
-                                 cand_masks, cand_masks_len,
-                                 preferred, preferred_len, out, out_len);
-}
-
-int32_t wmwl_test_drm_best_mode(const WmDrmModeInfo *modes, size_t modes_len, uint32_t count) {
-    size_t n = (size_t)count < modes_len ? (size_t)count : modes_len;
-    return drm_best_mode_apply(1, modes, n);
-}
-
-int32_t wmwl_test_drm_best_mode_fallback(const WmDrmModeInfo *modes, size_t modes_len, uint32_t count) {
-    size_t n = (size_t)count < modes_len ? (size_t)count : modes_len;
-    return drm_best_mode_apply(0, modes, n);
-}
-
-uint64_t wmwl_test_drm_relayout(const WmDrmRelayoutInput *in, size_t in_len,
-                                uint32_t count, int32_t *out_x, size_t out_x_len) {
-    size_t n = (size_t)count < in_len ? (size_t)count : in_len;
-    return drm_relayout_apply(1, in, n, out_x, out_x_len);
-}
-
-uint64_t wmwl_test_drm_relayout_fallback(const WmDrmRelayoutInput *in, size_t in_len,
-                                         uint32_t count, int32_t *out_x, size_t out_x_len) {
-    size_t n = (size_t)count < in_len ? (size_t)count : in_len;
-    return drm_relayout_apply(0, in, n, out_x, out_x_len);
-}
-
-int32_t wmwl_test_drm_lid_aggregate(uint32_t known_mask, uint32_t closed_mask) {
-    return drm_lid_aggregate_check(1, known_mask, closed_mask);
-}
-
-int32_t wmwl_test_drm_lid_aggregate_fallback(uint32_t known_mask, uint32_t closed_mask) {
-    return drm_lid_aggregate_check(0, known_mask, closed_mask);
-}
-
-int32_t wmwl_test_drm_connector_name(uint32_t type, uint32_t id, uint8_t *out, size_t cap) {
-    if (out == NULL || cap == 0u) return -1;
-    out[0] = 0;
-    return drm_connector_name_write(1, type, id, (char *)out, cap);
-}
-
-int32_t wmwl_test_drm_connector_name_fallback(uint32_t type, uint32_t id, uint8_t *out, size_t cap) {
-    if (out == NULL || cap == 0u) return -1;
-    out[0] = 0;
-    return drm_connector_name_write(0, type, id, (char *)out, cap);
-}
-
-uint32_t wmwl_test_drm_connector_internal(uint32_t type) {
-    return drm_connector_internal_check(1, type);
-}
-
-uint32_t wmwl_test_drm_connector_internal_fallback(uint32_t type) {
-    return drm_connector_internal_check(0, type);
-}
-
-uint32_t wmwl_test_drm_card_name(const uint8_t *name, size_t len) {
-    return drm_card_name_apply(1, name, len);
-}
-
-uint32_t wmwl_test_drm_card_name_fallback(const uint8_t *name, size_t len) {
-    return drm_card_name_apply(0, name, len);
-}
+/* --- Native DRM test hooks ------------------------------------------------
+ * Pure policy hooks and their independent C reference oracles live in
+ * wayland_drm_tests.c. The hooks below drive internal KMS/input/session state
+ * and remain here until an internal accessor boundary is defined. */
 
 int32_t wmwl_test_drm_extra_plane_resets(void) {
     WmDrmCrtc cr;
@@ -3431,14 +3129,6 @@ int32_t wmwl_test_drm_extra_plane_resets(void) {
     ok = ok && drm_add_extra_plane_resets(req, &cr) && drmModeAtomicGetCursor(req) == 4;
     drmModeAtomicFree(req);
     return ok ? 1 : 0;
-}
-
-uint32_t wmwl_test_drm_sort_paths(uint8_t *paths, size_t paths_len, uint32_t stride, uint32_t count) {
-    return drm_sort_paths_apply(1, paths, paths_len, stride, count);
-}
-
-uint32_t wmwl_test_drm_sort_paths_fallback(uint8_t *paths, size_t paths_len, uint32_t stride, uint32_t count) {
-    return drm_sort_paths_apply(0, paths, paths_len, stride, count);
 }
 
 /* --- Tablet-v2 DRM translation test hooks ------------------------------- */
