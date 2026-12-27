@@ -71,42 +71,56 @@ void decoration_manager_bind(struct wl_client *client, void *data, uint32_t vers
 
 /* --- xdg-activation-v1 --- */
 
+/* Token resource state/actions shared with backend/activation.blood. */
+#define ACTIVATION_TOKEN_OPEN 0u
+#define ACTIVATION_TOKEN_COMMITTED 1u
+#define ACTIVATION_TOKEN_EVENT_SET 0u
+#define ACTIVATION_TOKEN_EVENT_COMMIT 1u
+#define ACTIVATION_TOKEN_ACT_ERROR 2u
+#define ACTIVATION_TOKEN_ACT_SEND_TOKEN 4u
+
+extern uint64_t wmwl_activation_token_step(uint32_t state, uint32_t event);
+
 typedef struct WmwlActivationTokenRes {
     WmwlHost *host;
     uint32_t surface_id;
-    int committed;
+    uint32_t state;
 } WmwlActivationTokenRes;
 
 static void activation_token_resource_destroy(struct wl_resource *res) {
     free(wl_resource_get_user_data(res));
 }
 
-static int activation_token_already_committed(struct wl_resource *res) {
+static int activation_token_allowed(struct wl_resource *res, uint32_t event) {
     WmwlActivationTokenRes *t = wl_resource_get_user_data(res);
-    if (t != NULL && t->committed) {
+    if (t == NULL) return 0;
+    uint64_t step = wmwl_activation_token_step(t->state, event);
+    t->state = (uint32_t)step;
+    uint32_t actions = (uint32_t)(step >> 32u);
+    if ((actions & ACTIVATION_TOKEN_ACT_ERROR) != 0u) {
         wl_resource_post_error(res, XDG_ACTIVATION_TOKEN_V1_ERROR_ALREADY_USED,
                                "activation token was already committed");
-        return 1;
+        return 0;
     }
-    return 0;
+    return 1;
 }
 
 static void activation_token_set_serial(struct wl_client *client, struct wl_resource *res,
                                         uint32_t serial, struct wl_resource *seat) {
     (void)client; (void)serial; (void)seat;
-    (void)activation_token_already_committed(res);
+    (void)activation_token_allowed(res, ACTIVATION_TOKEN_EVENT_SET);
 }
 
 static void activation_token_set_app_id(struct wl_client *client, struct wl_resource *res,
                                         const char *app_id) {
     (void)client; (void)app_id;
-    (void)activation_token_already_committed(res);
+    (void)activation_token_allowed(res, ACTIVATION_TOKEN_EVENT_SET);
 }
 
 static void activation_token_set_surface(struct wl_client *client, struct wl_resource *res,
                                          struct wl_resource *surface) {
     (void)client;
-    if (activation_token_already_committed(res)) return;
+    if (!activation_token_allowed(res, ACTIVATION_TOKEN_EVENT_SET)) return;
     WmwlActivationTokenRes *t = wl_resource_get_user_data(res);
     WmwlSurface *s = surface != NULL ? wl_resource_get_user_data(surface) : NULL;
     if (t != NULL && s != NULL) t->surface_id = s->id;
@@ -116,7 +130,7 @@ static void activation_token_commit(struct wl_client *client, struct wl_resource
     (void)client;
     WmwlActivationTokenRes *t = wl_resource_get_user_data(res);
     if (t == NULL) return;
-    if (activation_token_already_committed(res)) return;
+    if (!activation_token_allowed(res, ACTIVATION_TOKEN_EVENT_COMMIT)) return;
     WmwlHost *h = t->host;
     uint32_t idx = h->activation_next % WM_ACTIVATION_TOKENS;
     WmwlActivationToken *slot = &h->activation_tokens[idx];
@@ -132,7 +146,6 @@ static void activation_token_commit(struct wl_client *client, struct wl_resource
     slot->valid = 1;
     slot->expires_ms = now_ns() / 1000000ull + WM_ACTIVATION_TOKEN_TTL_MS;
     h->activation_valid_mask |= (uint64_t)1u << (unsigned)idx;
-    t->committed = 1;
     xdg_activation_token_v1_send_done(res, slot->token);
 }
 
@@ -151,6 +164,7 @@ static void activation_get_token(struct wl_client *client, struct wl_resource *r
     WmwlActivationTokenRes *t = calloc(1, sizeof *t);
     if (t == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
     t->host = &g_host;
+    t->state = ACTIVATION_TOKEN_OPEN;
     wl_resource_set_implementation(r, &activation_token_impl, t, activation_token_resource_destroy);
 }
 
@@ -304,64 +318,6 @@ void fractional_scale_bind(struct wl_client *client, void *data, uint32_t versio
     struct wl_resource *res = wl_resource_create(client, &wp_fractional_scale_manager_v1_interface, version, id);
     if (res == NULL) { wl_client_post_no_memory(client); return; }
     wl_resource_set_implementation(res, &fractional_scale_manager_impl, NULL, NULL);
-}
-
-/* --- xdg-toplevel-icon-v1 --- */
-
-typedef struct WmwlToplevelIcon {
-    char name[128];
-} WmwlToplevelIcon;
-
-static void toplevel_icon_set_name(struct wl_client *client, struct wl_resource *res, const char *name) {
-    (void)client;
-    WmwlToplevelIcon *ic = wl_resource_get_user_data(res);
-    if (ic != NULL && name != NULL) snprintf(ic->name, sizeof ic->name, "%s", name);
-}
-
-static void toplevel_icon_add_buffer(struct wl_client *client, struct wl_resource *res,
-                                    struct wl_resource *buffer, int32_t scale) {
-    (void)client; (void)res; (void)buffer; (void)scale;
-}
-
-static const struct xdg_toplevel_icon_v1_interface toplevel_icon_impl = {
-    .destroy = wmwl_resource_release,
-    .set_name = toplevel_icon_set_name,
-    .add_buffer = toplevel_icon_add_buffer,
-};
-
-static void toplevel_icon_resource_destroy(struct wl_resource *res) {
-    WmwlToplevelIcon *ic = wl_resource_get_user_data(res);
-    free(ic);
-}
-
-static void toplevel_icon_manager_create_icon(struct wl_client *client, struct wl_resource *res, uint32_t id) {
-    (void)res;
-    struct wl_resource *r = wl_resource_create(client, &xdg_toplevel_icon_v1_interface, 1, id);
-    if (r == NULL) { wl_client_post_no_memory(client); return; }
-    WmwlToplevelIcon *ic = calloc(1, sizeof *ic);
-    if (ic == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
-    wl_resource_set_implementation(r, &toplevel_icon_impl, ic, toplevel_icon_resource_destroy);
-}
-
-static void toplevel_icon_manager_set_icon(struct wl_client *client, struct wl_resource *res,
-                                          struct wl_resource *toplevel, struct wl_resource *icon) {
-    (void)client; (void)res; (void)toplevel; (void)icon;
-    /* Accepted and ignored: icons are not displayed yet. */
-}
-
-static const struct xdg_toplevel_icon_manager_v1_interface toplevel_icon_manager_impl = {
-    .destroy = wmwl_resource_release,
-    .create_icon = toplevel_icon_manager_create_icon,
-    .set_icon = toplevel_icon_manager_set_icon,
-};
-
-void toplevel_icon_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
-    (void)data;
-    struct wl_resource *res = wl_resource_create(client, &xdg_toplevel_icon_manager_v1_interface, version, id);
-    if (res == NULL) { wl_client_post_no_memory(client); return; }
-    wl_resource_set_implementation(res, &toplevel_icon_manager_impl, NULL, NULL);
-    xdg_toplevel_icon_manager_v1_send_icon_size(res, 16);
-    xdg_toplevel_icon_manager_v1_send_icon_size(res, 32);
 }
 
 /* The policy mirrors here are Blood's now (cursor_shape_to_host, cursor_kind,

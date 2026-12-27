@@ -1998,7 +1998,6 @@ void activation_bind(struct wl_client *client, void *data, uint32_t version, uin
 void cursor_shape_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void fractional_scale_update_all(WmwlHost *h);
 void fractional_scale_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
-void toplevel_icon_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 int32_t wmwl_test_cursor_shape(uint32_t shape);
 uint32_t wmwl_test_cursor_kind(uint32_t shape);
 uint32_t wmwl_test_cursor_kind_builtin(uint32_t shape);
