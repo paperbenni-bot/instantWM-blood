@@ -386,6 +386,30 @@ int32_t wmwl_test_desktop_layers_shell(uint64_t handle) {
     if (s->role != WM_ROLE_NONE || s->layer_surface != NULL ||
         s->layer_mapped != 0 || !wl_list_empty(&h->layers[0]) ||
         !wl_list_empty(&h->layers[1]) || !wl_list_empty(&h->layers[3])) goto out;
+    /* Re-creating a layer role on the same wl_surface after destroying the
+     * previous one must configure from a clean state on the first commit. */
+    wl_surface_attach(surf, NULL, 0, 0);
+    wl_surface_commit(surf);
+    if (!dl_pump(&c, 4)) goto out;
+    DlLayerCfg cfg2;
+    memset(&cfg2, 0, sizeof cfg2);
+    ls = wl_proxy_marshal_flags(c.layer_shell, DL_LAYER_GET_SURFACE,
+                                &zwlr_layer_surface_v1_interface,
+                                wl_proxy_get_version(c.layer_shell), 0, NULL,
+                                surf, c.output, 1u, "dl-test-reopen");
+    if (ls == NULL) goto out;
+    wl_proxy_add_listener(ls, (void (**)(void))&dl_layer_listener, &cfg2);
+    wl_proxy_marshal_flags(ls, DL_LAYER_SET_SIZE, NULL, wl_proxy_get_version(ls),
+                           0, 48u, 24u);
+    wl_proxy_marshal_flags(ls, DL_LAYER_SET_ANCHOR, NULL, wl_proxy_get_version(ls),
+                           0, 1u);
+    wl_surface_commit(surf);
+    if (!dl_pump(&c, 8) || !cfg2.configured ||
+        cfg2.w != 48u || cfg2.h != 24u) goto out;
+    wl_proxy_marshal_flags(ls, DL_LAYER_DESTROY, NULL, wl_proxy_get_version(ls),
+                           WL_MARSHAL_FLAG_DESTROY);
+    ls = NULL;
+    if (!dl_pump(&c, 4)) goto out;
     rc = 1;
 out:
     if (surf != NULL) wl_surface_destroy(surf);

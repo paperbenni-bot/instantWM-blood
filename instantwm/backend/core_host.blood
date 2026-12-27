@@ -1454,16 +1454,51 @@ fn core_output_raw_to_logical_impl(
     core_write_f64(ly_ptr, ly)
 }
 
+fn core_output_copy_name(dst: u64, src: u64, max_len: u64) needs { std.Unsafe } {
+    if dst == 0u64 || src == 0u64 { return }
+    let out = std.ffi.MutPtr.from_raw<u8>(dst)
+    let from = std.ffi.Ptr.from_raw<u8>(src)
+    let i: u64 = 0u64
+    while i < max_len {
+        let b = from.read_at(i)
+        if b == 0u8 { break }
+        out.write_at(i, b)
+        i += 1u64
+    }
+}
+
+fn core_output_name_alloc(h: u64) -> u64 needs {
+    HostFieldAccessors, WlHeap, std.Unsafe,
+} {
+    match wl_alloc_zeroed<u8>(33u64) {
+        .None => 0u64,
+        .Some(p) => {
+            let raw = p.raw()
+            core_output_copy_name(raw, hostfield_addr_WmwlHost_drm_output_name(h), 32u64)
+            raw
+        },
+    }
+}
+
 fn core_output_send_geometry(
-    res: u64, x: i32, y: i32, transform: i32,
-) needs { WlServerDirect, std.Unsafe } {
+    res: u64, h: u64, x: i32, y: i32, transform: i32,
+) needs { HostFieldAccessors, WlServerDirect, WlHeap, std.Unsafe } {
     let make = std.ffi.CStr.as_ptr(c"instantWM")
     let model = std.ffi.CStr.as_ptr(c"nested")
+    let phys_w = 300i32
+    let phys_h = 200i32
+    let model_alloc = 0u64
+    if hostfield_get_WmwlHost_drm_output_active(h).to_u32() != 0u32 {
+        phys_w = 0i32
+        phys_h = 0i32
+        model_alloc = core_output_name_alloc(h)
+        if model_alloc != 0u64 { model = model_alloc }
+    }
     let args: [WlArgumentWord; 8] = [
         WlArgumentWord { word: host_i32_bits(x) },
         WlArgumentWord { word: host_i32_bits(y) },
-        WlArgumentWord { word: host_i32_bits(300i32) },
-        WlArgumentWord { word: host_i32_bits(200i32) },
+        WlArgumentWord { word: host_i32_bits(phys_w) },
+        WlArgumentWord { word: host_i32_bits(phys_h) },
         WlArgumentWord { word: host_i32_bits(CORE_OUTPUT_SUBPIXEL_UNKNOWN) },
         WlArgumentWord { word: make },
         WlArgumentWord { word: model },
@@ -1472,6 +1507,7 @@ fn core_output_send_geometry(
     WlServerDirect.resource_post_event_words(
         wire_resource_of(res), CORE_WL_OUTPUT_EV_GEOMETRY, args,
     )
+    if model_alloc != 0u64 { wl_free_raw(model_alloc) }
 }
 
 fn core_output_send_mode(
@@ -1518,10 +1554,10 @@ fn core_output_send_description(res: u64, ptr: u64) needs { WlServerDirect, std.
 
 fn core_output_send_all_events(
     res: u64, h: u64, version: u32,
-) needs { HostFieldAccessors, WlServerDirect, std.Unsafe } {
+) needs { HostFieldAccessors, WlServerDirect, WlHeap, std.Unsafe } {
     let flags = output_bind_flags(version)
     core_output_send_geometry(
-        res,
+        res, h,
         core_i32(hostfield_get_WmwlHost_output_x(h)),
         core_i32(hostfield_get_WmwlHost_output_y(h)),
         core_i32(hostfield_get_WmwlHost_output_transform(h)),
@@ -1536,10 +1572,19 @@ fn core_output_send_all_events(
         core_output_send_scale(res, core_output_scale_wl_int(h))
     }
     if (flags & CORE_OUTPUT_BIND_NAME) != 0u32 {
-        core_output_send_name(res, std.ffi.CStr.as_ptr(c"WL-1"))
-        core_output_send_description(
-            res, std.ffi.CStr.as_ptr(c"instantWM nested output"),
-        )
+        if hostfield_get_WmwlHost_drm_output_active(h).to_u32() != 0u32 {
+            let name_buf = core_output_name_alloc(h)
+            if name_buf != 0u64 {
+                core_output_send_name(res, name_buf)
+                core_output_send_description(res, name_buf)
+                wl_free_raw(name_buf)
+            }
+        } else {
+            core_output_send_name(res, std.ffi.CStr.as_ptr(c"WL-1"))
+            core_output_send_description(
+                res, std.ffi.CStr.as_ptr(c"instantWM nested output"),
+            )
+        }
     }
     if (flags & CORE_OUTPUT_BIND_DONE) != 0u32 {
         core_output_send_done(res)
@@ -1631,7 +1676,7 @@ fn core_surface_preferred_update_all_impl(h: u64) needs {
 }
 
 fn core_output_send_state_impl(h: u64) needs {
-    HostFieldAccessors, WlServerDirect, CoreHostBridge, std.Unsafe,
+    HostFieldAccessors, WlServerDirect, WlHeap, CoreHostBridge, std.Unsafe,
 } {
     if h == 0u64 { return }
     let head = hostfield_addr_WmwlHost_output_resources(h)
@@ -2368,7 +2413,13 @@ fn core_outputs_impl(handle: u64, out: u64, out_len: u64) -> u32 needs {
     if h == 0u64 || out == 0u64 || out_len == 0u64 { return 0u32 }
     core_zero_bytes(out, hostfield_size_WmwlOutput())
     let name_addr = hostfield_addr_WmwlOutput_name(out)
-    core_copy_bytes(name_addr, std.ffi.CStr.as_ptr(c"WL-1"), 5u64)
+    if hostfield_get_WmwlHost_drm_output_active(h).to_u32() != 0u32 {
+        core_output_copy_name(
+            name_addr, hostfield_addr_WmwlHost_drm_output_name(h), 31u64,
+        )
+    } else {
+        core_copy_bytes(name_addr, std.ffi.CStr.as_ptr(c"WL-1"), 5u64)
+    }
     hostfield_set_WmwlOutput_x(out, hostfield_get_WmwlHost_output_x(h))
     hostfield_set_WmwlOutput_y(out, hostfield_get_WmwlHost_output_y(h))
     hostfield_set_WmwlOutput_w(out, hostfield_get_WmwlHost_width(h))
@@ -2625,7 +2676,7 @@ pub fn core_surface_preferred_update_all(h: u64) {
 @c_fn("output_send_state")
 pub fn core_output_send_state(h: u64) {
     provide {
-        HostFieldAccessors, WlServerDirect, CoreHostBridge, std.Unsafe,
+        HostFieldAccessors, WlServerDirect, WlHeap, CoreHostBridge, std.Unsafe,
     } {
         core_output_send_state_impl(h)
     }

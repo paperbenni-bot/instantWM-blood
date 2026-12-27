@@ -1604,6 +1604,10 @@ struct WmwlHost {
     int32_t output_x, output_y;
     int32_t output_transform;   /* wl_output_transform */
     uint32_t output_refresh;    /* millihertz */
+    /* Active DRM connector identity for wl_output/xdg-output/head events;
+     * zero while a nested/headless host uses the synthetic WL-1 output. */
+    int drm_output_active;
+    char drm_output_name[32];
     /* A client asked for tearing (async presentation): skip frame pacing. */
     int tearing_async;
 
@@ -1659,6 +1663,8 @@ struct WmwlHost {
     /* Parent wl_pointer cursor currently hidden because a client cursor (or
      * client hide request) is active. */
     int host_cursor_hidden;
+    /* Cursor suppressed after native touch input until pointer motion resumes. */
+    int touch_cursor_hidden;
     /* Test counter: a leave that would have marshalled a NULL surface was
      * suppressed (see wmwl_test_leave_once). */
     int32_t leave_null_attempts;

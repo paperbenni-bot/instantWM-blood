@@ -2148,6 +2148,28 @@ void wmwl_field_set_WmwlHost_output_refresh(WmwlHost *p, uint64_t v) {
 uint64_t wmwl_field_addr_WmwlHost_output_refresh(WmwlHost *p) {
     return (uint64_t)(uintptr_t)&p->output_refresh;
 }
+uint64_t wmwl_field_get_WmwlHost_drm_output_active(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->drm_output_active, sizeof p->drm_output_active < 8u ? sizeof p->drm_output_active : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_drm_output_active(WmwlHost *p, uint64_t v) {
+    memcpy(&p->drm_output_active, &v, sizeof p->drm_output_active < 8u ? sizeof p->drm_output_active : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_drm_output_active(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->drm_output_active;
+}
+uint64_t wmwl_field_get_WmwlHost_drm_output_name(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->drm_output_name, sizeof p->drm_output_name < 8u ? sizeof p->drm_output_name : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_drm_output_name(WmwlHost *p, uint64_t v) {
+    memcpy(&p->drm_output_name, &v, sizeof p->drm_output_name < 8u ? sizeof p->drm_output_name : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_drm_output_name(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->drm_output_name;
+}
 uint64_t wmwl_field_get_WmwlHost_tearing_async(const WmwlHost *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->tearing_async, sizeof p->tearing_async < 8u ? sizeof p->tearing_async : 8u);
@@ -2598,6 +2620,17 @@ void wmwl_field_set_WmwlHost_host_cursor_hidden(WmwlHost *p, uint64_t v) {
 }
 uint64_t wmwl_field_addr_WmwlHost_host_cursor_hidden(WmwlHost *p) {
     return (uint64_t)(uintptr_t)&p->host_cursor_hidden;
+}
+uint64_t wmwl_field_get_WmwlHost_touch_cursor_hidden(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->touch_cursor_hidden, sizeof p->touch_cursor_hidden < 8u ? sizeof p->touch_cursor_hidden : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_touch_cursor_hidden(WmwlHost *p, uint64_t v) {
+    memcpy(&p->touch_cursor_hidden, &v, sizeof p->touch_cursor_hidden < 8u ? sizeof p->touch_cursor_hidden : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_touch_cursor_hidden(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->touch_cursor_hidden;
 }
 uint64_t wmwl_field_get_WmwlHost_leave_null_attempts(const WmwlHost *p) {
     uint64_t v = 0u;

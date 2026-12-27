@@ -445,6 +445,7 @@ int32_t wmwl_test_touch(uint64_t handle) {
         if (c.touch == NULL) { ip_close(&c); goto out; }
         ip_drain_host(h);
         host_touch_down(h, 7, 1000u, 80.0, 70.0);
+        if (h->touch_cursor_hidden == 0) { ip_close(&c); goto out; }
         host_touch_shape(h, 7, wl_fixed_from_int(12), wl_fixed_from_int(6));
         host_touch_orientation(h, 7, wl_fixed_from_int(45));
         host_touch_motion(h, 7, 1010u, 90.0, 70.0);
@@ -471,6 +472,9 @@ int32_t wmwl_test_touch(uint64_t handle) {
         ip_pump(&c, 6);
         stage = 6;
         if (c.touch_cancel < 1) { ip_close(&c); goto out; }
+        if (h->touch_cursor_hidden == 0) { ip_close(&c); goto out; }
+        host_pointer_motion(h, 95.0, 75.0);
+        if (h->touch_cursor_hidden != 0) { ip_close(&c); goto out; }
         ip_close(&c);
         goto touch_v9;
     }

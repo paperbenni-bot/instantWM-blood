@@ -331,7 +331,7 @@ fn output_config_state_from_host(host: u64) -> OutputConfigState needs { HostFie
     }
     state.width = output_host_width(host)
     state.height = output_host_height(host)
-    state.refresh = hostfield_get_WmwlHost_output_refresh(host).to_u32().to_i32()
+    state.refresh = output_host_identity_refresh(host)
     state.scale_milli = hostfield_get_WmwlHost_scale_milli(host).to_u32().to_i32()
     state.scale_int = hostfield_get_WmwlHost_scale(host).to_u32().to_i32()
     state.transform = hostfield_get_WmwlHost_output_transform(host).to_u32().to_i32()
@@ -417,6 +417,29 @@ fn output_post_pair_int(
 
 // --- output head advertisement ---------------------------------------------
 
+fn output_host_identity_refresh(host: u64) -> i32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlHost_output_refresh(host).to_u32().to_i32()
+}
+
+fn output_name_alloc(host: u64) -> u64 needs {
+    HostFieldAccessors, WlHeap, std.Unsafe,
+} {
+    let buf = output_alloc(33u64)
+    if buf == 0u64 { return 0u64 }
+    let dst = std.ffi.MutPtr.from_raw<u8>(buf)
+    let src = std.ffi.Ptr.from_raw<u8>(
+        hostfield_addr_WmwlHost_drm_output_name(host),
+    )
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let b = src.read_at(i)
+        if b == 0u8 { break }
+        dst.write_at(i, b)
+        i += 1u64
+    }
+    buf
+}
+
 fn output_head_send_mode(host: u64, head: OutputHeadRecord) needs {
     WlServerDirect, HostFieldAccessors,
 } {
@@ -425,7 +448,7 @@ fn output_head_send_mode(host: u64, head: OutputHeadRecord) needs {
         head.mode_resource, OUTPUT_MODE_EV_SIZE, output_host_width(host),
         output_host_height(host),
     )
-    let refresh = hostfield_get_WmwlHost_output_refresh(host).to_u32().to_i32()
+    let refresh = output_host_identity_refresh(host)
     output_post_int(
         head.mode_resource, OUTPUT_MODE_EV_REFRESH,
         output_config_effective_refresh(refresh),
@@ -434,16 +457,25 @@ fn output_head_send_mode(host: u64, head: OutputHeadRecord) needs {
 }
 
 fn output_head_send_all(host: u64, head_raw: u64) needs {
-    WlServerDirect, HostFieldAccessors, std.Unsafe,
+    WlServerDirect, HostFieldAccessors, WlHeap, std.Unsafe,
 } {
     if host == 0u64 || head_raw == 0u64 { return }
     let head = output_head_load(head_raw)
     if head.resource == 0u64 { return }
-    output_post_static_string(head.resource, OUTPUT_HEAD_EV_NAME, c"WL-1")
-    output_post_static_string(
-        head.resource, OUTPUT_HEAD_EV_DESCRIPTION, c"instantWM nested output",
-    )
-    output_post_pair_int(head.resource, OUTPUT_HEAD_EV_PHYSICAL_SIZE, 300i32, 200i32)
+    let drm_active = hostfield_get_WmwlHost_drm_output_active(host).to_u32() != 0u32
+    let name_buf = if drm_active { output_name_alloc(host) } else { 0u64 }
+    if name_buf != 0u64 {
+        output_post_string(head.resource, OUTPUT_HEAD_EV_NAME, name_buf)
+        output_post_string(head.resource, OUTPUT_HEAD_EV_DESCRIPTION, name_buf)
+    } else {
+        output_post_static_string(head.resource, OUTPUT_HEAD_EV_NAME, c"WL-1")
+        output_post_static_string(
+            head.resource, OUTPUT_HEAD_EV_DESCRIPTION, c"instantWM nested output",
+        )
+    }
+    let phys_w = if drm_active { 0i32 } else { 300i32 }
+    let phys_h = if drm_active { 0i32 } else { 200i32 }
+    output_post_pair_int(head.resource, OUTPUT_HEAD_EV_PHYSICAL_SIZE, phys_w, phys_h)
     if head.mode_resource != 0u64 && head.mode_announced == 0u32 {
         output_post_object(head.resource, OUTPUT_HEAD_EV_MODE, head.mode_resource)
         let next = head
@@ -470,16 +502,21 @@ fn output_head_send_all(host: u64, head_raw: u64) needs {
         head.resource, OUTPUT_HEAD_EV_SCALE, output_fixed_from_milli(effective),
     )
     output_post_static_string(head.resource, OUTPUT_HEAD_EV_MAKE, c"instantWM")
-    output_post_static_string(head.resource, OUTPUT_HEAD_EV_MODEL, c"nested")
+    if name_buf != 0u64 {
+        output_post_string(head.resource, OUTPUT_HEAD_EV_MODEL, name_buf)
+    } else {
+        output_post_static_string(head.resource, OUTPUT_HEAD_EV_MODEL, c"nested")
+    }
     output_post_static_string(head.resource, OUTPUT_HEAD_EV_SERIAL_NUMBER, c"1")
     if head.manager_res != 0u64 {
         let serial = output_host_next_serial(host)
         output_post_uint(head.manager_res, OUTPUT_MANAGER_EV_DONE, serial)
     }
+    if name_buf != 0u64 { wl_free_raw(name_buf) }
 }
 
 fn output_heads_broadcast_impl(host: u64) needs {
-    WlServerDirect, HostFieldAccessors, std.Unsafe,
+    WlServerDirect, HostFieldAccessors, WlHeap, std.Unsafe,
 } {
     if host == 0u64 { return }
     let list_head = output_hosts_heads_link(host)
@@ -546,7 +583,7 @@ fn output_config_apply_run(
     cfg_raw: u64, host: u64, only_test: bool,
 ) needs {
     WlServerDirect, HostFieldAccessors, OutputHostCHost,
-    BloodGlobals, std.Unsafe,
+    BloodGlobals, WlHeap, std.Unsafe,
 } {
     if cfg_raw == 0u64 || host == 0u64 { return }
     let cfg = output_config_load(cfg_raw)
@@ -797,7 +834,7 @@ pub fn output_config_disable_head_host(
 pub fn output_host_config_apply_request(_client: WireClient, res: WireResource) {
     provide {
         WlServerDirect, HostFieldAccessors, OutputHostCHost,
-        BloodGlobals, std.Unsafe,
+        BloodGlobals, WlHeap, std.Unsafe,
     } {
         let cfg_raw = WlServerDirect.resource_get_user_data(res)
         if cfg_raw == 0u64 { return }
@@ -810,7 +847,7 @@ pub fn output_host_config_apply_request(_client: WireClient, res: WireResource) 
 pub fn output_host_config_test_request(_client: WireClient, res: WireResource) {
     provide {
         WlServerDirect, HostFieldAccessors, OutputHostCHost,
-        BloodGlobals, std.Unsafe,
+        BloodGlobals, WlHeap, std.Unsafe,
     } {
         let cfg_raw = WlServerDirect.resource_get_user_data(res)
         if cfg_raw == 0u64 { return }
@@ -1297,7 +1334,7 @@ pub fn output_ext_teardown_host(_host: u64) {
 @c_fn("output_heads_broadcast")
 pub fn output_heads_broadcast_host(host: u64) {
     provide {
-        WlServerDirect, HostFieldAccessors, std.Unsafe,
+        WlServerDirect, HostFieldAccessors, WlHeap, std.Unsafe,
     } {
         output_heads_broadcast_impl(host)
     }
@@ -1312,7 +1349,7 @@ pub fn output_apply_config_host(
 ) -> i32 {
     provide {
         WlServerDirect, HostFieldAccessors, OutputHostCHost,
-        BloodGlobals, std.Unsafe,
+        BloodGlobals, WlHeap, std.Unsafe,
     } {
         let host = OutputHostCHost.host_of(handle)
         if host == 0u64 { return 0i32 }
