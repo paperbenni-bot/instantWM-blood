@@ -2330,7 +2330,9 @@ void presentation_present(WmwlHost *h);
 void xdg_outputs_update(WmwlHost *h);
 void output_heads_broadcast(WmwlHost *h);
 void toplevel_ext_register(WmwlHost *h);
+/* wlr-output-management/power (backend/output_host.blood). */
 void output_ext_register(WmwlHost *h);
+void output_ext_teardown(WmwlHost *h);
 void toplevel_ext_map(WmwlSurface *s);
 void toplevel_ext_unmap(WmwlSurface *s);
 void toplevel_ext_props(WmwlSurface *s);
