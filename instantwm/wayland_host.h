@@ -1990,10 +1990,10 @@ void image_capture_toplevel_gone(WmwlHost *h, uint32_t surface_id);
 void image_capture_cursor_changed(WmwlHost *h);
 void image_capture_pointer_motion(WmwlHost *h);
 void image_capture_output_changed(WmwlHost *h);
-/* wp_drm_lease_v1 (wayland_drm_lease.c + wayland_drm.c hardware bridge) */
+/* wp_drm_lease_v1 (backend/drm_lease_host.blood + wayland_drm.c hardware bridge) */
 void drm_lease_finish_all(void);
 void drm_lease_refresh(void);
-void drm_lease_register(WmwlHost *h);
+void drm_lease_register(WmwlHost *h, struct wl_display *display);
 void drm_lease_teardown(WmwlHost *h);
 void drm_lease_test_offer(WmwlHost *h, uint32_t connector_id);
 int wmwl_drm_lease_has_card(void);

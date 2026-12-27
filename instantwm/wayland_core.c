@@ -850,7 +850,7 @@ static int display_setup(WmwlHost *h, const char *sock_name) {
     output_ext_register(h);
     wmwl_gamma_register((uint64_t)(uintptr_t)h, (uint64_t)(uintptr_t)h->display);
     image_capture_register(h);
-    if (!h->nested) drm_lease_register(h);
+    if (!h->nested) drm_lease_register(h, h->display);
     security_context_register(host_handle_of(h), h->display, h->loop);
     if (h->compositor_global == NULL || h->shm_global == NULL || h->seat_global == NULL
         || h->output_global == NULL || h->xdg_wm_base_global == NULL) return 0;

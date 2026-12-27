@@ -1,0 +1,1077 @@
+namespace instantwm
+
+// wp_drm_lease_v1 protocol host, owned by Blood through direct
+// libwayland-server/libc FFI. The shared request/lifecycle transitions live in
+// backend/drm_lease.blood and the device/connector/UID/test-offer policy lives
+// in backend/extension_host_policy.blood; this file keeps the live
+// wl_resource, wl_global and per-object records.
+//
+// Pointer and lifetime rules:
+// - The single module state pointer is C-allocated through WlHeap and kept in
+//   BLOOD_SLOT_DRM_LEASE. It is freed and the slot cleared on teardown.
+// - LeaseDevice/LeaseConnector/LeaseRequest/Lease records are individually
+//   C-allocated and linked into the state's singly-linked lists. Each record's
+//   first field is `next`, so the list helpers may read/write that word at
+//   offset 0. Resource destroy callbacks unlink and free their record; teardown
+//   frees any records still left after clients are gone.
+// - Implementation tables are C-allocated @repr(C) CFn structs held in state
+//   and freed on teardown. Resource user_data is the raw record address.
+// - wl_resource/wl_client/global/data handles are borrowed opaque addresses
+//   for the duration of one synchronous libwayland call. String event buffers
+//   are valid for the synchronous post call and freed immediately afterwards.
+// - Both wl_argument views are documented @repr(C) 8-byte mirrors of the
+//   libwayland union (numeric/object/new_id/fd word, or const char * string).
+
+pub const LEASE_NAME_MAX: u64 = 64u64
+pub const LEASE_DESC_MAX: u64 = 128u64
+pub const LEASE_MAX_TEST_CONNECTORS: u32 = 4u32
+
+// wp_drm_lease_request_v1.error wire values (drm-lease-v1-server-protocol.h).
+pub const LEASE_REQUEST_ERROR_WRONG_DEVICE: u32 = 0u32
+pub const LEASE_REQUEST_ERROR_DUPLICATE_CONNECTOR: u32 = 1u32
+pub const LEASE_REQUEST_ERROR_EMPTY_LEASE: u32 = 2u32
+
+const LEASE_DEVICE_EV_DRM_FD: u32 = 0u32
+const LEASE_DEVICE_EV_CONNECTOR: u32 = 1u32
+const LEASE_DEVICE_EV_DONE: u32 = 2u32
+const LEASE_DEVICE_EV_RELEASED: u32 = 3u32
+
+const LEASE_CONNECTOR_EV_NAME: u32 = 0u32
+const LEASE_CONNECTOR_EV_DESCRIPTION: u32 = 1u32
+const LEASE_CONNECTOR_EV_CONNECTOR_ID: u32 = 2u32
+const LEASE_CONNECTOR_EV_DONE: u32 = 3u32
+const LEASE_CONNECTOR_EV_WITHDRAWN: u32 = 4u32
+
+const LEASE_EV_LEASE_FD: u32 = 0u32
+const LEASE_EV_FINISHED: u32 = 1u32
+
+const LEASE_LIST_DEVICES: u32 = 0u32
+const LEASE_LIST_CONNECTORS: u32 = 1u32
+const LEASE_LIST_LEASES: u32 = 2u32
+const LEASE_LIST_REQUESTS: u32 = 3u32
+
+@repr(C) @derive(std.Copy)
+pub struct LeaseDevice {
+    pub next: u64,
+    pub resource: u64,
+    pub host: u64,
+    pub uid: u64,
+    pub policy: LeaseDevicePolicy,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct LeaseConnector {
+    pub next: u64,
+    pub resource: u64,
+    pub device_uid: u64,
+    pub connector_id: u32,
+    pub policy: LeaseConnectorPolicy,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct LeaseRequest {
+    pub next: u64,
+    pub resource: u64,
+    pub host: u64,
+    pub device_uid: u64,
+    pub state: LeaseRequestCState,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct Lease {
+    pub next: u64,
+    pub resource: u64,
+    pub host: u64,
+    pub state: LeaseCState,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct LeaseState {
+    pub host: u64,
+    pub ready: u32,
+    pub pad: u32,
+    pub policy: LeaseHostPolicy,
+    pub devices: u64,
+    pub connectors: u64,
+    pub leases: u64,
+    pub requests: u64,
+    pub global: u64,
+    pub device_impl: u64,
+    pub connector_impl: u64,
+    pub request_impl: u64,
+    pub lease_impl: u64,
+    pub test_ids: [u32; 4],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct LeaseConnectorImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct LeaseRequestImpl {
+    pub request_connector: std.ffi.CFn<fn(WireClient, WireResource, u64)>,
+    pub submit: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct LeaseDeviceImpl {
+    pub create_lease_request: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub release: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct LeaseImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+// External DRM/host operations still implemented in wayland_drm.c. Pointer
+// arguments use raw 64-bit addresses; the helper writes NUL-terminated output
+// buffers and performs all kernel lease operations outside Blood.
+extern service DrmLeaseHost {
+    fn has_card() -> i32 = "wmwl_drm_lease_has_card"
+    fn discovery_fd() -> i32 = "wmwl_drm_lease_discovery_fd"
+    fn connector_count() -> i32 = "wmwl_drm_lease_connector_count"
+    fn connector_info(index: i32, id_ptr: u64, name_ptr: u64, name_cap: u64,
+                      desc_ptr: u64, desc_cap: u64) -> i32 = "wmwl_drm_lease_connector_info"
+    fn create(ids_ptr: u64, count: u32, lessee_ptr: u64) -> i32 = "wmwl_drm_lease_create"
+    fn revoke(lessee_id: u32) = "wmwl_drm_lease_revoke"
+    fn close_fd(fd: i32) -> i32 = "close"
+}
+
+extern service DrmLeaseCallbacks {
+    @c_symbol("wmwl_resource_release")
+    fn resource_release() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_drm_lease_device_bind")
+    fn device_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_drm_lease_device_create_request")
+    fn device_create_request() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_drm_lease_device_release")
+    fn device_release() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_drm_lease_request_connector")
+    fn request_connector() -> std.ffi.CFn<fn(WireClient, WireResource, u64)>
+    @c_symbol("wmwl_drm_lease_request_submit")
+    fn request_submit() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_drm_lease_connector_resource_destroy")
+    fn connector_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_drm_lease_request_resource_destroy")
+    fn request_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_drm_lease_lease_resource_destroy")
+    fn lease_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_drm_lease_device_resource_destroy")
+    fn device_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+}
+
+fn lease_state_raw() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_DRM_LEASE)
+}
+
+fn lease_state_read(raw: u64) -> LeaseState needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<LeaseState>(raw).read()
+}
+
+fn lease_state_write(raw: u64, value: LeaseState) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<LeaseState>(raw).write(value)
+}
+
+fn lease_device_read(raw: u64) -> LeaseDevice needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<LeaseDevice>(raw).read()
+}
+
+fn lease_device_write(raw: u64, value: LeaseDevice) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<LeaseDevice>(raw).write(value)
+}
+
+fn lease_connector_read(raw: u64) -> LeaseConnector needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<LeaseConnector>(raw).read()
+}
+
+fn lease_connector_write(raw: u64, value: LeaseConnector) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<LeaseConnector>(raw).write(value)
+}
+
+fn lease_request_read(raw: u64) -> LeaseRequest needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<LeaseRequest>(raw).read()
+}
+
+fn lease_request_write(raw: u64, value: LeaseRequest) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<LeaseRequest>(raw).write(value)
+}
+
+fn lease_read(raw: u64) -> Lease needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<Lease>(raw).read()
+}
+
+fn lease_write(raw: u64, value: Lease) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<Lease>(raw).write(value)
+}
+
+fn lease_node_next(node_raw: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(node_raw).read()
+}
+
+fn lease_node_set_next(node_raw: u64, next: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(node_raw).write(next)
+}
+
+fn lease_list_head(st: LeaseState, kind: u32) -> u64 {
+    if kind == LEASE_LIST_DEVICES { return st.devices }
+    if kind == LEASE_LIST_CONNECTORS { return st.connectors }
+    if kind == LEASE_LIST_LEASES { return st.leases }
+    st.requests
+}
+
+// Prepend a record whose `next` field is at offset zero; insertion order
+// matches libwayland's wl_list_insert at the list head.
+fn lease_prepend(state_raw: u64, node_raw: u64, kind: u32) needs { std.Unsafe } {
+    let st = lease_state_read(state_raw)
+    let head = lease_list_head(st, kind)
+    lease_node_set_next(node_raw, head)
+    let next = st
+    if kind == LEASE_LIST_DEVICES {
+        next.devices = node_raw
+    } else if kind == LEASE_LIST_CONNECTORS {
+        next.connectors = node_raw
+    } else if kind == LEASE_LIST_LEASES {
+        next.leases = node_raw
+    } else {
+        next.requests = node_raw
+    }
+    lease_state_write(state_raw, next)
+}
+
+// Unlink one record from its list. Traversal uses the leading next word so it
+// is type-independent; single-threaded dispatch bounds the walk to the list.
+fn lease_unlink(state_raw: u64, node_raw: u64, kind: u32) needs { std.Unsafe } {
+    let st = lease_state_read(state_raw)
+    let head = lease_list_head(st, kind)
+    let target_next = lease_node_next(node_raw)
+    if head == node_raw {
+        let next = st
+        if kind == LEASE_LIST_DEVICES {
+            next.devices = target_next
+        } else if kind == LEASE_LIST_CONNECTORS {
+            next.connectors = target_next
+        } else if kind == LEASE_LIST_LEASES {
+            next.leases = target_next
+        } else {
+            next.requests = target_next
+        }
+        lease_state_write(state_raw, next)
+        return
+    }
+    let cur = head
+    while cur != 0u64 {
+        let cur_next = lease_node_next(cur)
+        if cur_next == node_raw {
+            lease_node_set_next(cur, target_next)
+            return
+        }
+        cur = cur_next
+    }
+}
+
+fn lease_send_word(resource_raw: u64, opcode: u32, word: u64) needs { WlServerDirect } {
+    if resource_raw == 0u64 { return }
+    WlServerDirect.resource_post_event(
+        wire_resource_of(resource_raw), opcode, WlArgumentWord { word: word },
+    )
+}
+
+fn lease_send_empty(resource_raw: u64, opcode: u32) needs { WlServerDirect } {
+    lease_send_word(resource_raw, opcode, 0u64)
+}
+
+fn lease_send_string(resource_raw: u64, opcode: u32, pointer: u64) needs { WlServerDirect } {
+    if resource_raw == 0u64 { return }
+    WlServerDirect.resource_post_event_string(
+        wire_resource_of(resource_raw), opcode,
+        WlArgumentString { pointer: pointer },
+    )
+}
+
+fn lease_write_decimal(dst: std.ffi.MutPtr<u8>, value: u32, start: u64) -> u64 needs { std.Unsafe } {
+    let digits: [u8; 10] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let v = value
+    let n: u64 = 0u64
+    if v == 0u32 {
+        dst.write_at(start, 48u8)
+        return start + 1u64
+    }
+    let left = v
+    while left > 0u32 {
+        digits[n] = 48u8 + (left % 10u32).to_u8()
+        n += 1u64
+        left = left / 10u32
+    }
+    let pos = start
+    let idx = n
+    while idx > 0u64 {
+        idx -= 1u64
+        dst.write_at(pos, digits[idx])
+        pos += 1u64
+    }
+    pos
+}
+
+fn lease_alloc_test_name(connector_id: u32) -> Option<std.ffi.MutPtr<u8>> needs { WlHeap, std.Unsafe } {
+    match wl_alloc_zeroed<u8>(32u64) {
+        .None => Option<std.ffi.MutPtr<u8>>.None,
+        .Some(buf) => {
+            let prefix = b"TEST-"
+            let i: u64 = 0u64
+            while i < prefix.len() {
+                buf.write_at(i, prefix[i])
+                i += 1u64
+            }
+            let end = lease_write_decimal(buf, connector_id, prefix.len())
+            buf.write_at(end, 0u8)
+            Option<std.ffi.MutPtr<u8>>.Some(buf)
+        },
+    }
+}
+
+fn lease_offer_connector(
+    dev_raw: u64, connector_id: u32, name_ptr: u64, desc_ptr: u64,
+) needs {
+    WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+} {
+    if dev_raw == 0u64 { return }
+    let dev = lease_device_read(dev_raw)
+    if dev.resource == 0u64 { return }
+    let state_raw = lease_state_raw()
+    if state_raw == 0u64 { return }
+    let st = lease_state_read(state_raw)
+    if st.connector_impl == 0u64 { return }
+    let client_raw = WlServerDirect.resource_get_client(wire_resource_of(dev.resource))
+    let version = WlServerDirect.resource_get_version(wire_resource_of(dev.resource))
+    let iface = WlServerDirect.wp_drm_lease_connector_v1_interface().raw()
+    let raw = WlServerDirect.resource_create(
+        wire_client_of(client_raw), iface, version, 0u32,
+    )
+    if raw == 0u64 {
+        WlServerDirect.client_post_no_memory(wire_client_of(client_raw))
+        return
+    }
+    let connector_ptr = match wl_alloc_zeroed<LeaseConnector>(std.mem.size_of<LeaseConnector>()) {
+        .None => {
+            WlServerDirect.resource_destroy(wire_resource_of(raw))
+            WlServerDirect.client_post_no_memory(wire_client_of(client_raw))
+            return
+        },
+        .Some(p) => p,
+    }
+    connector_ptr.write(LeaseConnector {
+        next: 0u64,
+        resource: raw,
+        device_uid: dev.uid,
+        connector_id: connector_id,
+        policy: LeaseConnectorPolicy.empty(),
+    })
+    lease_prepend(state_raw, connector_ptr.raw(), LEASE_LIST_CONNECTORS)
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(raw), st.connector_impl, connector_ptr.raw(),
+        DrmLeaseCallbacks.connector_resource_destroy().raw(),
+    )
+    lease_send_word(dev.resource, LEASE_DEVICE_EV_CONNECTOR, raw)
+    lease_send_string(raw, LEASE_CONNECTOR_EV_NAME, name_ptr)
+    lease_send_string(raw, LEASE_CONNECTOR_EV_DESCRIPTION, desc_ptr)
+    lease_send_word(raw, LEASE_CONNECTOR_EV_CONNECTOR_ID, connector_id.to_u64())
+    lease_send_empty(raw, LEASE_CONNECTOR_EV_DONE)
+}
+
+fn lease_offer_test_connector(dev_raw: u64, connector_id: u32) needs {
+    WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+} {
+    match lease_alloc_test_name(connector_id) {
+        .None => {},
+        .Some(name) => {
+            let desc = c"instantWM test connector"
+            lease_offer_connector(
+                dev_raw, connector_id, name.raw(), std.ffi.CStr.as_ptr(desc),
+            )
+            wl_free_raw(name.raw())
+        },
+    }
+}
+
+fn lease_device_send_done(dev_raw: u64) needs {
+    WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+} {
+    if dev_raw == 0u64 { return }
+    let dev = lease_device_read(dev_raw)
+    if dev.resource != 0u64 {
+        lease_send_empty(dev.resource, LEASE_DEVICE_EV_DONE)
+    }
+}
+
+fn lease_apply_actions(lease_raw: u64, actions: u32) needs {
+    WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+} {
+    if lease_raw == 0u64 { return }
+    let lease = lease_read(lease_raw)
+    if (actions & LEASE_ACT_REVOKE) != 0u32 {
+        DrmLeaseHost.revoke(lease.state.lessee_id)
+    }
+    if (actions & LEASE_ACT_FINISH) != 0u32 && lease.resource != 0u64 {
+        lease_send_empty(lease.resource, LEASE_EV_FINISHED)
+    }
+}
+
+fn lease_deny(lease_raw: u64) needs {
+    WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+} {
+    if lease_raw == 0u64 { return }
+    let lease = lease_read(lease_raw)
+    if lease.resource == 0u64 { return }
+    let (next_state, actions) = lease_deny_step(lease.state)
+    let updated = lease
+    updated.state = next_state
+    lease_write(lease_raw, updated)
+    lease_apply_actions(lease_raw, actions)
+}
+
+fn lease_create_drm_lease(state: LeaseRequestCState) -> (i32, u32) needs {
+    WlHeap, DrmLeaseHost, std.Unsafe,
+} {
+    let ids_ptr = match wl_alloc_zeroed<u32>(LEASE_CONNECTOR_SLOTS * 4u64) {
+        .None => return (-1i32, 0u32),
+        .Some(p) => p,
+    }
+    let count = state.connector_count
+    let i: u32 = 0u32
+    while i < count {
+        ids_ptr.write_at(i.to_u64(), state.connector_ids[i.to_u64()])
+        i += 1u32
+    }
+    let lessee_ptr = match wl_alloc_zeroed<u32>(4u64) {
+        .None => {
+            wl_free_raw(ids_ptr.raw())
+            return (-1i32, 0u32)
+        },
+        .Some(p) => p,
+    }
+    lessee_ptr.write(0u32)
+    let fd = DrmLeaseHost.create(ids_ptr.raw(), count, lessee_ptr.raw())
+    let lessee_id = lessee_ptr.read()
+    wl_free_raw(lessee_ptr.raw())
+    wl_free_raw(ids_ptr.raw())
+    (fd, lessee_id)
+}
+
+fn lease_device_send_hardware_connectors(dev_raw: u64) -> bool needs {
+    WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+} {
+    if dev_raw == 0u64 { return false }
+    let dev = lease_device_read(dev_raw)
+    let has_card = DrmLeaseHost.has_card() != 0i32
+    let fd: i32 = -1i32
+    let discovery_ok = false
+    if lease_device_needs_fd(dev.policy, has_card) {
+        fd = DrmLeaseHost.discovery_fd()
+        if fd >= 0i32 { discovery_ok = true }
+    }
+    let (next_policy, actions) = lease_device_handshake(
+        dev.policy, has_card, discovery_ok,
+    )
+    let updated = dev
+    updated.policy = next_policy
+    lease_device_write(dev_raw, updated)
+    if (actions & LEASE_DEV_ACT_DEFER) != 0u32 {
+        if fd >= 0i32 { let _ = DrmLeaseHost.close_fd(fd) }
+        return false
+    }
+    if (actions & LEASE_DEV_ACT_SEND_FD) != 0u32 {
+        lease_send_word(dev.resource, LEASE_DEVICE_EV_DRM_FD, fd.to_u64())
+        if fd >= 0i32 { let _ = DrmLeaseHost.close_fd(fd) }
+        fd = -1i32
+    } else if fd >= 0i32 {
+        let _ = DrmLeaseHost.close_fd(fd)
+        fd = -1i32
+    }
+    let count = DrmLeaseHost.connector_count()
+    if count > 0i32 {
+        let id_ptr = match wl_alloc_zeroed<u32>(4u64) {
+            .None => return true,
+            .Some(p) => p,
+        }
+        let name_ptr = match wl_alloc_zeroed<u8>(LEASE_NAME_MAX) {
+            .None => {
+                wl_free_raw(id_ptr.raw())
+                return true
+            },
+            .Some(p) => p,
+        }
+        let desc_ptr = match wl_alloc_zeroed<u8>(LEASE_DESC_MAX) {
+            .None => {
+                wl_free_raw(id_ptr.raw())
+                wl_free_raw(name_ptr.raw())
+                return true
+            },
+            .Some(p) => p,
+        }
+        let i: i32 = 0i32
+        while i < count {
+            id_ptr.write(0u32)
+            name_ptr.write_at(0u64, 0u8)
+            desc_ptr.write_at(0u64, 0u8)
+            if DrmLeaseHost.connector_info(
+                i, id_ptr.raw(), name_ptr.raw(), LEASE_NAME_MAX,
+                desc_ptr.raw(), LEASE_DESC_MAX,
+            ) != 0i32 {
+                let id = id_ptr.read()
+                lease_offer_connector(dev_raw, id, name_ptr.raw(), desc_ptr.raw())
+            }
+            i += 1i32
+        }
+        wl_free_raw(desc_ptr.raw())
+        wl_free_raw(name_ptr.raw())
+        wl_free_raw(id_ptr.raw())
+    }
+    true
+}
+
+fn lease_refresh_impl() needs {
+    WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+} {
+    let state_raw = lease_state_raw()
+    if state_raw == 0u64 { return }
+    let st = lease_state_read(state_raw)
+    if st.ready == 0u32 { return }
+    let cur = st.connectors
+    while cur != 0u64 {
+        let connector = lease_connector_read(cur)
+        let next_cur = connector.next
+        let (next_policy, action) = lease_connector_refresh(connector.policy)
+        let updated = connector
+        updated.policy = next_policy
+        lease_connector_write(cur, updated)
+        if (action & LEASE_CONN_ACT_WITHDRAW) != 0u32 && connector.resource != 0u64 {
+            lease_send_empty(connector.resource, LEASE_CONNECTOR_EV_WITHDRAWN)
+        }
+        cur = next_cur
+    }
+    let dev_cur = st.devices
+    while dev_cur != 0u64 {
+        let dev = lease_device_read(dev_cur)
+        let next_dev = dev.next
+        if lease_device_send_hardware_connectors(dev_cur) {
+            let st_now = lease_state_read(state_raw)
+            let limit = if st_now.policy.test_count < LEASE_MAX_TEST_CONNECTORS {
+                st_now.policy.test_count
+            } else {
+                LEASE_MAX_TEST_CONNECTORS
+            }
+            let i: u32 = 0u32
+            while i < limit {
+                let id = st_now.test_ids[i.to_u64()]
+                lease_offer_test_connector(dev_cur, id)
+                i += 1u32
+            }
+            lease_device_send_done(dev_cur)
+        }
+        dev_cur = next_dev
+    }
+}
+
+fn lease_finish_all_impl() needs {
+    WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+} {
+    let state_raw = lease_state_raw()
+    if state_raw == 0u64 { return }
+    let st = lease_state_read(state_raw)
+    if st.ready == 0u32 { return }
+    let cur = st.leases
+    while cur != 0u64 {
+        let lease = lease_read(cur)
+        let next_cur = lease.next
+        let (next_state, actions) = lease_revoke_step(lease.state)
+        let updated = lease
+        updated.state = next_state
+        lease_write(cur, updated)
+        lease_apply_actions(cur, actions)
+        cur = next_cur
+    }
+}
+
+fn lease_dispose_state(state_raw: u64) needs {
+    WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+} {
+    let st = lease_state_read(state_raw)
+    if st.global != 0u64 {
+        WlServerDirect.global_destroy(st.global)
+    }
+    let cur = st.devices
+    while cur != 0u64 {
+        let next = lease_node_next(cur)
+        wl_free_raw(cur)
+        cur = next
+    }
+    cur = st.connectors
+    while cur != 0u64 {
+        let next = lease_node_next(cur)
+        wl_free_raw(cur)
+        cur = next
+    }
+    cur = st.leases
+    while cur != 0u64 {
+        let next = lease_node_next(cur)
+        wl_free_raw(cur)
+        cur = next
+    }
+    cur = st.requests
+    while cur != 0u64 {
+        let next = lease_node_next(cur)
+        wl_free_raw(cur)
+        cur = next
+    }
+    if st.device_impl != 0u64 { wl_free_raw(st.device_impl) }
+    if st.connector_impl != 0u64 { wl_free_raw(st.connector_impl) }
+    if st.request_impl != 0u64 { wl_free_raw(st.request_impl) }
+    if st.lease_impl != 0u64 { wl_free_raw(st.lease_impl) }
+    blood_slot_write(BLOOD_SLOT_DRM_LEASE, 0u64)
+    wl_free_raw(state_raw)
+}
+
+// --- protocol request/destroy callbacks ------------------------------------
+
+@c_fn("wmwl_drm_lease_device_create_request")
+pub fn drm_lease_device_create_request(client: WireClient, res: WireResource, id: u32) {
+    provide {
+        WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+    } {
+        let dev_raw = WlServerDirect.resource_get_user_data(res)
+        if dev_raw == 0u64 { return }
+        let dev = lease_device_read(dev_raw)
+        let state_raw = lease_state_raw()
+        if state_raw == 0u64 { return }
+        let st = lease_state_read(state_raw)
+        if st.request_impl == 0u64 { return }
+        let version = WlServerDirect.resource_get_version(res)
+        let iface = WlServerDirect.wp_drm_lease_request_v1_interface().raw()
+        let raw = WlServerDirect.resource_create(client, iface, version, id)
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let req_ptr = match wl_alloc_zeroed<LeaseRequest>(std.mem.size_of<LeaseRequest>()) {
+            .None => {
+                WlServerDirect.resource_destroy(wire_resource_of(raw))
+                WlServerDirect.client_post_no_memory(client)
+                return
+            },
+            .Some(p) => p,
+        }
+        req_ptr.write(LeaseRequest {
+            next: 0u64,
+            resource: raw,
+            host: dev.host,
+            device_uid: dev.uid,
+            state: LeaseRequestCState.empty(),
+        })
+        lease_prepend(state_raw, req_ptr.raw(), LEASE_LIST_REQUESTS)
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(raw), st.request_impl, req_ptr.raw(),
+            DrmLeaseCallbacks.request_resource_destroy().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_drm_lease_device_release")
+pub fn drm_lease_device_release(_client: WireClient, res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+    } {
+        if WlServerDirect.resource_get_user_data(res) != 0u64 {
+            lease_send_empty(wire_resource_identity(res), LEASE_DEVICE_EV_RELEASED)
+            WlServerDirect.resource_destroy(res)
+        }
+    }
+}
+
+@c_fn("wmwl_drm_lease_device_resource_destroy")
+pub fn drm_lease_device_resource_destroy(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+    } {
+        let raw = WlServerDirect.resource_get_user_data(res)
+        if raw == 0u64 { return }
+        let state_raw = lease_state_raw()
+        if state_raw == 0u64 { return }
+        lease_unlink(state_raw, raw, LEASE_LIST_DEVICES)
+        wl_free_raw(raw)
+    }
+}
+
+@c_fn("wmwl_drm_lease_connector_resource_destroy")
+pub fn drm_lease_connector_resource_destroy(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+    } {
+        let raw = WlServerDirect.resource_get_user_data(res)
+        if raw == 0u64 { return }
+        let state_raw = lease_state_raw()
+        if state_raw == 0u64 { return }
+        lease_unlink(state_raw, raw, LEASE_LIST_CONNECTORS)
+        wl_free_raw(raw)
+    }
+}
+
+@c_fn("wmwl_drm_lease_request_resource_destroy")
+pub fn drm_lease_request_resource_destroy(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+    } {
+        let raw = WlServerDirect.resource_get_user_data(res)
+        if raw == 0u64 { return }
+        let state_raw = lease_state_raw()
+        if state_raw == 0u64 { return }
+        lease_unlink(state_raw, raw, LEASE_LIST_REQUESTS)
+        wl_free_raw(raw)
+    }
+}
+
+@c_fn("wmwl_drm_lease_lease_resource_destroy")
+pub fn drm_lease_lease_resource_destroy(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+    } {
+        let raw = WlServerDirect.resource_get_user_data(res)
+        if raw == 0u64 { return }
+        let state_raw = lease_state_raw()
+        if state_raw == 0u64 { return }
+        let lease = lease_read(raw)
+        lease_unlink(state_raw, raw, LEASE_LIST_LEASES)
+        if (lease_destroy_action(lease.state) & LEASE_ACT_REVOKE) != 0u32 {
+            DrmLeaseHost.revoke(lease.state.lessee_id)
+            lease_refresh_impl()
+        }
+        wl_free_raw(raw)
+    }
+}
+
+@c_fn("wmwl_drm_lease_request_connector")
+pub fn drm_lease_request_connector(client: WireClient, res: WireResource, connector_raw: u64) {
+    provide {
+        WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+    } {
+        let req_raw = WlServerDirect.resource_get_user_data(res)
+        if req_raw == 0u64 || connector_raw == 0u64 { return }
+        let conn_raw = WlServerDirect.resource_get_user_data(wire_resource_of(connector_raw))
+        if conn_raw == 0u64 { return }
+        let req = lease_request_read(req_raw)
+        let conn = lease_connector_read(conn_raw)
+        let (next_state, result) = lease_request_add(
+            req.state, LEASE_MAX_CONNECTORS, req.device_uid, conn.device_uid,
+            conn.connector_id, conn.policy.withdrawn != 0u32,
+        )
+        let updated = req
+        updated.state = next_state
+        lease_request_write(req_raw, updated)
+        if result == LEASE_WRONG_DEVICE {
+            WlServerDirect.resource_post_error(
+                res, LEASE_REQUEST_ERROR_WRONG_DEVICE,
+                c"connector belongs to a different lease device",
+            )
+            return
+        }
+        if result == LEASE_DUPLICATE_CONNECTOR {
+            WlServerDirect.resource_post_error(
+                res, LEASE_REQUEST_ERROR_DUPLICATE_CONNECTOR,
+                c"connector requested twice",
+            )
+            return
+        }
+        if result == LEASE_NO_MEMORY {
+            WlServerDirect.client_post_no_memory(client)
+        }
+    }
+}
+
+@c_fn("wmwl_drm_lease_request_submit")
+pub fn drm_lease_request_submit(client: WireClient, res: WireResource, id: u32) {
+    provide {
+        WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+    } {
+        let req_raw = WlServerDirect.resource_get_user_data(res)
+        if req_raw == 0u64 {
+            WlServerDirect.resource_destroy(res)
+            return
+        }
+        let req = lease_request_read(req_raw)
+        let plan = lease_request_submit(req.state)
+        if plan == LEASE_SUBMIT_EMPTY {
+            WlServerDirect.resource_post_error(
+                res, LEASE_REQUEST_ERROR_EMPTY_LEASE,
+                c"lease request without connectors",
+            )
+            return
+        }
+        let state_raw = lease_state_raw()
+        if state_raw == 0u64 { return }
+        let st = lease_state_read(state_raw)
+        if st.lease_impl == 0u64 { return }
+        let version = WlServerDirect.resource_get_version(res)
+        let iface = WlServerDirect.wp_drm_lease_v1_interface().raw()
+        let lease_res_raw = WlServerDirect.resource_create(client, iface, version, id)
+        if lease_res_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let lease_ptr = match wl_alloc_zeroed<Lease>(std.mem.size_of<Lease>()) {
+            .None => {
+                WlServerDirect.resource_destroy(wire_resource_of(lease_res_raw))
+                WlServerDirect.client_post_no_memory(client)
+                return
+            },
+            .Some(p) => p,
+        }
+        lease_ptr.write(Lease {
+            next: 0u64,
+            resource: lease_res_raw,
+            host: req.host,
+            state: LeaseCState.empty(),
+        })
+        lease_prepend(state_raw, lease_ptr.raw(), LEASE_LIST_LEASES)
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(lease_res_raw), st.lease_impl, lease_ptr.raw(),
+            DrmLeaseCallbacks.lease_resource_destroy().raw(),
+        )
+        let fd: i32 = -1i32
+        let lessee_id: u32 = 0u32
+        if plan == LEASE_SUBMIT_CREATE {
+            let (created_fd, created_id) = lease_create_drm_lease(req.state)
+            fd = created_fd
+            lessee_id = created_id
+        }
+        // Submit is a destructor request: release the request object now.
+        WlServerDirect.resource_destroy(res)
+        if fd >= 0i32 {
+            let lease = lease_read(lease_ptr.raw())
+            let (next_state, actions) = lease_grant_step(lease.state, lessee_id)
+            let updated = lease
+            updated.state = next_state
+            lease_write(lease_ptr.raw(), updated)
+            if (actions & LEASE_ACT_SEND_FD) != 0u32 {
+                lease_refresh_impl()
+                lease_send_word(lease_res_raw, LEASE_EV_LEASE_FD, fd.to_u64())
+            }
+            let _ = DrmLeaseHost.close_fd(fd)
+        } else {
+            lease_deny(lease_ptr.raw())
+        }
+    }
+}
+
+@c_fn("wmwl_drm_lease_device_bind")
+pub fn drm_lease_device_bind(client: WireClient, data: u64, version: u32, id: u32) {
+    provide {
+        WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+    } {
+        let state_raw = lease_state_raw()
+        if state_raw == 0u64 { return }
+        let st = lease_state_read(state_raw)
+        if st.ready == 0u32 { return }
+        let supported = extension_protocol_version(EXT_PROTO_DRM_LEASE)
+        let bind_version = extension_bind_version(version, supported)
+        if bind_version == 0u32 { return }
+        let iface = WlServerDirect.wp_drm_lease_device_v1_interface().raw()
+        let raw = WlServerDirect.resource_create(
+            client, iface, bind_version.to_i32(), id,
+        )
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let dev_ptr = match wl_alloc_zeroed<LeaseDevice>(std.mem.size_of<LeaseDevice>()) {
+            .None => {
+                WlServerDirect.resource_destroy(wire_resource_of(raw))
+                WlServerDirect.client_post_no_memory(client)
+                return
+            },
+            .Some(p) => p,
+        }
+        let (next_policy, uid) = lease_host_next_device_uid(st.policy)
+        let updated_state = st
+        updated_state.policy = next_policy
+        lease_state_write(state_raw, updated_state)
+        dev_ptr.write(LeaseDevice {
+            next: 0u64,
+            resource: raw,
+            host: data,
+            uid: uid,
+            policy: LeaseDevicePolicy.empty(),
+        })
+        lease_prepend(state_raw, dev_ptr.raw(), LEASE_LIST_DEVICES)
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(raw), st.device_impl, dev_ptr.raw(),
+            DrmLeaseCallbacks.device_resource_destroy().raw(),
+        )
+        if !lease_device_send_hardware_connectors(dev_ptr.raw()) { return }
+        let st_now = lease_state_read(state_raw)
+        let limit = if st_now.policy.test_count < LEASE_MAX_TEST_CONNECTORS {
+            st_now.policy.test_count
+        } else {
+            LEASE_MAX_TEST_CONNECTORS
+        }
+        let i: u32 = 0u32
+        while i < limit {
+            let test_id = st_now.test_ids[i.to_u64()]
+            lease_offer_test_connector(dev_ptr.raw(), test_id)
+            i += 1u32
+        }
+        lease_device_send_done(dev_ptr.raw())
+    }
+}
+
+// --- host integration hooks ------------------------------------------------
+
+@c_fn("drm_lease_register")
+pub fn drm_lease_register(host: u64, display: u64) {
+    provide {
+        WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+    } {
+        let old_raw = lease_state_raw()
+        if old_raw != 0u64 { lease_dispose_state(old_raw) }
+        let state_ptr = match wl_alloc_zeroed<LeaseState>(std.mem.size_of<LeaseState>()) {
+            .None => return,
+            .Some(p) => p,
+        }
+        let device_table = match wl_alloc_zeroed<LeaseDeviceImpl>(std.mem.size_of<LeaseDeviceImpl>()) {
+            .None => {
+                wl_free_raw(state_ptr.raw())
+                return
+            },
+            .Some(p) => p,
+        }
+        let request_table = match wl_alloc_zeroed<LeaseRequestImpl>(std.mem.size_of<LeaseRequestImpl>()) {
+            .None => {
+                wl_free_raw(device_table.raw())
+                wl_free_raw(state_ptr.raw())
+                return
+            },
+            .Some(p) => p,
+        }
+        let lease_table = match wl_alloc_zeroed<LeaseImpl>(std.mem.size_of<LeaseImpl>()) {
+            .None => {
+                wl_free_raw(request_table.raw())
+                wl_free_raw(device_table.raw())
+                wl_free_raw(state_ptr.raw())
+                return
+            },
+            .Some(p) => p,
+        }
+        let connector_table = match wl_alloc_zeroed<LeaseConnectorImpl>(std.mem.size_of<LeaseConnectorImpl>()) {
+            .None => {
+                wl_free_raw(lease_table.raw())
+                wl_free_raw(request_table.raw())
+                wl_free_raw(device_table.raw())
+                wl_free_raw(state_ptr.raw())
+                return
+            },
+            .Some(p) => p,
+        }
+        connector_table.write(LeaseConnectorImpl {
+            destroy: DrmLeaseCallbacks.resource_release(),
+        })
+        lease_table.write(LeaseImpl {
+            destroy: DrmLeaseCallbacks.resource_release(),
+        })
+        request_table.write(LeaseRequestImpl {
+            request_connector: DrmLeaseCallbacks.request_connector(),
+            submit: DrmLeaseCallbacks.request_submit(),
+        })
+        device_table.write(LeaseDeviceImpl {
+            create_lease_request: DrmLeaseCallbacks.device_create_request(),
+            release: DrmLeaseCallbacks.device_release(),
+        })
+        state_ptr.write(LeaseState {
+            host: host,
+            ready: 1u32,
+            pad: 0u32,
+            policy: LeaseHostPolicy.empty(),
+            devices: 0u64,
+            connectors: 0u64,
+            leases: 0u64,
+            requests: 0u64,
+            global: 0u64,
+            device_impl: device_table.raw(),
+            connector_impl: connector_table.raw(),
+            request_impl: request_table.raw(),
+            lease_impl: lease_table.raw(),
+            test_ids: [0u32; 4],
+        })
+        blood_slot_write(BLOOD_SLOT_DRM_LEASE, state_ptr.raw())
+        let supported = extension_protocol_version(EXT_PROTO_DRM_LEASE)
+        let version = if supported == 0u32 { 1u32 } else { supported }
+        let iface = WlServerDirect.wp_drm_lease_device_v1_interface().raw()
+        let global = WlServerDirect.global_create(
+            display, iface, version.to_i32(), host,
+            DrmLeaseCallbacks.device_bind().raw(),
+        )
+        if global != 0u64 {
+            let st = lease_state_read(state_ptr.raw())
+            let updated = st
+            updated.global = global
+            lease_state_write(state_ptr.raw(), updated)
+        }
+    }
+}
+
+@c_fn("drm_lease_refresh")
+pub fn drm_lease_refresh() {
+    provide {
+        WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+    } {
+        lease_refresh_impl()
+    }
+}
+
+@c_fn("drm_lease_finish_all")
+pub fn drm_lease_finish_all() {
+    provide {
+        WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+    } {
+        lease_finish_all_impl()
+    }
+}
+
+@c_fn("drm_lease_teardown")
+pub fn drm_lease_teardown(_host: u64) {
+    provide {
+        WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+    } {
+        let state_raw = lease_state_raw()
+        if state_raw == 0u64 { return }
+        lease_dispose_state(state_raw)
+    }
+}
+
+@c_fn("drm_lease_test_offer")
+pub fn drm_lease_test_offer(host: u64, connector_id: u32) {
+    provide {
+        WlServerDirect, WlHeap, DrmLeaseHost, DrmLeaseCallbacks, BloodGlobals, std.Unsafe,
+    } {
+        if host == 0u64 { return }
+        let state_raw = lease_state_raw()
+        if state_raw == 0u64 { return }
+        let st = lease_state_read(state_raw)
+        if st.ready == 0u32 || st.host != host { return }
+        let (next_policy, slot) = lease_host_test_offer(
+            st.policy, LEASE_MAX_TEST_CONNECTORS,
+        )
+        if slot < 0i32 || slot >= LEASE_MAX_TEST_CONNECTORS.to_i32() { return }
+        let updated = st
+        updated.policy = next_policy
+        updated.test_ids[slot.to_u64()] = connector_id
+        lease_state_write(state_raw, updated)
+        let cur = updated.devices
+        while cur != 0u64 {
+            let dev = lease_device_read(cur)
+            let next_dev = dev.next
+            lease_offer_test_connector(cur, connector_id)
+            lease_device_send_done(cur)
+            cur = next_dev
+        }
+    }
+}
