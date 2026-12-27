@@ -62,6 +62,62 @@ fn ctl_parse_window_id(args: Vec<str>, i: u64) -> Result<Option<u32>, str> {
     }
 }
 
+/// Split `--flag=value` (or `-i=value`) into its name and optional inline value.
+fn ctl_flag_split(arg: str) -> (str, Option<str>) {
+    if !(arg.starts_with("--") || arg.starts_with("-")) {
+        return (arg.clone(), Option<str>.None)
+    }
+    let at: Option<u64> = try { .Some(arg.find("=")?) } catch { _ => .None }
+    match at {
+        .Some(eq) => (arg[0..eq].clone(), Option<str>.Some(arg[eq + 1..arg.len()].clone())),
+        .None => (arg.clone(), Option<str>.None),
+    }
+}
+
+fn ctl_flag_arg(args: Vec<str>, i: u64, flag: str) -> Result<str, str> {
+    match args.get_cloned(i + 1) {
+        .Some(v) => Result.Ok(v),
+        .None => Result.Err("missing value for ${flag}"),
+    }
+}
+
+fn ctl_option_value(args: Vec<str>, i: u64, flag: str, inline: Option<str>) -> Result<str, str> {
+    match inline {
+        .Some(v) => Result.Ok(v.clone()),
+        .None => ctl_flag_arg(args, i, flag),
+    }
+}
+
+/// Rust `ToggleSetting` clap values: enabled/disabled with on/off aliases.
+fn ctl_parse_toggle(text: str) -> Result<bool, str> {
+    match text {
+        "enabled" | "on" => Result.Ok(true),
+        "disabled" | "off" => Result.Ok(false),
+        _ => ctl_parse_bool(text),
+    }
+}
+
+/// Rust `RuleGeometry::from_str`: X,Y,WIDTH,HEIGHT with positive size.
+fn ctl_parse_geometry(text: str) -> Result<TmpRuleGeometry, str> {
+    let parts = text.split(",")
+    if parts.len() != 4u64 {
+        return Result.Err("invalid geometry '${text}', expected X,Y,WIDTH,HEIGHT (e.g. 100,50,800,600)")
+    }
+    let x = ctl_parse_i32((parts.get_cloned(0u64) ?? "").trim())?
+    let y = ctl_parse_i32((parts.get_cloned(1u64) ?? "").trim())?
+    let width = ctl_parse_i32((parts.get_cloned(2u64) ?? "").trim())?
+    let height = ctl_parse_i32((parts.get_cloned(3u64) ?? "").trim())?
+    if width <= 0i32 || height <= 0i32 {
+        return Result.Err("geometry '${text}' must have positive width and height")
+    }
+    Result.Ok(TmpRuleGeometry { x, y, width, height })
+}
+
+fn ctl_check_persist(move cli: CtlCli) -> Result<CtlCli, str> {
+    if cli.persist { return Result.Err("--persist requires a configuration edit") }
+    Result.Ok(move cli)
+}
+
 // ---------------------------------------------------------------------------
 // CLI parsing (src/bin/ctl/commands.rs)
 // ---------------------------------------------------------------------------
@@ -93,7 +149,7 @@ pub fn ctl_parse_from(args: Vec<str>, start: u64) -> Result<CtlCli, str> {
         "action" => {
             if ctl_arg(rest.clone(), 0) == "--list" || ctl_arg(rest.clone(), 0) == "-l" {
                 cli.local = .Some("action-list")
-                return Result.Ok(cli)
+                return ctl_check_persist(move cli)
             }
             let name = ctl_need(rest.clone(), 0, "action name")?
             cli.command = .Some(IpcCommand.RunAction { name, args: rest.slice(1, rest.len()) })
@@ -207,11 +263,79 @@ pub fn ctl_parse_from(args: Vec<str>, start: u64) -> Result<CtlCli, str> {
         "pending-tmp-rule" => {
             let sub = ctl_arg(rest.clone(), 0)
             let command = match sub {
+                "add" => {
+                    let args = rest.slice(1, rest.len())
+                    let class: Option<str> = .None
+                    let instance: Option<str> = .None
+                    let title: Option<str> = .None
+                    let is_floating: Option<bool> = .None
+                    let tag: Option<u32> = .None
+                    let on_monitor: Option<str> = .None
+                    let geometry: Option<TmpRuleGeometry> = .None
+                    let borderless = false
+                    let timeout_ms = 30000u64
+                    let j: u64 = 0
+                    while j < args.len() {
+                        let raw = ctl_arg(args.clone(), j)
+                        let split = ctl_flag_split(raw.clone())
+                        let flag = split.0
+                        let inline = split.1
+                        let has_inline = match inline { .Some(_) => true, .None => false }
+                        match flag {
+                            "--class" => {
+                                class = Option<str>.Some(ctl_option_value(args.clone(), j, flag.clone(), inline)?)
+                                if !has_inline { j += 1 }
+                            }
+                            "--instance" => {
+                                instance = Option<str>.Some(ctl_option_value(args.clone(), j, flag.clone(), inline)?)
+                                if !has_inline { j += 1 }
+                            }
+                            "--title" => {
+                                title = Option<str>.Some(ctl_option_value(args.clone(), j, flag.clone(), inline)?)
+                                if !has_inline { j += 1 }
+                            }
+                            "--floating" => {
+                                let v = ctl_option_value(args.clone(), j, flag.clone(), inline)?
+                                is_floating = Option<bool>.Some(ctl_parse_bool(v)?)
+                                if !has_inline { j += 1 }
+                            }
+                            "--tag" => {
+                                let v = ctl_option_value(args.clone(), j, flag.clone(), inline)?
+                                tag = Option<u32>.Some(ctl_parse_u32(v)?)
+                                if !has_inline { j += 1 }
+                            }
+                            "--on-monitor" => {
+                                on_monitor = Option<str>.Some(ctl_option_value(args.clone(), j, flag.clone(), inline)?)
+                                if !has_inline { j += 1 }
+                            }
+                            "--geometry" => {
+                                let v = ctl_option_value(args.clone(), j, flag.clone(), inline)?
+                                geometry = Option<TmpRuleGeometry>.Some(ctl_parse_geometry(v)?)
+                                if !has_inline { j += 1 }
+                            }
+                            "--borderless" => {
+                                borderless = true
+                            }
+                            "--timeout-ms" => {
+                                let v = ctl_option_value(args.clone(), j, flag.clone(), inline)?
+                                timeout_ms = try { std.num.parse_u64(v)? } catch {
+                                    _ => return Result.Err("invalid timeout-ms")
+                                }
+                                if !has_inline { j += 1 }
+                            }
+                            _ => return Result.Err("unknown pending-tmp-rule option '${raw}'"),
+                        }
+                        j += 1
+                    }
+                    IpcCommand.PendingTmpRule(.Add {
+                        class, instance, title, is_floating, tag, on_monitor, geometry, borderless, timeout_ms,
+                    })
+                }
                 "list" => IpcCommand.PendingTmpRule(.List),
                 "cancel" => IpcCommand.PendingTmpRule(.Cancel {
                     id: try { std.num.parse_u64(ctl_need(rest.clone(), 1, "rule id")?)? } catch { _ => return Result.Err("invalid rule id") },
                 }),
-                _ => return Result.Err("pending-tmp-rule add is not ported yet; use list or cancel"),
+                _ => return Result.Err("unknown pending-tmp-rule command '${sub}'"),
             }
             cli.command = .Some(command)
         }
@@ -220,7 +344,7 @@ pub fn ctl_parse_from(args: Vec<str>, start: u64) -> Result<CtlCli, str> {
             let command = match sub {
                 "available" => {
                     cli.local = .Some("keyboard-available")
-                    return Result.Ok(cli)
+                    return ctl_check_persist(move cli)
                 }
                 "list" => IpcCommand.Keyboard(.List),
                 "status" => IpcCommand.Keyboard(.Status),
@@ -238,29 +362,253 @@ pub fn ctl_parse_from(args: Vec<str>, start: u64) -> Result<CtlCli, str> {
         }
         "scratchpad" => {
             let sub = ctl_arg(rest.clone(), 0)
+            let args = rest.slice(1, rest.len())
             let command = match sub {
-                "status" => IpcCommand.Scratchpad(.Status { name: Option<str>.None }),
-                "show" => IpcCommand.Scratchpad(.Show { name: ctl_need(rest.clone(), 1, "scratchpad")?, all: false }),
-                "hide" => IpcCommand.Scratchpad(.Hide { name: ctl_need(rest.clone(), 1, "scratchpad")?, all: false }),
-                "toggle" => IpcCommand.Scratchpad(.Toggle { name: ctl_need(rest.clone(), 1, "scratchpad")? }),
-                "resize" => IpcCommand.Scratchpad(.Resize {
-                    name: ctl_need(rest.clone(), 1, "scratchpad")?,
-                    width: ctl_parse_u32(ctl_need(rest.clone(), 2, "width")?)?,
-                    height: ctl_parse_u32(ctl_need(rest.clone(), 3, "height")?)?,
-                }),
-                "restore" => IpcCommand.Scratchpad(.Restore {
-                    name: Option<str>.None,
-                    window_id: ctl_parse_window_id(rest.clone(), 1)?,
-                }),
+                "status" | "list" => {
+                    let name = ctl_arg(args.clone(), 0)
+                    IpcCommand.Scratchpad(.Status {
+                        name: if name.is_empty() { Option<str>.None } else { Option<str>.Some(name) },
+                    })
+                }
+                "show" | "hide" => {
+                    let name = DEFAULT_SCRATCHPAD_NAME.clone()
+                    let all = false
+                    let named = false
+                    let j: u64 = 0
+                    while j < args.len() {
+                        let raw = ctl_arg(args.clone(), j)
+                        let split = ctl_flag_split(raw.clone())
+                        let flag = split.0
+                        match flag {
+                            "-a" | "--all" => { all = true }
+                            _ => {
+                                if flag.starts_with("-") {
+                                    return Result.Err("unknown scratchpad option '${flag}'")
+                                }
+                                if named { return Result.Err("unexpected argument '${raw}'") }
+                                name = raw.clone()
+                                named = true
+                            }
+                        }
+                        j += 1
+                    }
+                    if all && named { return Result.Err("--all conflicts with a scratchpad name") }
+                    if sub == "show" {
+                        IpcCommand.Scratchpad(.Show { name, all })
+                    } else {
+                        IpcCommand.Scratchpad(.Hide { name, all })
+                    }
+                }
+                "toggle" => {
+                    let name = ctl_arg(args.clone(), 0)
+                    IpcCommand.Scratchpad(.Toggle {
+                        name: if name.is_empty() { DEFAULT_SCRATCHPAD_NAME.clone() } else { name },
+                    })
+                }
+                "resize" => {
+                    let name = DEFAULT_SCRATCHPAD_NAME.clone()
+                    let width: Option<u32> = .None
+                    let height: Option<u32> = .None
+                    let pos: Vec<str> = []
+                    let j: u64 = 0
+                    while j < args.len() {
+                        let raw = ctl_arg(args.clone(), j)
+                        let split = ctl_flag_split(raw.clone())
+                        let flag = split.0
+                        let inline = split.1
+                        let has_inline = match inline { .Some(_) => true, .None => false }
+                        match flag {
+                            "--width" => {
+                                let v = ctl_option_value(args.clone(), j, flag.clone(), inline)?
+                                width = Option<u32>.Some(ctl_parse_u32(v)?)
+                                if !has_inline { j += 1 }
+                            }
+                            "--height" => {
+                                let v = ctl_option_value(args.clone(), j, flag.clone(), inline)?
+                                height = Option<u32>.Some(ctl_parse_u32(v)?)
+                                if !has_inline { j += 1 }
+                            }
+                            _ => {
+                                if flag.starts_with("-") {
+                                    return Result.Err("unknown scratchpad option '${flag}'")
+                                }
+                                pos.push(raw.clone())
+                            }
+                        }
+                        j += 1
+                    }
+                    let w = match (width, height) {
+                        (.Some(w), .Some(h)) => {
+                            if pos.len() == 1u64 { name = pos[0].clone() }
+                            (w, h)
+                        }
+                        _ => {
+                            if pos.len() != 3u64 {
+                                return Result.Err("resize needs --width and --height")
+                            }
+                            name = pos[0].clone()
+                            (ctl_parse_u32(pos[1].clone())?, ctl_parse_u32(pos[2].clone())?)
+                        }
+                    }
+                    IpcCommand.Scratchpad(.Resize { name, width: w.0, height: w.1 })
+                }
+                "create" | "make" => {
+                    let name = DEFAULT_SCRATCHPAD_NAME.clone()
+                    let window_id: Option<u32> = .None
+                    let status = ScratchpadInitialStatus.Hidden
+                    let direction: Option<str> = .None
+                    let named = false
+                    let j: u64 = 0
+                    while j < args.len() {
+                        let raw = ctl_arg(args.clone(), j)
+                        let split = ctl_flag_split(raw.clone())
+                        let flag = split.0
+                        let inline = split.1
+                        let has_inline = match inline { .Some(_) => true, .None => false }
+                        match flag {
+                            "-w" | "--window-id" => {
+                                let v = ctl_option_value(args.clone(), j, flag.clone(), inline)?
+                                window_id = Option<u32>.Some(ctl_parse_u32(v)?)
+                                if !has_inline { j += 1 }
+                            }
+                            "--status" => {
+                                let v = ctl_option_value(args.clone(), j, flag.clone(), inline)?
+                                status = match v {
+                                    "hidden" => ScratchpadInitialStatus.Hidden,
+                                    "shown" => ScratchpadInitialStatus.Shown,
+                                    _ => return Result.Err("invalid scratchpad status '${v}'"),
+                                }
+                                if !has_inline { j += 1 }
+                            }
+                            "--direction" => {
+                                let v = ctl_option_value(args.clone(), j, flag.clone(), inline)?
+                                if EdgeDirection.parse(v.clone()).is_none() {
+                                    return Result.Err("invalid edge direction '${v}'")
+                                }
+                                direction = Option<str>.Some(v)
+                                if !has_inline { j += 1 }
+                            }
+                            _ => {
+                                if flag.starts_with("-") {
+                                    return Result.Err("unknown scratchpad option '${flag}'")
+                                }
+                                if named { return Result.Err("unexpected argument '${raw}'") }
+                                name = raw.clone()
+                                named = true
+                            }
+                        }
+                        j += 1
+                    }
+                    IpcCommand.Scratchpad(.Create { name, window_id, status, direction })
+                }
+                "restore" | "unmake" => {
+                    let name: Option<str> = .None
+                    let window_id: Option<u32> = .None
+                    let j: u64 = 0
+                    while j < args.len() {
+                        let raw = ctl_arg(args.clone(), j)
+                        let split = ctl_flag_split(raw.clone())
+                        let flag = split.0
+                        let inline = split.1
+                        let has_inline = match inline { .Some(_) => true, .None => false }
+                        match flag {
+                            "-w" | "--window-id" => {
+                                let v = ctl_option_value(args.clone(), j, flag.clone(), inline)?
+                                window_id = Option<u32>.Some(ctl_parse_u32(v)?)
+                                if !has_inline { j += 1 }
+                            }
+                            _ => {
+                                if flag.starts_with("-") {
+                                    return Result.Err("unknown scratchpad option '${flag}'",)
+                                }
+                                if name.is_some() { return Result.Err("unexpected argument '${raw}'") }
+                                // Keep the existing positional `restore ID` form.
+                                let as_id: Option<u32> = match ctl_parse_u32(raw.clone()) {
+                                    .Ok(id) => .Some(id),
+                                    .Err(_) => .None,
+                                }
+                                match as_id {
+                                    .Some(id) if window_id.is_none() => { window_id = Option<u32>.Some(id) }
+                                    _ => { name = Option<str>.Some(raw.clone()) }
+                                }
+                            }
+                        }
+                        j += 1
+                    }
+                    if name.is_some() && window_id.is_some() {
+                        return Result.Err("scratchpad name conflicts with --window-id")
+                    }
+                    IpcCommand.Scratchpad(.Restore { name, window_id })
+                }
                 _ => return Result.Err("unknown scratchpad command '${sub}'"),
             }
             cli.command = .Some(command)
         }
         "mouse" | "input" => {
             let sub = ctl_arg(rest.clone(), 0)
+            let args = rest.slice(1, rest.len())
             let command = match sub {
-                "list" => IpcCommand.Input(.List { identifier: Option<str>.None }),
+                "list" => {
+                    let identifier = ctl_arg(args.clone(), 0)
+                    IpcCommand.Input(.List {
+                        identifier: if identifier.is_empty() { Option<str>.None } else { Option<str>.Some(identifier) },
+                    })
+                }
                 "devices" => IpcCommand.Input(.Devices),
+                "pointer-accel" | "accel-profile" | "tap" | "natural-scroll" | "scroll-factor" | "left-handed" => {
+                    let value: Option<str> = .None
+                    let identifier: Option<str> = .None
+                    let pos: Vec<str> = []
+                    let j: u64 = 0
+                    while j < args.len() {
+                        let raw = ctl_arg(args.clone(), j)
+                        let split = ctl_flag_split(raw.clone())
+                        let flag = split.0
+                        let inline = split.1
+                        let has_inline = match inline { .Some(_) => true, .None => false }
+                        match flag {
+                            "-i" | "--identifier" => {
+                                identifier = Option<str>.Some(ctl_option_value(args.clone(), j, flag.clone(), inline)?)
+                                if !has_inline { j += 1 }
+                            }
+                            _ => {
+                                if flag.starts_with("-") {
+                                    return Result.Err("unknown input option '${flag}'")
+                                }
+                                pos.push(raw.clone())
+                            }
+                        }
+                        j += 1
+                    }
+                    if pos.is_empty() { return Result.Err("missing value for ${sub}") }
+                    if pos.len() > 1u64 { return Result.Err("unexpected argument '${pos[1]}'") }
+                    value = Option<str>.Some(pos[0].clone())
+                    let v = value ?? ""
+                    match sub {
+                        "pointer-accel" => IpcCommand.Input(.PointerAccel {
+                            value: ctl_parse_f64(v)?, identifier,
+                        }),
+                        "scroll-factor" => IpcCommand.Input(.ScrollFactor {
+                            value: ctl_parse_f64(v)?, identifier,
+                        }),
+                        "accel-profile" => {
+                            let profile = v.lower()
+                            if profile != "flat" && profile != "adaptive" {
+                                return Result.Err("invalid acceleration profile '${v}'")
+                            }
+                            IpcCommand.Input(.AccelProfile { profile, identifier })
+                        }
+                        "tap" => IpcCommand.Input(.Tap {
+                            state: ctl_parse_toggle(v)?, identifier,
+                        }),
+                        "natural-scroll" => IpcCommand.Input(.NaturalScroll {
+                            state: ctl_parse_toggle(v)?, identifier,
+                        }),
+                        _ => IpcCommand.Input(.LeftHanded {
+                            state: ctl_parse_toggle(v)?, identifier,
+                        }),
+                    }
+                }
                 _ => return Result.Err("unknown input command '${sub}'"),
             }
             cli.command = .Some(command)
@@ -277,12 +625,20 @@ pub fn ctl_parse_from(args: Vec<str>, start: u64) -> Result<CtlCli, str> {
         }
         "update-status" => cli.command = .Some(IpcCommand.UpdateStatus(ctl_need(rest.clone(), 0, "status text")?)),
         "wallpaper" => cli.command = .Some(IpcCommand.Wallpaper(ctl_need(rest.clone(), 0, "wallpaper path")?)),
+        "test" => {
+            let sub = ctl_arg(rest.clone(), 0)
+            let parsed = ctl_parse_test(sub.clone(), rest.slice(1, rest.len()))?
+            cli.command = .Some(match parsed {
+                .Some(c) => c,
+                .None => return Result.Err("unknown test command '${sub}'"),
+            })
+        }
         "config" => {
             let sub = ctl_arg(rest.clone(), 0)
             let command = match sub {
                 "default" => {
                     cli.local = .Some("config-default")
-                    return Result.Ok(cli)
+                    return ctl_check_persist(move cli)
                 }
                 "get" => IpcCommand.Config(.Get { key: ctl_need(rest.clone(), 1, "key")? }),
                 "set" => IpcCommand.Config(.Set {
@@ -292,33 +648,60 @@ pub fn ctl_parse_from(args: Vec<str>, start: u64) -> Result<CtlCli, str> {
                 "set-many" => IpcCommand.Config(.SetMany { assignments: rest.slice(1, rest.len()) }),
                 "unset" => IpcCommand.Config(.Unset { key: ctl_need(rest.clone(), 1, "key")? }),
                 "toggle" => IpcCommand.Config(.Toggle { key: ctl_need(rest.clone(), 1, "key")? }),
-                "list" => IpcCommand.Config(.List { prefix: Option<str>.None }),
+                "list" => IpcCommand.Config(.List {
+                    prefix: match rest.get_cloned(1u64) {
+                        .Some(p) if !p.is_empty() => Option<str>.Some(p),
+                        _ => Option<str>.None,
+                    },
+                }),
                 _ => return Result.Err("unknown config command '${sub}'"),
-            }
-            cli.command = .Some(command)
-        }
-        "test" => {
-            let sub = ctl_arg(rest.clone(), 0)
-            let command = match sub {
-                "focus-window" => IpcCommand.Test(.FocusWindow { window_id: ctl_parse_u32(ctl_need(rest.clone(), 1, "window id")?)? }),
-                "tag-window" => IpcCommand.Test(.TagWindow {
-                    window_id: ctl_parse_u32(ctl_need(rest.clone(), 1, "window id")?)?,
-                    tag: ctl_parse_u32(ctl_need(rest.clone(), 2, "tag")?)?,
-                }),
-                "set-window-floating" => IpcCommand.Test(.SetWindowFloating {
-                    window_id: ctl_parse_u32(ctl_need(rest.clone(), 1, "window id")?)?,
-                    floating: ctl_parse_bool(ctl_need(rest.clone(), 2, "on/off")?)?,
-                }),
-                _ => return Result.Err("unknown test command '${sub}'"),
             }
             cli.command = .Some(command)
         }
         "keybinds" => cli.command = .Some(IpcCommand.ListKeybinds),
         "quit" => cli.command = .Some(IpcCommand.RunAction { name: "quit", args: [] }),
-        "help" | "-h" | "--help" => cli.local = .Some("help"),
+        "help" | "-h" | "--help" => {
+            cli.local = .Some("help")
+            return ctl_check_persist(move cli)
+        }
         _ => return Result.Err("unknown command '${cmd}'"),
     }
+    if cli.persist {
+        let cmd = match cli.command { .Some(c) => c, .None => return Result.Err("--persist requires a configuration edit") }
+        let persisted = match cmd {
+            .Config(cc) => IpcCommand.PersistConfig(cc),
+            .Keyboard(kc) => IpcCommand.PersistKeyboard(kc),
+            .Input(ic) => IpcCommand.PersistInput(ic),
+            .Monitor(.Set { identifier, config }) => IpcCommand.PersistMonitor { identifier, config },
+            _ => return Result.Err("--persist requires a configuration edit"),
+        }
+        cli.command = .Some(persisted)
+    }
     Result.Ok(cli)
+}
+
+/// Remote unstable test commands. The client-side pointer-path and
+/// wait-windows helpers are not ported here.
+fn ctl_parse_test(sub: str, args: Vec<str>) -> Result<Option<IpcCommand>, str> {
+    let command = match sub {
+        "pointer-move" => {
+            let x = ctl_parse_f64(ctl_need(args.clone(), 0, "x")?)?
+            let y = ctl_parse_f64(ctl_need(args.clone(), 1, "y")?)?
+            let normalized = ctl_arg(args.clone(), 2) == "--normalized"
+            IpcCommand.Test(.PointerMove { x, y, normalized })
+        }
+        "focus-window" => IpcCommand.Test(.FocusWindow { window_id: ctl_parse_u32(ctl_need(args.clone(), 0, "window id")?)? }),
+        "tag-window" => IpcCommand.Test(.TagWindow {
+            window_id: ctl_parse_u32(ctl_need(args.clone(), 0, "window id")?)?,
+            tag: ctl_parse_u32(ctl_need(args.clone(), 1, "tag")?)?,
+        }),
+        "set-window-floating" => IpcCommand.Test(.SetWindowFloating {
+            window_id: ctl_parse_u32(ctl_need(args.clone(), 0, "window id")?)?,
+            floating: ctl_parse_bool(ctl_need(args.clone(), 1, "on/off")?)?,
+        }),
+        _ => return Result.Ok(Option<IpcCommand>.None),
+    }
+    Result.Ok(Option<IpcCommand>.Some(command))
 }
 
 fn ctl_count(args: Vec<str>, i: u64) -> Result<u32, str> {
@@ -830,6 +1213,41 @@ fn ctl_write_err(text: str) needs { std.sys.Host } {
     let _ = std.sys.Stdio.eprintln(text)
 }
 
+/// `keyboard available`: query host XKB layouts through localectl, as Rust does.
+fn ctl_keyboard_available() -> Result<str, str> needs { std.sys.Host } {
+    let cmd = std.sys.command("localectl")
+    std.sys.arg(mut cmd, "list-x11-keymap-layouts")
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        _ => return Result.Err("failed to list installed keyboard layouts"),
+    }
+    let lines: Vec<str> = []
+    for raw in out.stdout.lines().view_of() {
+        let line = raw.trim()
+        if !line.is_empty() { lines.push(line.clone()) }
+    }
+    Result.Ok("${std.text.join(lines, "\n")}\n")
+}
+
+/// `update-status -`: forward stdin lines as status updates (Rust
+/// status_from_stdin). Blank lines and i3bar JSON headers are skipped.
+fn ctl_status_from_stdin(socket: str, ignore_version: bool) needs { std.sys.Host } {
+    let buf = std.bytes.Bytes.new()
+    let done = false
+    while !done {
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n == 0u64 { done = true }
+    }
+    let text = try { buf.to_str()? } catch { std.Malformed { .. } => return }
+    for raw in text.lines().view_of() {
+        let line = raw.trim()
+        if line.is_empty() || line == "[" || line.starts_with("{\"version\"") { continue }
+        let req = IpcRequest.new(.UpdateStatus(line.clone()), ignore_version)
+        let _ = ctl_request(socket.clone(), move req)
+    }
+}
+
 /// Binary entry for `instantwmctl` (built with
 /// `blood build instantwm.ctl -o instantwmctl`; the manifest has a single
 /// `entry` field, so a second binary is selected on the command line).
@@ -852,12 +1270,26 @@ pub fn ctl_main(args: Vec<str>) -> u8 needs { std.sys.Host } {
             if name == "help" { ctl_write(CTL_USAGE.clone()); return 0u8 }
             if name == "action-list" { ctl_write(format_action_list()); return 0u8 }
             if name == "config-default" { ctl_write(config_template()); return 0u8 }
-            if name == "keyboard-available" { ctl_write("available\n"); return 0u8 }
+            if name == "keyboard-available" {
+                match ctl_keyboard_available() {
+                    .Ok(text) => { ctl_write(text); return 0u8 }
+                    .Err(msg) => {
+                        ctl_write_err("instantwmctl: ${msg}\n")
+                        return 1u8
+                    }
+                }
+            }
             return 0u8
         }
         .None => {}
     }
     let command = match cli.command {
+        .Some(.UpdateStatus(text)) if text == "-" => {
+            let uid = std.os.current_euid() ?? 0u32
+            let socket = socket_path(uid, std.sys.Env.var("INSTANTWM_SOCKET"))
+            ctl_status_from_stdin(socket, cli.ignore_version)
+            return 0u8
+        }
         .Some(c) => c,
         .None => {
             ctl_write_err(CTL_USAGE.clone())
