@@ -612,7 +612,9 @@ int32_t wmwl_misc_test_compat_policy(uint64_t handle) {
         goto out;
     }
 
-    /* xdg-decoration always negotiates client-side. */
+    /* xdg-decoration always negotiates client-side on mode requests, not on
+     * object creation (matching wlroots and avoiding pre-initial-configure
+     * client fallback races such as SDL 2.32 libdecor). */
     stage = 1;
     {
         struct wl_surface *surf = wl_compositor_create_surface(c.compositor);
@@ -625,8 +627,7 @@ int32_t wmwl_misc_test_compat_policy(uint64_t handle) {
         memset(&dec_st, 0, sizeof dec_st);
         wl_proxy_add_listener(dec, (void (**)(void))&misc_dec_listener_struct, &dec_st);
         misc_pump(&c, 6);
-        if (dec_st.count < 1 || dec_st.mode != ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE)
-            goto out;
+        if (dec_st.count != 0) goto out;
         int before = dec_st.count;
         wl_proxy_marshal_flags(dec, 1, NULL, wl_proxy_get_version(dec), 0,
                                ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
