@@ -117,7 +117,7 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `KeyLifecycle` | Press, repeat, consume, focus loss and release | One key history |
 | `SurfaceLifecycle` | Attach, map, hide, withdraw and remap | Host action bits checked against phases |
 | `OfferModel` | Drag offer leave, drop, source loss and finish | Three phases, one recipient and independent transfer rights |
-| `GammaControlModel` | Request, publish, invalid read and destroy across two client controls | One output, rejections, stale destroys and single identity restore |
+| `GammaControlModel` | Request, publish, invalid read and destroy across two client controls | One output, rejections, stale destroys and single identity restore; live resources/table memory now in Blood FFI host |
 | `SecurityContextModel` | Metadata setters, duplicate errors, commit and late setters | One context with fixed fields; listener fds and accepted clients stay in C |
 | `LeaseRequestModel` | Device checks, duplicate ids, capacity and withdrawn connector submit | Two connector slots, fixed device ids; kernel lease creation stays in C |
 | `LeaseLifecycleModel` | Grant, deny, seat-loss revoke and destroy actions | Granted flag and nonzero lessee id; no kernel call timing |
@@ -191,7 +191,7 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `ToplevelIconHostModel` | Manager size advertisement (0/1/2 slots) and applied-buffer first scale-1 selection up to 8 buffers | 12 states; existing `ToplevelIconModel` still covers icon/buffer/pending lifecycle; live snapshots, buffer destroy listeners and pixels stay C |
 | `ImageCaptureHostModel` | Target size/rect, cursor scale plan, cursor position, dmabuf probe/format decisions | 42 states across 13 target/rect, 8 scale, 4 position, 8 probe and 8 format cases; live resources, real cursor pixels, GL/EGL/dmabuf copies and format array assembly stay C |
 | `SecurityHostModel` | Context create/commit/destroy, listener/client accept/destroy, teardown and 32 fd-validity combinations | 216 states with two active context/listener/client slots and accepted total bounded at 4; live sockets, event sources, fds, metadata bytes and lists stay C |
-| `GammaRampModel` | Ramp init/publish/restore, invalid lengths 0/1537, generation and identity updates | 5 states with normalized generation bound; live table bytes, GL dirty/render and output resource identity stay C |
+| `GammaRampModel` | Ramp init/publish/restore, invalid lengths 0/1537, generation and identity updates | 5 states with normalized generation bound; live table bytes and GL dirty/render stay in Blood host/C renderer; output validation uses Blood registry |
 | `LeaseDeviceModel` | Device discovery handshake/deferral, connector withdrawal, test-offer capacity and UID allocation | 72 states at capacity 2/UID bound 2; production capacity 4 checked directly; hardware connectors, kernel leases, discovery fd and lease lists stay C |
 | `InputDispatchModel` | Locked/popup/border/touch flags; pointer route, seat caps, constraint target route (16 states) | Live surfaces/pointers stay C |
 | `ClaimedButtonModel` | Add/take over two slots and three button ids (31 states) | Live button list storage stays C |
