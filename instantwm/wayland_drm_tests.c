@@ -344,3 +344,86 @@ uint32_t wmwl_test_drm_sort_paths_fallback(uint8_t *paths, size_t paths_len,
     }
     return count;
 }
+
+/* --- Native ABI regression for the extracted DRM host policy hooks ------- */
+
+typedef struct WmDrmProjectionHeadTest {
+    uint32_t enabled;
+    uint32_t mirrored;
+    int32_t x, y;
+    uint32_t width, height;
+    int32_t transform;
+    int32_t scale_milli;
+} WmDrmProjectionHeadTest;
+
+extern uint32_t wmwl_drm_projection_bounds(const WmDrmProjectionHeadTest *heads,
+    size_t heads_len, int32_t *out, size_t out_len);
+extern uint32_t wmwl_drm_output_enable_step(uint32_t enabled, uint32_t request);
+extern uint32_t wmwl_drm_modeset_precheck(uint32_t mode_index, uint32_t mode_count,
+    int32_t current_mode, uint32_t active, uint32_t enabled);
+extern uint32_t wmwl_drm_render_step(uint32_t gl_ready, uint32_t enabled,
+    uint32_t has_egl, uint32_t host_dirty, uint32_t out_dirty, uint32_t flip_pending);
+extern uint32_t wmwl_drm_submit_blocking(uint32_t route, uint32_t has_front,
+    uint32_t needs_modeset);
+extern uint32_t wmwl_drm_commit_plan(uint32_t legacy, uint32_t modeset,
+    uint32_t properties_ok);
+extern uint32_t wmwl_drm_reprobe_changed(uint32_t keep, uint32_t old_count,
+    uint32_t new_count);
+extern uint32_t wmwl_drm_connector_usable(uint32_t connected, uint32_t mode_count);
+extern uint32_t wmwl_drm_desktop_first_order(const uint32_t *flags, size_t flags_len,
+    uint32_t *out, size_t out_len);
+extern uint32_t wmwl_drm_card_seat_match(uint32_t device_seat_present,
+    const uint8_t *device_seat, size_t device_seat_len,
+    const uint8_t *session_seat, size_t session_seat_len);
+extern uint32_t wmwl_drm_displaylink_driver(const uint8_t *name, size_t name_len);
+extern int32_t wmwl_drm_pick_mode(const WmDrmModeInfo *modes, size_t modes_len,
+    uint32_t has_current, uint32_t cur_w, uint32_t cur_h, uint32_t cur_refresh_mhz,
+    uint32_t has_refresh, uint32_t refresh_mhz);
+extern int32_t wmwl_drm_multi_head_name(const uint8_t *base, size_t base_len,
+    const uint8_t *connector, size_t connector_len, uint8_t *out, size_t out_len);
+extern uint32_t wmwl_drm_extra_plane_applies(uint32_t possible_crtcs, uint32_t crtc_index);
+extern double wmwl_drm_clamp_axis(double value, int32_t origin, int32_t extent);
+extern uint32_t wmwl_tablet_bus(const uint8_t *bus, size_t bus_len);
+
+int32_t wmwl_test_drm_policy_hooks(void) {
+    WmDrmProjectionHeadTest heads[1] = {
+        { 1u, 0u, -50, 20, 1920u, 1080u, 1, 2000 },
+    };
+    int32_t bounds[4] = {0, 0, 0, 0};
+    if (!wmwl_drm_projection_bounds(heads, 1u, bounds, 4u)) return 0;
+    if (bounds[0] != -50 || bounds[1] != 20 || bounds[2] != 540 || bounds[3] != 960)
+        return 0;
+    if (wmwl_drm_output_enable_step(1u, 0u) != 2u) return 0;
+    if (wmwl_drm_output_enable_step(1u, 1u) != 0u) return 0;
+    if (wmwl_drm_modeset_precheck(1u, 2u, 0, 1u, 1u) != 2u) return 0;
+    if (wmwl_drm_modeset_precheck(0u, 2u, 0, 0u, 1u) != 1u) return 0;
+    if (wmwl_drm_render_step(1u, 1u, 1u, 1u, 1u, 0u) != 1u) return 0;
+    if (wmwl_drm_render_step(1u, 1u, 1u, 1u, 1u, 1u) != 3u) return 0;
+    if (wmwl_drm_submit_blocking(0u, 1u, 0u)) return 0;
+    if (!wmwl_drm_submit_blocking(1u, 1u, 0u)) return 0;
+    if (wmwl_drm_commit_plan(0u, 1u, 1u) != 22u) return 0;
+    if (wmwl_drm_commit_plan(1u, 1u, 0u) != 33u) return 0;
+    if (!wmwl_drm_reprobe_changed(0u, 1u, 2u)) return 0;
+    if (!wmwl_drm_connector_usable(1u, 1u)) return 0;
+    uint32_t flags[3] = { 1u, 0u, 1u };
+    uint32_t order[3] = { 0u, 0u, 0u };
+    if (wmwl_drm_desktop_first_order(flags, 3u, order, 3u) != 3u) return 0;
+    if (order[0] != 1u || order[1] != 0u || order[2] != 2u) return 0;
+    if (!wmwl_drm_card_seat_match(0u, (const uint8_t *)"", 0u,
+                                  (const uint8_t *)"seat0", 5u)) return 0;
+    if (!wmwl_drm_displaylink_driver((const uint8_t *)"evdi", 4u)) return 0;
+    WmDrmModeInfo modes[2] = {
+        { 1920u, 1080u, 60000u, 0u, 0u, 0u },
+        { 1280u, 800u, 75000u, 1u, 1u, 0u },
+    };
+    if (wmwl_drm_pick_mode(modes, 2u, 0u, 0u, 0u, 0u, 0u, 0u) != 1) return 0;
+    uint8_t name[32];
+    memset(name, 0, sizeof name);
+    if (wmwl_drm_multi_head_name((const uint8_t *)"card1", 5u,
+            (const uint8_t *)"HDMI-A-1", 8u, name, sizeof name) != 14) return 0;
+    if (strcmp((const char *)name, "card1-HDMI-A-1") != 0) return 0;
+    if (!wmwl_drm_extra_plane_applies(0b10u, 1u)) return 0;
+    if (wmwl_drm_clamp_axis(100.0, -2, 10) != 7.0) return 0;
+    if (wmwl_tablet_bus((const uint8_t *)"usb", 3u) != 3u) return 0;
+    return 1;
+}
