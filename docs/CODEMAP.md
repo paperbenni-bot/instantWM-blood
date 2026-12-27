@@ -163,6 +163,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/fractional_scale.blood` | Pre-120ths fractional scale quantization | C peer: `wayland_extra.c`; output scale storage stays C |
 | `backend/xdg_shell.blood` | xdg-shell role/geometry/configure/positioner/popup policy transitions | C peer: `wayland_xdg.c`; models in `xdg_shell_tests.blood`, native tests in `xdg_shell_protocol_tests.blood` |
 | `backend/desktop_ext_lifecycle.blood` | xdg-toplevel-drag handshake, xdg-foreign export/import lifecycle, alpha/content/fifo/commit-timing surface transitions, tearing hint and presentation feedback policy | C peer: `wayland_desktop_ext.c`; live resources/lists/strings, timers/buffers/GL and wire sends stay C |
+| `backend/touch_delivery.blood` | wl_touch contact slot/focus state, native vs pointer-emulation selection, WM pending ring/verdict/consume/capture transitions, pseudo release codes, cancellation and shape/orientation version checks | C peer: `wayland_touch.c`; state mirrored in `wayland_host.h`; native clients in `wayland_touch_tests.c` |
 | `backend/raster_text.blood` | Shared UTF-8 decode, icon role and bounded font miss cache | Called by both rasterizers |
 | `backend/selection.blood` | X11<->Wayland clipboard ownership and Wayland selection/DnD policy + packed C hook codes | C peers: `wayland_data.c`, `wayland_xwayland.c` |
 | `backend/monitor_policy.blood` | `[monitors]` patch resolution, mode matching, mirror fit ladder, output layout/compaction | pure data decisions |

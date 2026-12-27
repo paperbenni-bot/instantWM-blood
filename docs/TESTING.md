@@ -154,6 +154,8 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `SurfaceExtCommitModel` | Alpha/content latch, fifo set/wait/barrier, timestamp accept/exists, commit waits, presented, timer before/after | One surface, deadlines 50/200 ns, two wait bits; buffers/refcounts/clocks/timer sources stay C |
 | `TearingHintModel` | Sync/async/invalid hints and resource destroy | One scene-wide last hint; per-surface hints and pacing integration stay C |
 | `PresentationFeedbackModel` | Feedback add, commit discard, present readiness/waits, surface free | Two slots, generation bounded 0..3; wl_list/resources/wire events stay C |
+| `TouchContactModel` | Slot allocation/reuse, focus lock across motion/up, native vs pointer-emulation selection, stale motion, cancel and surface-gone cleanup | Two point slots, three contact ids, two surface ids; live resources, pointer wire events, coordinate conversion and surface hit testing stay in C |
+| `TouchPendingModel` | WM pending down, pending-ring FIFO and take mismatch, verdict deliver/consume/capture, pseudo release 251/252, cancel/surface-gone/lock-reset, ring-full drop and other-claimed | One point slot, two contact ids, two-slot ring with one usable entry, WM mode fixed on, symbolic coordinates; full capacities covered by direct and native tests; wire emission and live resources stay in C |
 | `CommitSchedule` | FIFO, timed commits and buffer replacement | Two buffer identities |
 | `ClientStartup` | Bind, enter, leave, layout, selection updates and withdrawal | One client. Native configure and clipboard roundtrips check wire events and stale offers |
 | `ApprovalModel` | Edit, reject conflicts, allow, cancel and late replies | One shortcut. Native D-Bus tests check grants and cancellation |
