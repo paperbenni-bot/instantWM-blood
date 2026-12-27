@@ -38,6 +38,18 @@ extern void wmwl_render_output_raw_to_logical(int32_t mode_w, int32_t mode_h,
                                               WmwlRenderPoint *out);
 WmwlHost g_host;
 
+/* Blood-callable hook slots. Blood installs these through
+ * wmwl_set_hooks/wmwl_set_cursor_hooks in backend/hostwin_host.blood; the C
+ * modules and native tests keep their documented NULL fallbacks. */
+WmwlBufferModeFn g_wmwl_buffer_mode = NULL;
+WmwlIdleDecideFn g_wmwl_idle_decide = NULL;
+WmwlLockFocusFn g_wmwl_lock_focus = NULL;
+WmwlFractionalScaleFn g_wmwl_fractional_scale = NULL;
+WmwlCursorShapeFn g_wmwl_cursor_shape = NULL;
+WmwlCursorKindFn g_wmwl_cursor_kind = NULL;
+WmwlCursorKindFn g_wmwl_cursor_kind_builtin = NULL;
+WmwlCursorNameFn g_wmwl_cursor_name = NULL;
+
 /* Shared policy lives in backend/wayland_core_policy.blood and
  * backend/wayland_scene.blood; the C host keeps the live objects. */
 typedef struct CoreEventQueueCState {

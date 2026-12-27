@@ -89,7 +89,7 @@
  * cross-module functions (prototyped below) and per-file includes.
  *
  *   wayland_core.c           host state, display/socket setup, event loop, lifecycle, output bind
- *   wayland_hostwin.c        parent (outer compositor) window side: registry, seat, pointer/keyboard, EGL host surface, cursor
+ *   backend/hostwin_host.blood parent (outer compositor) window side: registry, seat, pointer/keyboard, EGL host surface, cursor
  *   wayland_surface.c        wl_surface/compositor/region state plus subcompositor/subsurfaces
  *   backend/xdg_host.blood   xdg-shell server host: wm_base, surface, toplevel, popup, positioner
  *   wayland_input.c          xkb keymap/state, seat, focus routing, keyboard/pointer/touch event senders
@@ -186,6 +186,7 @@ typedef struct WmwlEvent {
     uint64_t serial;
     int64_t data[4];
 } WmwlEvent;
+_Static_assert(sizeof(WmwlEvent) == 88u, "WmwlEvent layout");
 
 typedef struct WmwlScreen {
     int32_t width, height;
@@ -490,7 +491,7 @@ typedef struct WmwlBuffer WmwlBuffer;
 typedef struct WmwlDataSource WmwlDataSource;
 typedef struct WmwlSessionLock WmwlSessionLock;
 
-/* One parent-compositor output tracked by wayland_hostwin.c. Exposed for the
+/* One parent-compositor output tracked by backend/hostwin_host.blood. Exposed for the
  * production membership/scale helpers so native tests can drive them without
  * a live parent display. */
 typedef struct WmwlParentOutput {
@@ -501,6 +502,7 @@ typedef struct WmwlParentOutput {
     int32_t scale;
     int entered;
 } WmwlParentOutput;
+_Static_assert(sizeof(WmwlParentOutput) == 48u, "WmwlParentOutput layout");
 
 typedef struct WmwlShmPool {
     int refs;      /* 1 for the resource + 1 per live buffer */
@@ -1451,7 +1453,7 @@ struct WmwlHost {
      * `scale_milli` is the fractional source of truth (1000 = 1.0). */
     int32_t scale;
     int32_t scale_milli;
-    struct wl_list host_outputs; /* parent outputs, owned by wayland_hostwin.c */
+    struct wl_list host_outputs; /* parent outputs, owned by backend/hostwin_host.blood */
 
     /* wlr-screencopy frames */
     struct wl_list copy_frames;
@@ -1790,7 +1792,7 @@ int32_t wmwl_output_scale(uint64_t handle);
 uint32_t wmwl_outputs(uint64_t handle, WmwlOutput *out, size_t out_len);
 int32_t wmwl_test_child_env(uint64_t handle);
 
-/* --- wayland_hostwin.c: parent (outer compositor) window side: registry, seat, pointer/keyboard, EGL host surface, cursor --- */
+/* --- backend/hostwin_host.blood: parent (outer compositor) window side: registry, seat, pointer/keyboard, EGL host surface, cursor --- */
 void host_ensure_cursor(WmwlHost *h);
 void host_refresh_scale(WmwlHost *h);
 void host_parent_output_scale(WmwlParentOutput *output, int32_t factor);
