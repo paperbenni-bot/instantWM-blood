@@ -72,8 +72,73 @@ pub fn IpcServer.listener_raw(srv: IpcServer) -> Option<i32> {
     }
 }
 
+// Linux UAPI statx is 256 bytes on both supported 64-bit architectures.
+// Request only type, owner and inode. Device numbers are unconditional.
+@repr(C)
+struct SocketStat {
+    mask: u32, block_size: u32, attributes: u64,
+    links: u32, uid: u32, gid: u32, mode: u16, spare: u16,
+    inode: u64, unused: [u64; 11],
+    rdev_major: u32, rdev_minor: u32, dev_major: u32, dev_minor: u32,
+    reserved: [u64; 14],
+}
+
+fn SocketStat.empty() -> SocketStat {
+    SocketStat {
+        mask: 0, block_size: 0, attributes: 0, links: 0, uid: 0, gid: 0, mode: 0, spare: 0,
+        inode: 0, unused: [0u64; 11], rdev_major: 0, rdev_minor: 0,
+        dev_major: 0, dev_minor: 0, reserved: [0u64; 14],
+    }
+}
+
+@repr(C)
+struct UnixAddress { family: u16, path: [u8; 108] }
+
 extern service IpcSocketHost {
-    fn prepare(path: [u8]) -> i32 = "wm_ipc_prepare"
+    fn stat(dir: i32, @ptr path: [u8], flags: i32, mask: u32, mut info: SocketStat) -> i32 fails { std.os.Errno } = "statx"
+    fn uid() -> u32 = "geteuid"
+    fn open(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn probe(fd: i32, address: UnixAddress, len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn close(fd: i32) -> i32 = "close"
+    fn remove(@ptr path: [u8]) -> i32 = "unlink"
+}
+
+fn socket_is_owned(info: SocketStat, uid: u32) -> bool {
+    (info.mask & 0x109u32) == 0x109u32 && (info.mode & 0xf000u16) == 0xc000u16 && info.uid == uid
+}
+
+fn ipc_prepare(path: [u8]) -> bool needs { IpcSocketHost } {
+    if path.len() == 0 || path.len() >= 108 { return false }
+    let addr = UnixAddress { family: 1, path: [0u8; 108] }
+    let i = 0u64
+    while i < path.len() {
+        if path[i] == 0 { return false }
+        addr.path[i] = path[i]
+        i += 1
+    }
+    let before = SocketStat.empty()
+    // AT_FDCWD, AT_SYMLINK_NOFOLLOW. Only ENOENT means the path is free.
+    let _ = try { IpcSocketHost.stat(-100, addr.path, 256, 0x109, mut before)? } catch {
+        std.os.Errno { code } => return code == 2,
+    }
+    let uid = IpcSocketHost.uid()
+    if !socket_is_owned(before, uid) { return false }
+    // AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC. A full listen
+    // queue must never stall startup. Only ECONNREFUSED permits cleanup.
+    let fd = IpcSocketHost.open(1, 0x80801, 0)
+    if fd < 0 { return false }
+    defer { let _ = IpcSocketHost.close(fd) }
+    let stale = try { let _ = IpcSocketHost.probe(fd, addr, 110)?; false } catch {
+        std.os.Errno { code } => code == 111,
+    }
+    if !stale { return false }
+    let after = SocketStat.empty()
+    let _ = try { IpcSocketHost.stat(-100, addr.path, 256, 0x109, mut after)? } catch {
+        std.os.Errno { .. } => return false,
+    }
+    socket_is_owned(after, uid) && before.inode == after.inode &&
+        before.dev_major == after.dev_major && before.dev_minor == after.dev_minor &&
+        IpcSocketHost.remove(addr.path) == 0
 }
 
 /// Leave a running compositor's control socket intact.
@@ -84,7 +149,7 @@ pub fn IpcServer.bind(uid: u32) -> IpcServer needs { std.sys.Unix, std.sys.Fs, s
 
 fn IpcServer.bind_path(move path: str) -> IpcServer needs { std.sys.Unix, std.sys.Fs, std.sys.Net, IpcSocketHost } {
     let bytes = std.bytes.of_str(path.clone())
-    if IpcSocketHost.prepare(bytes.view_of()) == 0i32 {
+    if !ipc_prepare(bytes.view_of()) {
         return IpcServer.empty()
     }
     let fd = try { std.sys.Unix.listen(path.clone(), 16i32)? } catch { std.sys.IoError { .. } => return IpcServer.empty() }
