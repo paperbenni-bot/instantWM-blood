@@ -48,11 +48,6 @@ uint32_t gamma_generation(WmwlHost *h) {
     return g_gamma.generation;
 }
 
-static void gamma_control_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void gamma_control_resource_destroy(struct wl_resource *res) {
     if (g_gamma.control_res != res) return;
     g_gamma.control_res = NULL;
@@ -86,7 +81,7 @@ void wmwl_gamma_publish(const uint8_t *table, size_t len) {
 
 static const struct zwlr_gamma_control_v1_interface gamma_control_impl = {
     .set_gamma = wmwl_gamma_set,
-    .destroy = gamma_control_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static int gamma_output_valid(WmwlHost *h, struct wl_client *client,
@@ -101,28 +96,27 @@ static int gamma_output_valid(WmwlHost *h, struct wl_client *client,
     return 0;
 }
 
-static void gamma_manager_get(struct wl_client *client, struct wl_resource *res,
-                              uint32_t id, struct wl_resource *output) {
+extern void wmwl_gamma_get(struct wl_client *, struct wl_resource *, uint32_t, struct wl_resource *);
+
+struct wl_resource *wmwl_gamma_create(struct wl_client *client, struct wl_resource *manager, uint32_t id) {
     struct wl_resource *r = wl_resource_create(client, &zwlr_gamma_control_v1_interface,
-                                              wl_resource_get_version(res), id);
-    if (r == NULL) { wl_client_post_no_memory(client); return; }
+                                              wl_resource_get_version(manager), id);
+    if (!r) return NULL;
     wl_resource_set_implementation(r, &gamma_control_impl, NULL, gamma_control_resource_destroy);
-    if (g_gamma.control_res || !gamma_output_valid(g_gamma.host, client, output)) {
-        zwlr_gamma_control_v1_send_failed(r);
-        return;
-    }
-    g_gamma.control_res = r;
-    zwlr_gamma_control_v1_send_gamma_size(r, GAMMA_RAMP_SIZE);
+    return r;
 }
 
-static void gamma_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
+int32_t wmwl_gamma_available(struct wl_client *client, struct wl_resource *output) {
+    return !g_gamma.control_res && gamma_output_valid(g_gamma.host, client, output);
+}
+
+void wmwl_gamma_claim(struct wl_resource *r) {
+    g_gamma.control_res = r;
 }
 
 static const struct zwlr_gamma_control_manager_v1_interface gamma_manager_impl = {
-    .get_gamma_control = gamma_manager_get,
-    .destroy = gamma_manager_destroy_req,
+    .get_gamma_control = wmwl_gamma_get,
+    .destroy = wmwl_resource_release,
 };
 
 static void gamma_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {

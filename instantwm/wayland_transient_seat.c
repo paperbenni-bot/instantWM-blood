@@ -4,7 +4,6 @@
 #include "wayland_protocols_extra.h"
 #include "ext-transient-seat-v1-server-protocol.h"
 
-extern void wmwl_transient_release(struct wl_client *, struct wl_resource *);
 extern void wmwl_transient_destroy(struct wl_resource *);
 extern void wmwl_transient_request(struct wl_client *, struct wl_resource *, uint32_t);
 
@@ -19,7 +18,7 @@ static void missing(struct wl_client *client, struct wl_resource *res, uint32_t 
 
 static const struct wl_seat_interface inert = {
     .get_pointer = missing, .get_keyboard = missing, .get_touch = missing,
-    .release = wmwl_transient_release,
+    .release = wmwl_resource_release,
 };
 
 static void bind_seat(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
@@ -46,23 +45,15 @@ struct wl_global *wmwl_transient_publish(struct wl_client *client) {
 
 void wmwl_transient_install(struct wl_resource *r, struct wl_global *g) {
     static const struct ext_transient_seat_v1_interface impl = {
-        .destroy = wmwl_transient_release,
+        .destroy = wmwl_resource_release,
     };
     wl_resource_set_implementation(r, &impl, g, wmwl_transient_destroy);
-}
-
-void wmwl_transient_ready(struct wl_resource *r, uint32_t name) {
-    ext_transient_seat_v1_send_ready(r, name);
-}
-
-void wmwl_transient_denied(struct wl_resource *r) {
-    ext_transient_seat_v1_send_denied(r);
 }
 
 static void bind_manager(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     (void)data;
     static const struct ext_transient_seat_manager_v1_interface impl = {
-        .create = wmwl_transient_request, .destroy = wmwl_transient_release,
+        .create = wmwl_transient_request, .destroy = wmwl_resource_release,
     };
     struct wl_resource *r = wl_resource_create(client, &ext_transient_seat_manager_v1_interface, version, id);
     if (!r) { wl_client_post_no_memory(client); return; }
@@ -72,9 +63,4 @@ static void bind_manager(struct wl_client *client, void *data, uint32_t version,
 void transient_seat_register(WmwlHost *h) {
     counter = 0;
     wl_global_create(h->display, &ext_transient_seat_manager_v1_interface, 1, NULL, bind_manager);
-}
-
-void transient_seat_teardown(WmwlHost *h) {
-    (void)h;
-    counter = 0;
 }

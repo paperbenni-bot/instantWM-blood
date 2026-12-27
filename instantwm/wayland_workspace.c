@@ -592,7 +592,6 @@ int32_t wmwl_workspace_set_name(uint64_t handle, uint32_t index,
 void protocols_extra_teardown(WmwlHost *h) {
     workspace_teardown(h);
     toplevel_icon_teardown(h);
-    transient_seat_teardown(h);
 }
 
 int32_t wmwl_test_workspace_state_bits(uint32_t active_mask,

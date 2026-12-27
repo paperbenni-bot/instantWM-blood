@@ -54,7 +54,6 @@ int32_t wmwl_test_icon_is_empty(int32_t has_name, uint32_t buffer_count);
 
 /* --- ext-transient-seat-v1 --- */
 void transient_seat_register(WmwlHost *h);
-void transient_seat_teardown(WmwlHost *h);
 
 /* Tear down module side state after the display and clients are gone. */
 void protocols_extra_teardown(WmwlHost *h);
