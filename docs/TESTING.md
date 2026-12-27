@@ -135,6 +135,7 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `IdleNotifierModel` | Create, activity, timeout, inhibit/uninhibit and disable transitions | Two inhibitor resources and one notification with symbolic 50/200 ms clock; timers and wire sends stay in C |
 | `ScreencopyFrameModel` | Copy transition, buffer format/size rejection and already-used refusal | One frame used flag plus valid/invalid buffer result; region clamping tested directly; shm/GL stays in C |
 | `InputTargetModel` | Lock, popup, layer, XWayland and focused keyboard target precedence | Seven availability bits; live pointer resolution stays in C |
+| `WindowPropsModel` | Mapped, configured, fullscreen, maximized, transient, activated and dialog flags | Eight predicates; dimensions and string copies stay in C |
 | `CommitSchedule` | FIFO, timed commits and buffer replacement | Two buffer identities |
 | `ClientStartup` | Bind, enter, leave, layout, selection updates and withdrawal | One client. Native configure and clipboard roundtrips check wire events and stale offers |
 | `ApprovalModel` | Edit, reject conflicts, allow, cancel and late replies | One shortcut. Native D-Bus tests check grants and cancellation |

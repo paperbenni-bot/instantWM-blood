@@ -157,6 +157,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/desktop_ext.blood` | Viewport commit validation and commit-timing timestamp policy | C peer: `wayland_desktop_ext.c`; resources/buffers/timers stay C |
 | `backend/desktop_layers.blood` | Layer-shell pending/layer validation, session-lock ownership/surfaces/focus, idle inhibit/notify transitions, screencopy clamp/format/copy policy | C peer: `wayland_desktop.c`; live resources/lists/timers/GL stay C |
 | `backend/input_target.blood` | Effective keyboard focus target precedence | C peer: `wayland_input.c`; surface pointer lookup stays C |
+| `backend/window_policy.blood` | Wayland window props flag assembly | C peer: `wayland_window.c`; live surface/stack operations stay C |
 | `backend/raster_text.blood` | Shared UTF-8 decode, icon role and bounded font miss cache | Called by both rasterizers |
 | `backend/selection.blood` | X11<->Wayland clipboard ownership and Wayland selection/DnD policy + packed C hook codes | C peers: `wayland_data.c`, `wayland_xwayland.c` |
 | `backend/monitor_policy.blood` | `[monitors]` patch resolution, mode matching, mirror fit ladder, output layout/compaction | pure data decisions |

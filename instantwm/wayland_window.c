@@ -8,6 +8,12 @@
 #define _GNU_SOURCE
 #include "wayland_host.h"
 
+/* Props flag assembly is shared with backend/window_policy.blood. */
+extern uint32_t wmwl_window_props_flags(uint32_t drawable, uint32_t configured,
+                                        uint32_t fullscreen, uint32_t max_vert,
+                                        uint32_t max_horz, uint32_t transient,
+                                        uint32_t activated, uint32_t dialog);
+
 /* --- window management --- */
 
 /* Bars live in their own id space but share the window API surface. */
@@ -340,13 +346,11 @@ int32_t wmwl_read_props(uint64_t handle, uint32_t win, WmwlProps *out) {
     out->min_h = s->min_h;
     out->max_w = s->max_w;
     out->max_h = s->max_h;
-    if (s->drawable) out->flags |= WM_PROP_MAPPED;
-    if (s->configured) out->flags |= WM_PROP_CONFIGURED;
-    if (s->state_fullscreen) out->flags |= WM_PROP_FULLSCREEN;
-    if (s->state_maximized_v && s->state_maximized_h) out->flags |= WM_PROP_MAXIMIZED;
-    if (s->parent_id != 0) out->flags |= WM_PROP_TRANSIENT;
-    if (s->state_activated) out->flags |= WM_PROP_ACTIVATED;
-    if (s->dialog_hint) out->flags |= WM_PROP_DIALOG;
+    out->flags = wmwl_window_props_flags(
+        s->drawable ? 1u : 0u, s->configured ? 1u : 0u,
+        s->state_fullscreen ? 1u : 0u, s->state_maximized_v ? 1u : 0u,
+        s->state_maximized_h ? 1u : 0u, s->parent_id != 0 ? 1u : 0u,
+        s->state_activated ? 1u : 0u, s->dialog_hint ? 1u : 0u);
     out->pid = 0; /* no _NET_WM_PID equivalent on Wayland */
     if (s->title != NULL) snprintf((char *)out->title, sizeof out->title, "%s", s->title);
     if (s->app_id != NULL) snprintf((char *)out->app_id, sizeof out->app_id, "%s", s->app_id);
