@@ -68,10 +68,21 @@ typedef struct WmwlDataOffer {
     WmwlDataSource *source;   /* NULL when the WM owns the selection */
     int wm_owned;
     int primary;
-    int dnd;
-    int in_flight;
+    uint32_t action;
+    int accepted;
+    uint32_t drag_phase; /* zero for selection offers */
     int kind;                 /* WM_DATA_*: which offer interface this is */
 } WmwlDataOffer;
+
+enum OfferEvent { OFFER_LEAVE = 1, OFFER_DROP, OFFER_SOURCE_GONE, OFFER_FINISH };
+extern int32_t wmwl_offer_can_drop(int32_t, int32_t, uint32_t, int32_t, uint32_t);
+extern uint32_t wmwl_offer_action(uint32_t source, uint32_t target, uint32_t preferred);
+extern uint32_t wmwl_offer_transition(uint32_t phase, uint32_t event);
+
+static void offer_transition(WmwlDataOffer *off, enum OfferEvent event) {
+    off->drag_phase = wmwl_offer_transition(off->drag_phase, event);
+    if (off->drag_phase == 3 || event == OFFER_SOURCE_GONE) off->source = NULL;
+}
 
 /* Defined with the offer vtables below; used by the selection senders. */
 static const struct wl_data_offer_interface data_offer_impl;
@@ -146,6 +157,8 @@ static void source_cancelled(WmwlDataSource *src) {
 static void data_offer_resource_destroy(struct wl_resource *res) {
     WmwlDataOffer *off = wl_resource_get_user_data(res);
     if (off == NULL) return;
+    if (off->drag_phase == 2 && off->source && wl_resource_get_version(res) >= 3 &&
+        wl_resource_get_version(off->source->resource) >= 3) source_cancelled(off->source);
     wl_list_remove(&off->link);
     free(off);
 }
@@ -317,7 +330,7 @@ void selection_focus_update(WmwlHost *h) {
     WmwlSurface *target = input_keyboard_target(h);
     WmwlDataOffer *offer;
     wl_list_for_each(offer, &h->offers, link) {
-        if (offer->dnd || (offer->kind != WM_DATA_WL && offer->kind != WM_DATA_PRIMARY)) continue;
+        if (offer->drag_phase || (offer->kind != WM_DATA_WL && offer->kind != WM_DATA_PRIMARY)) continue;
         if (target && surface_client(target) == wl_resource_get_client(offer->resource)) continue;
         offer->source = NULL;
         offer->wm_owned = 0;
@@ -373,7 +386,7 @@ static void data_source_resource_destroy(struct wl_resource *res) {
     /* Offers referencing it become inert. */
     WmwlDataOffer *off;
     wl_list_for_each(off, &g_host.offers, link) {
-        if (off->source == src) off->source = NULL;
+        if (off->source == src) offer_transition(off, OFFER_SOURCE_GONE);
     }
     if (g_host.open && g_host.display != NULL) {
         if (g_host.selection_source == src) {
@@ -485,13 +498,15 @@ static WmwlDataDevice *device_for_client(WmwlHost *h, struct wl_client *cl) {
 
 /* The recipient owns the offer resource. A leave revokes access, while
  * a successful drop allows the recipient to receive data asynchronously. */
-void drag_offer_end(WmwlHost *h, int dropped) {
+int drag_offer_end(WmwlHost *h, int dropped) {
+    int await_finish = 0;
     WmwlDataOffer *off;
     wl_list_for_each(off, &h->offers, link) {
-        if (!off->in_flight) continue;
-        off->in_flight = 0;
-        if (!dropped) off->source = NULL;
+        if (off->drag_phase != 1) continue;
+        offer_transition(off, dropped ? OFFER_DROP : OFFER_LEAVE);
+        if (dropped && wl_resource_get_version(off->resource) >= 3) await_finish = 1;
     }
+    return await_finish;
 }
 
 static struct wl_resource *drag_offer_create(WmwlHost *h, WmwlDataDevice *dev) {
@@ -503,15 +518,15 @@ static struct wl_resource *drag_offer_create(WmwlHost *h, WmwlDataDevice *dev) {
     if (off == NULL) { wl_resource_destroy(offer_res); wl_client_post_no_memory(cl); return NULL; }
     off->resource = offer_res;
     off->source = h->drag_source;
-    off->dnd = 1;
-    off->in_flight = 1;
+    off->drag_phase = 1;
     wl_list_insert(&h->offers, &off->link);
     wl_resource_set_implementation(offer_res, &data_offer_impl, off, data_offer_resource_destroy);
     wl_data_device_send_data_offer(dev->resource, offer_res);
     if (h->drag_source != NULL) {
         for (int i = 0; i < h->drag_source->mime_count; i++) wl_data_offer_send_offer(offer_res, h->drag_source->mimes[i]);
         if (wl_resource_get_version(offer_res) >= 3) {
-            wl_data_offer_send_source_actions(offer_res, h->drag_source->actions);
+            wl_data_offer_send_source_actions(offer_res,
+                wl_resource_get_version(h->drag_source->resource) >= 3 ? h->drag_source->actions : 1u);
         }
     }
     return offer_res;
@@ -563,9 +578,6 @@ void drag_motion(WmwlHost *h) {
                               wl_fixed_from_double(h->pointer_x - target->sx),
                               wl_fixed_from_double(h->pointer_y - target->sy),
                               offer);
-    if (h->drag_source != NULL && h->drag_source->mime_count > 0 && h->drag_source->resource != NULL) {
-        wl_data_source_send_target(h->drag_source->resource, h->drag_source->mimes[0]);
-    }
 }
 
 void drag_drop(WmwlHost *h) {
@@ -573,17 +585,31 @@ void drag_drop(WmwlHost *h) {
         ? device_for_client(h, surface_client(h->drag_focus)) : NULL;
     WmwlDataSource *src = h->drag_source != NULL && h->drag_source->resource != NULL
         ? h->drag_source : NULL;
-    uint32_t acts = g_wmwl_dnd_drop_step(dev != NULL ? 1u : 0u, src != NULL ? 1u : 0u);
+    WmwlDataOffer *offer;
+    uint32_t phase = 0, action = 0;
+    int accepted = 0;
+    wl_list_for_each(offer, &h->offers, link) {
+        if (offer->drag_phase != 1) continue;
+        phase = offer->drag_phase;
+        action = offer->action;
+        accepted = offer->accepted;
+        break;
+    }
+    int eligible = dev && wmwl_offer_can_drop(src != NULL, wl_resource_get_version(dev->resource),
+                                               phase, accepted, action);
+    uint32_t acts = g_wmwl_dnd_drop_step(eligible, src != NULL);
+    if (dev && !eligible) acts |= DND_DROP_LEAVE;
+    int await_finish = drag_offer_end(h, (acts & DND_DROP_SEND_DROP) != 0u);
     if ((acts & DND_DROP_SEND_DROP) != 0u && dev != NULL) {
         wl_data_device_send_drop(dev->resource);
     }
     if (src != NULL) {
-        if ((acts & DND_DROP_PERFORMED) != 0u) {
+        int modern = wl_resource_get_version(src->resource) >= 3;
+        if (modern && (acts & DND_DROP_PERFORMED) != 0u) {
             wl_data_source_send_dnd_drop_performed(src->resource);
         }
-        if ((acts & DND_DROP_FINISHED) != 0u) {
-            /* The target's finish is asynchronous; complete right away (the
-             * WM does not observe drop completion yet). */
+        if (modern && !await_finish && (acts & DND_DROP_FINISHED) != 0u) {
+            /* Only legacy destinations lack the asynchronous finish request. */
             wl_data_source_send_dnd_finished(src->resource);
         }
         if ((acts & DND_DROP_CANCELLED) != 0u) {
@@ -593,7 +619,6 @@ void drag_drop(WmwlHost *h) {
     if ((acts & DND_DROP_LEAVE) != 0u && dev != NULL) {
         wl_data_device_send_leave(dev->resource);
     }
-    drag_offer_end(h, (acts & DND_DROP_SEND_DROP) != 0u);
     toplevel_drag_drag_ended(h, src);
     h->drag_active = 0;
     h->drag_source = NULL;
@@ -608,6 +633,11 @@ static const struct wl_data_device_interface data_device_impl = {
 static void data_device_resource_destroy(struct wl_resource *res) {
     WmwlDataDevice *dev = wl_resource_get_user_data(res);
     if (dev == NULL) return;
+    if (dev->kind == WM_DATA_WL && g_host.drag_focus &&
+        device_for_client(&g_host, surface_client(g_host.drag_focus)) == dev) {
+        drag_offer_end(&g_host, 0);
+        g_host.drag_focus = NULL;
+    }
     wl_list_remove(&dev->link);
     free(dev);
 }
@@ -615,8 +645,12 @@ static void data_device_resource_destroy(struct wl_resource *res) {
 /* --- wl_data_offer --- */
 
 static void data_offer_accept(struct wl_client *client, struct wl_resource *res, uint32_t serial, const char *mime) {
-    (void)client; (void)serial; (void)mime;
-    (void)res;
+    (void)client; (void)serial;
+    WmwlDataOffer *off = wl_resource_get_user_data(res);
+    if (off && off->drag_phase == 1 && off->source) {
+        off->accepted = mime && mime_offered(off->source, mime);
+        wl_data_source_send_target(off->source->resource, off->accepted ? mime : NULL);
+    }
 }
 
 static int write_all(int fd, const uint8_t *data, size_t len) {
@@ -650,15 +684,35 @@ static void data_offer_receive(struct wl_client *client, struct wl_resource *res
 }
 
 static void data_offer_finish(struct wl_client *client, struct wl_resource *res) {
-    (void)client; (void)res;
+    (void)client;
+    WmwlDataOffer *off = wl_resource_get_user_data(res);
+    if (off && off->drag_phase == 3 && !off->source) return;
+    if (!off || off->drag_phase != 2 || !off->accepted || !off->action || off->action == 4) {
+        wl_resource_post_error(res, WL_DATA_OFFER_ERROR_INVALID_FINISH, "offer has no pending drop");
+        return;
+    }
+    if (off->source && wl_resource_get_version(off->source->resource) >= 3)
+        wl_data_source_send_dnd_finished(off->source->resource);
+    offer_transition(off, OFFER_FINISH);
 }
 static void data_offer_set_actions(struct wl_client *client, struct wl_resource *res,
                                   uint32_t actions, uint32_t preferred) {
     (void)client;
     WmwlDataOffer *off = wl_resource_get_user_data(res);
-    if (off == NULL) return;
-    if (off->source != NULL) off->source->preferred = preferred;
-    (void)actions;
+    if (!off || !off->source || !off->drag_phase) return;
+    if (actions & ~7u) {
+        wl_resource_post_error(res, WL_DATA_OFFER_ERROR_INVALID_ACTION_MASK, "invalid target mask");
+        return;
+    }
+    if ((preferred & ~actions) || (preferred && (preferred & (preferred - 1)))) {
+        wl_resource_post_error(res, WL_DATA_OFFER_ERROR_INVALID_ACTION, "invalid preferred action");
+        return;
+    }
+    struct wl_resource *source = off->source->resource;
+    int modern = wl_resource_get_version(source) >= 3;
+    off->action = wmwl_offer_action(modern ? off->source->actions : 1u, actions, preferred);
+    wl_data_offer_send_action(res, off->action);
+    if (modern) wl_data_source_send_action(source, off->action);
 }
 
 static const struct wl_data_offer_interface data_offer_impl = {
@@ -708,6 +762,13 @@ static void data_device_manager_get_data_device(struct wl_client *client, struct
     wl_list_insert(&g_host.data_devices, &dev->link);
     wl_resource_set_implementation(r, &data_device_impl, dev, data_device_resource_destroy);
     clipboard_send_to(&g_host, dev, 0);
+    /* A device may bind after the pointer entered its surface. Give the
+     * new resource an enter before any motion or drop can reach it. */
+    if (g_host.drag_active && g_host.drag_focus && surface_client(g_host.drag_focus) == client) {
+        drag_offer_end(&g_host, 0);
+        g_host.drag_focus = NULL;
+        drag_motion(&g_host);
+    }
 }
 
 static const struct wl_data_device_manager_interface data_device_manager_impl = {

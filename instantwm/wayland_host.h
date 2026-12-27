@@ -1471,7 +1471,6 @@ struct WmwlDataSource {
     char **mimes;
     int mime_count, mime_cap;
     uint32_t actions;
-    uint32_t preferred;
     int primary;
     int kind;      /* WM_DATA_* */
     int alive;
@@ -1969,7 +1968,7 @@ void wm_selection_clear(WmwlHost *h);
 void selection_focus_update(WmwlHost *h);
 void selection_broadcast(WmwlHost *h, int primary, struct wl_client *except);
 void drag_motion(WmwlHost *h);
-void drag_offer_end(WmwlHost *h, int dropped);
+int drag_offer_end(WmwlHost *h, int dropped);
 void drag_drop(WmwlHost *h);
 uint64_t wmwl_test_selection_owner_step(uint32_t owner, uint32_t ev, uint32_t primary);
 uint64_t wmwl_test_selection_owner_step_fallback(uint32_t owner, uint32_t ev, uint32_t primary);

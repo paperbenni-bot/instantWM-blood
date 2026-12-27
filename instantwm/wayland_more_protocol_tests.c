@@ -2422,10 +2422,15 @@ static void mt_td_dd_offer(void *data, struct wl_data_device *dd, struct wl_data
 static void mt_td_dd_enter(void *data, struct wl_data_device *dd, uint32_t serial,
                            struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y,
                            struct wl_data_offer *offer) {
-    (void)dd; (void)serial; (void)x; (void)y; (void)offer;
+    (void)dd; (void)x; (void)y;
     MtDndTarget *t = data;
     t->entered = surface;
     t->offer = offer;
+    if (offer) {
+        wl_data_offer_accept(offer, serial, "text/plain");
+        wl_data_offer_set_actions(offer, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+                                  WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+    }
     t->enters++;
 }
 static void mt_td_dd_leave(void *data, struct wl_data_device *dd) {
@@ -2622,6 +2627,7 @@ int32_t wmwl_test_toplevel_drag(uint64_t handle) {
     memset(&src_state, 0, sizeof src_state);
     wl_data_source_add_listener(src, &mt_td_src_listener, &src_state);
     wl_data_source_offer(src, "text/plain");
+    wl_data_source_set_actions(src, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
     drag = xdg_toplevel_drag_manager_v1_get_xdg_toplevel_drag(mgr, src);
     xdg_toplevel_drag_v1_attach(drag, a1.tl, 10, 20);
     wl_data_device_start_drag(dev_a, src, a1.surface, NULL, 1u);
@@ -2660,7 +2666,8 @@ int32_t wmwl_test_toplevel_drag(uint64_t handle) {
     wmwl_test_inject_pointer(handle, 220, 180, BTN_LEFT, 0);
     mt_pump(&a, 6);
     mt_pump(&b, 4);
-    if (src_state.drop_performed == 0) goto out;
+    /* The receiver already destroyed its offer. Never report success. */
+    if (!src_state.cancelled || src_state.drop_performed || src_state.finished) goto out;
     xdg_toplevel_drag_v1_destroy(drag);
     drag = NULL;
     mt_pump(&a, 4);
@@ -2938,6 +2945,7 @@ int32_t wmwl_test_toplevel_drag_wm(uint64_t handle) {
     memset(&src_state, 0, sizeof src_state);
     wl_data_source_add_listener(src, &mt_td_src_listener, &src_state);
     wl_data_source_offer(src, "text/plain");
+    wl_data_source_set_actions(src, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
     drag = xdg_toplevel_drag_manager_v1_get_xdg_toplevel_drag(mgr, src);
     xdg_toplevel_drag_v1_attach(drag, a1.tl, 10, 20);
     wl_data_device_start_drag(dev_a, src, a1.surface, NULL, 1u);
@@ -2955,6 +2963,8 @@ int32_t wmwl_test_toplevel_drag_wm(uint64_t handle) {
         }
     }
     if (!have_start) goto out;
+    /* Deliberately flush B's device bind after motion. The late device
+     * must receive an enter and offer before the drop. */
     /* Ack mode 1 (WM float drag): host suppresses direct relocation. */
     stage = 3;
     if (!wmwl_toplevel_drag_ack(handle, 1)) goto out;
@@ -2975,7 +2985,19 @@ int32_t wmwl_test_toplevel_drag_wm(uint64_t handle) {
             break;
         }
     }
-    if (!have_drop || src_state.drop_performed == 0) goto out;
+    if (!have_drop || src_state.drop_performed == 0 || src_state.finished || !target.offer) {
+        fprintf(stderr, "drop=%d performed=%d finished=%d entered=%d offer=%p\n", have_drop, src_state.drop_performed, src_state.finished, target.enters, (void *)target.offer);
+        goto out;
+    }
+    wl_data_offer_finish(target.offer);
+    wl_data_offer_destroy(target.offer);
+    target.offer = NULL;
+    mt_pump(&b, 4);
+    mt_pump(&a, 4);
+    if (wl_display_get_error(b.display) || src_state.finished != 1 || src_state.cancelled) {
+        fprintf(stderr, "error=%d finished=%d cancelled=%d\n", wl_display_get_error(b.display), src_state.finished, src_state.cancelled);
+        goto out;
+    }
     stage = 6;
     /* After the drag ends the host no longer follows the pointer. */
     wmwl_test_inject_pointer(handle, 300, 250, 0u, 0);

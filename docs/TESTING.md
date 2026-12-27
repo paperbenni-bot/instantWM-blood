@@ -116,6 +116,7 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `ParamsModel` | Add DMA-BUF planes and validate creation errors | Plane membership, no actual imports |
 | `KeyLifecycle` | Press, repeat, consume, focus loss and release | One key history |
 | `SurfaceLifecycle` | Attach, map, hide, withdraw and remap | Host action bits checked against phases |
+| `OfferModel` | Drag offer leave, drop, source loss and finish | Three phases, one recipient and independent transfer rights |
 | `CommitSchedule` | FIFO, timed commits and buffer replacement | Two buffer identities |
 | `ClientStartup` | Bind, enter, leave, layout, selection updates and withdrawal | One client. Native configure and clipboard roundtrips check wire events and stale offers |
 | `ApprovalModel` | Edit, reject conflicts, allow, cancel and late replies | One shortcut. Native D-Bus tests check grants and cancellation |
