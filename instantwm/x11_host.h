@@ -34,13 +34,10 @@
  *
  *   backend/x11_core_host.blood    host state, connection lifecycle, error handling, atom cache, event pump
  *   backend/x11_window_host.blood  window management requests, properties, focus, message sends, cursors, selections
- *   x11_input.c   keyboard/modifier mapping, key/button/pointer grabs, server grabs, XInput2
  *   backend/x11_input_host.blood keyboard/modifier mapping, key/button/pointer grabs, server grabs, XInput2
  *   backend/x11_draw_host.blood  Xft fonts, text measurement, drawing surface, rect/text/image drawing, release
  *   backend/x11_randr_host.blood RandR outputs/modes and CRTC configuration
- *   x11_tray.c    XEmbed tray window/selection helpers and message slice forms
- *   (RandR outputs/modes/CRTC configuration is the Blood host backend/x11_randr_host.blood,
- *    exporting the same wm_* C ABI symbols declared below.)
+ *   backend/x11_tray_host.blood  XEmbed tray window/selection helpers, live tray bridge and message slice forms
  */
 
 #ifndef INSTANTWM_X11_HOST_H
@@ -502,7 +499,8 @@ uint32_t wm_test_mode_refresh_milli(uint32_t dot_clock, uint16_t htotal, uint16_
 /* Release the C-allocated RandR host state (called from wm_close). */
 void wm_x11_randr_teardown(void);
 
-/* --- x11_tray.c: XEmbed tray window/selection helpers and message slice forms --- */
+/* --- backend/x11_tray_host.blood: XEmbed tray window/selection helpers and message slice forms --- */
+void wm_tray_host_teardown(void);
 uint64_t wm_create_tray_window(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t background);
 int32_t wm_tray_configure(int32_t show, int32_t spacing);
 int32_t wm_tray_set_bar(uint32_t win);

@@ -1,0 +1,1252 @@
+namespace instantwm
+
+// XEmbed tray window/selection helpers and the live tray bridge, ported
+// from x11_tray.c to Blood with direct libxcb/libc FFI.
+//
+// State and lifetime rules:
+// - BLOOD_SLOT_X11_TRAY holds one C-allocated X11TrayHostState pointer
+//   (WlHeap.calloc, zeroed). Its first field is the legacy TrayCState mirror
+//   (XEmbedTrayCState in systray.blood, 560 bytes), followed by the
+//   X11TrayBridgeC policy state (404 bytes), connection/ensuring fields and
+//   the cached real libxcb entry points resolved with dlsym(RTLD_NEXT).
+//   wm_tray_host_teardown frees the state and clears the slot when the X11
+//   host connection closes; xcb_connect resets the tray/bridge records while
+//   preserving the configured enabled/spacing flags and cached entry points.
+// - The exported @c_fn callbacks keep the exact C symbols used by the rest of
+//   the X11 host: wm_create_tray_window, wm_reparent_window, wm_query_tree_of,
+//   wm_get_selection_owner, the message slice forms, wm_tray_configure/set_bar/
+//   width, and the libxcb interposers (xcb_connect and the checked window
+//   request functions plus xcb_poll_for_event). Real libxcb implementations
+//   are resolved through dlsym(RTLD_NEXT) and invoked with @indirect; the
+//   shared policy hooks and tray model callbacks are called through their
+//   @c_fn C ABI with raw pointers into the slot-owned state.
+// - xcb cookies/errors/replies stay libxcb-owned. Replies and returned event
+//   buffers are freed through the libc free service. The wire/event/reply
+//   mirrors below are @repr(C) copies of the installed xcb header layouts;
+//   x11_tray_host_tests.blood asserts their sizes.
+// - Raw pointer casts, event/reply loads, value-list reads, string pointers
+//   and state-record accesses are confined to documented std.Unsafe helpers.
+//   All event/reply/string pointers are borrowed for the synchronous call and
+//   never retained.
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+// glibc dlfcn.h RTLD_NEXT ((void *)-1) on the 64-bit ABI.
+const TRAY_RTLD_NEXT: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+const TRAY_CW_BACK_PIXEL: u32 = 0x00000002u32
+const TRAY_CW_OVERRIDE_REDIRECT: u32 = 0x00000200u32
+const TRAY_CW_EVENT_MASK: u32 = 0x00000800u32
+const TRAY_CW_BAR_CREATE_MASK: u32 =
+    TRAY_CW_BACK_PIXEL | TRAY_CW_OVERRIDE_REDIRECT | TRAY_CW_EVENT_MASK
+
+const TRAY_MASK_BUTTON_PRESS: u32 = 0x00000004u32
+const TRAY_MASK_BUTTON_RELEASE: u32 = 0x00000008u32
+const TRAY_MASK_EXPOSURE: u32 = 0x00008000u32
+const TRAY_MASK_STRUCTURE_NOTIFY: u32 = 0x00020000u32
+const TRAY_MASK_SUBSTRUCTURE_NOTIFY: u32 = 0x00080000u32
+const TRAY_MASK_SUBSTRUCTURE_REDIRECT: u32 = 0x00100000u32
+const TRAY_MASK_PROPERTY_CHANGE: u32 = 0x00400000u32
+
+const TRAY_WINDOW_EVENT_MASK: u32 = TRAY_MASK_SUBSTRUCTURE_NOTIFY |
+    TRAY_MASK_STRUCTURE_NOTIFY | TRAY_MASK_PROPERTY_CHANGE |
+    TRAY_MASK_EXPOSURE | TRAY_MASK_BUTTON_PRESS | TRAY_MASK_BUTTON_RELEASE
+
+const TRAY_WINDOW_CLASS_INPUT_OUTPUT: u16 = 1u16
+const TRAY_COPY_FROM_PARENT: u32 = 0u32
+const TRAY_EVENT_MASK_NO_EVENT: u32 = 0u32
+
+const TRAY_EV_BUTTON_PRESS: u32 = 4u32
+const TRAY_EV_BUTTON_RELEASE: u32 = 5u32
+
+const TRAY_REAL_CONNECT: u32 = 0u32
+const TRAY_REAL_CHANGE_ATTRS: u32 = 1u32
+const TRAY_REAL_CREATE_WINDOW: u32 = 2u32
+const TRAY_REAL_CONFIGURE_WINDOW: u32 = 3u32
+const TRAY_REAL_MAP_WINDOW: u32 = 4u32
+const TRAY_REAL_UNMAP_WINDOW: u32 = 5u32
+const TRAY_REAL_POLL_FOR_EVENT: u32 = 6u32
+
+// X11TrayHostState embeds the XEmbedTrayCState mirror from systray.blood and
+// the X11TrayBridgeC policy state from x11_host_policy.blood; the layout test
+// pins both sizes and the combined state size (1040 bytes).
+
+// ---------------------------------------------------------------------------
+// ABI mirrors (installed libxcb headers and x11_host.h)
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(std.Copy)
+pub struct XcbVoidCookie {
+    pub sequence: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbQueryTreeCookie {
+    pub sequence: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbGetSelectionOwnerCookie {
+    pub sequence: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbGenericEvent {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub pad: [u32; 7],
+    pub full_sequence: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbGenericError {
+    pub response_type: u8,
+    pub error_code: u8,
+    pub sequence: u16,
+    pub resource_id: u32,
+    pub minor_code: u16,
+    pub major_code: u8,
+    pub pad0: u8,
+    pub pad: [u32; 5],
+    pub full_sequence: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct X11TrayXcbClientMessageEvent {
+    pub response_type: u8,
+    pub format: u8,
+    pub sequence: u16,
+    pub window: u32,
+    pub type_atom: u32,
+    pub data: [u32; 5],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct X11TrayXcbPropertyNotifyEvent {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub window: u32,
+    pub atom: u32,
+    pub time: u32,
+    pub state: u8,
+    pub pad1: [u8; 3],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct X11TrayXcbConfigureRequestEvent {
+    pub response_type: u8,
+    pub stack_mode: u8,
+    pub sequence: u16,
+    pub parent: u32,
+    pub window: u32,
+    pub sibling: u32,
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+    pub border_width: u16,
+    pub value_mask: u16,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbResizeRequestEvent {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub window: u32,
+    pub width: u16,
+    pub height: u16,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct X11TrayXcbDestroyNotifyEvent {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub event: u32,
+    pub window: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct X11TrayXcbUnmapNotifyEvent {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub event: u32,
+    pub window: u32,
+    pub from_configure: u8,
+    pub pad1: [u8; 3],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct X11TrayXcbMapRequestEvent {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub parent: u32,
+    pub window: u32,
+}
+
+// xcb_button_release_event_t is a typedef of xcb_button_press_event_t.
+@repr(C) @derive(std.Copy)
+pub struct X11TrayXcbButtonPressEvent {
+    pub response_type: u8,
+    pub detail: u8,
+    pub sequence: u16,
+    pub time: u32,
+    pub root: u32,
+    pub event: u32,
+    pub child: u32,
+    pub root_x: i16,
+    pub root_y: i16,
+    pub event_x: i16,
+    pub event_y: i16,
+    pub state: u16,
+    pub same_screen: u8,
+    pub pad0: u8,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbQueryTreeReply {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub root: u32,
+    pub parent: u32,
+    pub children_len: u16,
+    pub pad1: [u8; 14],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbGetSelectionOwnerReply {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub owner: u32,
+}
+
+// Prefix mirror of WmHost (x11_host.h) sufficient to read open/conn/root
+// without copying the 10,728-byte host record on every request. The full
+// X11TrayWmHostMirror below pins the whole layout in x11_tray_host_tests.blood.
+@repr(C) @derive(std.Copy)
+pub struct WmHostHead {
+    pub open: i32,
+    pub pad0: u32,
+    pub conn: u64,
+    pub screen_num: i32,
+    pub pad1: u32,
+    pub screen: u64,
+    pub root: u32,
+    pub pad2: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct X11TrayWmFontMirror {
+    pub xfont: u64,
+    pub pattern: u64,
+    pub owns_pattern: i32,
+    pub role: u32,
+    pub ascent: i32,
+    pub descent: i32,
+    pub height: i32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct WmAtomMirror {
+    pub name: [u8; 64],
+    pub atom: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct WmCursorMirror {
+    pub shape: u32,
+    pub cursor: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct X11TrayWmHostMirror {
+    pub open: i32,
+    pub conn: u64,
+    pub screen_num: i32,
+    pub screen: u64,
+    pub root: u32,
+    pub randr_event_base: u8,
+    pub xinput_event_base: u8,
+    pub xinput_opcode: u8,
+    pub dpy: u64,
+    pub xscreen: i32,
+    pub visual: u64,
+    pub colormap: u64,
+    pub depth: i32,
+    pub atoms: [WmAtomMirror; 128],
+    pub atom_count: i32,
+    pub min_keycode: u8,
+    pub max_keycode: u8,
+    pub keysyms_per_code: u8,
+    pub keysyms: u64,
+    pub modmap: [u8; 64],
+    pub modmap_len: u32,
+    pub modmap_per: u32,
+    pub numlock_mask: u16,
+    pub fonts: [X11TrayWmFontMirror; 32],
+    pub font_count: i32,
+    pub nomatches: [u32; 64],
+    pub nomatch_count: i32,
+    pub drawable: u64,
+    pub gc: u64,
+    pub xft_draw: u64,
+    pub draw_w: i32,
+    pub draw_h: i32,
+    pub draw_target: u64,
+    pub cursors: [WmCursorMirror; 16],
+    pub cursor_count: i32,
+}
+
+// C-allocated tray bridge state. The first two fields are laid out in the
+// exact C mirror order so the legacy @c_fn callbacks can receive raw pointers
+// to the embedded XEmbedTrayCState (offset 0) and X11TrayBridgeC (offset 560).
+@repr(C) @derive(std.Copy)
+pub struct X11TrayHostState {
+    pub tray: XEmbedTrayCState,
+    pub bridge: X11TrayBridgeC,
+    pub pad0: u32,
+    pub tray_conn: u64,
+    pub ensuring: i32,
+    pub pad1: u32,
+    pub real_connect: u64,
+    pub real_change_attrs: u64,
+    pub real_create_window: u64,
+    pub real_configure_window: u64,
+    pub real_map_window: u64,
+    pub real_unmap_window: u64,
+    pub real_poll_for_event: u64,
+}
+
+// ---------------------------------------------------------------------------
+// FFI services
+// ---------------------------------------------------------------------------
+
+extern service X11TraySymbols {
+    fn host_ptr() -> u64 = "wm_x11_host_ptr"
+}
+
+extern service X11TrayCHost {
+    fn host_ready() -> i32 = "host_ready"
+    fn check_void(move cookie: XcbVoidCookie) -> i32 = "check_void"
+    fn send_client_message(win: u64, type_atom: u64, data: u64) -> i32 =
+        "wm_send_client_message"
+    fn send_manager_message(win: u64, manager_atom: u64, data: u64) -> i32 =
+        "wm_send_manager_message"
+    fn rt_tick() = "wm_rt_tick"
+
+    // Policy hooks exported from backend/x11_host_policy.blood and
+    // backend/systray.blood. Raw u64 arguments carry the C pointer ABI of the
+    // mut/const @repr(C) struct parameters.
+    fn bridge_reset(st: u64) = "wm_x11_tray_bridge_reset"
+    fn bridge_configure(st: u64, show: i32, spacing: i32) -> i32 =
+        "wm_x11_tray_bridge_configure"
+    fn bridge_track_bar(
+        st: u64, win: u32, x: i32, y: i32, w: i32, h: i32,
+    ) -> i32 = "wm_x11_tray_bridge_track_bar"
+    fn bridge_set_target(st: u64, win: u32) -> i32 =
+        "wm_x11_tray_bridge_set_target"
+    fn bridge_configure_bar(
+        st: u64, win: u32, x: i32, y: i32, w: i32, h: i32,
+    ) -> i32 = "wm_x11_tray_bridge_configure_bar"
+    fn bridge_set_mapped(st: u64, win: u32, mapped: i32) -> i32 =
+        "wm_x11_tray_bridge_set_mapped"
+    fn bridge_find_bar(st: u64, win: u32) -> i32 =
+        "wm_x11_tray_bridge_find_bar"
+    fn bar_create_matches(
+        parent_is_root: i32, value_mask: u32, event_mask: u32,
+        width: i32, height: i32,
+    ) -> i32 = "wm_x11_tray_bar_create_matches"
+    fn event_kind(xcb_type: u32) -> u32 = "wm_x11_tray_event_kind"
+    fn tray_has_icon(st: u64, win: u32) -> i32 = "wm_tray_c_has_icon"
+    fn tray_start(
+        st: u64, root: u32, bar_h: i32, padding: i32, bg: u32,
+    ) -> i32 = "wm_tray_c_start"
+    fn tray_bar(
+        st: u64, win: u32, x: i32, y: i32, w: i32, h: i32, visible: i32,
+    ) -> i32 = "wm_tray_c_bar"
+    fn tray_event(
+        st: u64, kind: u32, win: u32, atom: u64,
+        x: i32, y: i32, w: i32, h: i32, button: i32, mods: i32,
+        d0: i64, d1: i64, d2: i64, d3: i64, d4: i64,
+    ) -> i32 = "wm_tray_c_event"
+    fn tray_width(st: u64) -> i32 = "wm_tray_c_width"
+}
+
+extern service X11TrayLibc {
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+}
+
+extern service X11TrayXcb {
+    fn generate_id(c: u64) -> u32 = "xcb_generate_id"
+    fn flush(c: u64) -> i32 = "xcb_flush"
+    fn unmap_window(c: u64, window: u32) -> XcbVoidCookie = "xcb_unmap_window"
+    fn reparent_window_checked(
+        c: u64, window: u32, parent: u32, x: i16, y: i16,
+    ) -> XcbVoidCookie = "xcb_reparent_window_checked"
+    fn query_tree(c: u64, window: u32) -> XcbQueryTreeCookie = "xcb_query_tree"
+    fn query_tree_reply(
+        c: u64, move cookie: XcbQueryTreeCookie, error: u64,
+    ) -> u64 = "xcb_query_tree_reply"
+    fn query_tree_children_length(reply: u64) -> i32 =
+        "xcb_query_tree_children_length"
+    fn query_tree_children(reply: u64) -> u64 = "xcb_query_tree_children"
+    fn get_selection_owner(
+        c: u64, selection: u32,
+    ) -> XcbGetSelectionOwnerCookie = "xcb_get_selection_owner"
+    fn get_selection_owner_reply(
+        c: u64, move cookie: XcbGetSelectionOwnerCookie, error: u64,
+    ) -> u64 = "xcb_get_selection_owner_reply"
+    fn send_event(
+        c: u64, propagate: u8, destination: u32, event_mask: u32,
+        event: X11TrayXcbButtonPressEvent,
+    ) -> XcbVoidCookie = "xcb_send_event"
+}
+
+// Interposed libxcb entry points resolved once through dlsym(RTLD_NEXT).
+extern service X11TrayIndirect {
+    @indirect
+    fn connect_fp(fp: u64, displayname: u64, screenp: u64) -> u64
+    @indirect
+    fn change_attrs_fp(
+        fp: u64, c: u64, window: u32, value_mask: u32, value_list: u64,
+    ) -> XcbVoidCookie
+    @indirect
+    fn create_window_fp(
+        fp: u64, c: u64, depth: u8, wid: u32, parent: u32,
+        x: i16, y: i16, width: u16, height: u16,
+        border_width: u16, class_: u16, visual: u32, value_mask: u32,
+        value_list: u64,
+    ) -> XcbVoidCookie
+    @indirect
+    fn create_window_values_fp(
+        fp: u64, c: u64, depth: u8, wid: u32, parent: u32,
+        x: i16, y: i16, width: u16, height: u16,
+        border_width: u16, class_: u16, visual: u32, value_mask: u32,
+        @ptr values: [u32],
+    ) -> XcbVoidCookie
+    @indirect
+    fn configure_window_fp(
+        fp: u64, c: u64, window: u32, value_mask: u16, value_list: u64,
+    ) -> XcbVoidCookie
+    @indirect
+    fn map_window_fp(fp: u64, c: u64, window: u32) -> XcbVoidCookie
+    @indirect
+    fn unmap_window_fp(fp: u64, c: u64, window: u32) -> XcbVoidCookie
+    @indirect
+    fn poll_for_event_fp(fp: u64, c: u64) -> u64
+}
+
+// ---------------------------------------------------------------------------
+// C-heap, raw memory and state helpers (documented std.Unsafe confinement)
+// ---------------------------------------------------------------------------
+
+fn tray_cstate_zero() -> XEmbedTrayCState {
+    let icons: [XEmbedTrayIconC; 32] = [XEmbedTrayIconC {
+        win: 0u32, w: 0i32, h: 0i32, mapped: 0u8, pad: [0u8; 3],
+    }; 32]
+    XEmbedTrayCState {
+        tray_win: 0u64, bar_win: 0u32, count: 0u32, bar_h: 0i32,
+        padding: 0i32, bar_x: 0i32, bar_y: 0i32, bar_w: 0i32,
+        bar_rect_h: 0i32, bar_visible: 0u8, pad: [0u8; 3], icons,
+    }
+}
+
+fn tray_bridge_ptr(raw: u64) -> u64 {
+    raw + std.mem.size_of<XEmbedTrayCState>()
+}
+
+fn tray_state_ensure() -> u64 needs { WlHeap, BloodGlobals, std.Unsafe } {
+    let raw = blood_slot_read(BLOOD_SLOT_X11_TRAY)
+    if raw != 0u64 { return raw }
+    let state_ptr = match WlHeap.calloc(1u64, std.mem.size_of<X11TrayHostState>()) {
+        .None => return 0u64,
+        .Some(p) => p,
+    }
+    let state_raw = state_ptr.raw()
+    // calloc zeroed tray; the bridge starts enabled (=1) like the C global.
+    std.ffi.MutPtr.from_raw<X11TrayBridgeC>(
+        tray_bridge_ptr(state_raw),
+    ).write(X11TrayBridgeC.empty())
+    blood_slot_write(BLOOD_SLOT_X11_TRAY, state_raw)
+    state_raw
+}
+
+fn tray_state_load(raw: u64) -> X11TrayHostState needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<X11TrayHostState>(raw).read()
+}
+
+fn tray_state_store(raw: u64, move state: X11TrayHostState) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<X11TrayHostState>(raw).write(state)
+}
+
+fn tray_bridge_load(raw: u64) -> X11TrayBridgeC needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<X11TrayBridgeC>(tray_bridge_ptr(raw)).read()
+}
+
+fn tray_cstate_load(raw: u64) -> XEmbedTrayCState needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<XEmbedTrayCState>(raw).read()
+}
+
+fn tray_cstate_store(raw: u64, move tray: XEmbedTrayCState) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<XEmbedTrayCState>(raw).write(tray)
+}
+
+fn tray_host_addr() -> u64 needs { X11TraySymbols } {
+    X11TraySymbols.host_ptr()
+}
+
+fn tray_host_head() -> WmHostHead needs { X11TraySymbols, std.Unsafe } {
+    std.ffi.Ptr.from_raw<WmHostHead>(tray_host_addr()).read()
+}
+
+fn tray_host_ready() -> bool needs { X11TrayCHost } {
+    X11TrayCHost.host_ready() != 0i32
+}
+
+fn tray_read_u8(addr: u64) -> u8 needs { std.Unsafe } {
+    if addr == 0u64 { return 0u8 }
+    std.ffi.Ptr.from_raw<u8>(addr).read()
+}
+
+fn tray_read_u32(addr: u64) -> u32 needs { std.Unsafe } {
+    if addr == 0u64 { return 0u32 }
+    std.ffi.Ptr.from_raw<u32>(addr).read()
+}
+
+fn tray_read_struct<T: std.Copy>(addr: u64) -> T needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<T>(addr).read()
+}
+
+fn tray_read_u32_at(addr: u64, index: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(addr).read_at(index)
+}
+
+fn tray_write_u32_at(addr: u64, index: u64, value: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(addr).write_at(index, value)
+}
+
+fn tray_free(ptr: u64) needs { WlHeap } {
+    if ptr != 0u64 { WlHeap.free(ptr) }
+}
+
+// Resolve/cache one real libxcb entry point with dlsym(RTLD_NEXT). The
+// returned pointer is zero when dlsym fails; callers must check it before
+// invoking an @indirect call (which traps on a null function pointer).
+fn tray_real_load(kind: u32) -> u64 needs {
+    WlHeap, BloodGlobals, X11TrayLibc, std.Unsafe,
+} {
+    let raw = tray_state_ensure()
+    if raw == 0u64 { return 0u64 }
+    let st = tray_state_load(raw)
+    let existing = if kind == TRAY_REAL_CONNECT { st.real_connect }
+        else if kind == TRAY_REAL_CHANGE_ATTRS { st.real_change_attrs }
+        else if kind == TRAY_REAL_CREATE_WINDOW { st.real_create_window }
+        else if kind == TRAY_REAL_CONFIGURE_WINDOW { st.real_configure_window }
+        else if kind == TRAY_REAL_MAP_WINDOW { st.real_map_window }
+        else if kind == TRAY_REAL_UNMAP_WINDOW { st.real_unmap_window }
+        else if kind == TRAY_REAL_POLL_FOR_EVENT { st.real_poll_for_event }
+        else { 0u64 }
+    if existing != 0u64 { return existing }
+    let name = if kind == TRAY_REAL_CONNECT { c"xcb_connect" }
+        else if kind == TRAY_REAL_CHANGE_ATTRS {
+            c"xcb_change_window_attributes_checked"
+        }
+        else if kind == TRAY_REAL_CREATE_WINDOW { c"xcb_create_window_checked" }
+        else if kind == TRAY_REAL_CONFIGURE_WINDOW {
+            c"xcb_configure_window_checked"
+        }
+        else if kind == TRAY_REAL_MAP_WINDOW { c"xcb_map_window_checked" }
+        else if kind == TRAY_REAL_UNMAP_WINDOW { c"xcb_unmap_window_checked" }
+        else if kind == TRAY_REAL_POLL_FOR_EVENT { c"xcb_poll_for_event" }
+        else { return 0u64 }
+    let ptr = X11TrayLibc.dlsym(TRAY_RTLD_NEXT, name)
+    if ptr == 0u64 { return 0u64 }
+    // dlsym cannot re-enter the tray bridge; update the slot record with the
+    // cached pointer before any further callback can observe the state.
+    let mut_st = st
+    if kind == TRAY_REAL_CONNECT { mut_st.real_connect = ptr }
+    else if kind == TRAY_REAL_CHANGE_ATTRS { mut_st.real_change_attrs = ptr }
+    else if kind == TRAY_REAL_CREATE_WINDOW { mut_st.real_create_window = ptr }
+    else if kind == TRAY_REAL_CONFIGURE_WINDOW {
+        mut_st.real_configure_window = ptr
+    }
+    else if kind == TRAY_REAL_MAP_WINDOW { mut_st.real_map_window = ptr }
+    else if kind == TRAY_REAL_UNMAP_WINDOW { mut_st.real_unmap_window = ptr }
+    else if kind == TRAY_REAL_POLL_FOR_EVENT { mut_st.real_poll_for_event = ptr }
+    tray_state_store(raw, mut_st)
+    ptr
+}
+
+// ---------------------------------------------------------------------------
+// Tray bridge lifecycle and event feeding
+// ---------------------------------------------------------------------------
+
+fn tray_reset_state(c: u64) needs {
+    WlHeap, BloodGlobals, X11TrayCHost, std.Unsafe,
+} {
+    let raw = tray_state_ensure()
+    if raw == 0u64 { return }
+    tray_cstate_store(raw, tray_cstate_zero())
+    X11TrayCHost.bridge_reset(tray_bridge_ptr(raw))
+    let st = tray_state_load(raw)
+    st.tray_conn = c
+    tray_state_store(raw, st)
+}
+
+fn tray_sync_active_bar(win: u32) needs {
+    WlHeap, BloodGlobals, X11TrayCHost, std.Unsafe,
+} {
+    let raw = tray_state_ensure()
+    if raw == 0u64 { return }
+    let st = tray_state_load(raw)
+    if st.bridge.enabled == 0i32 { return }
+    if st.tray.tray_win == 0u64 || st.bridge.active_bar != win { return }
+    let idx = X11TrayCHost.bridge_find_bar(tray_bridge_ptr(raw), win)
+    if idx < 0i32 || idx >= 16i32 { return }
+    let bridge = tray_bridge_load(raw)
+    let b = bridge.bars[idx.to_u64()]
+    let visible = if b.mapped != 0u8 { 1i32 } else { 0i32 }
+    let _ = X11TrayCHost.tray_bar(
+        raw, win, b.x, b.y, b.w, b.h, visible,
+    )
+}
+
+fn tray_ensure_started() needs {
+    WlHeap, BloodGlobals, X11TrayCHost, X11TraySymbols, std.Unsafe,
+} {
+    if !tray_host_ready() { return }
+    let raw = tray_state_ensure()
+    if raw == 0u64 { return }
+    let st = tray_state_load(raw)
+    if st.ensuring != 0i32 || st.bridge.enabled == 0i32 { return }
+    if st.tray.tray_win != 0u64 { return }
+    let head = tray_host_head()
+    if st.tray_conn != head.conn {
+        tray_reset_state(head.conn)
+    }
+    let before = tray_state_load(raw)
+    before.ensuring = 1i32
+    tray_state_store(raw, before)
+    let _ = X11TrayCHost.tray_start(
+        raw, head.root, 24i32, before.bridge.spacing, 0x1E1E2Eu32,
+    )
+    let after = tray_state_load(raw)
+    after.ensuring = 0i32
+    tray_state_store(raw, after)
+    if after.tray.tray_win != 0u64 && after.bridge.active_bar != 0u32 {
+        tray_sync_active_bar(after.bridge.active_bar)
+    }
+}
+
+fn tray_track_bar(win: u32, x: i32, y: i32, w: i32, h: i32) needs {
+    WlHeap, BloodGlobals, X11TrayCHost, X11TraySymbols, std.Unsafe,
+} {
+    if !tray_host_ready() { return }
+    let raw = tray_state_ensure()
+    if raw == 0u64 { return }
+    let st = tray_state_load(raw)
+    let head = tray_host_head()
+    if st.tray_conn != head.conn {
+        tray_reset_state(head.conn)
+    }
+    if X11TrayCHost.bridge_track_bar(
+        tray_bridge_ptr(raw), win, x, y, w, h,
+    ) == 0i32 {
+        return
+    }
+    let bridge = tray_bridge_load(raw)
+    tray_sync_active_bar(bridge.active_bar)
+}
+
+fn tray_is_icon(win: u32) -> bool needs {
+    WlHeap, BloodGlobals, X11TrayCHost, std.Unsafe,
+} {
+    let raw = tray_state_ensure()
+    if raw == 0u64 { return false }
+    X11TrayCHost.tray_has_icon(raw, win) != 0i32
+}
+
+fn tray_forward_button(c: u64, raw: u64, target: u32) needs {
+    X11TrayXcb, std.Unsafe,
+} {
+    let event_type = tray_read_u8(raw) & 0x7Fu8
+    if event_type == TRAY_EV_BUTTON_PRESS.to_u8() ||
+        event_type == TRAY_EV_BUTTON_RELEASE.to_u8() {
+        let forward = tray_read_struct<X11TrayXcbButtonPressEvent>(raw)
+        forward.response_type = event_type | 0x80u8
+        forward.event = target
+        forward.child = 0u32
+        forward.same_screen = 1u8
+        let _ = X11TrayXcb.send_event(
+            c, 0u8, target, TRAY_EVENT_MASK_NO_EVENT, forward,
+        )
+    }
+    let _ = X11TrayXcb.flush(c)
+}
+
+fn tray_inspect_event(c: u64, raw: u64) -> bool needs {
+    WlHeap, BloodGlobals, X11TrayCHost, X11TraySymbols, X11TrayXcb,
+    std.Unsafe,
+} {
+    if !tray_host_ready() || raw == 0u64 { return false }
+    let head = tray_host_head()
+    if c != head.conn { return false }
+    let raw_state = tray_state_ensure()
+    if raw_state == 0u64 { return false }
+    let st = tray_state_load(raw_state)
+    if st.bridge.enabled == 0i32 { return false }
+    let event_type = tray_read_u8(raw) & 0x7Fu8
+    let kind = X11TrayCHost.event_kind(event_type.to_u32())
+    if kind == TRAY_C_EV_CLIENT_MESSAGE {
+        let e = tray_read_struct<X11TrayXcbClientMessageEvent>(raw)
+        let r = X11TrayCHost.tray_event(
+            raw_state, kind, e.window, e.type_atom.to_u64(),
+            0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+            e.data[0].to_u64().to_i64(),
+            e.data[1].to_u64().to_i64(),
+            e.data[2].to_u64().to_i64(),
+            e.data[3].to_u64().to_i64(),
+            e.data[4].to_u64().to_i64(),
+        )
+        return r != 0i32
+    }
+    if kind == TRAY_C_EV_PROPERTY {
+        let e = tray_read_struct<X11TrayXcbPropertyNotifyEvent>(raw)
+        if !tray_is_icon(e.window) { return false }
+        let r = X11TrayCHost.tray_event(
+            raw_state, kind, e.window, e.atom.to_u64(),
+            0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+            0i64, 0i64, 0i64, 0i64, 0i64,
+        )
+        return r != 0i32
+    }
+    if kind == TRAY_C_EV_CONFIGURE_REQUEST {
+        let e = tray_read_struct<X11TrayXcbConfigureRequestEvent>(raw)
+        if !tray_is_icon(e.window) { return false }
+        let r = X11TrayCHost.tray_event(
+            raw_state, kind, e.window, 0u64,
+            e.x.to_i32(), e.y.to_i32(),
+            e.width.to_u32().to_i32(), e.height.to_u32().to_i32(),
+            0i32, 0i32, 0i64, 0i64, 0i64, 0i64, 0i64,
+        )
+        return r != 0i32
+    }
+    if kind == TRAY_C_EV_RESIZE_REQUEST {
+        let e = tray_read_struct<XcbResizeRequestEvent>(raw)
+        if !tray_is_icon(e.window) { return false }
+        let r = X11TrayCHost.tray_event(
+            raw_state, kind, e.window, 0u64,
+            0i32, 0i32,
+            e.width.to_u32().to_i32(), e.height.to_u32().to_i32(),
+            0i32, 0i32, 0i64, 0i64, 0i64, 0i64, 0i64,
+        )
+        return r != 0i32
+    }
+    if kind == TRAY_C_EV_DESTROY {
+        let e = tray_read_struct<X11TrayXcbDestroyNotifyEvent>(raw)
+        if !tray_is_icon(e.window) { return false }
+        let r = X11TrayCHost.tray_event(
+            raw_state, kind, e.window, 0u64,
+            0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+            0i64, 0i64, 0i64, 0i64, 0i64,
+        )
+        return r != 0i32
+    }
+    if kind == TRAY_C_EV_UNMAP {
+        let e = tray_read_struct<X11TrayXcbUnmapNotifyEvent>(raw)
+        if !tray_is_icon(e.window) { return false }
+        let r = X11TrayCHost.tray_event(
+            raw_state, kind, e.window, 0u64,
+            0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+            0i64, 0i64, 0i64, 0i64, 0i64,
+        )
+        return r != 0i32
+    }
+    if kind == TRAY_C_EV_MAP_REQUEST {
+        let e = tray_read_struct<X11TrayXcbMapRequestEvent>(raw)
+        if !tray_is_icon(e.window) { return false }
+        let r = X11TrayCHost.tray_event(
+            raw_state, kind, e.window, 0u64,
+            0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+            0i64, 0i64, 0i64, 0i64, 0i64,
+        )
+        return r != 0i32
+    }
+    if kind == TRAY_C_EV_BUTTON_PRESS || kind == TRAY_C_EV_BUTTON_RELEASE {
+        let e = tray_read_struct<X11TrayXcbButtonPressEvent>(raw)
+        let tray = tray_cstate_load(raw_state)
+        if tray.tray_win == 0u64 { return false }
+        if e.event.to_u64() != tray.tray_win { return false }
+        let r = X11TrayCHost.tray_event(
+            raw_state, kind, e.event, 0u64,
+            e.event_x.to_i32(), e.event_y.to_i32(), 0i32, 0i32,
+            e.detail.to_i32(), e.state.to_i32(),
+            e.child.to_u64().to_i64(), 0i64, 0i64, 0i64, 0i64,
+        )
+        if r != 0i32 {
+            tray_forward_button(c, raw, r.to_u32())
+            return true
+        }
+        return false
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Public C ABI helpers (formerly x11_tray.c non-static functions)
+// ---------------------------------------------------------------------------
+
+@c_fn("wm_create_tray_window")
+pub fn create_tray_window_host(
+    x: i32, y: i32, w: i32, h: i32, background: u32,
+) -> u64 {
+    provide { std.Unsafe } {
+    provide {
+        WlHeap, BloodGlobals, X11TrayCHost, X11TraySymbols, X11TrayXcb,
+        X11TrayIndirect, X11TrayLibc, std.Unsafe,
+    } {
+        if !tray_host_ready() { return 0u64 }
+        let head = tray_host_head()
+        let win = X11TrayXcb.generate_id(head.conn)
+        let values: [u32; 3] = [
+            background, 1u32, TRAY_WINDOW_EVENT_MASK,
+        ]
+        let real = tray_real_load(TRAY_REAL_CREATE_WINDOW)
+        let cookie = if real == 0u64 {
+            XcbVoidCookie { sequence: 0u32 }
+        } else {
+            X11TrayIndirect.create_window_values_fp(
+                real, head.conn, 0u8, win, head.root,
+                x.to_i16(), y.to_i16(), w.to_u16(), h.to_u16(),
+                0u16, TRAY_WINDOW_CLASS_INPUT_OUTPUT,
+                TRAY_COPY_FROM_PARENT,
+                TRAY_CW_OVERRIDE_REDIRECT | TRAY_CW_BACK_PIXEL |
+                    TRAY_CW_EVENT_MASK,
+                values,
+            )
+        }
+        if X11TrayCHost.check_void(cookie) == 0i32 { return 0u64 }
+        win.to_u64()
+    }
+    }
+}
+
+@c_fn("wm_reparent_window")
+pub fn reparent_window_host(win: u64, parent: u64, x: i32, y: i32) -> i32 {
+    provide {
+        WlHeap, BloodGlobals, X11TrayCHost, X11TraySymbols, X11TrayXcb,
+        std.Unsafe,
+    } {
+        if !tray_host_ready() { return 0i32 }
+        let head = tray_host_head()
+        let cookie = X11TrayXcb.reparent_window_checked(
+            head.conn, win.to_u32(), parent.to_u32(),
+            x.to_i16(), y.to_i16(),
+        )
+        X11TrayCHost.check_void(cookie)
+    }
+}
+
+@c_fn("wm_query_tree_of")
+pub fn query_tree_of_host(win: u64, out: u64, out_len: u64) -> u32 {
+    provide {
+        WlHeap, BloodGlobals, X11TrayCHost, X11TraySymbols, X11TrayXcb,
+        std.Unsafe,
+    } {
+        if !tray_host_ready() { return 0u32 }
+        let head = tray_host_head()
+        let target = if win != 0u64 { win.to_u32() } else { head.root }
+        let cookie = X11TrayXcb.query_tree(head.conn, target)
+        X11TrayCHost.rt_tick()
+        let reply = X11TrayXcb.query_tree_reply(head.conn, cookie, 0u64)
+        if reply == 0u64 { return 0u32 }
+        let n = X11TrayXcb.query_tree_children_length(reply).to_u32()
+        let kids = X11TrayXcb.query_tree_children(reply)
+        let out_len32 = (out_len & 0xFFFFFFFFu64).to_u32()
+        let copy = if n < out_len32 { n } else { out_len32 }
+        if out != 0u64 {
+            let i: u64 = 0u64
+            while i < copy.to_u64() {
+                tray_write_u32_at(out, i, tray_read_u32_at(kids, i))
+                i += 1u64
+            }
+        }
+        tray_free(reply)
+        n
+    }
+}
+
+@c_fn("wm_get_selection_owner")
+pub fn get_selection_owner_host(atom: u64) -> u64 {
+    provide {
+        WlHeap, BloodGlobals, X11TrayCHost, X11TraySymbols, X11TrayXcb,
+        std.Unsafe,
+    } {
+        if !tray_host_ready() { return 0u64 }
+        let head = tray_host_head()
+        let cookie = X11TrayXcb.get_selection_owner(
+            head.conn, atom.to_u32(),
+        )
+        X11TrayCHost.rt_tick()
+        let reply = X11TrayXcb.get_selection_owner_reply(
+            head.conn, cookie, 0u64,
+        )
+        if reply == 0u64 { return 0u64 }
+        let owner = tray_read_struct<XcbGetSelectionOwnerReply>(reply).owner
+        tray_free(reply)
+        owner.to_u64()
+    }
+}
+
+@c_fn("wm_send_client_message_slice")
+pub fn send_client_message_slice_host(
+    win: u64, type_atom: u64, data: u64, data_len: u64,
+) -> i32 {
+    provide { X11TrayCHost } {
+        if data == 0u64 || data_len < 5u64 { return 0i32 }
+        X11TrayCHost.send_client_message(win, type_atom, data)
+    }
+}
+
+@c_fn("wm_send_manager_message_slice")
+pub fn send_manager_message_slice_host(
+    win: u64, manager_atom: u64, data: u64, data_len: u64,
+) -> i32 {
+    provide { X11TrayCHost } {
+        if data == 0u64 || data_len < 5u64 { return 0i32 }
+        X11TrayCHost.send_manager_message(win, manager_atom, data)
+    }
+}
+
+@c_fn("wm_tray_configure")
+pub fn tray_configure_host(show: i32, spacing: i32) -> i32 {
+    provide {
+        WlHeap, BloodGlobals, X11TrayCHost, X11TraySymbols, X11TrayXcb,
+        std.Unsafe,
+    } {
+        let raw = tray_state_ensure()
+        if raw == 0u64 { return 0i32 }
+        let enabled = X11TrayCHost.bridge_configure(
+            tray_bridge_ptr(raw), show, spacing,
+        )
+        if !tray_host_ready() { return enabled }
+        let head = tray_host_head()
+        let st = tray_state_load(raw)
+        if st.tray_conn != head.conn {
+            tray_reset_state(head.conn)
+        }
+        if enabled == 0i32 {
+            let tray = tray_cstate_load(raw)
+            if tray.tray_win != 0u64 {
+                let _ = X11TrayXcb.unmap_window(
+                    head.conn, tray.tray_win.to_u32(),
+                )
+                let _ = X11TrayXcb.flush(head.conn)
+                let updated = tray_cstate_load(raw)
+                updated.bar_visible = 0u8
+                tray_cstate_store(raw, updated)
+            }
+            return 0i32
+        }
+        let now = tray_cstate_load(raw)
+        if now.tray_win == 0u64 {
+            tray_ensure_started()
+        } else {
+            let bridge = tray_bridge_load(raw)
+            now.padding = bridge.spacing
+            tray_cstate_store(raw, now)
+            if bridge.active_bar != 0u32 {
+                tray_sync_active_bar(bridge.active_bar)
+            }
+        }
+        1i32
+    }
+}
+
+@c_fn("wm_tray_set_bar")
+pub fn tray_set_bar_host(win: u32) -> i32 {
+    provide {
+        WlHeap, BloodGlobals, X11TrayCHost, X11TraySymbols, std.Unsafe,
+    } {
+        if !tray_host_ready() { return 0i32 }
+        let raw = tray_state_ensure()
+        if raw == 0u64 { return 0i32 }
+        let st = tray_state_load(raw)
+        let head = tray_host_head()
+        if st.tray_conn != head.conn {
+            tray_reset_state(head.conn)
+        }
+        if X11TrayCHost.bridge_set_target(tray_bridge_ptr(raw), win) == 0i32 {
+            return 0i32
+        }
+        let tray = tray_cstate_load(raw)
+        if tray.tray_win != 0u64 {
+            tray_sync_active_bar(win)
+        }
+        1i32
+    }
+}
+
+@c_fn("wm_tray_width")
+pub fn tray_width_host() -> i32 {
+    provide {
+        WlHeap, BloodGlobals, X11TrayCHost, X11TraySymbols, std.Unsafe,
+    } {
+        if !tray_host_ready() { return 0i32 }
+        let raw = tray_state_ensure()
+        if raw == 0u64 { return 0i32 }
+        let st = tray_state_load(raw)
+        if st.bridge.enabled == 0i32 { return 0i32 }
+        let head = tray_host_head()
+        if st.tray_conn != head.conn || st.tray.tray_win == 0u64 {
+            return 0i32
+        }
+        X11TrayCHost.tray_width(raw)
+    }
+}
+
+@c_fn("wm_tray_host_teardown")
+pub fn tray_host_teardown() {
+    provide { WlHeap, BloodGlobals, std.Unsafe } {
+        let raw = blood_slot_read(BLOOD_SLOT_X11_TRAY)
+        if raw == 0u64 { return }
+        WlHeap.free(raw)
+        blood_slot_write(BLOOD_SLOT_X11_TRAY, 0u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Interposed libxcb entry points (exact C ABI symbols)
+// ---------------------------------------------------------------------------
+
+@c_fn("xcb_connect")
+pub fn xcb_connect_host(displayname: u64, screenp: u64) -> u64 {
+    provide { std.Unsafe } {
+    provide {
+        WlHeap, BloodGlobals, X11TrayCHost, X11TrayLibc, X11TrayIndirect,
+        std.Unsafe,
+    } {
+        let real = tray_real_load(TRAY_REAL_CONNECT)
+        if real == 0u64 { return 0u64 }
+        let c = X11TrayIndirect.connect_fp(real, displayname, screenp)
+        tray_reset_state(c)
+        c
+    }
+    }
+}
+
+@c_fn("xcb_change_window_attributes_checked")
+pub fn xcb_change_window_attributes_checked_host(
+    c: u64, window: u32, value_mask: u32, value_list: u64,
+) -> XcbVoidCookie {
+    provide { std.Unsafe } {
+    provide {
+        WlHeap, BloodGlobals, X11TrayCHost, X11TraySymbols, X11TrayIndirect,
+        X11TrayLibc, std.Unsafe,
+    } {
+        let real = tray_real_load(TRAY_REAL_CHANGE_ATTRS)
+        if real == 0u64 { return XcbVoidCookie { sequence: 0u32 } }
+        if tray_host_ready() && c == tray_host_head().conn &&
+            window == tray_host_head().root &&
+            value_mask == TRAY_CW_EVENT_MASK && value_list != 0u64 {
+            let raw = tray_state_ensure()
+            if raw != 0u64 {
+                let st = tray_state_load(raw)
+                if st.ensuring == 0i32 {
+                    let mask = tray_read_u32(value_list)
+                    if (mask & TRAY_MASK_SUBSTRUCTURE_REDIRECT) != 0u32 {
+                        tray_ensure_started()
+                    }
+                }
+            }
+        }
+        X11TrayIndirect.change_attrs_fp(
+            real, c, window, value_mask, value_list,
+        )
+    }
+    }
+}
+
+@c_fn("xcb_create_window_checked")
+pub fn xcb_create_window_checked_host(
+    c: u64, depth: u8, wid: u32, parent: u32,
+    x: i16, y: i16, width: u16, height: u16,
+    border_width: u16, class_: u16, visual: u32,
+    value_mask: u32, value_list: u64,
+) -> XcbVoidCookie {
+    provide { std.Unsafe } {
+    provide {
+        WlHeap, BloodGlobals, X11TrayCHost, X11TraySymbols, X11TrayIndirect,
+        X11TrayLibc, std.Unsafe,
+    } {
+        let real = tray_real_load(TRAY_REAL_CREATE_WINDOW)
+        if real == 0u64 { return XcbVoidCookie { sequence: 0u32 } }
+        let cookie = X11TrayIndirect.create_window_fp(
+            real, c, depth, wid, parent, x, y, width, height,
+            border_width, class_, visual, value_mask, value_list,
+        )
+        if tray_host_ready() && c == tray_host_head().conn &&
+            value_list != 0u64 &&
+            value_mask == TRAY_CW_BAR_CREATE_MASK {
+            let event_mask = tray_read_u32(value_list + 8u64)
+            let parent_is_root = if parent == tray_host_head().root {
+                1i32
+            } else { 0i32 }
+            if X11TrayCHost.bar_create_matches(
+                parent_is_root, value_mask, event_mask,
+                width.to_u32().to_i32(), height.to_u32().to_i32(),
+            ) != 0i32 {
+                tray_track_bar(
+                    wid, x.to_i32(), y.to_i32(),
+                    width.to_u32().to_i32(), height.to_u32().to_i32(),
+                )
+            }
+        }
+        cookie
+    }
+    }
+}
+
+@c_fn("xcb_configure_window_checked")
+pub fn xcb_configure_window_checked_host(
+    c: u64, window: u32, value_mask: u16, value_list: u64,
+) -> XcbVoidCookie {
+    provide { std.Unsafe } {
+    provide {
+        WlHeap, BloodGlobals, X11TrayCHost, X11TraySymbols, X11TrayIndirect,
+        X11TrayLibc, std.Unsafe,
+    } {
+        let real = tray_real_load(TRAY_REAL_CONFIGURE_WINDOW)
+        if real == 0u64 { return XcbVoidCookie { sequence: 0u32 } }
+        let cookie = X11TrayIndirect.configure_window_fp(
+            real, c, window, value_mask, value_list,
+        )
+        if tray_host_ready() && c == tray_host_head().conn &&
+            value_list != 0u64 {
+            let raw = tray_state_ensure()
+            if raw != 0u64 {
+                let idx = X11TrayCHost.bridge_find_bar(
+                    tray_bridge_ptr(raw), window,
+                )
+                if idx >= 0i32 && idx < 16i32 {
+                    let bridge = tray_bridge_load(raw)
+                    let b = bridge.bars[idx.to_u64()]
+                    let mut_x = b.x
+                    let mut_y = b.y
+                    let mut_w = b.w
+                    let mut_h = b.h
+                    let bit: u32 = 0u32
+                    let v = value_list
+                    while bit < 7u32 {
+                        if (value_mask.to_u32() & (1u32 << bit)) != 0u32 {
+                            let val = tray_read_u32(v)
+                            v += 4u64
+                            if bit == 0u32 { mut_x = val.to_i32() }
+                            else if bit == 1u32 { mut_y = val.to_i32() }
+                            else if bit == 2u32 { mut_w = val.to_i32() }
+                            else if bit == 3u32 { mut_h = val.to_i32() }
+                        }
+                        bit += 1u32
+                    }
+                    if X11TrayCHost.bridge_configure_bar(
+                        tray_bridge_ptr(raw), window,
+                        mut_x, mut_y, mut_w, mut_h,
+                    ) != 0i32 {
+                        tray_sync_active_bar(window)
+                    }
+                }
+            }
+        }
+        cookie
+    }
+    }
+}
+
+@c_fn("xcb_map_window_checked")
+pub fn xcb_map_window_checked_host(c: u64, window: u32) -> XcbVoidCookie {
+    provide { std.Unsafe } {
+    provide {
+        WlHeap, BloodGlobals, X11TrayCHost, X11TraySymbols, X11TrayIndirect,
+        X11TrayLibc, std.Unsafe,
+    } {
+        let real = tray_real_load(TRAY_REAL_MAP_WINDOW)
+        if real == 0u64 { return XcbVoidCookie { sequence: 0u32 } }
+        if tray_host_ready() && c == tray_host_head().conn {
+            let raw = tray_state_ensure()
+            if raw != 0u64 &&
+                X11TrayCHost.bridge_find_bar(tray_bridge_ptr(raw), window) >= 0i32 {
+                tray_ensure_started()
+            }
+        }
+        let cookie = X11TrayIndirect.map_window_fp(real, c, window)
+        if tray_host_ready() && c == tray_host_head().conn {
+            let raw = tray_state_ensure()
+            if raw != 0u64 &&
+                X11TrayCHost.bridge_set_mapped(
+                    tray_bridge_ptr(raw), window, 1i32,
+                ) != 0i32 {
+                tray_sync_active_bar(window)
+            }
+        }
+        cookie
+    }
+    }
+}
+
+@c_fn("xcb_unmap_window_checked")
+pub fn xcb_unmap_window_checked_host(c: u64, window: u32) -> XcbVoidCookie {
+    provide { std.Unsafe } {
+    provide {
+        WlHeap, BloodGlobals, X11TrayCHost, X11TraySymbols, X11TrayIndirect,
+        X11TrayLibc, std.Unsafe,
+    } {
+        let real = tray_real_load(TRAY_REAL_UNMAP_WINDOW)
+        if real == 0u64 { return XcbVoidCookie { sequence: 0u32 } }
+        let cookie = X11TrayIndirect.unmap_window_fp(real, c, window)
+        if tray_host_ready() && c == tray_host_head().conn {
+            let raw = tray_state_ensure()
+            if raw != 0u64 &&
+                X11TrayCHost.bridge_set_mapped(
+                    tray_bridge_ptr(raw), window, 0i32,
+                ) != 0i32 {
+                tray_sync_active_bar(window)
+            }
+        }
+        cookie
+    }
+    }
+}
+
+@c_fn("xcb_poll_for_event")
+pub fn xcb_poll_for_event_host(c: u64) -> u64 {
+    provide { std.Unsafe } {
+    provide {
+        WlHeap, BloodGlobals, X11TrayCHost, X11TraySymbols, X11TrayXcb,
+        X11TrayIndirect, X11TrayLibc, std.Unsafe,
+    } {
+        let real = tray_real_load(TRAY_REAL_POLL_FOR_EVENT)
+        if real == 0u64 { return 0u64 }
+        while true {
+            let raw = X11TrayIndirect.poll_for_event_fp(real, c)
+            if raw == 0u64 { return 0u64 }
+            if tray_inspect_event(c, raw) {
+                tray_free(raw)
+                continue
+            }
+            return raw
+        }
+        0u64
+    }
+    }
+}
