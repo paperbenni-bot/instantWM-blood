@@ -193,6 +193,16 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `SecurityHostModel` | Context create/commit/destroy, listener/client accept/destroy, teardown and 32 fd-validity combinations | 216 states with two active context/listener/client slots and accepted total bounded at 4; live sockets, event sources, fds, metadata bytes and lists stay C |
 | `GammaRampModel` | Ramp init/publish/restore, invalid lengths 0/1537, generation and identity updates | 5 states with normalized generation bound; live table bytes, GL dirty/render and output resource identity stay C |
 | `LeaseDeviceModel` | Device discovery handshake/deferral, connector withdrawal, test-offer capacity and UID allocation | 72 states at capacity 2/UID bound 2; production capacity 4 checked directly; hardware connectors, kernel leases, discovery fd and lease lists stay C |
+| `InputDispatchModel` | Locked/popup/border/touch flags; pointer route, seat caps, constraint target route (16 states) | Live surfaces/pointers stay C |
+| `ClaimedButtonModel` | Add/take over two slots and three button ids (31 states) | Live button list storage stays C |
+| `LayerFocusModel` | 24 ownership patterns × 11 request patterns; reconcile/user/exclusive checks (264 states) | Live layer surfaces/lists stay C |
+| `ClientCursorModel` | Mode 0/1/2, two client slots, surface/focus/owner, serializer/role gates, teardown (30 states) | `wl_surface`/`wl_client` pointers, hotspots, tree effects stay C |
+| `AxisPlanModel` | 13 batch patterns × versions 1/5/6/8/9 × factors 0/1/2/-1 (260 states) | Real wire sends/order and `wl_list` walk stay C |
+| `ConstraintRegionModel` | Scalar set/null/commit/gone latch fields (13 states) | Region rect arrays and constraint objects stay C |
+| `ConstraintActivationModel` | Phase/focus/target/region flags; gate and still-active checks (384 states) | Constraint/window/pointer identity stays C |
+| `PointerWarpModel` | Focus/serial/lock gates × coordinate/size patterns (96 states) | Serial history and host pointer storage stay C |
+| `KeyRoutingModel` | Same-target patterns and shortcut-repeat cases (768 states) | Pending key ring, timers, xkb state stay C |
+| `ShortcutInhibitModel` | Surface liveness, inhibitor count, destroy/surface-gone (4 states) | Inhibitor resources and timing stay C |
 | `EventQueueModel` | Push other/motion/deferred key, coalesce motion, pop event/key; reserve growth 2→4, ring wrap, order and drop outcome | Capacities 2/4 and two event kinds; production 1024/2048 growth, u32 overflow drop and pending-key coupling covered by direct/native tests; allocation failure stays C |
 | `ActivationRingModel` | Tick, mint with/without launch, client commit and prune; slot wrap/overwrite, expiry, token formatting and valid mask | Two slots, clock 0..2, symbolic 1 ms TTL, counter/next bounded ≤3; production 64 slots, 5000 ms TTL and 48/128-byte buffers covered by direct/native tests |
 | `ActivationConsumeModel` | Activate by token with/without surface event, push ordinary/active events, expire and prune; single-use consume and launch-id selection | Two fixed live tokens, one-byte launch markers, no live wl_surface; surface fallback, token strings, wire sends and protocol errors stay C/native |
