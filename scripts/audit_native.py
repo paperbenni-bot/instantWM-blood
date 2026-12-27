@@ -10,6 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 def category(path):
     if path.name.endswith(("-protocol.h", "-protocol.c")) or path.stem == "wayland_protocols":
         return "Generated protocols"
+    if path.name.endswith(("-generated.c", "_generated.c")):
+        return "Generated glue"
     if path.stem.endswith("_tests") or "test_clients" in path.parts or "scripts" in path.parts:
         return "Tests and tools"
     return "Host headers" if path.suffix == ".h" else "Host implementations"
