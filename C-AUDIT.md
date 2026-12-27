@@ -95,7 +95,7 @@ boundary rather than implementation logic.
 Blood 0.0.25 with clang-19 at master `af30af1`: `blood check` passed and the
 full workspace `blood test` passed (`picked=1934 executed=1934 passed=1934
 failed=0 skipped=0 refused=0`). Focused native Wayland runs passed 364/364 with
-one expected VM-only refusal; Xvfb native X11 host tests pass under `xvfb-run`.
+one expected VM-only refusal; Xvfb native X11 host tests passed 164/164 under `xvfb-run`.
 Re-run after any follow-up change.
 
 Prefer the [sandboxed runners](docs/TESTING.md). On this machine Bubblewrap
