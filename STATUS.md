@@ -1,7 +1,7 @@
 # instantWM in Blood — implementation status
 
 Rewrite of instantWM (Rust, `../instantWM`) in Blood. Package: `instantwm/`
-(entry `instantwm.main`). Built with Blood 0.0.23; `BLOOD_CC=clang-19`
+(entry `instantwm.main`). Built with Blood 0.0.24; `BLOOD_CC=clang-19`
 (debug native linking currently needs `--release`; VM tests work in debug).
 Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
 `docs/RUST-PARITY-AUDIT-2.md`, `TECH-DEBT.md`, `C-AUDIT.md`,
@@ -112,16 +112,20 @@ give more detail by subsystem.
 
 ## Verification
 
-Blood 0.0.23 with clang-19 and `BLOOD_JOBS=1`. Both suites selected 1,603
+Blood 0.0.24 with clang-19 and `BLOOD_JOBS=1`. Both suites selected 1,608
 tests.
 
 | Engine | Passed | Failed | Refused |
 | --- | ---: | ---: | ---: |
-| VM | 1,037 | 0 | 566 |
-| Native release under Xvfb | 1,591 | 0 | 12 |
+| VM | 1,043 | 0 | 565 |
+| Native release under Xvfb | 1,596 | 0 | 12 |
 
 Every test passed on at least one engine. The refusal lists were disjoint
-and produced exit code 2. The [visibility model](instantwm/runtime/visibility_model_tests.blood)
+and produced exit code 2. With the default 30-second VM limit the exhaustive
+tag-view model timed out. With `--timeout 180` the VM returned no verdict
+(trap 7). The native suite passed that model.
+
+The [visibility model](instantwm/runtime/visibility_model_tests.blood)
 exhausted all 128 frame states and 64 pointer configurations on both engines. See [benchmarks](instantwm/bench/README.md)
 for the scope of that proof and timing measurements.
 
@@ -145,7 +149,6 @@ Super+Enter delivery after the menu disconnects. The Weston check also
 launches instantmenu when installed. [Physical seat checks](docs/BACKLOG.md#physical-seat-acceptance)
 remain necessary for KMS, libseat and libinput.
 
-Blood 0.0.23 runs test cohorts in parallel by default.
 `BLOOD_JOBS=1` serializes native tests
 because the X11 cases share the `xvfb-run` display. Blood check, the release
 build (`instantwm` and `ctl`), `scripts/check_backend_conformance.py` and

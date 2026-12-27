@@ -42,7 +42,7 @@ Run from `instantwm/` unless noted (see `scripts/README.md` for the worktree flo
 scripts/check_backend_conformance.py
 BLOOD_CC=clang-19 blood check --db /home/benjamin/stuff/instantWM-blood/.blood
 BLOOD_CC=clang-19 blood lint  --db /home/benjamin/stuff/instantWM-blood/.blood
-BLOOD_CC=clang-19 BLOOD_JOBS=1 blood test --engine vm --db /home/benjamin/stuff/instantWM-blood/.blood
+BLOOD_CC=clang-19 BLOOD_JOBS=1 blood test --engine vm --timeout 180 --db /home/benjamin/stuff/instantWM-blood/.blood
 xvfb-run -a -s "-screen 0 1280x800x24" \
   env BLOOD_CC=clang-19 BLOOD_JOBS=1 blood test --release --engine native --db /home/benjamin/stuff/instantWM-blood/.blood
 BLOOD_CC=clang-19 blood build --release --db /home/benjamin/stuff/instantWM-blood/.blood

@@ -54,22 +54,16 @@ flow, C host boundaries and "how to change X" recipes.
 
 ## Building
 
-Requires Blood 0.0.23+ (run `blood pkg update` after a toolchain bump) and Clang 16+ (19 recommended):
+Build with Blood 0.0.24 and Clang 16+ (19 recommended). After a toolchain upgrade, run `blood pkg update` at the workspace root to refresh the shared lockfile. Run the following commands in `instantwm/`.
 
 ```sh
 blood check
 blood lint                        # soundness/style/dead-code lints (0.0.21+)
-blood test --engine vm            # fast, no display needed
+blood test --engine vm --timeout 180  # no display needed
 BLOOD_JOBS=1 xvfb-run -a -s "-screen 0 1280x800x24" \
-  blood test --release --engine native  # serializes shared-Xvfb tests on 0.0.23
+  blood test --release --engine native  # serialize tests sharing one Xvfb display
 blood run --release               # start on X11 (uses $DISPLAY)
 blood run --release --backend nested  # inside another Wayland compositor
-```
-
-Native tests (X11/Wayland hosts) run under Xvfb:
-
-```sh
-xvfb-run -a -s "-screen 0 1280x800x24" blood test --release --engine native
 ```
 
 Contributors and agents: start with [`AGENTS.md`](AGENTS.md) and
