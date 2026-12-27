@@ -853,6 +853,7 @@ static void display_teardown(WmwlHost *h) {
     h->display = NULL;
     h->loop = NULL;
     output_ext_teardown(h);
+    input_ext_teardown(h);
     gestures_teardown(h);
     tablet_teardown(h);
     text_input_teardown(h);

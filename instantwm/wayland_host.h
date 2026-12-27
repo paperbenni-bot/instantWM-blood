@@ -2350,9 +2350,12 @@ void toplevel_ext_unmap(WmwlSurface *s);
 void toplevel_ext_props(WmwlSurface *s);
 void toplevel_ext_state(WmwlSurface *s);
 
-/* --- wayland_input_ext.c: pointer constraints, relative pointer, pointer
- * warp, shortcuts inhibit, virtual keyboard, wlr virtual pointer --- */
+/* --- backend/input_ext_host.blood: pointer constraints, relative pointer,
+ * pointer warp, shortcuts inhibit, virtual keyboard, wlr virtual pointer --- */
 void input_ext_register(WmwlHost *h);
+void input_ext_teardown(WmwlHost *h);
+void pointer_constraint_focus_changed(WmwlHost *h);
+void pointer_constraint_commit(WmwlSurface *s);
 void pointer_constraints_filter(WmwlHost *h, double *x, double *y, int *locked);
 WmwlSurface *pointer_lock_surface(WmwlHost *h);
 /* Detach constraint objects from a wl_surface being destroyed; the client
