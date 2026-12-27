@@ -2257,6 +2257,164 @@ out:
     return rc;
 }
 
+int32_t wmwl_test_security_context_meta_errors(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    for (int kind = 0; kind < 4; kind++) {
+        MtClient creator;
+        memset(&creator, 0, sizeof creator);
+        struct wp_security_context_manager_v1 *mgr = NULL;
+        struct wp_security_context_v1 *ctx = NULL;
+        struct sockaddr_un addr;
+        socklen_t addr_len = 0;
+        int lfd = -1;
+        int pipefd[2] = { -1, -1 };
+        uint32_t expect = 0;
+        if (!mt_open(h, handle, &creator)) return -1;
+        mgr = mt_bind(&creator, "wp_security_context_manager_v1",
+                      &wp_security_context_manager_v1_interface, 1);
+        if (mgr == NULL) goto fail;
+        lfd = mt_make_listener_socket(&addr, &addr_len);
+        if (lfd < 0) goto fail;
+        if (pipe2(pipefd, O_CLOEXEC) != 0) goto fail;
+        ctx = wp_security_context_manager_v1_create_listener(mgr, lfd, pipefd[0]);
+        if (ctx == NULL) goto fail;
+        close(lfd); lfd = -1;
+        close(pipefd[0]); pipefd[0] = -1;
+        if (kind == 0) {
+            wp_security_context_v1_set_sandbox_engine(ctx, "engine");
+            wp_security_context_v1_set_sandbox_engine(ctx, "engine-again");
+            expect = WP_SECURITY_CONTEXT_V1_ERROR_ALREADY_SET;
+        } else if (kind == 1) {
+            wp_security_context_v1_commit(ctx);
+            wp_security_context_v1_set_app_id(ctx, "app");
+            expect = WP_SECURITY_CONTEXT_V1_ERROR_ALREADY_USED;
+        } else if (kind == 2) {
+            wp_security_context_v1_commit(ctx);
+            wp_security_context_v1_commit(ctx);
+            expect = WP_SECURITY_CONTEXT_V1_ERROR_ALREADY_USED;
+        } else {
+            char big[257];
+            memset(big, 'a', 256);
+            big[256] = 0;
+            wp_security_context_v1_set_app_id(ctx, big);
+            expect = WP_SECURITY_CONTEXT_V1_ERROR_INVALID_METADATA;
+        }
+        mt_pump(&creator, 8);
+        if (creator.alive) {
+            fprintf(stderr, "instantwm[test]: security meta case %d survived\n", kind);
+            goto fail;
+        }
+        const struct wl_interface *iface = NULL;
+        uint32_t id = 0;
+        uint32_t code = wl_display_get_protocol_error(creator.display, &iface, &id);
+        if (code != expect || iface != &wp_security_context_v1_interface) {
+            fprintf(stderr, "instantwm[test]: security meta case %d code=%u want=%u\n",
+                    kind, code, expect);
+            goto fail;
+        }
+        if (ctx != NULL) wp_security_context_v1_destroy(ctx);
+        if (mgr != NULL) wp_security_context_manager_v1_destroy(mgr);
+        if (lfd >= 0) close(lfd);
+        if (pipefd[0] >= 0) close(pipefd[0]);
+        if (pipefd[1] >= 0) close(pipefd[1]);
+        mt_close(&creator);
+        continue;
+    fail:
+        if (ctx != NULL) wp_security_context_v1_destroy(ctx);
+        if (mgr != NULL) wp_security_context_manager_v1_destroy(mgr);
+        if (lfd >= 0) close(lfd);
+        if (pipefd[0] >= 0) close(pipefd[0]);
+        if (pipefd[1] >= 0) close(pipefd[1]);
+        mt_close(&creator);
+        return 0;
+    }
+
+    /* Invalid listen_fd is reported on the manager interface. */
+    {
+        MtClient creator;
+        memset(&creator, 0, sizeof creator);
+        struct wp_security_context_manager_v1 *mgr = NULL;
+        int pipefd[2] = { -1, -1 };
+        int badfd = -1;
+        if (!mt_open(h, handle, &creator)) return -1;
+        mgr = mt_bind(&creator, "wp_security_context_manager_v1",
+                      &wp_security_context_manager_v1_interface, 1);
+        if (mgr == NULL) goto bad_out;
+        if (pipe2(pipefd, O_CLOEXEC) != 0) goto bad_out;
+        badfd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (badfd < 0) goto bad_out;
+        (void)wp_security_context_manager_v1_create_listener(mgr, badfd, pipefd[0]);
+        mt_pump(&creator, 8);
+        if (creator.alive) goto bad_out;
+        const struct wl_interface *iface = NULL;
+        uint32_t id = 0;
+        uint32_t code = wl_display_get_protocol_error(creator.display, &iface, &id);
+        if (code != WP_SECURITY_CONTEXT_MANAGER_V1_ERROR_INVALID_LISTEN_FD
+            || iface != &wp_security_context_manager_v1_interface) goto bad_out;
+        if (mgr != NULL) wp_security_context_manager_v1_destroy(mgr);
+        if (badfd >= 0) close(badfd);
+        if (pipefd[0] >= 0) close(pipefd[0]);
+        if (pipefd[1] >= 0) close(pipefd[1]);
+        mt_close(&creator);
+        goto empty_meta;
+    bad_out:
+        if (mgr != NULL) wp_security_context_manager_v1_destroy(mgr);
+        if (badfd >= 0) close(badfd);
+        if (pipefd[0] >= 0) close(pipefd[0]);
+        if (pipefd[1] >= 0) close(pipefd[1]);
+        mt_close(&creator);
+        return 0;
+    }
+
+empty_meta:
+    /* Committing with no metadata yields an accepted client with zero bits. */
+    {
+        MtClient creator, sandbox;
+        memset(&creator, 0, sizeof creator);
+        memset(&sandbox, 0, sizeof sandbox);
+        struct wp_security_context_manager_v1 *mgr = NULL;
+        struct wp_security_context_v1 *ctx = NULL;
+        struct sockaddr_un addr;
+        socklen_t addr_len = 0;
+        int lfd = -1;
+        int pipefd[2] = { -1, -1 };
+        int rc = 0;
+        if (!mt_open(h, handle, &creator)) return -1;
+        mgr = mt_bind(&creator, "wp_security_context_manager_v1",
+                      &wp_security_context_manager_v1_interface, 1);
+        if (mgr == NULL) goto out;
+        lfd = mt_make_listener_socket(&addr, &addr_len);
+        if (lfd < 0) goto out;
+        if (pipe2(pipefd, O_CLOEXEC) != 0) goto out;
+        ctx = wp_security_context_manager_v1_create_listener(mgr, lfd, pipefd[0]);
+        if (ctx == NULL) goto out;
+        wp_security_context_v1_commit(ctx);
+        mt_pump(&creator, 4);
+        close(lfd); lfd = -1;
+        close(pipefd[0]); pipefd[0] = -1;
+        int sfd = mt_connect_abstract(&addr, addr_len);
+        if (sfd < 0) goto out;
+        if (!mt_open_fd(h, handle, &sandbox, sfd)) { close(sfd); goto out; }
+        mt_pump(&creator, 2);
+        uint8_t eng[16], app[16], inst[16];
+        uint32_t bits = wmwl_security_context_client_meta(
+            handle, 0u, eng, sizeof eng, app, sizeof app, inst, sizeof inst);
+        if (bits != 0u || eng[0] != 0 || app[0] != 0 || inst[0] != 0) goto out;
+        rc = 1;
+    out:
+        if (ctx != NULL) wp_security_context_v1_destroy(ctx);
+        if (mgr != NULL) wp_security_context_manager_v1_destroy(mgr);
+        if (lfd >= 0) close(lfd);
+        if (pipefd[0] >= 0) close(pipefd[0]);
+        if (pipefd[1] >= 0) close(pipefd[1]);
+        mt_close(&sandbox);
+        mt_close(&creator);
+        if (!rc) return 0;
+    }
+    return 1;
+}
+
 /* ========================================================================= */
 /* 5b. live sandboxed window for WM props/rules tests                        */
 /* ========================================================================= */

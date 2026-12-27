@@ -118,6 +118,7 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `SurfaceLifecycle` | Attach, map, hide, withdraw and remap | Host action bits checked against phases |
 | `OfferModel` | Drag offer leave, drop, source loss and finish | Three phases, one recipient and independent transfer rights |
 | `GammaControlModel` | Request, publish, invalid read and destroy across two client controls | One output, rejections, stale destroys and single identity restore |
+| `SecurityContextModel` | Metadata setters, duplicate errors, commit and late setters | One context with fixed fields; listener fds and accepted clients stay in C |
 | `CommitSchedule` | FIFO, timed commits and buffer replacement | Two buffer identities |
 | `ClientStartup` | Bind, enter, leave, layout, selection updates and withdrawal | One client. Native configure and clipboard roundtrips check wire events and stale offers |
 | `ApprovalModel` | Edit, reject conflicts, allow, cancel and late replies | One shortcut. Native D-Bus tests check grants and cancellation |

@@ -24,6 +24,21 @@
 
 #define SEC_META_MAX 256
 
+/* State bits and actions shared with backend/security_context.blood. */
+#define SEC_META_ENGINE 0u
+#define SEC_META_APP 1u
+#define SEC_META_INSTANCE 2u
+#define SEC_STATE_FIELDS 7u
+#define SEC_STATE_COMMITTED 8u
+#define SEC_ACT_STORE 1u
+#define SEC_ACT_COMMIT 2u
+#define SEC_ACT_ALREADY_USED 3u
+#define SEC_ACT_ALREADY_SET 4u
+
+extern uint64_t wmwl_security_context_meta_step(uint32_t state, uint32_t field,
+                                                uint32_t len, uint32_t cap);
+extern uint64_t wmwl_security_context_commit_step(uint32_t state);
+
 typedef struct SecListener {
     struct wl_list link;
     WmwlHost *host;
@@ -31,11 +46,9 @@ typedef struct SecListener {
     int close_fd;
     struct wl_event_source *listen_src;
     struct wl_event_source *close_src;
-    int has_sandbox;
+    uint32_t meta_mask;
     char sandbox_engine[SEC_META_MAX];
-    int has_app;
     char app_id[SEC_META_MAX];
-    int has_instance;
     char instance_id[SEC_META_MAX];
 } SecListener;
 
@@ -43,23 +56,18 @@ typedef struct SecClient {
     struct wl_list link;
     struct wl_client *client;
     struct wl_listener destroy_listener;
-    int has_sandbox;
+    uint32_t meta_mask;
     char sandbox_engine[SEC_META_MAX];
-    int has_app;
     char app_id[SEC_META_MAX];
-    int has_instance;
     char instance_id[SEC_META_MAX];
 } SecClient;
 
 typedef struct SecContext {
     struct wl_resource *resource;
     WmwlHost *host;
-    int committed;
-    int has_sandbox;
+    uint32_t meta_mask;
     char sandbox_engine[SEC_META_MAX];
-    int has_app;
     char app_id[SEC_META_MAX];
-    int has_instance;
     char instance_id[SEC_META_MAX];
     int listen_fd;
     int close_fd;
@@ -173,11 +181,9 @@ static void sec_accept_client(SecListener *l, int fd) {
         return;
     }
     sc->client = client;
-    sc->has_sandbox = l->has_sandbox;
+    sc->meta_mask = l->meta_mask;
     snprintf(sc->sandbox_engine, sizeof sc->sandbox_engine, "%s", l->sandbox_engine);
-    sc->has_app = l->has_app;
     snprintf(sc->app_id, sizeof sc->app_id, "%s", l->app_id);
-    sc->has_instance = l->has_instance;
     snprintf(sc->instance_id, sizeof sc->instance_id, "%s", l->instance_id);
     sc->destroy_listener.notify = sec_client_destroyed;
     wl_client_add_destroy_listener(client, &sc->destroy_listener);
@@ -214,7 +220,7 @@ static int sec_close_dispatch(int fd, uint32_t mask, void *data) {
 static void sec_context_resource_destroy(struct wl_resource *res) {
     SecContext *ctx = wl_resource_get_user_data(res);
     if (ctx == NULL) return;
-    if (!ctx->committed) {
+    if ((ctx->meta_mask & SEC_STATE_COMMITTED) == 0u) {
         if (ctx->listen_fd >= 0) close(ctx->listen_fd);
         if (ctx->close_fd >= 0) close(ctx->close_fd);
     }
@@ -222,63 +228,69 @@ static void sec_context_resource_destroy(struct wl_resource *res) {
     free(ctx);
 }
 
-static void sec_set_meta_string(WmwlHost *h, struct wl_resource *res, SecContext *ctx,
-                                int *has, char *dst, size_t cap, const char *value) {
-    (void)h;
-    if (ctx->committed) {
+static void sec_set_meta(SecContext *ctx, struct wl_resource *res, uint32_t field,
+                         char *dst, size_t cap, const char *value) {
+    if (value == NULL) value = "";
+    uint64_t step = wmwl_security_context_meta_step(
+        ctx->meta_mask, field, (uint32_t)strlen(value), (uint32_t)cap);
+    uint32_t next = (uint32_t)step;
+    uint32_t action = (uint32_t)(step >> 32u);
+    if (action == SEC_ACT_ALREADY_USED) {
         wl_resource_post_error(res, WP_SECURITY_CONTEXT_V1_ERROR_ALREADY_USED,
                                "security context already committed");
         return;
     }
-    if (*has) {
+    if (action == SEC_ACT_ALREADY_SET) {
         wl_resource_post_error(res, WP_SECURITY_CONTEXT_V1_ERROR_ALREADY_SET,
                                "metadata already set");
         return;
     }
-    if (value == NULL) value = "";
-    if (strlen(value) >= cap) {
+    if (action != SEC_ACT_STORE) {
         wl_resource_post_error(res, WP_SECURITY_CONTEXT_V1_ERROR_INVALID_METADATA,
                                "metadata too long");
         return;
     }
+    ctx->meta_mask = next;
     snprintf(dst, cap, "%s", value);
-    *has = 1;
 }
 
 static void sec_set_sandbox_engine(struct wl_client *client, struct wl_resource *res, const char *name) {
     (void)client;
     SecContext *ctx = wl_resource_get_user_data(res);
     if (ctx == NULL) return;
-    sec_set_meta_string(ctx->host, res, ctx, &ctx->has_sandbox, ctx->sandbox_engine,
-                        sizeof ctx->sandbox_engine, name);
+    sec_set_meta(ctx, res, SEC_META_ENGINE, ctx->sandbox_engine,
+                 sizeof ctx->sandbox_engine, name);
 }
 
 static void sec_set_app_id(struct wl_client *client, struct wl_resource *res, const char *app_id) {
     (void)client;
     SecContext *ctx = wl_resource_get_user_data(res);
     if (ctx == NULL) return;
-    sec_set_meta_string(ctx->host, res, ctx, &ctx->has_app, ctx->app_id,
-                        sizeof ctx->app_id, app_id);
+    sec_set_meta(ctx, res, SEC_META_APP, ctx->app_id, sizeof ctx->app_id, app_id);
 }
 
 static void sec_set_instance_id(struct wl_client *client, struct wl_resource *res, const char *instance_id) {
     (void)client;
     SecContext *ctx = wl_resource_get_user_data(res);
     if (ctx == NULL) return;
-    sec_set_meta_string(ctx->host, res, ctx, &ctx->has_instance, ctx->instance_id,
-                        sizeof ctx->instance_id, instance_id);
+    sec_set_meta(ctx, res, SEC_META_INSTANCE, ctx->instance_id,
+                 sizeof ctx->instance_id, instance_id);
 }
 
 static void sec_commit(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     SecContext *ctx = wl_resource_get_user_data(res);
     if (ctx == NULL) return;
-    if (ctx->committed) {
+    uint64_t step = wmwl_security_context_commit_step(ctx->meta_mask);
+    uint32_t next = (uint32_t)step;
+    uint32_t action = (uint32_t)(step >> 32u);
+    if (action == SEC_ACT_ALREADY_USED) {
         wl_resource_post_error(res, WP_SECURITY_CONTEXT_V1_ERROR_ALREADY_USED,
                                "security context already committed");
         return;
     }
-    ctx->committed = 1;
+    if (action != SEC_ACT_COMMIT) return;
+    ctx->meta_mask = next;
     WmwlHost *h = ctx->host;
     SecListener *l = calloc(1, sizeof *l);
     if (l == NULL) {
@@ -294,11 +306,9 @@ static void sec_commit(struct wl_client *client, struct wl_resource *res) {
     l->close_fd = ctx->close_fd;
     ctx->listen_fd = -1;
     ctx->close_fd = -1;
-    l->has_sandbox = ctx->has_sandbox;
+    l->meta_mask = ctx->meta_mask & SEC_STATE_FIELDS;
     snprintf(l->sandbox_engine, sizeof l->sandbox_engine, "%s", ctx->sandbox_engine);
-    l->has_app = ctx->has_app;
     snprintf(l->app_id, sizeof l->app_id, "%s", ctx->app_id);
-    l->has_instance = ctx->has_instance;
     snprintf(l->instance_id, sizeof l->instance_id, "%s", ctx->instance_id);
     wl_list_insert(&g_sec.listeners, &l->link);
     l->listen_src = wl_event_loop_add_fd(h->loop, l->listen_fd, WL_EVENT_READABLE,
@@ -363,6 +373,7 @@ static void sec_manager_create_listener(struct wl_client *client, struct wl_reso
     if (fl >= 0) fcntl(listen_fd, F_SETFL, fl | O_NONBLOCK);
     ctx->resource = r;
     ctx->host = g_sec.host != NULL ? g_sec.host : &g_host;
+    ctx->meta_mask = 0u;
     ctx->listen_fd = listen_fd;
     ctx->close_fd = close_fd;
     g_sec.context_count++;
@@ -443,13 +454,11 @@ static uint32_t sec_copy_meta(const SecClient *sc,
         sec_copy_field(instance_id, instance_cap, "", 0);
         return 0u;
     }
-    sec_copy_field(sandbox_engine, engine_cap, sc->sandbox_engine, sc->has_sandbox);
-    sec_copy_field(app_id, app_id_cap, sc->app_id, sc->has_app);
-    sec_copy_field(instance_id, instance_cap, sc->instance_id, sc->has_instance);
-    uint32_t bits = 0u;
-    if (sc->has_sandbox) bits |= 1u;
-    if (sc->has_app) bits |= 2u;
-    if (sc->has_instance) bits |= 4u;
+    uint32_t bits = sc->meta_mask & SEC_STATE_FIELDS;
+    sec_copy_field(sandbox_engine, engine_cap, sc->sandbox_engine,
+                   (bits & 1u) != 0u);
+    sec_copy_field(app_id, app_id_cap, sc->app_id, (bits & 2u) != 0u);
+    sec_copy_field(instance_id, instance_cap, sc->instance_id, (bits & 4u) != 0u);
     return bits;
 }
 

@@ -1,0 +1,73 @@
+namespace instantwm
+
+// wp_security_context_v1 metadata and commit state. The low three bits are
+// the metadata presence mask copied to accepted clients; bit three records
+// commit. Setters are single-shot before commit and commit is single-shot.
+// The C host stores the string bytes and makes the wire error calls.
+
+pub const SEC_META_MAX: u32 = 256u32
+
+pub const SEC_META_ENGINE: u32 = 0u32
+pub const SEC_META_APP: u32 = 1u32
+pub const SEC_META_INSTANCE: u32 = 2u32
+
+pub const SEC_STATE_SANDBOX: u32 = 1u32
+pub const SEC_STATE_APP: u32 = 2u32
+pub const SEC_STATE_INSTANCE: u32 = 4u32
+pub const SEC_STATE_FIELDS: u32 = 7u32
+pub const SEC_STATE_COMMITTED: u32 = 8u32
+
+pub const SEC_ACT_NONE: u32 = 0u32
+pub const SEC_ACT_STORE: u32 = 1u32
+pub const SEC_ACT_COMMIT: u32 = 2u32
+pub const SEC_ACT_ALREADY_USED: u32 = 3u32
+pub const SEC_ACT_ALREADY_SET: u32 = 4u32
+pub const SEC_ACT_INVALID_METADATA: u32 = 5u32
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum SecurityContextEvent {
+    SetMeta(u32, u32, u32),
+    Commit,
+}
+
+pub fn security_context_transition(state: u32, event: SecurityContextEvent) -> (u32, u32) {
+    match event {
+        .SetMeta(field, len, cap) => {
+            if (state & SEC_STATE_COMMITTED) != 0u32 {
+                return (state, SEC_ACT_ALREADY_USED)
+            }
+            let bit = match field {
+                SEC_META_ENGINE => SEC_STATE_SANDBOX,
+                SEC_META_APP => SEC_STATE_APP,
+                SEC_META_INSTANCE => SEC_STATE_INSTANCE,
+                _ => return (state, SEC_ACT_INVALID_METADATA),
+            }
+            if (state & bit) != 0u32 { return (state, SEC_ACT_ALREADY_SET) }
+            if len >= cap { return (state, SEC_ACT_INVALID_METADATA) }
+            (state | bit, SEC_ACT_STORE)
+        },
+        .Commit => {
+            if (state & SEC_STATE_COMMITTED) != 0u32 {
+                (state, SEC_ACT_ALREADY_USED)
+            } else {
+                (state | SEC_STATE_COMMITTED, SEC_ACT_COMMIT)
+            }
+        },
+    }
+}
+
+// Low 32 bits are the next state, high 32 bits the action. The dispatcher
+// unpacks both after applying the live value length.
+@c_fn("wmwl_security_context_meta_step")
+pub fn security_context_meta_host(state: u32, field: u32, len: u32, cap: u32) -> u64 {
+    let (next, action) = security_context_transition(
+        state, SecurityContextEvent.SetMeta(field, len, cap),
+    )
+    next.to_u64() | (action.to_u64() << 32u64)
+}
+
+@c_fn("wmwl_security_context_commit_step")
+pub fn security_context_commit_host(state: u32) -> u64 {
+    let (next, action) = security_context_transition(state, SecurityContextEvent.Commit)
+    next.to_u64() | (action.to_u64() << 32u64)
+}

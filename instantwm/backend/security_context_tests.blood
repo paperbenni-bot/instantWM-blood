@@ -1,0 +1,171 @@
+namespace instantwm
+
+// Independent metadata tracking: each field may be set once before commit;
+// a successful commit blocks every setter and a second commit. Errors leave
+// the observed state unchanged.
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct SecurityContextModelState {
+    pub engine: bool,
+    pub app: bool,
+    pub instance: bool,
+    pub committed: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum SecurityContextModelAction {
+    SetEngine(u32),
+    SetApp(u32),
+    SetInstance(u32),
+    Commit,
+}
+
+@derive(std.Copy)
+pub struct SecurityContextModel {}
+
+impl verify.Model<SecurityContextModelState, SecurityContextModelAction> for SecurityContextModel {
+    fn init(_model: Self, mut out: Vec<SecurityContextModelState>) {
+        out.push(SecurityContextModelState {
+            engine: false, app: false, instance: false,
+            committed: false, invalid: false,
+        })
+    }
+
+    fn actions(_model: Self, _state: SecurityContextModelState, mut out: Vec<SecurityContextModelAction>) {
+        for len in [0u32, 255u32, 256u32] {
+            out.push(SecurityContextModelAction.SetEngine(len))
+            out.push(SecurityContextModelAction.SetApp(len))
+            out.push(SecurityContextModelAction.SetInstance(len))
+        }
+        out.push(SecurityContextModelAction.Commit)
+    }
+
+    fn step(
+        _model: Self, state: SecurityContextModelState,
+        action: SecurityContextModelAction,
+    ) -> Option<SecurityContextModelState> {
+        let bits: u32 = (if state.engine { SEC_STATE_SANDBOX } else { 0u32 })
+            | (if state.app { SEC_STATE_APP } else { 0u32 })
+            | (if state.instance { SEC_STATE_INSTANCE } else { 0u32 })
+            | (if state.committed { SEC_STATE_COMMITTED } else { 0u32 })
+        let event = match action {
+            .SetEngine(len) => SecurityContextEvent.SetMeta(SEC_META_ENGINE, len, SEC_META_MAX),
+            .SetApp(len) => SecurityContextEvent.SetMeta(SEC_META_APP, len, SEC_META_MAX),
+            .SetInstance(len) => SecurityContextEvent.SetMeta(SEC_META_INSTANCE, len, SEC_META_MAX),
+            .Commit => SecurityContextEvent.Commit,
+        }
+        let (actual_next, actual_action) = security_context_transition(bits, event)
+        let next_bits = bits
+        let expected_action: u32 = match action {
+            .SetEngine(len) => {
+                if state.committed {
+                    SEC_ACT_ALREADY_USED
+                } else if state.engine {
+                    SEC_ACT_ALREADY_SET
+                } else if len >= SEC_META_MAX {
+                    SEC_ACT_INVALID_METADATA
+                } else {
+                    next_bits = bits | SEC_STATE_SANDBOX
+                    SEC_ACT_STORE
+                }
+            },
+            .SetApp(len) => {
+                if state.committed {
+                    SEC_ACT_ALREADY_USED
+                } else if state.app {
+                    SEC_ACT_ALREADY_SET
+                } else if len >= SEC_META_MAX {
+                    SEC_ACT_INVALID_METADATA
+                } else {
+                    next_bits = bits | SEC_STATE_APP
+                    SEC_ACT_STORE
+                }
+            },
+            .SetInstance(len) => {
+                if state.committed {
+                    SEC_ACT_ALREADY_USED
+                } else if state.instance {
+                    SEC_ACT_ALREADY_SET
+                } else if len >= SEC_META_MAX {
+                    SEC_ACT_INVALID_METADATA
+                } else {
+                    next_bits = bits | SEC_STATE_INSTANCE
+                    SEC_ACT_STORE
+                }
+            },
+            .Commit => {
+                if state.committed {
+                    SEC_ACT_ALREADY_USED
+                } else {
+                    next_bits = bits | SEC_STATE_COMMITTED
+                    SEC_ACT_COMMIT
+                }
+            },
+        }
+        let mismatch = actual_next != next_bits || actual_action != expected_action
+        .Some(SecurityContextModelState {
+            engine: (next_bits & SEC_STATE_SANDBOX) != 0u32,
+            app: (next_bits & SEC_STATE_APP) != 0u32,
+            instance: (next_bits & SEC_STATE_INSTANCE) != 0u32,
+            committed: (next_bits & SEC_STATE_COMMITTED) != 0u32,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: SecurityContextModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "security_context", verify.FailureKind.Custom("metadata-lifecycle"),
+            ))
+        }
+    }
+}
+
+test "security context metadata setters and commit are single-shot" {
+    let spec = verify.spec<SecurityContextModel, SecurityContextModelState, SecurityContextModelAction>(
+        SecurityContextModel {},
+    )
+    let space = spec.explore(.{ name: "security_context_metadata" })
+    assert space.is_exhausted() && space.states_len() == 16u64
+
+    let (s1, a1) = security_context_transition(
+        0u32, SecurityContextEvent.SetMeta(SEC_META_ENGINE, 5u32, SEC_META_MAX),
+    )
+    assert s1 == SEC_STATE_SANDBOX && a1 == SEC_ACT_STORE
+    let (s2, a2) = security_context_transition(
+        s1, SecurityContextEvent.SetMeta(SEC_META_ENGINE, 5u32, SEC_META_MAX),
+    )
+    assert s2 == s1 && a2 == SEC_ACT_ALREADY_SET
+    let (s3, a3) = security_context_transition(
+        s1, SecurityContextEvent.SetMeta(SEC_META_APP, 256u32, SEC_META_MAX),
+    )
+    assert s3 == s1 && a3 == SEC_ACT_INVALID_METADATA
+    let (s4, a4) = security_context_transition(s3, SecurityContextEvent.Commit)
+    assert s4 == (SEC_STATE_SANDBOX | SEC_STATE_COMMITTED) && a4 == SEC_ACT_COMMIT
+    let (s5, a5) = security_context_transition(s4, SecurityContextEvent.Commit)
+    assert s5 == s4 && a5 == SEC_ACT_ALREADY_USED
+    let (s6, a6) = security_context_transition(
+        s4, SecurityContextEvent.SetMeta(SEC_META_APP, 1u32, SEC_META_MAX),
+    )
+    assert s6 == s4 && a6 == SEC_ACT_ALREADY_USED
+    // Empty committed metadata is valid and reports zero presence bits.
+    let (s7, a7) = security_context_transition(0u32, SecurityContextEvent.Commit)
+    assert s7 == SEC_STATE_COMMITTED && a7 == SEC_ACT_COMMIT
+    assert (s7 & SEC_STATE_FIELDS) == 0u32
+}
+
+extern service SecurityContextTestHost {
+    fn test_meta_errors(handle: u64) -> i32 = "wmwl_test_security_context_meta_errors"
+}
+
+@tag("integration")
+test "wayland security context rejects duplicate metadata and bad commits" {
+    provide { WlHost, SecurityContextTestHost } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        assert h != 0u64
+        defer { WlHost.close(h) }
+        let rc = SecurityContextTestHost.test_meta_errors(h)
+        if rc < 0i32 { return }
+        assert rc == 1i32
+    }
+}
