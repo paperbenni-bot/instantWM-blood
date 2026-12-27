@@ -1,22 +1,22 @@
 /*
- * x11_host.c - flat C host layer for the instantWM X11 backend.
+ * x11_host.h - shared C ABI, wire records and prototypes for the X11 backend.
  *
  * Why this file exists
  * --------------------
- * Blood never touches Xlib/xcb structs. This shim owns the protocol state and
- * exposes only flat, scalar-shaped entry points prefixed `wm_`. Everything is
- * driven over one xcb connection; a second Xlib Display is opened lazily and
- * used *only* for Xft text/font drawing (Xft has no xcb API), exactly like the
- * Rust original's DrawContext. Both connections talk to the same server, so
- * window ids created through xcb are valid drawables for Xlib.
+ * All production X11 host implementations now live in Blood FFI modules
+ * (`backend/x11_*_host.blood`) and use direct xcb/Xlib/Xft FFI. This header
+ * remains the shared ABI contract: wire/record layouts, C prototypes used by
+ * native test clients, and the `wm_*` entry points exported by the Blood C ABI
+ * wrappers. Everything is driven over one xcb connection; a second Xlib Display
+ * is used only for Xft text/font drawing.
  *
  * Ownership / lifetime
  * --------------------
- * The X11 backend is single-instance and single-threaded, so the host state is
- * one process-global `g_host`; the `uint64_t` handle returned by wm_open is a
- * pointer to it (non-zero on success). That global C state is why
- * instantwm.XcbHost is declared as a non-shareable extern service on the Blood
- * side. wm_close releases every resource the host allocated.
+ * The backend is single-instance and single-threaded. `WmHost` is allocated on
+ * the C heap by backend/x11_core_host.blood in BLOOD_SLOT_X11_CORE and reached
+ * through wm_x11_host_ptr() (the `g_host` macro below); wm_open returns its
+ * address as the opaque u64 handle. wm_close releases every resource and clears
+ * the slot.
  *
  * Conventions
  * -----------
@@ -27,10 +27,9 @@
  *
  * Module map
  * ----------
- * x11_host.c was split into one translation unit per subsystem; this header
- * is the only thing they share. The split is mechanical: moved code is
- * textually identical except for `static` removal on cross-module functions
- * (prototyped below) and per-file includes.
+ * Blood FFI hosts own the implementation; this header holds their shared ABI.
+ * Shared mirror layouts live in backend/x11_host_abi.blood,
+ * backend/xcb_host_abi.blood and backend/host_abi.blood.
  *
  *   backend/x11_core_host.blood    host state, connection lifecycle, error handling, atom cache, event pump
  *   backend/x11_window_host.blood  window management requests, properties, focus, message sends, cursors, selections
@@ -447,7 +446,7 @@ int32_t wm_env_unset(const uint8_t *name, size_t name_len);
 /* Best-effort systemctl/dbus-update-activation-environment notification. */
 int32_t wm_session_env_notify(void);
 
-/* --- x11_input.c: keyboard/modifier mapping, key/button/pointer grabs, server grabs, XInput2 --- */
+/* --- backend/x11_input_host.blood: keyboard/modifier mapping, key/button/pointer grabs, server grabs, XInput2 --- */
 uint32_t wm_get_keymap(uint32_t *out, size_t out_len);
 uint32_t wm_get_modifier_mapping(uint8_t *out, size_t out_len);
 uint32_t wm_keysym_from_code(uint64_t handle, uint8_t code, uint8_t column);
@@ -518,7 +517,7 @@ int32_t wm_send_manager_message_slice(uint64_t win, uint64_t manager_atom, const
  * round trip. Wrapping the reply helpers here counts all of them without
  * touching the call sites: a function-like macro is not expanded inside its
  * own expansion, so `xcb_get_property_reply(...)` still calls the real libxcb
- * function. Keep this list in sync with the `*_reply(` calls in x11_*.c. */
+ * function. Keep this list in sync with the `*_reply(` calls in the Blood X11 hosts. */
 #define xcb_intern_atom_reply(...) (wm_rt_tick(), xcb_intern_atom_reply(__VA_ARGS__))
 #define xcb_request_check(...) (wm_rt_tick(), xcb_request_check(__VA_ARGS__))
 #define xcb_get_geometry_reply(...) (wm_rt_tick(), xcb_get_geometry_reply(__VA_ARGS__))

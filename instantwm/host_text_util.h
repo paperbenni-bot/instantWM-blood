@@ -1,9 +1,10 @@
 /*
- * host_text_util.h - C helpers shared by the X11 and Wayland host shims.
+ * host_text_util.h - inline C helpers for the remaining C host shims.
  *
- * Both backends rasterize bar/menu text and marshal FFI string arguments, and
- * each used to carry its own copy of the same helpers. The definitions live in
- * host_text_util.c so the two rasterizers cannot drift again.
+ * Shared raster text decoding and FFI string argument helpers for the Wayland
+ * core/DRM C bridge and the X11 native test clients. The scalar/role/cache
+ * implementations live in backend/raster_text.blood and are called through
+ * their C ABI exports so the rasterizers cannot drift.
  */
 
 #ifndef INSTANTWM_HOST_TEXT_UTIL_H

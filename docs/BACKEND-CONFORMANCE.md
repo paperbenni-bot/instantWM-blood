@@ -15,20 +15,22 @@ actual layers around each `run_session` call in `session.blood`.
 | Method | X11 | Nested | DRM |
 | --- | --- | --- | --- |
 | apply | impl | impl | impl |
+| apply_cursor_config | noop: X11 cursor configuration uses the bar/cursor host path | impl | impl |
+| apply_fonts_config | impl | impl | impl |
 | apply_input_config | noop: X11 input config is config-only like Rust | impl | impl |
 | apply_monitor_config | impl | impl | impl |
 | apply_visibility | impl | impl | impl |
-| begin_interactive | impl | inert: WM drives interactive geometry via Configure | inert: WM drives interactive geometry via Configure |
+| begin_interactive | impl | noop: WM drives interactive geometry via Configure | noop: WM drives interactive geometry via Configure |
 | create_bar | impl | impl | impl |
 | create_overlay | impl | impl | impl |
 | fd | impl | impl | impl |
 | flush | impl | impl | impl |
-| grab_bindings | impl | inert: compositor matches incoming keys directly | inert: compositor matches incoming keys directly |
+| grab_bindings | impl | noop: compositor matches incoming keys directly | noop: compositor matches incoming keys directly |
 | grab_drag_pointer | impl | noop: compositor owns all pointer events and set_cursor applies the drag shape | noop: compositor owns all pointer events and set_cursor applies the drag shape |
-| grab_server | impl | inert: no X11 server freeze | inert: no X11 server freeze |
+| grab_server | impl | noop: no X11 server freeze | noop: no X11 server freeze |
 | key_policy | noop: X server delivers keys directly and the runtime consumes bindings | impl | impl |
 | next_event | impl | impl | impl |
-| numlock_mask | impl | impl | impl |
+| numlock_mask | impl | noop: Wayland/DRM hosts have no X11 modifier mask | noop: Wayland/DRM hosts have no X11 modifier mask |
 | outputs | impl | impl | impl |
 | paint_bar | impl | impl | impl |
 | pointer_location | impl | impl | impl |
@@ -46,7 +48,7 @@ actual layers around each `run_session` call in `session.blood`.
 | touch_pending | noop: no deferred touch host on standalone X11 | impl | impl |
 | touch_verdict | noop: no deferred touch host on standalone X11 | impl | impl |
 | ungrab_drag_pointer | impl | noop: compositor owns all pointer events; set_cursor restores the shape | noop: compositor owns all pointer events; set_cursor restores the shape |
-| ungrab_server | impl | inert: no X11 server freeze to release | inert: no X11 server freeze to release |
+| ungrab_server | impl | noop: no X11 server freeze to release | noop: no X11 server freeze to release |
 | window_protocol | noop: default X11 protocol is correct for pure X11 windows | impl | impl |
 
 Run `scripts/check_backend_conformance.py` whenever the `Backend` service or a

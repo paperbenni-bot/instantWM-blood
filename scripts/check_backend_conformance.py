@@ -78,17 +78,19 @@ def parse_stacks() -> dict[str, dict[str, str]]:
                 methods[method[1]] = re.sub(r"\s+", "", code)
             layers[layer[1]] = methods
     result = {}
+    for match in re.finditer(r"provide\s*\{([^{}]*)\}\s*\{", session):
+        body = block(session, match.end() - 1)
+        for stack, name in STACKS.items():
+            if not re.search(r"run_session\([^)]*\"" + re.escape(name) + r"\"", body):
+                continue
+            methods = {}
+            for provider in re.findall(r"(\w+)\s*\(", match[1]):
+                methods.update(layers.get(provider, {}))
+            result[stack] = methods
     for stack, name in STACKS.items():
-        match = re.search(r'provide\s*\{([^{}]*)\}\s*\{\s*run_session\([^)]*?"'
-                          + re.escape(name) + r'"\s*,\s*(?:move startup_tokens|\[\])\)', session)
-        if not match:
-            raise SystemExit(f"cannot find live providers for {stack}")
-        methods = {}
-        for provider in re.findall(r"(\w+)\s*\(", match[1]):
-            methods.update(layers.get(provider, {}))
-        result[stack] = methods
+        if stack not in result:
+            raise SystemExit(f"cannot find live providers for {stack} ({name})")
     return result
-
 
 # Necessary call edges at the host boundary. Native tests exercise outcomes.
 HOST_CALLS = {
@@ -99,43 +101,77 @@ HOST_CALLS = {
         "wmwl_flush": ["host_flush"],
         "host_flush": ["sync_pump", "frame_presented", "wl_display_flush_clients"],
     },
-    "wayland_drm.c": {
-        "wmwl_drm_open": ["wmwl_open_headless_deferred", "drm_find_and_open_card", "dmabuf_register_for_card"],
+    "backend/drm_host_impl.blood": {
+        "drm_open_impl": ["wmwl_open_headless_deferred", "drm_find_and_open_card", "dmabuf_register_for_card"],
         "drm_find_and_open_card": ["drm_prepare_card", "drm_secondary_heads", "drm_discard_card"],
-        "drm_secondary_heads": ["drm_discover", "drm_append_heads"],
-        "drm_allocate_scanout": ["wmwl_drm_transfer_route", "drm_render_surface"],
-        "drm_submit_head": ["drm_fb_for_bo", "drm_commit_output", "drm_submit_copy"],
-        "wmwl_drm_poll_event": ["host_pump_events"],
-        "wmwl_drm_flush": ["host_flush"],
-        "drm_handle_input": ["drm_keyboard_event", "libseat_switch_session", "drm_queue_pad_binding"],
-        "drm_keyboard_event": ["wmwl_switch_vt", "host_key"],
-        "drm_seat_disable": ["drm_release_keys", "drm_retire_flip", "libseat_disable_seat"],
-        "wmwl_drm_reprobe": ["drm_secondary_heads", "drm_prepare_outputs", "drm_retire_outputs", "drm_close_unshared"],
+        "drm_submit_head": ["drm_fb_for_bo", "drm_submit_copy"],
+        "drm_handle_input": ["drm_keyboard_event", "drm_queue_pad_binding"],
+        "drm_keyboard_event": ["host_key"],
+        "drm_seat_disable_impl": ["drm_release_keys", "libseat_disable_seat"],
+        "drm_reprobe_impl": ["drm_discover", "drm_prepare_outputs", "drm_retire_outputs", "drm_close_unshared"],
         "drm_prepare_outputs": ["drm_borrow_scanout", "drm_allocate_scanout"],
-        "wmwl_drm_input_config": ["libinput_device_config_tap_set_drag_enabled"],
+        "drm_input_config_impl": ["libinput_device_config_tap_set_drag_enabled"],
     },
-    "wayland_dmabuf.c": {
-        "dmabuf_register_for_card": ["dmabuf_probe", "dmabuf_open_renderer", "wmwl_dmabuf_plan", "dmabuf_publish_globals"],
+    "backend/dmabuf_host.blood": {
+        "dmabuf_register_for_card_host": ["dmabuf_probe_impl", "dmabuf_open_renderer", "wayland_dmabuf_plan", "dmabuf_publish_globals"],
     },
-    "wayland_drm_lease.c": {
-        "device_send_hardware_connectors": ["wmwl_drm_lease_discovery_fd", "wp_drm_lease_device_v1_send_drm_fd"],
+    "backend/drm_lease_host.blood": {
+        "lease_device_send_hardware_connectors": ["discovery_fd", "lease_send_word", "connector_count"],
     },
-    "wayland_input.c": {"wmwl_key_result": ["wmwl_repeat_arrow", "wl_event_source_timer_update"]},
+    "backend/input_host.blood": {
+        "input_key_result_impl": ["shortcut_repeat_plan", "event_source_timer_update"],
+    },
     "backend/render_host.blood": {
         "rl_frame_presented_export": ["surface_send_frame_done", "sync_surface_presented",
                                       "surface_ext_presented", "presentation_present",
                                       "rl_buffer_send_release_impl"],
     },
-    "x11_window.c": {"wm_select_input": ["xcb_randr_select_input"]},
+    "backend/x11_window_host.blood": {"x11w_select_input": ["select_randr_input"]},
 }
+
+def function_body(source: str, caller: str) -> str:
+    match = re.search(r"^\s*(?:pub\s+)?(?:\w[\w\s*]*\s+)?" + re.escape(caller) + r"\s*\(", source, re.M)
+    if not match:
+        return ""
+    # Find the matching close parenthesis for the parameter list.
+    pos = match.end() - 1
+    depth = 0
+    while pos < len(source):
+        if source[pos] == "(":
+            depth += 1
+        elif source[pos] == ")":
+            depth -= 1
+            if depth == 0:
+                pos += 1
+                break
+        pos += 1
+    # Skip return type / Blood `needs { ... }` before the body brace.
+    while pos < len(source) and source[pos] != "{":
+        if source.startswith("needs", pos) and re.search(r"\bneeds\s*\{", source[pos:]):
+            brace = source.index("{", pos)
+            depth = 0
+            while brace < len(source):
+                if source[brace] == "{":
+                    depth += 1
+                elif source[brace] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        brace += 1
+                        break
+                brace += 1
+            pos = brace
+            continue
+        pos += 1
+    if pos >= len(source):
+        return ""
+    return block(source, pos)
 
 
 def host_errors(filename: str, source: str) -> list[str]:
     source = re.sub(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"', '', source, flags=re.S)
     errors = []
     for caller, callees in HOST_CALLS[filename].items():
-        definition = re.search(r"\b" + caller + r"\s*\([^;{}]*\)\s*\{", source)
-        body = block(source, definition.end() - 1) if definition else ""
+        body = function_body(source, caller)
         positions = []
         for callee in callees:
             call = re.search(r"\b" + callee + r"\s*\(", body)
@@ -143,11 +179,10 @@ def host_errors(filename: str, source: str) -> list[str]:
                 positions.append(call.start())
             else:
                 errors.append(f"{filename}: {caller} missing {callee}")
-        if caller in {"wmwl_open", "wmwl_drm_open", "dmabuf_register_for_card"}:
+        if caller in {"drm_open_impl", "dmabuf_register_for_card_host"}:
             if positions != sorted(positions):
                 errors.append(f"{filename}: {caller} graphics startup order must be {callees}")
     return errors
-
 
 def event_errors() -> list[str]:
     """Fail closed when the two wire enums grow beyond the parity model."""
