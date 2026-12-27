@@ -1,0 +1,649 @@
+namespace instantwm
+
+// Independent observations for xdg-toplevel-icon lifecycle. The model keeps
+// two canonical buffer keys and a two-slot capacity (production capacity is
+// eight, covered by direct tests), one live icon object and one surface with
+// a two-value commit generation. It observes validation, immutability,
+// duplicate replacement, overflow, buffer destruction, icon destruction and
+// pending/applied synchronization across commits.
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ToplevelIconModelState {
+    pub icon_alive: bool,
+    pub assigned: bool,
+    pub has_name: bool,
+    pub buffer_count: u32,
+    pub first_code: u32,
+    pub second_code: u32,
+    pub first_live: bool,
+    pub second_live: bool,
+    pub surface_live: bool,
+    pub has_pending: bool,
+    pub pending_clear: bool,
+    pub pending_has_name: bool,
+    pub pending_buffers: u32,
+    pub applied_has_name: bool,
+    pub applied_buffers: u32,
+    pub baseline_gen: u32,
+    pub commit_gen: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ToplevelIconModelAction {
+    SetName(bool),
+    Add(u32),
+    AddInvalid(u32),
+    DestroyBuffer(u32),
+    SetIcon(bool),
+    Commit,
+    Sync,
+    DestroyIcon,
+}
+
+@derive(std.Copy)
+pub struct ToplevelIconModel {}
+
+fn toplevel_icon_model_slot(code: u32, live: bool) -> ToplevelIconSlot {
+    let slot = ToplevelIconSlot.empty()
+    if code == 0u32 {
+        slot.width = 8i32
+        slot.height = 8i32
+        slot.scale = 1i32
+    } else if code == 1u32 {
+        slot.width = 16i32
+        slot.height = 16i32
+        slot.scale = 2i32
+    } else if code == 2u32 {
+        slot.width = 32i32
+        slot.height = 32i32
+        slot.scale = 1i32
+    }
+    slot.live = if live { 1u32 } else { 0u32 }
+    slot
+}
+
+fn toplevel_icon_model_prod(state: ToplevelIconModelState) -> ToplevelIconState {
+    let prod = ToplevelIconState.empty()
+    prod.icon.alive = if state.icon_alive { 1u32 } else { 0u32 }
+    prod.icon.assigned = if state.assigned { 1u32 } else { 0u32 }
+    prod.icon.has_name = if state.has_name { 1u32 } else { 0u32 }
+    prod.icon.buffer_count = state.buffer_count
+    if state.buffer_count > 0u32 {
+        prod.icon.slots[0] = toplevel_icon_model_slot(state.first_code, state.first_live)
+    }
+    if state.buffer_count > 1u32 {
+        prod.icon.slots[1] = toplevel_icon_model_slot(state.second_code, state.second_live)
+    }
+    prod.surface.live = if state.surface_live { 1u32 } else { 0u32 }
+    prod.surface.has_pending = if state.has_pending { 1u32 } else { 0u32 }
+    prod.surface.pending_clear = if state.pending_clear { 1u32 } else { 0u32 }
+    prod.surface.baseline_gen = state.baseline_gen
+    prod.surface.pending_has_name = if state.pending_has_name { 1u32 } else { 0u32 }
+    prod.surface.pending_buffer_count = state.pending_buffers
+    prod.surface.applied_has_name = if state.applied_has_name { 1u32 } else { 0u32 }
+    prod.surface.applied_buffer_count = state.applied_buffers
+    prod
+}
+
+fn toplevel_icon_model_input(code: u32) -> ToplevelIconBufferInput {
+    let width = if code == 0u32 { 8i32 } else if code == 1u32 { 16i32 } else { 32i32 }
+    let scale = if code == 1u32 { 2i32 } else { 1i32 }
+    ToplevelIconBufferInput {
+        present: true,
+        kind: WM_BUF_SHM,
+        has_pool_data: true,
+        width: width,
+        height: width,
+        scale: scale,
+        format: TOPLEVEL_ICON_FORMAT_ARGB8888,
+        pool_size: 4096i64,
+        offset: 0i32,
+        stride: width * 4i32,
+    }
+}
+
+fn toplevel_icon_model_invalid_input(code: u32) -> ToplevelIconBufferInput {
+    let input = toplevel_icon_model_input(0u32)
+    if code == 0u32 {
+        input.height = 4i32
+    } else if code == 1u32 {
+        input.width = 600i32
+        input.height = 600i32
+        input.stride = 2400i32
+        input.pool_size = 2000000i64
+    } else if code == 2u32 {
+        input.scale = 0i32
+    } else if code == 3u32 {
+        input.format = 2u32
+    } else if code == 4u32 {
+        input.kind = WM_BUF_DMABUF
+    } else if code == 5u32 {
+        input.has_pool_data = false
+    } else if code == 6u32 {
+        input.pool_size = 10i64
+    } else {
+        input.present = false
+    }
+    input
+}
+
+fn toplevel_icon_model_input_valid(input: ToplevelIconBufferInput) -> bool {
+    if !input.present || input.kind != WM_BUF_SHM || !input.has_pool_data {
+        return false
+    }
+    if input.width <= 0i32 || input.width != input.height
+        || input.width > TOPLEVEL_ICON_MAX_DIM {
+        return false
+    }
+    if input.scale < 1i32 { return false }
+    if input.format != TOPLEVEL_ICON_FORMAT_ARGB8888
+        && input.format != TOPLEVEL_ICON_FORMAT_XRGB8888 {
+        return false
+    }
+    if input.offset < 0i32 || input.stride <= 0i32 || input.height <= 0i32 {
+        return false
+    }
+    let off = input.offset.to_i64()
+    let len = input.stride.to_i64() * input.height.to_i64()
+    off <= input.pool_size && len <= input.pool_size - off
+}
+
+fn toplevel_icon_model_matches(code: u32, input: ToplevelIconBufferInput) -> bool {
+    let slot = toplevel_icon_model_slot(code, true)
+    slot.width == input.width && slot.height == input.height && slot.scale == input.scale
+}
+
+impl verify.Model<ToplevelIconModelState, ToplevelIconModelAction> for ToplevelIconModel {
+    fn init(_model: Self, mut out: Vec<ToplevelIconModelState>) {
+        out.push(ToplevelIconModelState {
+            icon_alive: true,
+            assigned: false,
+            has_name: false,
+            buffer_count: 0u32,
+            first_code: 0u32,
+            second_code: 0u32,
+            first_live: false,
+            second_live: false,
+            surface_live: true,
+            has_pending: false,
+            pending_clear: false,
+            pending_has_name: false,
+            pending_buffers: 0u32,
+            applied_has_name: false,
+            applied_buffers: 0u32,
+            baseline_gen: 0u32,
+            commit_gen: 0u32,
+            invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, state: ToplevelIconModelState, mut out: Vec<ToplevelIconModelAction>,
+    ) {
+        if state.icon_alive {
+            out.push(ToplevelIconModelAction.SetName(false))
+            out.push(ToplevelIconModelAction.SetName(true))
+            if state.buffer_count == 0u32 {
+                out.push(ToplevelIconModelAction.Add(0u32))
+            } else if state.buffer_count == 1u32 {
+                out.push(ToplevelIconModelAction.Add(1u32))
+                out.push(ToplevelIconModelAction.Add(0u32))
+            } else {
+                out.push(ToplevelIconModelAction.Add(0u32))
+                out.push(ToplevelIconModelAction.Add(1u32))
+                out.push(ToplevelIconModelAction.Add(2u32))
+            }
+            for code in 0u32..8u32 {
+                out.push(ToplevelIconModelAction.AddInvalid(code))
+            }
+            out.push(ToplevelIconModelAction.DestroyBuffer(0u32))
+            if state.buffer_count > 1u32 {
+                out.push(ToplevelIconModelAction.DestroyBuffer(1u32))
+            }
+            out.push(ToplevelIconModelAction.DestroyIcon)
+        } else {
+            out.push(ToplevelIconModelAction.DestroyBuffer(0u32))
+        }
+        if state.surface_live {
+            out.push(ToplevelIconModelAction.SetIcon(false))
+            if state.icon_alive {
+                out.push(ToplevelIconModelAction.SetIcon(true))
+            }
+            out.push(ToplevelIconModelAction.Commit)
+            out.push(ToplevelIconModelAction.Sync)
+        }
+    }
+
+    fn step(
+        _model: Self, state: ToplevelIconModelState, action: ToplevelIconModelAction,
+    ) -> Option<ToplevelIconModelState> {
+        if action == ToplevelIconModelAction.Commit {
+            let next = state
+            if state.surface_live {
+                next.commit_gen = if state.commit_gen == 0u32 { 1u32 } else { 0u32 }
+            }
+            return .Some(next)
+        }
+        let expected = state
+        let expected_action = ICON_ACT_NONE
+        let expected_slot = 0u32
+        let event = match action {
+            .SetName(has_text) => {
+                if !state.icon_alive {
+                    expected_action = ICON_ACT_NONE
+                } else if state.assigned {
+                    expected_action = ICON_ACT_IMMUTABLE
+                } else {
+                    expected.has_name = has_text
+                    expected_action = ICON_ACT_SET_NAME
+                }
+                ToplevelIconEvent.SetName(has_text)
+            },
+            .Add(code) => {
+                let input = toplevel_icon_model_input(code)
+                if !state.icon_alive {
+                    expected_action = ICON_ACT_NONE
+                } else if state.assigned {
+                    expected_action = ICON_ACT_IMMUTABLE
+                } else if !toplevel_icon_model_input_valid(input) {
+                    expected_action = ICON_ACT_INVALID_BUFFER
+                } else {
+                    let dup = false
+                    let dup_slot = 0u32
+                    if state.buffer_count > 0u32
+                        && toplevel_icon_model_matches(state.first_code, input) {
+                        dup = true
+                        dup_slot = 0u32
+                    }
+                    if state.buffer_count > 1u32
+                        && toplevel_icon_model_matches(state.second_code, input) {
+                        dup = true
+                        dup_slot = 1u32
+                    }
+                    if dup {
+                        expected_action = ICON_ACT_BUFFER_STORE | ICON_ACT_BUFFER_REPLACE
+                        expected_slot = dup_slot
+                        if dup_slot == 0u32 {
+                            expected.first_live = true
+                        } else {
+                            expected.second_live = true
+                        }
+                    } else if state.buffer_count >= 2u32 {
+                        expected_action = ICON_ACT_NO_MEMORY
+                    } else if state.buffer_count == 0u32 {
+                        expected.buffer_count = 1u32
+                        expected.first_code = code
+                        expected.first_live = true
+                        expected_action = ICON_ACT_BUFFER_STORE
+                        expected_slot = 0u32
+                    } else {
+                        expected.buffer_count = 2u32
+                        expected.second_code = code
+                        expected.second_live = true
+                        expected_action = ICON_ACT_BUFFER_STORE
+                        expected_slot = 1u32
+                    }
+                }
+                ToplevelIconEvent.AddBuffer(input)
+            },
+            .AddInvalid(code) => {
+                let input = toplevel_icon_model_invalid_input(code)
+                if !state.icon_alive {
+                    expected_action = ICON_ACT_NONE
+                } else if state.assigned {
+                    expected_action = ICON_ACT_IMMUTABLE
+                } else if !toplevel_icon_model_input_valid(input) {
+                    expected_action = ICON_ACT_INVALID_BUFFER
+                } else {
+                    expected_action = ICON_ACT_INVALID_BUFFER
+                }
+                ToplevelIconEvent.AddBuffer(input)
+            },
+            .DestroyBuffer(index) => {
+                if !state.icon_alive || index >= state.buffer_count {
+                    expected_action = ICON_ACT_NONE
+                } else if index == 0u32 {
+                    if !state.first_live {
+                        expected_action = ICON_ACT_NONE
+                    } else {
+                        expected.first_live = false
+                        expected_action = ICON_ACT_NO_BUFFER
+                    }
+                } else if index == 1u32 {
+                    if !state.second_live {
+                        expected_action = ICON_ACT_NONE
+                    } else {
+                        expected.second_live = false
+                        expected_action = ICON_ACT_NO_BUFFER
+                    }
+                } else {
+                    expected_action = ICON_ACT_NONE
+                }
+                ToplevelIconEvent.BufferDestroyed(index)
+            },
+            .DestroyIcon => {
+                if state.icon_alive {
+                    expected.icon_alive = false
+                    expected.assigned = false
+                    expected.has_name = false
+                    expected.buffer_count = 0u32
+                    expected.first_code = 0u32
+                    expected.second_code = 0u32
+                    expected.first_live = false
+                    expected.second_live = false
+                    expected_action = ICON_ACT_ICON_DESTROYED
+                } else {
+                    expected_action = ICON_ACT_NONE
+                }
+                ToplevelIconEvent.IconDestroyed
+            },
+            .SetIcon(supplied) => {
+                if !state.surface_live || (supplied && !state.icon_alive) {
+                    expected_action = ICON_ACT_NONE
+                } else {
+                    if supplied { expected.assigned = true }
+                    expected.has_pending = true
+                    expected.baseline_gen = state.commit_gen
+                    let clear = !supplied || (!state.has_name && state.buffer_count == 0u32)
+                    if clear {
+                        expected.pending_clear = true
+                        expected.pending_has_name = false
+                        expected.pending_buffers = 0u32
+                        expected_action = ICON_ACT_CLEAR_PENDING
+                    } else {
+                        expected.pending_clear = false
+                        expected.pending_has_name = state.has_name
+                        expected.pending_buffers = state.buffer_count
+                        expected_action = ICON_ACT_SET_PENDING
+                    }
+                }
+                ToplevelIconEvent.SetIcon(supplied, state.commit_gen)
+            },
+            .Sync => {
+                if !state.surface_live || !state.has_pending
+                    || state.baseline_gen == state.commit_gen {
+                    expected_action = ICON_ACT_NONE
+                } else if state.pending_clear {
+                    expected.has_pending = false
+                    expected.pending_clear = false
+                    expected.pending_has_name = false
+                    expected.pending_buffers = 0u32
+                    expected.applied_has_name = false
+                    expected.applied_buffers = 0u32
+                    expected_action = ICON_ACT_CLEAR_APPLIED | ICON_ACT_NOTIFY
+                } else {
+                    expected.applied_has_name = state.pending_has_name
+                    expected.applied_buffers = state.pending_buffers
+                    expected.has_pending = false
+                    expected.pending_clear = false
+                    expected.pending_has_name = false
+                    expected.pending_buffers = 0u32
+                    expected_action = ICON_ACT_APPLY_PENDING | ICON_ACT_NOTIFY
+                }
+                ToplevelIconEvent.Sync(state.commit_gen)
+            },
+            .Commit => ToplevelIconEvent.IconDestroyed,
+        }
+        let prod = toplevel_icon_model_prod(state)
+        let (actual_next, decision) = toplevel_icon_transition(prod, event, 2u32)
+        let expected_prod = toplevel_icon_model_prod(expected)
+        let mismatch = actual_next != expected_prod
+            || decision.action != expected_action
+            || decision.slot != expected_slot
+        expected.invalid = state.invalid || mismatch
+        .Some(expected)
+    }
+
+    fn check(_model: Self, state: ToplevelIconModelState, mut broken: Vec<verify.FailureId>) {
+        let pending_clear_ok = !state.pending_clear
+            || (state.has_pending && !state.pending_has_name && state.pending_buffers == 0u32)
+        let pending_idle_ok = state.has_pending
+            || (!state.pending_clear && !state.pending_has_name && state.pending_buffers == 0u32)
+        let slots_ok = state.buffer_count <= 2u32
+            && (state.buffer_count >= 1u32 || (!state.first_live && state.first_code == 0u32))
+            && (state.buffer_count >= 2u32 || (!state.second_live && state.second_code == 0u32))
+        let live_ok = (state.buffer_count != 0u32 || !state.first_live)
+            && (state.buffer_count > 1u32 || !state.second_live)
+        if state.invalid || !pending_clear_ok || !pending_idle_ok || !slots_ok || !live_ok {
+            broken.push(verify.FailureId.invariant(
+                "toplevel_icon", verify.FailureKind.Custom("icon-lifecycle"),
+            ))
+        }
+    }
+}
+
+fn toplevel_icon_test_state() -> ToplevelIconState {
+    let state = ToplevelIconState.empty()
+    state.icon = ToplevelIconObjectState.created()
+    state.surface = ToplevelIconSurfaceState.created()
+    state
+}
+
+fn toplevel_icon_test_buffer(width: i32, height: i32, scale: i32) -> ToplevelIconBufferInput {
+    ToplevelIconBufferInput {
+        present: true,
+        kind: WM_BUF_SHM,
+        has_pool_data: true,
+        width: width,
+        height: height,
+        scale: scale,
+        format: TOPLEVEL_ICON_FORMAT_ARGB8888,
+        pool_size: 4096i64,
+        offset: 0i32,
+        stride: width * 4i32,
+    }
+}
+
+test "toplevel icon model covers lifecycle validation and synchronization" {
+    let spec = verify.spec<ToplevelIconModel, ToplevelIconModelState, ToplevelIconModelAction>(
+        ToplevelIconModel {},
+    )
+    let space = spec.explore(.{ name: "toplevel_icon_lifecycle" })
+    assert space.is_exhausted() && space.states_len() == 520u64
+}
+
+test "toplevel icon transition exercises direct regression decisions" {
+    let cap = TOPLEVEL_ICON_MAX_BUFS
+    let s0 = toplevel_icon_test_state()
+    let (s1, d1) = toplevel_icon_transition(
+        s0, ToplevelIconEvent.SetName(true), cap,
+    )
+    assert d1.action == ICON_ACT_SET_NAME && s1.icon.has_name == 1u32
+    let (s2, d2) = toplevel_icon_transition(
+        s1, ToplevelIconEvent.SetName(false), cap,
+    )
+    assert d2.action == ICON_ACT_SET_NAME && s2.icon.has_name == 0u32
+
+    // Buffer validation rejects each malformed input without changing slots.
+    let base = toplevel_icon_test_buffer(8i32, 8i32, 1i32)
+    let bad = base
+    bad.height = 4i32
+    let (same, d) = toplevel_icon_transition(s2, ToplevelIconEvent.AddBuffer(bad), cap)
+    assert same == s2 && d.action == ICON_ACT_INVALID_BUFFER
+    bad = base
+    bad.width = 600i32
+    bad.height = 600i32
+    bad.stride = 2400i32
+    bad.pool_size = 2000000i64
+    let (same, d) = toplevel_icon_transition(s2, ToplevelIconEvent.AddBuffer(bad), cap)
+    assert same == s2 && d.action == ICON_ACT_INVALID_BUFFER
+    bad = base
+    bad.scale = 0i32
+    let (same, d) = toplevel_icon_transition(s2, ToplevelIconEvent.AddBuffer(bad), cap)
+    assert same == s2 && d.action == ICON_ACT_INVALID_BUFFER
+    bad = base
+    bad.format = 2u32
+    let (same, d) = toplevel_icon_transition(s2, ToplevelIconEvent.AddBuffer(bad), cap)
+    assert same == s2 && d.action == ICON_ACT_INVALID_BUFFER
+    bad = base
+    bad.kind = WM_BUF_DMABUF
+    let (same, d) = toplevel_icon_transition(s2, ToplevelIconEvent.AddBuffer(bad), cap)
+    assert same == s2 && d.action == ICON_ACT_INVALID_BUFFER
+    bad = base
+    bad.has_pool_data = false
+    let (same, d) = toplevel_icon_transition(s2, ToplevelIconEvent.AddBuffer(bad), cap)
+    assert same == s2 && d.action == ICON_ACT_INVALID_BUFFER
+    bad = base
+    bad.pool_size = 10i64
+    let (same, d) = toplevel_icon_transition(s2, ToplevelIconEvent.AddBuffer(bad), cap)
+    assert same == s2 && d.action == ICON_ACT_INVALID_BUFFER
+    bad = base
+    bad.present = false
+    let (same, d) = toplevel_icon_transition(s2, ToplevelIconEvent.AddBuffer(bad), cap)
+    assert same == s2 && d.action == ICON_ACT_INVALID_BUFFER
+
+    // First slot store, same size/scale replacement and distinct slot append.
+    let (s3, d3) = toplevel_icon_transition(
+        s2, ToplevelIconEvent.AddBuffer(base), cap,
+    )
+    assert d3.action == ICON_ACT_BUFFER_STORE && d3.slot == 0u32
+    assert s3.icon.buffer_count == 1u32 && s3.icon.slots[0].live == 1u32
+    let (s4, d4) = toplevel_icon_transition(
+        s3, ToplevelIconEvent.AddBuffer(base), cap,
+    )
+    assert d4.action == (ICON_ACT_BUFFER_STORE | ICON_ACT_BUFFER_REPLACE)
+    assert d4.slot == 0u32 && s4.icon.buffer_count == 1u32
+    let same_size_other_scale = base
+    same_size_other_scale.scale = 2i32
+    let (s5, d5) = toplevel_icon_transition(
+        s4, ToplevelIconEvent.AddBuffer(same_size_other_scale), cap,
+    )
+    assert d5.action == ICON_ACT_BUFFER_STORE && d5.slot == 1u32
+    assert s5.icon.buffer_count == 2u32 && s5.icon.slots[1].scale == 2i32
+
+    // Real production capacity of eight distinct slots overflows on the ninth.
+    let many = s2
+    let i: i32 = 1i32
+    while i <= 8i32 {
+        let probe = toplevel_icon_test_buffer(8i32, 8i32, i)
+        let (next, decision) = toplevel_icon_transition(
+            many, ToplevelIconEvent.AddBuffer(probe), cap,
+        )
+        assert decision.action == ICON_ACT_BUFFER_STORE
+        assert decision.slot == (i - 1i32).to_u32()
+        many = next
+        i += 1i32
+    }
+    assert many.icon.buffer_count == 8u32
+    let overflow = toplevel_icon_test_buffer(8i32, 8i32, 9i32)
+    let (still, d) = toplevel_icon_transition(
+        many, ToplevelIconEvent.AddBuffer(overflow), cap,
+    )
+    assert still == many && d.action == ICON_ACT_NO_MEMORY
+
+    // Buffer destruction before set_icon reports no_buffer and duplicate add
+    // restores the slot's live listener.
+    let (s6, d6) = toplevel_icon_transition(
+        s5, ToplevelIconEvent.BufferDestroyed(0u32), cap,
+    )
+    assert d6.action == ICON_ACT_NO_BUFFER && s6.icon.slots[0].live == 0u32
+    let (s7, d7) = toplevel_icon_transition(
+        s6, ToplevelIconEvent.BufferDestroyed(0u32), cap,
+    )
+    assert d7.action == ICON_ACT_NONE && s7 == s6
+    let (s8, d8) = toplevel_icon_transition(
+        s6, ToplevelIconEvent.AddBuffer(base), cap,
+    )
+    assert d8.action == (ICON_ACT_BUFFER_STORE | ICON_ACT_BUFFER_REPLACE)
+    assert s8.icon.slots[0].live == 1u32
+
+    // set_icon is pending until a changed commit generation. Same generation
+    // sync is ignored; a changed one applies the snapshot and notifies.
+    let (p1, dp1) = toplevel_icon_transition(
+        s8, ToplevelIconEvent.SetIcon(true, 4u32), cap,
+    )
+    assert dp1.action == ICON_ACT_SET_PENDING
+    assert p1.icon.assigned == 1u32 && p1.surface.has_pending == 1u32
+    assert p1.surface.pending_has_name == 0u32 && p1.surface.pending_buffer_count == 2u32
+    assert p1.surface.baseline_gen == 4u32
+    let (same, d) = toplevel_icon_transition(p1, ToplevelIconEvent.Sync(4u32), cap)
+    assert same == p1 && d.action == ICON_ACT_NONE
+    let (a1, da1) = toplevel_icon_transition(
+        p1, ToplevelIconEvent.SetName(true), cap,
+    )
+    assert a1 == p1 && da1.action == ICON_ACT_IMMUTABLE
+    let (a2, da2) = toplevel_icon_transition(
+        p1, ToplevelIconEvent.AddBuffer(base), cap,
+    )
+    assert a2 == p1 && da2.action == ICON_ACT_IMMUTABLE
+    let (ap1, dap1) = toplevel_icon_transition(
+        p1, ToplevelIconEvent.Sync(7u32), cap,
+    )
+    assert dap1.action == (ICON_ACT_APPLY_PENDING | ICON_ACT_NOTIFY)
+    assert ap1.surface.has_pending == 0u32 && ap1.surface.applied_buffer_count == 2u32
+    assert ap1.surface.applied_has_name == 0u32
+
+    // Destroying the assigned icon object leaves the applied icon and any
+    // pending snapshot alive; subsequent buffer destroys are no longer tracked.
+    let (d1i, di1) = toplevel_icon_transition(ap1, ToplevelIconEvent.IconDestroyed, cap)
+    assert di1.action == ICON_ACT_ICON_DESTROYED
+    assert d1i.icon.alive == 0u32 && d1i.icon.buffer_count == 0u32
+    assert d1i.surface.applied_buffer_count == 2u32
+    let (dead_buf, db) = toplevel_icon_transition(
+        d1i, ToplevelIconEvent.BufferDestroyed(0u32), cap,
+    )
+    assert db.action == ICON_ACT_NONE && dead_buf == d1i
+
+    // Buffer destruction after assignment but before its commit still posts
+    // no_buffer while the icon resource is alive.
+    let (p2, _) = toplevel_icon_transition(
+        s8, ToplevelIconEvent.SetIcon(true, 1u32), cap,
+    )
+    let (p2b, dp2b) = toplevel_icon_transition(
+        p2, ToplevelIconEvent.BufferDestroyed(1u32), cap,
+    )
+    assert dp2b.action == ICON_ACT_NO_BUFFER && p2b.icon.slots[1].live == 0u32
+    assert p2b.surface.has_pending == 1u32
+
+    // Repeated set_icon before commit keeps the latest pending snapshot and
+    // moves the baseline to the latest commit generation. The older pending
+    // set is discarded rather than applied on the intervening commit.
+    let (m1, _) = toplevel_icon_transition(
+        s8, ToplevelIconEvent.SetIcon(true, 0u32), cap,
+    )
+    let (m2, _) = toplevel_icon_transition(
+        m1, ToplevelIconEvent.SetIcon(true, 1u32), cap,
+    )
+    assert m2.surface.baseline_gen == 1u32
+    let (m3, dm3) = toplevel_icon_transition(
+        m2, ToplevelIconEvent.Sync(1u32), cap,
+    )
+    assert dm3.action == ICON_ACT_NONE && m3.surface.has_pending == 1u32
+    let (m4, dm4) = toplevel_icon_transition(
+        m2, ToplevelIconEvent.Sync(2u32), cap,
+    )
+    assert dm4.action == (ICON_ACT_APPLY_PENDING | ICON_ACT_NOTIFY)
+
+    // Pending clear applies on a changed commit and clears the applied icon.
+    let (c1, dc1) = toplevel_icon_transition(
+        m4, ToplevelIconEvent.SetIcon(false, 3u32), cap,
+    )
+    assert dc1.action == ICON_ACT_CLEAR_PENDING && c1.surface.pending_clear == 1u32
+    let (c2, dc2) = toplevel_icon_transition(
+        c1, ToplevelIconEvent.Sync(8u32), cap,
+    )
+    assert dc2.action == (ICON_ACT_CLEAR_APPLIED | ICON_ACT_NOTIFY)
+    assert c2.surface.applied_buffer_count == 0u32
+    assert c2.surface.applied_has_name == 0u32
+    assert c2.surface.has_pending == 0u32
+
+    // An empty supplied icon also clears pending state and becomes immutable.
+    let (e1, de1) = toplevel_icon_transition(
+        s0, ToplevelIconEvent.SetIcon(true, 0u32), cap,
+    )
+    assert de1.action == ICON_ACT_CLEAR_PENDING && e1.icon.assigned == 1u32
+    assert e1.surface.pending_clear == 1u32
+
+    // Surface destruction clears pending/applied state and disables sync.
+    let (sd, dsd) = toplevel_icon_transition(
+        p1, ToplevelIconEvent.SurfaceDestroyed, cap,
+    )
+    assert dsd.action == ICON_ACT_NONE
+    assert sd.surface.live == 0u32 && sd.surface.has_pending == 0u32
+    assert sd.surface.applied_buffer_count == 0u32
+    let (after, da) = toplevel_icon_transition(
+        sd, ToplevelIconEvent.Sync(99u32), cap,
+    )
+    assert da.action == ICON_ACT_NONE && after == sd
+}
