@@ -1779,10 +1779,9 @@ static void compositor_create_surface(struct wl_client *client, struct wl_resour
     s->sub_parent_below = 0;
     s->sub_pending_below = 0;
     s->border_argb = 0xFF89B4FAu;
-    s->acquire_handle = -1;
-    s->release_handle = -1;
-    s->pending_acquire_handle = -1;
-    s->pending_release_handle = -1;
+    /* Explicit-sync state transitions live in backend/dmabuf_policy.blood. */
+    extern void wmwl_dmabuf_sync_init(WmwlSyncState *state);
+    wmwl_dmabuf_sync_init(&s->sync);
     surface_ext_init(s);
     wl_list_init(&s->frame_callbacks);
     wl_list_init(&s->subsurfaces);

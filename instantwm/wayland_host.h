@@ -473,6 +473,29 @@ typedef struct WmwlRegion {
     WmwlRegionRect *rects;
 } WmwlRegion;
 
+/* Explicit-sync state shared with backend/dmabuf_policy.blood. The modeled
+ * prefix mirrors DmabufSyncState field for field; syncobj_res holds the live
+ * resource pointer (0/null when no syncobj surface object is attached). The
+ * trailing acquire_source pointer is host-only (legacy event source cleanup). */
+typedef struct WmwlSyncState {
+    struct wl_resource *syncobj_res;
+    uint64_t acquire_point;
+    uint64_t release_point;
+    uint64_t pending_acquire_point;
+    uint64_t pending_release_point;
+    int32_t acquire_handle;
+    int32_t release_handle;
+    int32_t pending_acquire_handle;
+    int32_t pending_release_handle;
+    uint32_t acquire_set;
+    uint32_t acquire_blocked;
+    uint32_t release_set;
+    uint32_t pending_acquire_set;
+    uint32_t pending_release_set;
+    uint32_t pad;
+    struct wl_event_source *acquire_source;
+} WmwlSyncState;
+
 /* One xdg_positioner's state (see the pure solver in the xdg section). */
 typedef struct WmwlPositioner {
     int32_t width, height;
@@ -692,18 +715,7 @@ struct WmwlSurface {
     struct wl_resource *fractional_scale_res;
 
     /* explicit synchronization (linux-drm-syncobj-v1) */
-    struct wl_resource *syncobj_res;
-    int acquire_handle;       /* imported drm syncobj handle, -1 when unset */
-    uint64_t acquire_point;
-    int acquire_set;
-    int acquire_blocked; /* readiness sampled once before submission */
-    int release_handle;
-    uint64_t release_point;
-    int release_set;
-    struct wl_event_source *acquire_source;
-    int pending_acquire_set, pending_release_set;
-    int pending_acquire_handle, pending_release_handle;
-    uint64_t pending_acquire_point, pending_release_point;
+    WmwlSyncState sync;
     int attach_pending;       /* a wl_surface.attach happened since commit */
     int attach_same;          /* ... and it re-used the buffer already current
                                * (no held_prev to restore if the commit is

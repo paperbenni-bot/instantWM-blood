@@ -1395,7 +1395,7 @@ void frame_presented(WmwlHost *h) {
     WmwlSurface *s;
     wl_list_for_each(s, &h->surfaces, link) {
         sync_surface_presented(s);
-        if (s->acquire_set) {
+        if (s->sync.acquire_set != 0u) {
             mark_dirty(h);
             continue;
         }

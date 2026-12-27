@@ -25,6 +25,140 @@
 #include "linux-drm-syncobj-v1-server-protocol.h"
 #include "wayland-drm-server-protocol.h"
 
+/* Policy transitions live in backend/dmabuf_policy.blood (models in
+ * backend/dmabuf_policy_tests.blood). This host keeps live resources, fds,
+ * syncobj handles, EGL/GL imports/ioctls, memory and wire sends. */
+#define DMABUF_PARAM_ACT_ADD_OK 1u
+#define DMABUF_PARAM_ACT_ADD_ERR_ALREADY_USED 2u
+#define DMABUF_PARAM_ACT_ADD_ERR_PLANE_IDX 3u
+#define DMABUF_PARAM_ACT_ADD_ERR_PLANE_SET 4u
+#define DMABUF_PARAM_ACT_CREATE_READY 5u
+#define DMABUF_PARAM_ACT_CREATE_ERR_ALREADY_USED 6u
+#define DMABUF_PARAM_ACT_CREATE_ERR_INVALID_DIMENSIONS 7u
+#define DMABUF_PARAM_ACT_CREATE_ERR_INCOMPLETE 8u
+#define DMABUF_PARAM_ACT_CREATE_ERR_INVALID_FORMAT 9u
+#define DMABUF_PARAM_ACT_CREATED 10u
+#define DMABUF_PARAM_ACT_CREATED_IMMEDIATE 11u
+#define DMABUF_PARAM_ACT_FAILED 12u
+#define DMABUF_PARAM_ACT_FAILED_IMMEDIATE 13u
+
+#define DMABUF_PROBE_ACT_ABORT 0u
+#define DMABUF_PROBE_ACT_LEGACY 1u
+#define DMABUF_PROBE_ACT_MODIFIERS 2u
+
+#define DMABUF_BIND_ACT_FORMATS 1u
+#define DMABUF_BIND_ACT_MODIFIERS 2u
+
+#define DMABUF_FEEDBACK_ACT_DONE 1u
+#define DMABUF_FEEDBACK_ACT_FORMAT_TABLE 2u
+#define DMABUF_FEEDBACK_ACT_MAIN_DEVICE 4u
+#define DMABUF_FEEDBACK_ACT_RENDER_TRANCHE 8u
+#define DMABUF_FEEDBACK_ACT_SCANOUT_TRANCHE 16u
+
+#define WL_DRM_BIND_ACT_DEVICE 1u
+#define WL_DRM_BIND_ACT_FORMATS 2u
+#define WL_DRM_BIND_ACT_CAPABILITIES 4u
+
+#define WL_DRM_PRIME_ACT_ERROR 1u
+#define WL_DRM_PRIME_ACT_REJECT 2u
+#define WL_DRM_PRIME_ACT_CREATE 3u
+
+#define SYNC_ACT_SIGNAL_RELEASE (1u << 0)
+#define SYNC_ACT_SIGNAL_PENDING_RELEASE (1u << 1)
+#define SYNC_ACT_DROP_ACQUIRE (1u << 2)
+#define SYNC_ACT_DROP_RELEASE (1u << 3)
+#define SYNC_ACT_DROP_PENDING_ACQUIRE (1u << 4)
+#define SYNC_ACT_DROP_PENDING_RELEASE (1u << 5)
+#define SYNC_ACT_REMOVE_SOURCE (1u << 6)
+#define SYNC_ACT_CLEAR_ATTACH_PENDING (1u << 7)
+#define SYNC_ACT_ERR_NO_ACQUIRE (1u << 8)
+#define SYNC_ACT_ERR_NO_BUFFER (1u << 9)
+#define SYNC_ACT_ERR_SURFACE_EXISTS (1u << 10)
+#define SYNC_ACT_DETACH_RESOURCE (1u << 11)
+#define SYNC_ACT_MARK_DIRTY (1u << 12)
+
+#define SYNC_GET_ACT_SURFACE_EXISTS 1u
+#define SYNC_GET_ACT_CREATE_ATTACH 2u
+#define SYNC_GET_ACT_CREATE_INERT 3u
+
+typedef struct DmabufParamsState {
+    uint32_t plane_state;
+    uint32_t nplanes;
+    uint64_t modifiers[4];
+} DmabufParamsState;
+
+_Static_assert(sizeof(DmabufParamsState) == 40, "DmabufParamsState layout");
+_Static_assert(offsetof(DmabufParamsState, modifiers) == 8, "DmabufParamsState modifiers");
+_Static_assert(sizeof(WmwlSyncState) == 88, "WmwlSyncState layout");
+_Static_assert(offsetof(WmwlSyncState, acquire_handle) == 40, "WmwlSyncState handles");
+_Static_assert(offsetof(WmwlSyncState, acquire_source) == 80, "WmwlSyncState source tail");
+
+extern uint32_t wmwl_dmabuf_dimensions_valid(int32_t width, int32_t height);
+extern uint32_t wmwl_dmabuf_rgb_bpp(uint32_t format);
+extern uint32_t wmwl_dmabuf_extension_has(const uint8_t *list, size_t list_len,
+                                          const uint8_t *name, size_t name_len);
+extern uint32_t wmwl_dmabuf_probe_action(uint32_t import_ext, uint32_t modifiers_ext);
+extern uint32_t wmwl_dmabuf_select_formats(const int32_t *fmts, size_t fmts_len,
+                                           int32_t *out, size_t out_len, uint32_t cap);
+extern uint32_t wmwl_dmabuf_select_modifiers(const uint64_t *mods, size_t mods_len,
+                                             const int32_t *external, size_t external_len,
+                                             uint64_t *out, size_t out_len, uint32_t cap);
+extern uint32_t wmwl_dmabuf_params_add(DmabufParamsState *state, uint32_t index,
+                                       uint64_t modifier);
+extern uint32_t wmwl_dmabuf_params_create_prepare(DmabufParamsState *state,
+                                                  int32_t width, int32_t height);
+extern uint32_t wmwl_dmabuf_params_create_finish(DmabufParamsState *state,
+                                                 uint32_t import_ok,
+                                                 uint32_t format_supported,
+                                                 uint32_t immediate);
+extern void wmwl_dmabuf_params_take_planes(DmabufParamsState *state);
+extern uint32_t wmwl_dmabuf_encode_entry(uint32_t format, uint64_t modifier,
+                                         uint8_t *out, size_t out_len);
+extern uint32_t wmwl_dmabuf_encode_device(uint64_t device, uint8_t *out, size_t out_len);
+extern uint32_t wmwl_dmabuf_bind_plan(uint32_t version);
+extern uint32_t wmwl_dmabuf_feedback_plan(uint32_t main_device_present,
+                                          uint32_t scanout_device_present,
+                                          uint32_t scanout_entries);
+extern uint64_t wmwl_dmabuf_feedback_counts(const uint32_t *formats, size_t formats_len,
+                                            const int32_t *mod_counts,
+                                            size_t mod_counts_len);
+extern uint64_t wmwl_dmabuf_feedback_indices(const uint32_t *formats, size_t formats_len,
+                                             const int32_t *mod_counts,
+                                             size_t mod_counts_len,
+                                             uint16_t *all_indices, size_t all_len,
+                                             uint16_t *scanout_indices,
+                                             size_t scanout_len);
+extern uint32_t wmwl_wl_drm_bind_plan(uint32_t version, uint32_t import_ok,
+                                      uint32_t format_count);
+extern uint64_t wmwl_wl_drm_prime_plan(uint32_t host_valid, uint32_t fd_valid,
+                                       int32_t width, int32_t height,
+                                       uint32_t format_supported, uint32_t import_ok,
+                                       int32_t offset0, int32_t stride0,
+                                       int32_t offset1, int32_t stride1,
+                                       int32_t offset2, int32_t stride2);
+extern uint32_t wmwl_dmabuf_modifier_attrs_enabled(uint32_t modifiers_ok,
+                                                   uint32_t modifier_valid);
+extern void wmwl_dmabuf_sync_init(WmwlSyncState *state);
+extern uint32_t wmwl_sync_should_import(uint32_t fd_valid, uint32_t drm_available);
+extern uint32_t wmwl_sync_point_ready_decision(uint32_t handle_valid,
+                                               uint32_t drm_available,
+                                               uint32_t kernel_ready);
+extern uint32_t wmwl_sync_signal_allowed(uint32_t handle_valid, uint32_t drm_available);
+extern uint32_t wmwl_sync_surface_ready(const WmwlSyncState *state);
+extern uint32_t wmwl_sync_pump_apply(WmwlSyncState *state, uint32_t can_apply);
+extern uint32_t wmwl_sync_pump_sample(WmwlSyncState *state, uint32_t ready);
+extern uint32_t wmwl_sync_surface_commit(WmwlSyncState *state, uint32_t attach_pending,
+                                         uint32_t committed_present,
+                                         uint32_t pending_buffer_present);
+extern uint32_t wmwl_sync_surface_presented(WmwlSyncState *state);
+extern uint32_t wmwl_sync_surface_reset(WmwlSyncState *state);
+extern uint32_t wmwl_sync_surface_destroy(WmwlSyncState *state, uint64_t token,
+                                          uint32_t live);
+extern uint32_t wmwl_sync_point_set(WmwlSyncState *state, uint32_t live,
+                                    uint32_t acquire, int32_t handle, uint64_t point);
+extern uint32_t wmwl_sync_get_surface_decide(uint32_t surface_live,
+                                             uint32_t syncobj_present);
+
 /* Defined with the import checks below; used for the scanout tranche filter. */
 static int fourcc_rgb_bpp(uint32_t format);
 /* Feedback wire helpers (defined above the protocol handlers). */
@@ -36,17 +170,13 @@ static void dmabuf_feedback_send_device(struct wl_resource *res, dev_t dev, int 
 
 /* Wire encoders shared by feedback_send and the native encoding tests. */
 static size_t dmabuf_encode_format_entry(uint8_t *out, uint32_t format, uint64_t modifier) {
-    uint32_t pad = 0;
-    memcpy(out, &format, 4);
-    memcpy(out + 4, &pad, 4);
-    memcpy(out + 8, &modifier, 8);
-    return 16u;
+    if (out == NULL) return 0;
+    return (size_t)wmwl_dmabuf_encode_entry(format, modifier, out, 16u);
 }
 
 static size_t dmabuf_encode_device(uint8_t *out, size_t cap, dev_t device) {
-    if (out == NULL || cap < sizeof device) return 0;
-    memcpy(out, &device, sizeof device);
-    return sizeof device;
+    if (out == NULL) return 0;
+    return (size_t)wmwl_dmabuf_encode_device((uint64_t)device, out, cap);
 }
 
 static PFNEGLCREATEIMAGEKHRPROC p_eglCreateImage;
@@ -60,30 +190,17 @@ static void *egl_proc(const char *name) {
 /* Extension names overlap, notably EGL_EXT_device_drm and its
  * render-node sibling. Only whole tokens authorize a device query. */
 static int egl_extension(const char *list, const char *name) {
-    size_t len = strlen(name);
-    if (!list || !len) return 0;
-    for (const char *p = list; (p = strstr(p, name)) != NULL; p += len)
-        if ((p == list || p[-1] == ' ') && (p[len] == ' ' || !p[len])) return 1;
-    return 0;
-}
-
-static int dmabuf_format_priority(uint32_t format) {
-    if (format == DRM_FORMAT_ARGB8888 || format == DRM_FORMAT_XRGB8888) return 0;
-    if (format == DRM_FORMAT_ABGR8888 || format == DRM_FORMAT_XBGR8888) return 1;
-    if (fourcc_rgb_bpp(format) == 4) return 2;
-    return 3;
+    if (!list || !name || !name[0]) return 0;
+    return wmwl_dmabuf_extension_has((const uint8_t *)list, strlen(list),
+                                     (const uint8_t *)name, strlen(name)) != 0u;
 }
 
 /* Fill `out` with up to `cap` indices into `fmts`, prioritizing core 32-bit
  * RGB formats so drivers reporting >32 formats cannot evict ARGB8888/XRGB8888. */
 static int dmabuf_select_format_indices(const EGLint *fmts, int count, int *out, int cap) {
-    int written = 0;
-    for (int prio = 0; prio <= 3 && written < cap; prio++) {
-        for (int i = 0; i < count && written < cap; i++) {
-            if (dmabuf_format_priority((uint32_t)fmts[i]) == prio) out[written++] = i;
-        }
-    }
-    return written;
+    if (count <= 0 || cap <= 0 || out == NULL) return 0;
+    return (int)wmwl_dmabuf_select_formats((const int32_t *)fmts, (size_t)count,
+                                           out, (size_t)count, (uint32_t)cap);
 }
 
 /* Filter out external-only modifiers and keep up to `cap` modifiers, placing
@@ -91,22 +208,12 @@ static int dmabuf_select_format_indices(const EGLint *fmts, int count, int *out,
  * drop it. */
 static int dmabuf_select_modifiers(const EGLuint64KHR *mods, const EGLBoolean *external,
                                    int count, uint64_t *out, int cap) {
-    if (cap <= 0) return 0;
-    int kept = 0;
-    for (int m = 0; m < count; m++) {
-        if (external != NULL && external[m]) continue;
-        if ((uint64_t)mods[m] == DRM_FORMAT_MOD_LINEAR) {
-            out[kept++] = DRM_FORMAT_MOD_LINEAR;
-            break;
-        }
-    }
-    for (int m = 0; m < count && kept < cap; m++) {
-        if (external != NULL && external[m]) continue;
-        uint64_t mod = (uint64_t)mods[m];
-        if (mod == DRM_FORMAT_MOD_LINEAR) continue;
-        out[kept++] = mod;
-    }
-    return kept;
+    if (count <= 0 || cap <= 0 || out == NULL) return 0;
+    const int32_t *ext = external != NULL ? (const int32_t *)external : NULL;
+    size_t ext_len = external != NULL ? (size_t)count : 0u;
+    return (int)wmwl_dmabuf_select_modifiers((const uint64_t *)mods, (size_t)count,
+                                             ext, ext_len, out, (size_t)cap,
+                                             (uint32_t)cap);
 }
 
 void dmabuf_probe(WmwlHost *h) {
@@ -118,14 +225,17 @@ void dmabuf_probe(WmwlHost *h) {
     h->dmabuf_probed = 1;
     h->dmabuf_format_count = 0;
     const char *ext = eglQueryString(h->egl_display, EGL_EXTENSIONS);
-    if (!egl_extension(ext, "EGL_EXT_image_dma_buf_import")) {
+    uint32_t import_ext = egl_extension(ext, "EGL_EXT_image_dma_buf_import") ? 1u : 0u;
+    uint32_t modifiers_ext = egl_extension(ext, "EGL_EXT_image_dma_buf_import_modifiers") ? 1u : 0u;
+    uint32_t probe = wmwl_dmabuf_probe_action(import_ext, modifiers_ext);
+    if (probe == DMABUF_PROBE_ACT_ABORT) {
         fprintf(stderr, "instantwm: EGL_EXT_image_dma_buf_import unavailable; clients will use wl_shm\n");
         return;
     }
     h->dmabuf_import_ok = 1;
-    h->dmabuf_modifiers_ok = egl_extension(ext, "EGL_EXT_image_dma_buf_import_modifiers");
 
-    if (h->dmabuf_modifiers_ok) {
+    if (probe == DMABUF_PROBE_ACT_MODIFIERS) {
+        h->dmabuf_modifiers_ok = 1;
         PFNEGLQUERYDMABUFFORMATSEXTPROC query_formats =
             (PFNEGLQUERYDMABUFFORMATSEXTPROC)egl_proc("eglQueryDmaBufFormatsEXT");
         PFNEGLQUERYDMABUFMODIFIERSEXTPROC query_mods =
@@ -174,6 +284,7 @@ void dmabuf_probe(WmwlHost *h) {
             fprintf(stderr, "instantwm: dmabuf probe kept 0 importable formats (driver reported %d)\n", (int)n);
         }
     } else {
+        h->dmabuf_modifiers_ok = 0;
         /* Legacy import: only single-plane formats with an implicit
          * modifier. ARGB8888/XRGB8888 are the ones every driver accepts. */
         static const uint32_t legacy[] = { DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888 };
@@ -307,24 +418,38 @@ static void dmabuf_feedback_send_tranche(struct wl_resource *res, dev_t dev,
 
 static void feedback_send(WmwlHost *h, struct wl_resource *res) {
     dev_t main_dev = h->dmabuf_main_device;
+    uint64_t counts = wmwl_dmabuf_feedback_counts(
+        h->dmabuf_formats, (size_t)h->dmabuf_format_count,
+        (const int32_t *)(const void *)h->dmabuf_mod_counts,
+        (size_t)h->dmabuf_format_count);
+    uint32_t entries = (uint32_t)counts;
+    uint32_t scanout_entries = (uint32_t)(counts >> 32u);
     /* v4 requires a real main device (clients open it to pick their GPU). A
      * zero dev_t makes Mesa try /dev/char/0:0 and fail EGL init, so never
      * marshal one: dmabuf_register only advertises v4 when a node exists. */
-    if (main_dev == 0) {
-        zwp_linux_dmabuf_feedback_v1_send_done(res);
+    uint32_t plan = wmwl_dmabuf_feedback_plan(
+        main_dev != 0 ? 1u : 0u,
+        h->dmabuf_scanout_device != 0 ? 1u : 0u, scanout_entries);
+    if ((plan & DMABUF_FEEDBACK_ACT_FORMAT_TABLE) == 0u) {
+        if ((plan & DMABUF_FEEDBACK_ACT_DONE) != 0u)
+            zwp_linux_dmabuf_feedback_v1_send_done(res);
         return;
     }
-    int entries = 0;
-    for (int i = 0; i < h->dmabuf_format_count; i++) entries += h->dmabuf_mod_counts[i];
     size_t size = (size_t)entries * 16u;
     int fd = memfd_create("instantwm-dmabuf-feedback", MFD_CLOEXEC);
     if (fd < 0 || (size > 0 && ftruncate(fd, (off_t)size) != 0)) {
         if (fd >= 0) close(fd);
-        zwp_linux_dmabuf_feedback_v1_send_done(res);
+        if ((plan & DMABUF_FEEDBACK_ACT_DONE) != 0u)
+            zwp_linux_dmabuf_feedback_v1_send_done(res);
         return;
     }
     uint8_t *map = size > 0 ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : NULL;
-    if (size > 0 && map == MAP_FAILED) { close(fd); zwp_linux_dmabuf_feedback_v1_send_done(res); return; }
+    if (size > 0 && map == MAP_FAILED) {
+        close(fd);
+        if ((plan & DMABUF_FEEDBACK_ACT_DONE) != 0u)
+            zwp_linux_dmabuf_feedback_v1_send_done(res);
+        return;
+    }
     int n = 0;
     for (int i = 0; i < h->dmabuf_format_count; i++) {
         for (int m = 0; m < h->dmabuf_mod_counts[i]; m++) {
@@ -338,7 +463,8 @@ static void feedback_send(WmwlHost *h, struct wl_resource *res) {
     zwp_linux_dmabuf_feedback_v1_send_format_table(res, fd, (uint32_t)size);
     close(fd);
 
-    dmabuf_feedback_send_device(res, main_dev, 0);
+    if ((plan & DMABUF_FEEDBACK_ACT_MAIN_DEVICE) != 0u)
+        dmabuf_feedback_send_device(res, main_dev, 0);
 
     /* Render/transfer tranche: every importable format/modifier pair, on the
      * main device with flags 0 (the protocol has no separate transfer flag;
@@ -349,30 +475,36 @@ static void feedback_send(WmwlHost *h, struct wl_resource *res) {
      * subset first; the table still carries every entry once. */
     uint16_t *all_indices = entries > 0 ? calloc((size_t)entries, sizeof *all_indices) : NULL;
     uint16_t *scanout_indices = entries > 0 ? calloc((size_t)entries, sizeof *scanout_indices) : NULL;
-    int scanout_count = 0;
-    int idx = 0;
-    for (int i = 0; i < h->dmabuf_format_count; i++) {
-        for (int m = 0; m < h->dmabuf_mod_counts[i]; m++) {
-            if (all_indices != NULL) all_indices[idx] = (uint16_t)idx;
-            if (scanout_indices != NULL && fourcc_rgb_bpp(h->dmabuf_formats[i]) == 4) {
-                scanout_indices[scanout_count++] = (uint16_t)idx;
-            }
-            idx++;
-        }
+    uint32_t all_count = 0;
+    uint32_t scanout_count = 0;
+    if (all_indices != NULL) {
+        uint64_t built = wmwl_dmabuf_feedback_indices(
+            h->dmabuf_formats, (size_t)h->dmabuf_format_count,
+            (const int32_t *)(const void *)h->dmabuf_mod_counts,
+            (size_t)h->dmabuf_format_count,
+            all_indices, (size_t)entries,
+            scanout_indices != NULL ? scanout_indices : NULL,
+            scanout_indices != NULL ? (size_t)entries : 0u);
+        all_count = (uint32_t)built;
+        scanout_count = (uint32_t)(built >> 32u);
     }
-    if (all_indices != NULL && h->dmabuf_scanout_device != 0 && scanout_count > 0) {
+    if ((plan & DMABUF_FEEDBACK_ACT_SCANOUT_TRANCHE) != 0u
+        && all_indices != NULL && scanout_indices != NULL && scanout_count > 0u) {
         dmabuf_feedback_send_tranche(res, h->dmabuf_scanout_device,
             ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT,
-            scanout_indices, scanout_count);
+            scanout_indices, (int)scanout_count);
     }
-    if (all_indices != NULL) {
-        dmabuf_feedback_send_tranche(res, main_dev, 0, all_indices, entries);
-    } else {
-        dmabuf_feedback_send_tranche(res, main_dev, 0, NULL, 0);
+    if ((plan & DMABUF_FEEDBACK_ACT_RENDER_TRANCHE) != 0u) {
+        if (all_indices != NULL) {
+            dmabuf_feedback_send_tranche(res, main_dev, 0, all_indices, (int)all_count);
+        } else {
+            dmabuf_feedback_send_tranche(res, main_dev, 0, NULL, 0);
+        }
     }
     free(all_indices);
     free(scanout_indices);
-    zwp_linux_dmabuf_feedback_v1_send_done(res);
+    if ((plan & DMABUF_FEEDBACK_ACT_DONE) != 0u)
+        zwp_linux_dmabuf_feedback_v1_send_done(res);
 }
 
 static void dmabuf_get_feedback_common(struct wl_client *client, struct wl_resource *res,
@@ -388,25 +520,24 @@ static void dmabuf_get_feedback_common(struct wl_client *client, struct wl_resou
 /* Buffer params                                                              */
 /* ------------------------------------------------------------------------- */
 
-extern int32_t wmwl_dmabuf_params_step(uint32_t state, uint32_t create, uint32_t index);
 _Static_assert(ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED == 0 &&
                ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_IDX == 1 &&
                ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_SET == 2 &&
-               ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE == 3, "Blood params error ABI");
+               ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE == 3 &&
+               ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_FORMAT == 4 &&
+               ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_DIMENSIONS == 5,
+               "Blood params error ABI");
 
 typedef struct WmwlDmabufParams {
     struct wl_resource *resource;
-    uint32_t plane_state;
-    int nplanes;
+    DmabufParamsState state;
     int fds[4];
     uint32_t offsets[4];
     uint32_t strides[4];
-    uint64_t modifiers[4];
-    uint32_t format;             /* set by create*, defaults for checks */
 } WmwlDmabufParams;
 
 static void params_cleanup(WmwlDmabufParams *p) {
-    for (int i = 0; i < p->nplanes; i++) {
+    for (int i = 0; i < (int)p->state.nplanes && i < 4; i++) {
         if (p->fds[i] >= 0) close(p->fds[i]);
         p->fds[i] = -1;
     }
@@ -425,18 +556,21 @@ static void params_add(struct wl_client *client, struct wl_resource *res, int32_
     (void)client;
     WmwlDmabufParams *p = wl_resource_get_user_data(res);
     if (p == NULL) { close(fd); return; }
-    int32_t next = wmwl_dmabuf_params_step(p->plane_state, 0, plane_idx);
-    if (next < 0) {
+    uint64_t modifier = ((uint64_t)modifier_hi << 32) | modifier_lo;
+    uint32_t action = wmwl_dmabuf_params_add(&p->state, plane_idx, modifier);
+    if (action != DMABUF_PARAM_ACT_ADD_OK) {
         close(fd);
-        wl_resource_post_error(res, -next - 1, "cannot add plane %u", plane_idx);
+        int code = ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED;
+        if (action == DMABUF_PARAM_ACT_ADD_ERR_PLANE_IDX)
+            code = ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_IDX;
+        else if (action == DMABUF_PARAM_ACT_ADD_ERR_PLANE_SET)
+            code = ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_SET;
+        wl_resource_post_error(res, code, "cannot add plane %u", plane_idx);
         return;
     }
-    p->plane_state = next;
     p->fds[plane_idx] = fd;
     p->offsets[plane_idx] = offset;
     p->strides[plane_idx] = stride;
-    p->modifiers[plane_idx] = ((uint64_t)modifier_hi << 32) | modifier_lo;
-    if ((int)plane_idx + 1 > p->nplanes) p->nplanes = (int)plane_idx + 1;
 }
 
 /* Shared create/create_immed body. `immediate` means the client passed the
@@ -446,43 +580,45 @@ static void params_create(WmwlHost *h, struct wl_client *client, struct wl_resou
                           uint32_t buffer_id, int immediate) {
     WmwlDmabufParams *p = wl_resource_get_user_data(res);
     if (p == NULL) return;
-    int32_t next = wmwl_dmabuf_params_step(p->plane_state, 1, 0);
-    if (next == -1) {
-        wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED,
-                               "params already used");
-        return;
-    }
-    if (width <= 0 || height <= 0
-        || width > WM_MAX_BUFFER_DIM || height > WM_MAX_BUFFER_DIM
-        || (int64_t)width * (int64_t)height > WM_MAX_BUFFER_PIXELS) {
-        wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_DIMENSIONS,
-                               "invalid dimensions %dx%d", width, height);
-        return;
-    }
-    if (next < 0) {
-        wl_resource_post_error(res, -next - 1, "missing DMA-BUF planes");
+    uint32_t action = wmwl_dmabuf_params_create_prepare(&p->state, width, height);
+    if (action != DMABUF_PARAM_ACT_CREATE_READY) {
+        if (action == DMABUF_PARAM_ACT_CREATE_ERR_INVALID_DIMENSIONS) {
+            wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_DIMENSIONS,
+                                   "invalid dimensions %dx%d", width, height);
+        } else if (action == DMABUF_PARAM_ACT_CREATE_ERR_INCOMPLETE) {
+            wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE,
+                                   "missing DMA-BUF planes");
+        } else if (action == DMABUF_PARAM_ACT_CREATE_ERR_INVALID_FORMAT) {
+            wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_FORMAT,
+                                   "planes use different modifiers");
+        } else {
+            wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED,
+                                   "params already used");
+        }
         return;
     }
     /* The per-plane modifiers from add() are the buffer modifier: they must
      * agree (the v5 rule) and the pair must be advertised. */
-    uint64_t modifier = p->modifiers[0];
-    for (int i = 1; i < p->nplanes; i++) {
-        if (p->modifiers[i] != modifier) {
-            wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_FORMAT,
-                                   "planes use different modifiers");
-            return;
-        }
-    }
+    uint64_t modifier = p->state.modifiers[0];
+    int nplanes = (int)p->state.nplanes;
     (void)flags;
-    p->plane_state = next;
     dmabuf_probe(h);
-    if (!h->dmabuf_import_ok || !dmabuf_supported(h, format, modifier)) {
+    int supported = 0;
+    if (h->dmabuf_import_ok) supported = dmabuf_supported(h, format, modifier) ? 1 : 0;
+    action = wmwl_dmabuf_params_create_finish(
+        &p->state, h->dmabuf_import_ok ? 1u : 0u, supported ? 1u : 0u,
+        immediate ? 1u : 0u);
+    if (action == DMABUF_PARAM_ACT_FAILED || action == DMABUF_PARAM_ACT_FAILED_IMMEDIATE) {
         if (immediate) {
             /* No id was consumed: reply with failed and an inert object is
              * not needed (the protocol allows a failed event here too). */
             struct wl_resource *dead = wl_resource_create(client, &wl_buffer_interface, 1, buffer_id);
             if (dead != NULL) wl_resource_set_implementation(dead, &buffer_impl, NULL, NULL);
         }
+        zwp_linux_buffer_params_v1_send_failed(res);
+        return;
+    }
+    if (action != DMABUF_PARAM_ACT_CREATED && action != DMABUF_PARAM_ACT_CREATED_IMMEDIATE) {
         zwp_linux_buffer_params_v1_send_failed(res);
         return;
     }
@@ -504,15 +640,15 @@ static void params_create(WmwlHost *h, struct wl_client *client, struct wl_resou
     b->h = height;
     b->format = format;
     b->modifier = modifier;
-    b->nplanes = p->nplanes;
+    b->nplanes = nplanes;
     b->egl_image = EGL_NO_IMAGE_KHR;
-    for (int i = 0; i < p->nplanes; i++) {
+    for (int i = 0; i < nplanes; i++) {
         b->plane_fd[i] = p->fds[i];
         b->plane_offset[i] = p->offsets[i];
         b->plane_stride[i] = p->strides[i];
         p->fds[i] = -1;
     }
-    p->nplanes = 0;
+    wmwl_dmabuf_params_take_planes(&p->state);
     wl_list_insert(&h->buffers, &b->link);
     wl_resource_set_implementation(bres, &buffer_impl, b, buffer_resource_destroy);
     if (!immediate) zwp_linux_buffer_params_v1_send_created(res, bres);
@@ -576,10 +712,11 @@ void dmabuf_bind(struct wl_client *client, void *data, uint32_t version, uint32_
     wl_resource_set_implementation(res, &dmabuf_impl, h, NULL);
     /* v1/v2: format only. v3: format + modifier. v4: the feedback object
      * carries the format table instead. */
-    if (version < 4) {
+    uint32_t plan = wmwl_dmabuf_bind_plan(version);
+    if ((plan & DMABUF_BIND_ACT_FORMATS) != 0u) {
         for (int i = 0; i < h->dmabuf_format_count; i++) {
             zwp_linux_dmabuf_v1_send_format(res, h->dmabuf_formats[i]);
-            if (version >= 3) {
+            if ((plan & DMABUF_BIND_ACT_MODIFIERS) != 0u) {
                 for (int m = 0; m < h->dmabuf_mod_counts[i]; m++) {
                     uint64_t mod = h->dmabuf_mods[i][m];
                     zwp_linux_dmabuf_v1_send_modifier(res, h->dmabuf_formats[i],
@@ -604,8 +741,7 @@ static EGLint dmabuf_plane_fd_attr(int plane) {
 GLuint dmabuf_texture(WmwlBuffer *b) {
     WmwlHost *h = &g_host;
     if (b->tex_valid) return b->tex;
-    if (b->w <= 0 || b->h <= 0 || b->w > WM_MAX_BUFFER_DIM || b->h > WM_MAX_BUFFER_DIM
-        || (int64_t)b->w * (int64_t)b->h > WM_MAX_BUFFER_PIXELS) return 0;
+    if (wmwl_dmabuf_dimensions_valid(b->w, b->h) == 0u) return 0;
     if (h->egl_display == EGL_NO_DISPLAY || !h->gl_ready) return 0;
     if (p_eglCreateImage == NULL) p_eglCreateImage = (PFNEGLCREATEIMAGEKHRPROC)egl_proc("eglCreateImageKHR");
     if (p_eglDestroyImage == NULL) p_eglDestroyImage = (PFNEGLDESTROYIMAGEKHRPROC)egl_proc("eglDestroyImageKHR");
@@ -628,7 +764,9 @@ GLuint dmabuf_texture(WmwlBuffer *b) {
             attrs[n++] = (EGLint)b->plane_offset[i];
             attrs[n++] = base + 2; /* PITCH */
             attrs[n++] = (EGLint)b->plane_stride[i];
-            if (h->dmabuf_modifiers_ok && b->modifier != DRM_FORMAT_MOD_INVALID) {
+            if (wmwl_dmabuf_modifier_attrs_enabled(
+                    h->dmabuf_modifiers_ok ? 1u : 0u,
+                    b->modifier != DRM_FORMAT_MOD_INVALID ? 1u : 0u) != 0u) {
                 attrs[n++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT + i * 2;
                 attrs[n++] = (EGLint)(b->modifier & 0xFFFFFFFFu);
                 attrs[n++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT + i * 2;
@@ -683,7 +821,10 @@ typedef struct WmwlSyncTimeline {
  * handles stay valid for the wait/signal, fds do not survive event-loop
  * dispatch (the test harness reuses low fd numbers). */
 static int sync_import_fd(int fd) {
-    if (fd < 0 || g_host.drm_fd < 0) { if (fd >= 0) close(fd); return -1; }
+    if (wmwl_sync_should_import(fd >= 0 ? 1u : 0u, g_host.drm_fd >= 0 ? 1u : 0u) == 0u) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
     uint32_t handle = 0;
     int rc = drmSyncobjFDToHandle(g_host.drm_fd, fd, &handle);
     close(fd);
@@ -696,22 +837,29 @@ static void sync_handle_drop(WmwlHost *h, int handle) {
 }
 
 static int sync_point_ready(WmwlHost *h, int handle, uint64_t point) {
-    if (handle < 0) return 1;
-    if (h->drm_fd < 0) return 1; /* no render node: cannot wait, do not stall */
-    uint32_t hd = (uint32_t)handle;
-    int rc = drmSyncobjTimelineWait(h->drm_fd, &hd, &point, 1, 0,
-                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
-    return rc == 0;
+    int handle_valid = handle >= 0;
+    int drm_available = h->drm_fd >= 0;
+    int kernel_ready = 0;
+    if (handle_valid && drm_available) {
+        uint32_t hd = (uint32_t)handle;
+        int rc = drmSyncobjTimelineWait(h->drm_fd, &hd, &point, 1, 0,
+                                        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+        kernel_ready = rc == 0;
+    }
+    return wmwl_sync_point_ready_decision(
+        handle_valid ? 1u : 0u, drm_available ? 1u : 0u,
+        kernel_ready ? 1u : 0u) != 0u;
 }
 
 static void sync_signal(WmwlHost *h, int handle, uint64_t point) {
-    if (handle < 0 || h->drm_fd < 0) return;
+    if (wmwl_sync_signal_allowed(handle >= 0 ? 1u : 0u,
+                                 h->drm_fd >= 0 ? 1u : 0u) == 0u) return;
     uint32_t hd = (uint32_t)handle;
     drmSyncobjTimelineSignal(h->drm_fd, &hd, &point, 1);
 }
 
 int sync_surface_ready(WmwlSurface *s) {
-    return !s->acquire_set || !s->acquire_blocked;
+    return wmwl_sync_surface_ready(&s->sync) != 0u;
 }
 
 /* Signal a release point: the client's release timeline must advance whenever
@@ -722,22 +870,10 @@ static void sync_release_signal(WmwlHost *h, int handle, uint64_t point) {
     sync_signal(h, handle, point);
 }
 
-/* Move the pending acquire/release points onto the current buffer. */
-static void sync_apply_pending(WmwlSurface *s) {
-    if (s->pending_acquire_set) {
-        s->acquire_handle = s->pending_acquire_handle;
-        s->acquire_point = s->pending_acquire_point;
-        s->acquire_set = 1;
-        s->acquire_blocked = 1;
-        s->pending_acquire_handle = -1;
-        s->pending_acquire_set = 0;
-    }
-    if (s->pending_release_set) {
-        s->release_handle = s->pending_release_handle;
-        s->release_point = s->pending_release_point;
-        s->release_set = 1;
-        s->pending_release_handle = -1;
-        s->pending_release_set = 0;
+static void sync_remove_source(WmwlSyncState *state) {
+    if (state->acquire_source != NULL) {
+        wl_event_source_remove(state->acquire_source);
+        state->acquire_source = NULL;
     }
 }
 
@@ -751,15 +887,15 @@ void sync_pump(WmwlHost *h) {
         /* A held commit keeps its points pending with the buffer (the switch
          * happens later in surface_ext_presented): apply them once it is
          * current, never to the buffer that is still on screen. */
-        if (!s->attach_pending && s->pending_buffer == NULL &&
-            (s->pending_acquire_set || s->pending_release_set)) {
-            sync_apply_pending(s);
-        }
+        uint32_t can_apply = (!s->attach_pending && s->pending_buffer == NULL) ? 1u : 0u;
+        (void)wmwl_sync_pump_apply(&s->sync, can_apply);
         /* A fence that signals during submission belongs to the next
          * frame. Drawing, feedback and release must see the same answer. */
-        if (s->acquire_set) {
-            s->acquire_blocked = !sync_point_ready(h, s->acquire_handle, s->acquire_point);
-            if (!s->acquire_blocked) mark_dirty(h);
+        if (s->sync.acquire_set != 0u) {
+            int ready = sync_point_ready(h, s->sync.acquire_handle,
+                                         s->sync.acquire_point);
+            uint32_t action = wmwl_sync_pump_sample(&s->sync, ready ? 1u : 0u);
+            if ((action & SYNC_ACT_MARK_DIRTY) != 0u) mark_dirty(h);
         }
     }
 }
@@ -769,87 +905,65 @@ void sync_pump(WmwlHost *h) {
  * are dropped, and the syncobj surface object is made inert so it cannot
  * dereference the freed surface. */
 void sync_surface_reset(WmwlSurface *s) {
-    if (s->acquire_source != NULL) {
-        wl_event_source_remove(s->acquire_source);
-        s->acquire_source = NULL;
-    }
-    if (s->release_set) sync_release_signal(s->host, s->release_handle, s->release_point);
-    if (s->pending_release_set) sync_release_signal(s->host, s->pending_release_handle, s->pending_release_point);
-    sync_handle_drop(s->host, s->acquire_handle);
-    sync_handle_drop(s->host, s->release_handle);
-    sync_handle_drop(s->host, s->pending_acquire_handle);
-    sync_handle_drop(s->host, s->pending_release_handle);
-    s->acquire_handle = -1;
-    s->release_handle = -1;
-    s->pending_acquire_handle = -1;
-    s->pending_release_handle = -1;
-    s->acquire_set = 0;
-    s->release_set = 0;
-    s->pending_acquire_set = 0;
-    s->pending_release_set = 0;
-    if (s->syncobj_res != NULL) {
-        struct wl_resource *r = s->syncobj_res;
-        s->syncobj_res = NULL;
-        wl_resource_set_user_data(r, NULL);
+    WmwlSyncState old = s->sync;
+    uint32_t action = wmwl_sync_surface_reset(&s->sync);
+    if ((action & SYNC_ACT_REMOVE_SOURCE) != 0u) sync_remove_source(&s->sync);
+    if ((action & SYNC_ACT_SIGNAL_RELEASE) != 0u)
+        sync_release_signal(s->host, old.release_handle, old.release_point);
+    if ((action & SYNC_ACT_SIGNAL_PENDING_RELEASE) != 0u)
+        sync_release_signal(s->host, old.pending_release_handle, old.pending_release_point);
+    if ((action & SYNC_ACT_DROP_ACQUIRE) != 0u)
+        sync_handle_drop(s->host, old.acquire_handle);
+    if ((action & SYNC_ACT_DROP_RELEASE) != 0u)
+        sync_handle_drop(s->host, old.release_handle);
+    if ((action & SYNC_ACT_DROP_PENDING_ACQUIRE) != 0u)
+        sync_handle_drop(s->host, old.pending_acquire_handle);
+    if ((action & SYNC_ACT_DROP_PENDING_RELEASE) != 0u)
+        sync_handle_drop(s->host, old.pending_release_handle);
+    if ((action & SYNC_ACT_DETACH_RESOURCE) != 0u && old.syncobj_res != NULL) {
+        wl_resource_set_user_data(old.syncobj_res, NULL);
     }
 }
 
 void sync_surface_commit(WmwlSurface *s) {
-    if (s->syncobj_res == NULL) {
-        s->attach_pending = 0;
-        return;
-    }
-    WmwlBuffer *committed = s->pending_detach ? NULL :
-        (s->pending_buffer ? s->pending_buffer : s->buffer);
-    if (s->attach_pending && !s->pending_acquire_set && committed != NULL) {
-        wl_resource_post_error(s->syncobj_res,
+    int committed = !s->pending_detach &&
+        (s->pending_buffer != NULL || s->buffer != NULL);
+    WmwlSyncState old = s->sync;
+    uint32_t action = wmwl_sync_surface_commit(
+        &s->sync, s->attach_pending ? 1u : 0u,
+        committed ? 1u : 0u, s->pending_buffer != NULL ? 1u : 0u);
+    if ((action & SYNC_ACT_ERR_NO_ACQUIRE) != 0u) {
+        wl_resource_post_error(old.syncobj_res,
                                WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_ACQUIRE_POINT,
                                "buffer committed without acquire point");
     }
-    if (s->pending_acquire_set && committed == NULL) {
-        wl_resource_post_error(s->syncobj_res,
+    if ((action & SYNC_ACT_ERR_NO_BUFFER) != 0u) {
+        wl_resource_post_error(old.syncobj_res,
                                WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_BUFFER,
                                "acquire point without buffer");
     }
-    if (!s->attach_pending) return;
-    if (s->pending_buffer != NULL) {
-        /* fifo/commit-timing holds this buffer: its points belong to it and
-         * are applied by sync_pump once the buffer becomes current. Applying
-         * them now would gate the old buffer on the new buffer's timeline. */
-        s->attach_pending = 0;
-        return;
-    }
     /* This commit supersedes the previous points: signal the old release
      * point before dropping the handle (the old buffer will not be drawn). */
-    if (s->release_set) sync_release_signal(s->host, s->release_handle, s->release_point);
-    if (s->acquire_source != NULL) {
-        wl_event_source_remove(s->acquire_source);
-        s->acquire_source = NULL;
-    }
-    sync_handle_drop(s->host, s->acquire_handle);
-    sync_handle_drop(s->host, s->release_handle);
-    s->acquire_handle = -1;
-    s->release_handle = -1;
-    s->acquire_set = 0;
-    s->release_set = 0;
-    sync_apply_pending(s);
-    s->attach_pending = 0;
+    if ((action & SYNC_ACT_SIGNAL_RELEASE) != 0u)
+        sync_release_signal(s->host, old.release_handle, old.release_point);
+    if ((action & SYNC_ACT_REMOVE_SOURCE) != 0u) sync_remove_source(&s->sync);
+    if ((action & SYNC_ACT_DROP_ACQUIRE) != 0u)
+        sync_handle_drop(s->host, old.acquire_handle);
+    if ((action & SYNC_ACT_DROP_RELEASE) != 0u)
+        sync_handle_drop(s->host, old.release_handle);
+    if ((action & SYNC_ACT_CLEAR_ATTACH_PENDING) != 0u) s->attach_pending = 0;
 }
 
 void sync_surface_presented(WmwlSurface *s) {
-    if (!s->acquire_set) return;
-    if (!sync_surface_ready(s)) return;
-    if (s->release_set) sync_release_signal(s->host, s->release_handle, s->release_point);
-    if (s->acquire_source != NULL) {
-        wl_event_source_remove(s->acquire_source);
-        s->acquire_source = NULL;
-    }
-    sync_handle_drop(s->host, s->acquire_handle);
-    sync_handle_drop(s->host, s->release_handle);
-    s->acquire_handle = -1;
-    s->release_handle = -1;
-    s->acquire_set = 0;
-    s->release_set = 0;
+    WmwlSyncState old = s->sync;
+    uint32_t action = wmwl_sync_surface_presented(&s->sync);
+    if ((action & SYNC_ACT_SIGNAL_RELEASE) != 0u)
+        sync_release_signal(s->host, old.release_handle, old.release_point);
+    if ((action & SYNC_ACT_REMOVE_SOURCE) != 0u) sync_remove_source(&s->sync);
+    if ((action & SYNC_ACT_DROP_ACQUIRE) != 0u)
+        sync_handle_drop(s->host, old.acquire_handle);
+    if ((action & SYNC_ACT_DROP_RELEASE) != 0u)
+        sync_handle_drop(s->host, old.release_handle);
 }
 
 /* --- syncobj resources --- */
@@ -878,39 +992,46 @@ static void syncobj_import_timeline(struct wl_client *client, struct wl_resource
 
 static void syncobj_surface_resource_destroy(struct wl_resource *res) {
     WmwlSurface *s = wl_resource_get_user_data(res);
-    if (s == NULL) return;
-    if (s->syncobj_res == res) s->syncobj_res = NULL;
+    uint64_t token = (uint64_t)(uintptr_t)res;
+    if (s == NULL) {
+        WmwlSyncState dummy;
+        wmwl_dmabuf_sync_init(&dummy);
+        (void)wmwl_sync_surface_destroy(&dummy, token, 0u);
+        return;
+    }
+    WmwlSyncState old = s->sync;
     /* Committed points keep working (the protocol says they are not unset),
      * but points staged since the last commit are discarded: signal the
      * pending release so a client waiting on it cannot stall. */
-    if (s->pending_release_set) sync_release_signal(s->host, s->pending_release_handle, s->pending_release_point);
-    sync_handle_drop(s->host, s->pending_acquire_handle);
-    sync_handle_drop(s->host, s->pending_release_handle);
-    s->pending_acquire_handle = -1;
-    s->pending_release_handle = -1;
-    s->pending_acquire_set = 0;
-    s->pending_release_set = 0;
+    uint32_t action = wmwl_sync_surface_destroy(&s->sync, token, 1u);
+    if ((action & SYNC_ACT_SIGNAL_PENDING_RELEASE) != 0u)
+        sync_release_signal(s->host, old.pending_release_handle, old.pending_release_point);
+    if ((action & SYNC_ACT_DROP_PENDING_ACQUIRE) != 0u)
+        sync_handle_drop(s->host, old.pending_acquire_handle);
+    if ((action & SYNC_ACT_DROP_PENDING_RELEASE) != 0u)
+        sync_handle_drop(s->host, old.pending_release_handle);
 }
 
 static void syncobj_set_point(struct wl_resource *res, struct wl_resource *timeline,
                               uint32_t hi, uint32_t lo, int acquire) {
     WmwlSurface *s = wl_resource_get_user_data(res);
-    if (s == NULL) return;
+    uint64_t point = ((uint64_t)hi << 32) | lo;
+    if (s == NULL) {
+        WmwlSyncState dummy;
+        wmwl_dmabuf_sync_init(&dummy);
+        (void)wmwl_sync_point_set(&dummy, 0u, acquire ? 1u : 0u, -1, point);
+        return;
+    }
     WmwlSyncTimeline *t = timeline != NULL ? wl_resource_get_user_data(timeline) : NULL;
     int fd = t != NULL && t->fd >= 0 ? fcntl(t->fd, F_DUPFD_CLOEXEC, 0) : -1;
     int handle = sync_import_fd(fd);
-    uint64_t point = ((uint64_t)hi << 32) | lo;
-    if (acquire) {
-        sync_handle_drop(s->host, s->pending_acquire_handle);
-        s->pending_acquire_handle = handle;
-        s->pending_acquire_point = point;
-        s->pending_acquire_set = 1;
-    } else {
-        sync_handle_drop(s->host, s->pending_release_handle);
-        s->pending_release_handle = handle;
-        s->pending_release_point = point;
-        s->pending_release_set = 1;
-    }
+    WmwlSyncState old = s->sync;
+    uint32_t action = wmwl_sync_point_set(
+        &s->sync, 1u, acquire ? 1u : 0u, handle, point);
+    if ((action & SYNC_ACT_DROP_PENDING_ACQUIRE) != 0u)
+        sync_handle_drop(s->host, old.pending_acquire_handle);
+    if ((action & SYNC_ACT_DROP_PENDING_RELEASE) != 0u)
+        sync_handle_drop(s->host, old.pending_release_handle);
 }
 
 static void syncobj_set_acquire(struct wl_client *client, struct wl_resource *res,
@@ -934,7 +1055,10 @@ static const struct wp_linux_drm_syncobj_surface_v1_interface syncobj_surface_im
 static void syncobj_get_surface(struct wl_client *client, struct wl_resource *res,
                                 uint32_t id, struct wl_resource *surface) {
     WmwlSurface *s = wl_resource_get_user_data(surface);
-    if (s != NULL && s->syncobj_res != NULL) {
+    uint32_t decide = wmwl_sync_get_surface_decide(
+        s != NULL ? 1u : 0u,
+        (s != NULL && s->sync.syncobj_res != NULL) ? 1u : 0u);
+    if (decide == SYNC_GET_ACT_SURFACE_EXISTS) {
         wl_resource_post_error(res, WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_ERROR_SURFACE_EXISTS,
                                "surface already has a syncobj object");
         return;
@@ -942,7 +1066,7 @@ static void syncobj_get_surface(struct wl_client *client, struct wl_resource *re
     struct wl_resource *r = wl_resource_create(client, &wp_linux_drm_syncobj_surface_v1_interface,
                                               wl_resource_get_version(res), id);
     if (r == NULL) { wl_client_post_no_memory(client); return; }
-    if (s != NULL) s->syncobj_res = r;
+    if (s != NULL) s->sync.syncobj_res = r;
     wl_resource_set_implementation(r, &syncobj_surface_impl, s, syncobj_surface_resource_destroy);
 }
 
@@ -1001,28 +1125,29 @@ static void wl_drm_create_prime_buffer(struct wl_client *client, struct wl_resou
                                        int32_t offset1, int32_t stride1, int32_t offset2,
                                        int32_t stride2) {
     WmwlHost *h = wl_resource_get_user_data(res);
-    if (h == NULL || fd < 0) {
+    int host_valid = h != NULL;
+    int fd_valid = fd >= 0;
+    /* Mesa wl_drm v2 carries no modifier. Let EGL infer the layout from
+     * the fd. Explicit modifier validation belongs to linux-dmabuf. */
+    int known = 0;
+    if (host_valid && fd_valid) known = dmabuf_format_supported(h, format);
+    uint64_t plan = wmwl_wl_drm_prime_plan(
+        host_valid ? 1u : 0u, fd_valid ? 1u : 0u, width, height,
+        known ? 1u : 0u, (host_valid && h->dmabuf_import_ok) ? 1u : 0u,
+        offset0, stride0, offset1, stride1, offset2, stride2);
+    uint32_t action = (uint32_t)plan;
+    int nplanes = (int)(plan >> 32u);
+    if (action == WL_DRM_PRIME_ACT_ERROR) {
         if (fd >= 0) close(fd);
         wl_resource_post_error(res, 0, "wl_drm invalid prime buffer");
         return;
     }
-    /* Mesa wl_drm v2 carries no modifier. Let EGL infer the layout from
-     * the fd. Explicit modifier validation belongs to linux-dmabuf. */
-    int known = dmabuf_format_supported(h, format);
-    int width_ok = width > 0 && height > 0
-        && width <= WM_MAX_BUFFER_DIM && height <= WM_MAX_BUFFER_DIM
-        && (int64_t)width * (int64_t)height <= WM_MAX_BUFFER_PIXELS;
-    if (!width_ok || !h->dmabuf_import_ok || !known || offset0 < 0 || stride0 <= 0 ||
-        stride1 < 0 || stride2 < 0 || (stride1 && offset1 < 0) ||
-        (stride2 && (!stride1 || offset2 < 0))) {
+    if (action == WL_DRM_PRIME_ACT_REJECT) {
         close(fd);
         struct wl_resource *dead = wl_resource_create(client, &wl_buffer_interface, 1, id);
         if (dead != NULL) wl_resource_set_implementation(dead, &buffer_impl, NULL, NULL);
         return;
     }
-    int nplanes = 1;
-    if (stride1 > 0 && offset1 >= 0) nplanes = 2;
-    if (stride2 > 0 && offset2 >= 0) nplanes = 3;
     struct wl_resource *bres = wl_resource_create(client, &wl_buffer_interface, 1, id);
     if (bres == NULL) { close(fd); wl_client_post_no_memory(client); return; }
     WmwlBuffer *b = calloc(1, sizeof *b);
@@ -1069,17 +1194,23 @@ void wl_drm_bind(struct wl_client *client, void *data, uint32_t version, uint32_
     struct wl_resource *res = wl_resource_create(client, &wl_drm_interface, version, id);
     if (res == NULL) { wl_client_post_no_memory(client); return; }
     wl_resource_set_implementation(res, &wl_drm_impl, h, NULL);
-    const char *name = h->wl_drm_device[0] != 0 ? h->wl_drm_device : "drm-test";
-    wl_drm_send_device(res, name);
+    uint32_t plan = wmwl_wl_drm_bind_plan(
+        version, h->dmabuf_import_ok ? 1u : 0u, (uint32_t)h->dmabuf_format_count);
+    if ((plan & WL_DRM_BIND_ACT_DEVICE) != 0u) {
+        const char *name = h->wl_drm_device[0] != 0 ? h->wl_drm_device : "drm-test";
+        wl_drm_send_device(res, name);
+    }
     uint32_t last_format = 0;
     int have_last = 0;
-    for (int i = 0; i < h->dmabuf_format_count; i++) {
-        if (have_last && h->dmabuf_formats[i] == last_format) continue;
-        wl_drm_send_format(res, h->dmabuf_formats[i]);
-        last_format = h->dmabuf_formats[i];
-        have_last = 1;
+    if ((plan & WL_DRM_BIND_ACT_FORMATS) != 0u) {
+        for (int i = 0; i < h->dmabuf_format_count; i++) {
+            if (have_last && h->dmabuf_formats[i] == last_format) continue;
+            wl_drm_send_format(res, h->dmabuf_formats[i]);
+            last_format = h->dmabuf_formats[i];
+            have_last = 1;
+        }
     }
-    if (version >= 2 && h->dmabuf_import_ok && h->dmabuf_format_count > 0) {
+    if ((plan & WL_DRM_BIND_ACT_CAPABILITIES) != 0u) {
         wl_drm_send_capabilities(res, 1u /* prime */);
     }
 }
@@ -1217,17 +1348,7 @@ void syncobj_teardown(WmwlHost *h) {
 /* Bytes per pixel for single-plane packed RGB formats a memfd can back;
  * 0 for everything else (multi-plane or unknown). */
 static int fourcc_rgb_bpp(uint32_t format) {
-    switch (format) {
-    case DRM_FORMAT_ARGB8888: case DRM_FORMAT_XRGB8888:
-    case DRM_FORMAT_ABGR8888: case DRM_FORMAT_XBGR8888:
-    case DRM_FORMAT_RGBA8888: case DRM_FORMAT_RGBX8888:
-    case DRM_FORMAT_BGRA8888: case DRM_FORMAT_BGRX8888:
-        return 4;
-    case DRM_FORMAT_RGB565: case DRM_FORMAT_BGR565:
-        return 2;
-    default:
-        return 0;
-    }
+    return (int)wmwl_dmabuf_rgb_bpp(format);
 }
 
 /* Whether eglCreateImageKHR accepts (format, modifier) at all, using a
@@ -1249,7 +1370,9 @@ int dmabuf_can_import(WmwlHost *h, uint32_t format, uint64_t modifier) {
     attrs[n++] = EGL_DMA_BUF_PLANE0_FD_EXT; attrs[n++] = fd;
     attrs[n++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT; attrs[n++] = 0;
     attrs[n++] = EGL_DMA_BUF_PLANE0_PITCH_EXT; attrs[n++] = 64 * 4;
-    if (h->dmabuf_modifiers_ok && modifier != DRM_FORMAT_MOD_INVALID) {
+    if (wmwl_dmabuf_modifier_attrs_enabled(
+            h->dmabuf_modifiers_ok ? 1u : 0u,
+            modifier != DRM_FORMAT_MOD_INVALID ? 1u : 0u) != 0u) {
         attrs[n++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT; attrs[n++] = (EGLint)(modifier & 0xFFFFFFFFu);
         attrs[n++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT; attrs[n++] = (EGLint)(modifier >> 32);
     }
@@ -1258,118 +1381,4 @@ int dmabuf_can_import(WmwlHost *h, uint32_t format, uint64_t modifier) {
     if (img != EGL_NO_IMAGE_KHR && p_eglDestroyImage != NULL) p_eglDestroyImage(h->egl_display, img);
     close(fd);
     return img != EGL_NO_IMAGE_KHR;
-}
-
-/* Every advertised single-plane RGB format/modifier must be importable.
- * -1 when the environment cannot check (nothing advertised, or the EGL stack
- * refuses memfd imports entirely), 0 when some advertised entry failed, 1
- * when all passed. */
-int32_t wmwl_test_dmabuf_import(uint64_t handle) {
-    WmwlHost *h = host_of(handle);
-    if (h == NULL) return 0;
-    dmabuf_probe(h);
-    if (h->dmabuf_format_count == 0 || !h->dmabuf_import_ok) return -1;
-    int tried = 0, ok = 0;
-    for (int i = 0; i < h->dmabuf_format_count; i++) {
-        if (fourcc_rgb_bpp(h->dmabuf_formats[i]) == 0) continue;
-        for (int m = 0; m < h->dmabuf_mod_counts[i]; m++) {
-            tried++;
-            if (dmabuf_can_import(h, h->dmabuf_formats[i], h->dmabuf_mods[i][m])) ok++;
-        }
-    }
-    if (tried == 0) return -1;
-    if (ok == 0) {
-        fprintf(stderr, "instantwm[test]: EGL cannot import memfd dma-bufs here, skipping\n");
-        return -1;
-    }
-    if (ok != tried) {
-        fprintf(stderr, "instantwm[test]: %d of %d advertised dmabuf entries failed to import\n",
-                tried - ok, tried);
-        return 0;
-    }
-    return 1;
-}
-
-/* Serialization hooks for the native Blood tests: the exact bytes written
- * into the feedback table / device arrays, independent of EGL/DRM. */
-int32_t wmwl_test_dmabuf_encode_entry(uint32_t format, uint64_t modifier,
-                                      uint8_t *out, size_t cap) {
-    if (out == NULL || cap < 16u) return 0;
-    dmabuf_encode_format_entry(out, format, modifier);
-    return 16;
-}
-
-int32_t wmwl_test_dmabuf_encode_device(uint64_t device_bits, uint8_t *out, size_t cap) {
-    return (int32_t)dmabuf_encode_device(out, cap, (dev_t)device_bits);
-}
-
-/* Deterministic format/modifier table for protocol tests on headless hosts
- * without an import-capable EGL stack. Production probing is unchanged: this
- * only fills an empty table with three linear formats (two 32-bit RGB and one
- * 16-bit RGB) so feedback/tranche/wl_drm protocol behavior can be checked
- * without a GPU. */
-int32_t wmwl_test_dmabuf_seed_formats(uint64_t handle) {
-    WmwlHost *h = host_of(handle);
-    if (h == NULL) return 0;
-    if (h->dmabuf_format_count == 0) {
-        h->dmabuf_probed = 1;
-        h->dmabuf_import_ok = 1;
-        h->dmabuf_format_count = 3;
-        const uint32_t fmts[3] = { DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DRM_FORMAT_RGB565 };
-        for (int i = 0; i < 3; i++) {
-            h->dmabuf_formats[i] = fmts[i];
-            h->dmabuf_mod_counts[i] = 1;
-            h->dmabuf_mods[i][0] = DRM_FORMAT_MOD_LINEAR;
-        }
-    }
-    return h->dmabuf_format_count > 0 ? 1 : 0;
-}
-
-int32_t wmwl_test_dmabuf_select_priority(void) {
-    if (egl_extension("EGL_EXT_device_drm_render_node", "EGL_EXT_device_drm") ||
-        !egl_extension("A EGL_EXT_device_drm B", "EGL_EXT_device_drm") ||
-        dmabuf_plane_fd_attr(3) != EGL_DMA_BUF_PLANE3_FD_EXT ||
-        dmabuf_plane_fd_attr(3) + 2 != EGL_DMA_BUF_PLANE3_PITCH_EXT) return 0;
-    EGLint fmts[40];
-    for (int i = 0; i < 38; i++) fmts[i] = DRM_FORMAT_NV12;
-    fmts[38] = DRM_FORMAT_XRGB8888;
-    fmts[39] = DRM_FORMAT_ARGB8888;
-    int order[40];
-    int n = dmabuf_select_format_indices(fmts, 40, order, 32);
-    if (n != 32) return 0;
-    if (fmts[order[0]] != DRM_FORMAT_XRGB8888) return 0;
-    if (fmts[order[1]] != DRM_FORMAT_ARGB8888) return 0;
-
-    EGLuint64KHR mods[24];
-    EGLBoolean ext[24];
-    for (int i = 0; i < 24; i++) {
-        mods[i] = (EGLuint64KHR)(0x100u + (unsigned)i);
-        ext[i] = i == 0 ? EGL_TRUE : EGL_FALSE;
-    }
-    mods[23] = DRM_FORMAT_MOD_LINEAR;
-    ext[23] = EGL_FALSE;
-    uint64_t picked[16];
-    int kept = dmabuf_select_modifiers(mods, ext, 24, picked, 16);
-    if (kept != 16) return 0;
-    if (picked[0] != DRM_FORMAT_MOD_LINEAR) return 0;
-    for (int i = 0; i < kept; i++) {
-        if (picked[i] == 0x100u) return 0; /* external-only modifier must be skipped */
-    }
-    return 1;
-}
-
-int32_t wmwl_test_wl_drm_enable(uint64_t handle) {
-    WmwlHost *h = host_of(handle);
-    if (h == NULL || h->display == NULL) return 0;
-    const char *device = h->drm_node_path;
-    if (device[0] == 0) device = "/dev/dri/renderD128";
-    wl_drm_register_with_device(h, device);
-    return h->wl_drm_global != NULL ? 1 : 0;
-}
-
-int32_t wmwl_test_dmabuf_set_scanout(uint64_t handle, uint64_t device_bits) {
-    WmwlHost *h = host_of(handle);
-    if (h == NULL) return 0;
-    h->dmabuf_scanout_device = (dev_t)device_bits;
-    return 1;
 }

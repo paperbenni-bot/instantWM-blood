@@ -1,0 +1,1085 @@
+namespace instantwm
+
+// Verification models and direct transition tests for
+// backend/dmabuf_policy.blood.
+//
+// Model bounds:
+// - DmabufParamsModel: one params object; plane_state low four-bit membership
+//   plus used bit, plane count 0..4 and one modifier bit per plane; four plane
+//   indices and seven create patterns (valid, unsupported, zero/too-large
+//   dimensions, import failure, immediate created/failed). Live fds, metadata
+//   arrays, resource creation and allocation failure stay in C.
+// - DmabufFeedbackModel: four small fixed format/modifier table patterns,
+//   main-/scanout-device presence and linux-dmabuf versions 1..4; checks
+//   feedback reachability, entry/scanout counts, index allocation and bind
+//   version gating. Wire sends, memfd/mmap failures and device ids stay C.
+// - DmabufProbeModel: EGL import/modifiers extension booleans, wl_drm bind
+//   version 1/2, import_ok, format count 0..2 and eight prime-buffer request
+//   patterns; checks probe action, bind capabilities/format gating and prime
+//   error/reject/create with plane count. Real EGL queries, DRM fds, device
+//   nodes, libdrm calls and memory allocation stay C.
+// - DmabufSyncModel: one surface with live/dead lifetime, live syncobj token
+//   0/1, unimported (-1) or imported (1) sync handles, two point values,
+//   staged/current acquire/release sets, commit flag combinations and pump
+//   gating inputs; checks commit errors, held commits, presentation/destroy
+//   release signalling and handle-drop actions, stale surface no-ops, duplicate
+//   get_surface, pending point replacement and readiness fallback. Real
+//   wl_resource/fd/syncobj handles, kernel ioctls, poll timing and wire events
+//   stay C.
+
+// ---------------------------------------------------------------------------
+// DmabufParamsModel
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct DmabufParamsModelState {
+    pub plane_state: u32,
+    pub nplanes: u32,
+    pub mod_mask: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum DmabufParamsModelAction {
+    Add(u32, bool),
+    Create(u32),
+}
+
+@derive(std.Copy)
+pub struct DmabufParamsModel {}
+
+pub const DMABUF_PARAMS_MODEL_CREATE_PATTERNS: u32 = 8u32
+
+fn params_model_prod(state: DmabufParamsModelState) -> DmabufParamsState {
+    let prod = DmabufParamsState.empty()
+    prod.plane_state = state.plane_state
+    prod.nplanes = state.nplanes
+    let i: u32 = 0u32
+    while i < 4u32 {
+        if (state.mod_mask & (1u32 << i)) != 0u32 {
+            prod.modifiers[i.to_u64()] = 1u64
+        } else {
+            prod.modifiers[i.to_u64()] = 0u64
+        }
+        i += 1u32
+    }
+    prod
+}
+
+fn params_model_pattern_ok(pattern: u32) -> bool {
+    pattern == 0u32 || pattern == 1u32 || pattern == 5u32
+        || pattern == 6u32 || pattern == 7u32
+}
+
+fn params_model_pattern_dims(pattern: u32) -> (i32, i32) {
+    if pattern == 2u32 { return (0i32, 64i32) }
+    if pattern == 3u32 { return (8193i32, 1i32) }
+    if pattern == 4u32 { return (8192i32, 8192i32) }
+    (64i32, 64i32)
+}
+
+impl verify.Model<DmabufParamsModelState, DmabufParamsModelAction> for DmabufParamsModel {
+    fn init(_model: Self, mut out: Vec<DmabufParamsModelState>) {
+        out.push(DmabufParamsModelState {
+            plane_state: 0u32, nplanes: 0u32, mod_mask: 0u32, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, _state: DmabufParamsModelState, mut out: Vec<DmabufParamsModelAction>,
+    ) {
+        let index: u32 = 0u32
+        while index < 4u32 {
+            out.push(DmabufParamsModelAction.Add(index, false))
+            out.push(DmabufParamsModelAction.Add(index, true))
+            index += 1u32
+        }
+        let pattern: u32 = 0u32
+        while pattern < DMABUF_PARAMS_MODEL_CREATE_PATTERNS {
+            out.push(DmabufParamsModelAction.Create(pattern))
+            pattern += 1u32
+        }
+    }
+
+    fn step(
+        _model: Self, state: DmabufParamsModelState,
+        action: DmabufParamsModelAction,
+    ) -> Option<DmabufParamsModelState> {
+        let expected = state
+        let expected_action: u32 = 0u32
+        let prod = params_model_prod(state)
+        match action {
+            .Add(index, high) => {
+                let modifier = if high { 1u64 } else { 0u64 }
+                if state.plane_state >= DMABUF_USED {
+                    expected_action = DMABUF_PARAM_ACT_ADD_ERR_ALREADY_USED
+                } else if index >= 4u32 {
+                    expected_action = DMABUF_PARAM_ACT_ADD_ERR_PLANE_IDX
+                } else if (state.plane_state & (1u32 << index)) != 0u32 {
+                    expected_action = DMABUF_PARAM_ACT_ADD_ERR_PLANE_SET
+                } else {
+                    expected.plane_state = state.plane_state | (1u32 << index)
+                    let count = index + 1u32
+                    if count > expected.nplanes { expected.nplanes = count }
+                    if high {
+                        expected.mod_mask = state.mod_mask | (1u32 << index)
+                    } else {
+                        expected.mod_mask = state.mod_mask & (15u32 ^ (1u32 << index))
+                    }
+                    expected_action = DMABUF_PARAM_ACT_ADD_OK
+                }
+                let (actual_next, actual_action) = dmabuf_params_add(prod, index, modifier)
+                let mismatch = actual_action != expected_action
+                if actual_next != params_model_prod(expected) { mismatch = true }
+                expected.invalid = state.invalid || mismatch
+            },
+            .Create(pattern) => {
+                let (width, height) = params_model_pattern_dims(pattern)
+                let import_ok = pattern != 5u32
+                let supported = pattern != 1u32 && pattern != 5u32 && pattern != 7u32
+                let immediate = pattern == 6u32 || pattern == 7u32
+                if state.plane_state >= DMABUF_USED {
+                    expected_action = DMABUF_PARAM_ACT_CREATE_ERR_ALREADY_USED
+                } else if !params_model_pattern_ok(pattern) {
+                    expected_action = DMABUF_PARAM_ACT_CREATE_ERR_INVALID_DIMENSIONS
+                } else if state.plane_state == 0u32
+                    || (state.plane_state & (state.plane_state + 1u32)) != 0u32 {
+                    expected_action = DMABUF_PARAM_ACT_CREATE_ERR_INCOMPLETE
+                } else {
+                    let base = state.mod_mask & 1u32
+                    let agree = true
+                    let i: u32 = 1u32
+                    while i < state.nplanes {
+                        if (state.mod_mask & (1u32 << i)) != (base << i) {
+                            agree = false
+                        }
+                        i += 1u32
+                    }
+                    if !agree {
+                        expected_action = DMABUF_PARAM_ACT_CREATE_ERR_INVALID_FORMAT
+                    } else {
+                        expected.plane_state = DMABUF_USED
+                        if !import_ok || !supported {
+                            if immediate {
+                                expected_action = DMABUF_PARAM_ACT_FAILED_IMMEDIATE
+                            } else {
+                                expected_action = DMABUF_PARAM_ACT_FAILED
+                            }
+                        } else {
+                            expected.nplanes = 0u32
+                            if immediate {
+                                expected_action = DMABUF_PARAM_ACT_CREATED_IMMEDIATE
+                            } else {
+                                expected_action = DMABUF_PARAM_ACT_CREATED
+                            }
+                        }
+                    }
+                }
+                let (actual_next, actual_action) = dmabuf_params_create(
+                    prod, width, height, import_ok, supported, immediate,
+                )
+                let mismatch = actual_action != expected_action
+                if actual_next != params_model_prod(expected) { mismatch = true }
+                expected.invalid = state.invalid || mismatch
+            },
+        }
+        .Some(expected)
+    }
+
+    fn check(_model: Self, state: DmabufParamsModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.plane_state > 31u32 || state.nplanes > 4u32
+            || state.mod_mask > 15u32 {
+            broken.push(verify.FailureId.invariant(
+                "dmabuf_params", verify.FailureKind.Custom("params-planes-create-reuse"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DmabufFeedbackModel
+// ---------------------------------------------------------------------------
+
+pub const DMABUF_FEEDBACK_MODEL_FORMATS: u64 = 4u64
+pub const DMABUF_FEEDBACK_MODEL_MAX_ENTRIES: u64 = 6u64
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct DmabufFeedbackModelState {
+    pub main_device: bool,
+    pub scanout_device: bool,
+    pub pattern: u32,
+    pub version: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum DmabufFeedbackModelAction {
+    Configure(bool, bool, u32, u32),
+}
+
+@derive(std.Copy)
+pub struct DmabufFeedbackModel {}
+
+fn feedback_model_tables(pattern: u32) -> ([u32; 4], [i32; 4], u32) {
+    if pattern == 0u32 {
+        ([DMABUF_FOURCC_NV12, DMABUF_FOURCC_RGB565, 0u32, 0u32],
+         [2i32, 1i32, 0i32, 0i32], 2u32)
+    } else if pattern == 1u32 {
+        ([DMABUF_FOURCC_ARGB8888, DMABUF_FOURCC_XRGB8888,
+          DMABUF_FOURCC_RGB565, DMABUF_FOURCC_NV12],
+         [2i32, 1i32, 1i32, 2i32], 4u32)
+    } else if pattern == 2u32 {
+        ([DMABUF_FOURCC_ABGR8888, DMABUF_FOURCC_RGBA8888,
+          DMABUF_FOURCC_XRGB8888, 0u32],
+         [1i32, 2i32, 1i32, 0i32], 3u32)
+    } else if pattern == 3u32 {
+        ([DMABUF_FOURCC_ARGB8888, 0u32, 0u32, 0u32],
+         [0i32, 0i32, 0i32, 0i32], 1u32)
+    } else {
+        ([DMABUF_FOURCC_XRGB8888, DMABUF_FOURCC_BGR565,
+          DMABUF_FOURCC_BGRX8888, 0u32],
+         [2i32, 3i32, 1i32, 0i32], 3u32)
+    }
+}
+
+fn feedback_model_expected_entries(pattern: u32) -> (u32, u32) {
+    let (formats, counts, count) = feedback_model_tables(pattern)
+    let entries: u32 = 0u32
+    let scanout: u32 = 0u32
+    let i: u32 = 0u32
+    while i < count {
+        let n = counts[i.to_u64()].to_u32()
+        entries += n
+        if formats[i.to_u64()] == DMABUF_FOURCC_ARGB8888
+            || formats[i.to_u64()] == DMABUF_FOURCC_XRGB8888
+            || formats[i.to_u64()] == DMABUF_FOURCC_ABGR8888
+            || formats[i.to_u64()] == DMABUF_FOURCC_XBGR8888
+            || formats[i.to_u64()] == DMABUF_FOURCC_RGBA8888
+            || formats[i.to_u64()] == DMABUF_FOURCC_RGBX8888
+            || formats[i.to_u64()] == DMABUF_FOURCC_BGRA8888
+            || formats[i.to_u64()] == DMABUF_FOURCC_BGRX8888 {
+            scanout += n
+        }
+        i += 1u32
+    }
+    (entries, scanout)
+}
+
+impl verify.Model<DmabufFeedbackModelState, DmabufFeedbackModelAction> for DmabufFeedbackModel {
+    fn init(_model: Self, mut out: Vec<DmabufFeedbackModelState>) {
+        out.push(DmabufFeedbackModelState {
+            main_device: true, scanout_device: false, pattern: 0u32,
+            version: 1u32, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, _state: DmabufFeedbackModelState, mut out: Vec<DmabufFeedbackModelAction>,
+    ) {
+        for main in [false, true] {
+            for scanout in [false, true] {
+                let pattern: u32 = 0u32
+                while pattern < 5u32 {
+                    let version: u32 = 1u32
+                    while version <= 4u32 {
+                        out.push(DmabufFeedbackModelAction.Configure(
+                            main, scanout, pattern, version,
+                        ))
+                        version += 1u32
+                    }
+                    pattern += 1u32
+                }
+            }
+        }
+    }
+
+    fn step(
+        _model: Self, state: DmabufFeedbackModelState,
+        action: DmabufFeedbackModelAction,
+    ) -> Option<DmabufFeedbackModelState> {
+        let DmabufFeedbackModelAction.Configure(main, scanout, pattern, version) = action
+        let expected = state
+        expected.main_device = main
+        expected.scanout_device = scanout
+        expected.pattern = pattern
+        expected.version = version
+        let (formats, counts, count) = feedback_model_tables(pattern)
+        let (want_entries, want_scanout) = feedback_model_expected_entries(pattern)
+        let (got_entries, got_scanout) = dmabuf_feedback_counts(formats, counts)
+        let mismatch = got_entries != want_entries || got_scanout != want_scanout
+        let all: [u16; 8] = [0u16; 8]
+        let scan: [u16; 8] = [0u16; 8]
+        let (all_count, scan_count) = dmabuf_feedback_build_indices(
+            formats, counts, mut all, mut scan,
+        )
+        if all_count != want_entries || scan_count != want_scanout { mismatch = true }
+        let i: u64 = 0u64
+        while i < all_count.to_u64() && i < 8u64 {
+            if all[i] != i.to_u16() { mismatch = true }
+            i += 1u64
+        }
+        // Independent index expectation: scanout indices are the table entry
+        // positions of 32-bit packed RGB formats, in order.
+        let want_scan: [u16; 8] = [0u16; 8]
+        let want_scan_count: u64 = 0u64
+        let table_pos: u64 = 0u64
+        let fi: u32 = 0u32
+        while fi < count {
+            let n = counts[fi.to_u64()].to_u32().to_u64()
+            let is32 = formats[fi.to_u64()] == DMABUF_FOURCC_ARGB8888
+                || formats[fi.to_u64()] == DMABUF_FOURCC_XRGB8888
+                || formats[fi.to_u64()] == DMABUF_FOURCC_ABGR8888
+                || formats[fi.to_u64()] == DMABUF_FOURCC_XBGR8888
+                || formats[fi.to_u64()] == DMABUF_FOURCC_RGBA8888
+                || formats[fi.to_u64()] == DMABUF_FOURCC_RGBX8888
+                || formats[fi.to_u64()] == DMABUF_FOURCC_BGRA8888
+                || formats[fi.to_u64()] == DMABUF_FOURCC_BGRX8888
+            let m: u64 = 0u64
+            while m < n {
+                if is32 && want_scan_count < 8u64 {
+                    want_scan[want_scan_count] = table_pos.to_u16()
+                    want_scan_count += 1u64
+                }
+                table_pos += 1u64
+                m += 1u64
+            }
+            fi += 1u32
+        }
+        if scan_count.to_u64() != want_scan_count { mismatch = true }
+        let si: u64 = 0u64
+        while si < want_scan_count && si < scan_count.to_u64() && si < 8u64 {
+            if scan[si] != want_scan[si] { mismatch = true }
+            si += 1u64
+        }
+        let want_plan: u32 = DMABUF_FEEDBACK_ACT_DONE
+        if main {
+            want_plan = DMABUF_FEEDBACK_ACT_FORMAT_TABLE
+                | DMABUF_FEEDBACK_ACT_MAIN_DEVICE
+                | DMABUF_FEEDBACK_ACT_RENDER_TRANCHE
+                | DMABUF_FEEDBACK_ACT_DONE
+            if scanout && want_scanout > 0u32 {
+                want_plan = want_plan | DMABUF_FEEDBACK_ACT_SCANOUT_TRANCHE
+            }
+        }
+        if dmabuf_feedback_plan(main, scanout, want_scanout) != want_plan {
+            mismatch = true
+        }
+        let want_bind: u32 = if version >= 4u32 {
+            DMABUF_BIND_ACT_NONE
+        } else if version >= 3u32 {
+            DMABUF_BIND_ACT_FORMATS | DMABUF_BIND_ACT_MODIFIERS
+        } else {
+            DMABUF_BIND_ACT_FORMATS
+        }
+        if dmabuf_bind_plan(version) != want_bind { mismatch = true }
+        expected.invalid = state.invalid || mismatch
+        .Some(expected)
+    }
+
+    fn check(_model: Self, state: DmabufFeedbackModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.pattern > 4u32 || state.version < 1u32 || state.version > 4u32 {
+            broken.push(verify.FailureId.invariant(
+                "dmabuf_feedback", verify.FailureKind.Custom("feedback-table-version-gating"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DmabufProbeModel
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct DmabufProbeModelState {
+    pub version: u32,
+    pub import_ext: bool,
+    pub modifiers_ext: bool,
+    pub import_ok: bool,
+    pub format_count: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum DmabufProbeModelAction {
+    Configure(u32, bool, bool, bool, u32),
+    Prime(u32),
+}
+
+@derive(std.Copy)
+pub struct DmabufProbeModel {}
+
+fn probe_model_prime(pattern: u32, import_ok: bool) -> (u32, u32) {
+    // host_valid, fd_valid, w, h, known, import_ok, offsets/strides
+    let host_valid = pattern != 2u32
+    let fd_valid = pattern != 3u32
+    let width = if pattern == 4u32 { 0i32 } else { 64i32 }
+    let height = 64i32
+    let known = pattern != 1u32
+    let off0 = 0i32
+    let str0 = if pattern == 5u32 { 0i32 } else { 256i32 }
+    let (off1, str1) = if pattern == 6u32 || pattern == 7u32 {
+        (0i32, 64i32)
+    } else if pattern == 8u32 {
+        (-1i32, 64i32)
+    } else {
+        (0i32, 0i32)
+    }
+    let (off2, str2) = if pattern == 7u32 {
+        (0i32, 64i32)
+    } else if pattern == 9u32 {
+        (0i32, 64i32)
+    } else {
+        (0i32, 0i32)
+    }
+    wl_drm_prime_plan(
+        host_valid, fd_valid, width, height, known, import_ok,
+        off0, str0, off1, str1, off2, str2,
+    )
+}
+
+fn probe_model_prime_expected(pattern: u32, import_ok: bool) -> (u32, u32) {
+    if pattern == 2u32 || pattern == 3u32 { return (WL_DRM_PRIME_ACT_ERROR, 0u32) }
+    if pattern == 1u32 || pattern == 4u32 || pattern == 5u32
+        || pattern == 8u32 || pattern == 9u32 || !import_ok {
+        return (WL_DRM_PRIME_ACT_REJECT, 0u32)
+    }
+    if pattern == 6u32 { return (WL_DRM_PRIME_ACT_CREATE, 2u32) }
+    if pattern == 7u32 { return (WL_DRM_PRIME_ACT_CREATE, 3u32) }
+    (WL_DRM_PRIME_ACT_CREATE, 1u32)
+}
+
+impl verify.Model<DmabufProbeModelState, DmabufProbeModelAction> for DmabufProbeModel {
+    fn init(_model: Self, mut out: Vec<DmabufProbeModelState>) {
+        out.push(DmabufProbeModelState {
+            version: 2u32, import_ext: true, modifiers_ext: true,
+            import_ok: true, format_count: 1u32, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, _state: DmabufProbeModelState, mut out: Vec<DmabufProbeModelAction>,
+    ) {
+        for version in [1u32, 2u32] {
+            for import_ext in [false, true] {
+                for modifiers_ext in [false, true] {
+                    for import_ok in [false, true] {
+                        for format_count in [0u32, 1u32, 2u32] {
+                            out.push(DmabufProbeModelAction.Configure(
+                                version, import_ext, modifiers_ext, import_ok, format_count,
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+        let pattern: u32 = 0u32
+        while pattern < 10u32 {
+            out.push(DmabufProbeModelAction.Prime(pattern))
+            pattern += 1u32
+        }
+    }
+
+    fn step(
+        _model: Self, state: DmabufProbeModelState, action: DmabufProbeModelAction,
+    ) -> Option<DmabufProbeModelState> {
+        let expected = state
+        match action {
+            .Configure(version, import_ext, modifiers_ext, import_ok, format_count) => {
+                let mismatch = false
+                let want_probe = if !import_ext {
+                    DMABUF_PROBE_ACT_ABORT
+                } else if modifiers_ext {
+                    DMABUF_PROBE_ACT_MODIFIERS
+                } else {
+                    DMABUF_PROBE_ACT_LEGACY
+                }
+                if dmabuf_probe_action(import_ext, modifiers_ext) != want_probe {
+                    mismatch = true
+                }
+                let want_bind = WL_DRM_BIND_ACT_DEVICE
+                if format_count > 0u32 { want_bind = want_bind | WL_DRM_BIND_ACT_FORMATS }
+                if version >= 2u32 && import_ok && format_count > 0u32 {
+                    want_bind = want_bind | WL_DRM_BIND_ACT_CAPABILITIES
+                }
+                if wl_drm_bind_plan(version, import_ok, format_count) != want_bind {
+                    mismatch = true
+                }
+                expected.version = version
+                expected.import_ext = import_ext
+                expected.modifiers_ext = modifiers_ext
+                expected.import_ok = import_ok
+                expected.format_count = format_count
+                expected.invalid = state.invalid || mismatch
+            },
+            .Prime(pattern) => {
+                let (want_action, want_planes) = probe_model_prime_expected(
+                    pattern, state.import_ok,
+                )
+                let (got_action, got_planes) = probe_model_prime(pattern, state.import_ok)
+                let (shared_action, shared_planes) = wl_drm_prime_plan(
+                    pattern != 2u32, pattern != 3u32,
+                    if pattern == 4u32 { 0i32 } else { 64i32 }, 64i32,
+                    pattern != 1u32, state.import_ok,
+                    0i32, if pattern == 5u32 { 0i32 } else { 256i32 },
+                    if pattern == 6u32 || pattern == 7u32 { 0i32 }
+                        else if pattern == 8u32 { -1i32 } else { 0i32 },
+                    if pattern == 6u32 || pattern == 7u32 || pattern == 8u32 { 64i32 } else { 0i32 },
+                    if pattern == 7u32 || pattern == 9u32 { 0i32 } else { 0i32 },
+                    if pattern == 7u32 || pattern == 9u32 { 64i32 } else { 0i32 },
+                )
+                let mismatch = got_action != want_action || got_planes != want_planes
+                    || shared_action != want_action || shared_planes != want_planes
+                expected.invalid = state.invalid || mismatch
+            },
+        }
+        .Some(expected)
+    }
+
+    fn check(_model: Self, state: DmabufProbeModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.version < 1u32 || state.version > 2u32
+            || state.format_count > 2u32 {
+            broken.push(verify.FailureId.invariant(
+                "dmabuf_probe", verify.FailureKind.Custom("probe-wl_drm-prime-policy"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DmabufSyncModel
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct DmabufSyncModelState {
+    pub sync: DmabufSyncState,
+    pub surface_live: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum DmabufSyncModelAction {
+    GetSurface,
+    DestroySurface,
+    DestroySyncobj(u32),
+    SetPoint(bool, bool),
+    Commit(u32),
+    Presented,
+    Pump(bool, bool, bool),
+}
+
+@derive(std.Copy)
+pub struct DmabufSyncModel {}
+
+fn sync_model_token(id: u32) -> u64 {
+    if id == 0u32 { 0u64 } else { id.to_u64() }
+}
+
+fn sync_model_handle(imported: bool) -> i32 {
+    if imported { 1i32 } else { -1i32 }
+}
+
+fn sync_model_apply_pending_expected(s: DmabufSyncState) -> DmabufSyncState {
+    let out = s
+    if s.pending_acquire_set != 0u32 {
+        out.acquire_handle = s.pending_acquire_handle
+        out.acquire_point = s.pending_acquire_point
+        out.acquire_set = 1u32
+        out.acquire_blocked = 1u32
+        out.pending_acquire_handle = -1i32
+        out.pending_acquire_set = 0u32
+    }
+    if s.pending_release_set != 0u32 {
+        out.release_handle = s.pending_release_handle
+        out.release_point = s.pending_release_point
+        out.release_set = 1u32
+        out.pending_release_handle = -1i32
+        out.pending_release_set = 0u32
+    }
+    out
+}
+
+fn sync_model_commit_expected(
+    s: DmabufSyncState, attach_pending: bool, committed: bool,
+    pending_buffer: bool,
+) -> (DmabufSyncState, u32) {
+    if s.syncobj_token == 0u64 {
+        return (s, SYNC_ACT_CLEAR_ATTACH_PENDING)
+    }
+    let act: u32 = SYNC_ACT_NONE
+    if attach_pending && s.pending_acquire_set == 0u32 && committed {
+        act = act | SYNC_ACT_ERR_NO_ACQUIRE
+    }
+    if s.pending_acquire_set != 0u32 && !committed {
+        act = act | SYNC_ACT_ERR_NO_BUFFER
+    }
+    if !attach_pending { return (s, act) }
+    if pending_buffer { return (s, act | SYNC_ACT_CLEAR_ATTACH_PENDING) }
+    let out = s
+    if s.release_set != 0u32 { act = act | SYNC_ACT_SIGNAL_RELEASE }
+    act = act | SYNC_ACT_REMOVE_SOURCE | SYNC_ACT_DROP_ACQUIRE
+        | SYNC_ACT_DROP_RELEASE
+    out.acquire_handle = -1i32
+    out.release_handle = -1i32
+    out.acquire_set = 0u32
+    out.release_set = 0u32
+    let applied = sync_model_apply_pending_expected(out)
+    (applied, act | SYNC_ACT_CLEAR_ATTACH_PENDING)
+}
+
+fn sync_model_presented_expected(s: DmabufSyncState) -> (DmabufSyncState, u32) {
+    if s.acquire_set == 0u32 || s.acquire_blocked != 0u32 {
+        return (s, SYNC_ACT_NONE)
+    }
+    let out = s
+    let act = SYNC_ACT_REMOVE_SOURCE | SYNC_ACT_DROP_ACQUIRE | SYNC_ACT_DROP_RELEASE
+    if s.release_set != 0u32 { act = act | SYNC_ACT_SIGNAL_RELEASE }
+    out.acquire_handle = -1i32
+    out.release_handle = -1i32
+    out.acquire_set = 0u32
+    out.release_set = 0u32
+    (out, act)
+}
+
+fn sync_model_reset_expected(s: DmabufSyncState) -> (DmabufSyncState, u32) {
+    let out = s
+    let act = SYNC_ACT_REMOVE_SOURCE | SYNC_ACT_DROP_ACQUIRE
+        | SYNC_ACT_DROP_RELEASE | SYNC_ACT_DROP_PENDING_ACQUIRE
+        | SYNC_ACT_DROP_PENDING_RELEASE
+    if s.release_set != 0u32 { act = act | SYNC_ACT_SIGNAL_RELEASE }
+    if s.pending_release_set != 0u32 { act = act | SYNC_ACT_SIGNAL_PENDING_RELEASE }
+    if s.syncobj_token != 0u64 { act = act | SYNC_ACT_DETACH_RESOURCE }
+    out.syncobj_token = 0u64
+    out.acquire_handle = -1i32
+    out.release_handle = -1i32
+    out.pending_acquire_handle = -1i32
+    out.pending_release_handle = -1i32
+    out.acquire_set = 0u32
+    out.release_set = 0u32
+    out.pending_acquire_set = 0u32
+    out.pending_release_set = 0u32
+    (out, act)
+}
+
+fn sync_model_destroy_expected(
+    s: DmabufSyncState, token: u64, live: bool,
+) -> (DmabufSyncState, u32) {
+    if !live { return (s, SYNC_ACT_NONE) }
+    let out = s
+    if token != 0u64 && s.syncobj_token == token {
+        out.syncobj_token = 0u64
+    }
+    let act = SYNC_ACT_DROP_PENDING_ACQUIRE | SYNC_ACT_DROP_PENDING_RELEASE
+    if s.pending_release_set != 0u32 {
+        act = act | SYNC_ACT_SIGNAL_PENDING_RELEASE
+    }
+    out.pending_acquire_handle = -1i32
+    out.pending_release_handle = -1i32
+    out.pending_acquire_set = 0u32
+    out.pending_release_set = 0u32
+    (out, act)
+}
+
+fn sync_model_point_expected(
+    s: DmabufSyncState, live: bool, acquire: bool, handle: i32, point: u64,
+) -> (DmabufSyncState, u32) {
+    if !live { return (s, SYNC_ACT_NONE) }
+    let out = s
+    if acquire {
+        out.pending_acquire_handle = handle
+        out.pending_acquire_point = point
+        out.pending_acquire_set = 1u32
+        (out, SYNC_ACT_DROP_PENDING_ACQUIRE)
+    } else {
+        out.pending_release_handle = handle
+        out.pending_release_point = point
+        out.pending_release_set = 1u32
+        (out, SYNC_ACT_DROP_PENDING_RELEASE)
+    }
+}
+
+fn sync_model_pump_expected(
+    s: DmabufSyncState, can_apply: bool, drm_available: bool, kernel_ready: bool,
+) -> (DmabufSyncState, u32) {
+    let out = if can_apply
+        && (s.pending_acquire_set != 0u32 || s.pending_release_set != 0u32) {
+        sync_model_apply_pending_expected(s)
+    } else {
+        s
+    }
+    if out.acquire_set != 0u32 {
+        let ready = !(out.acquire_handle >= 0i32) || !drm_available || kernel_ready
+        if ready {
+            out.acquire_blocked = 0u32
+            return (out, SYNC_ACT_MARK_DIRTY)
+        }
+        out.acquire_blocked = 1u32
+        return (out, SYNC_ACT_NONE)
+    }
+    (out, SYNC_ACT_NONE)
+}
+
+impl verify.Model<DmabufSyncModelState, DmabufSyncModelAction> for DmabufSyncModel {
+    fn init(_model: Self, mut out: Vec<DmabufSyncModelState>) {
+        out.push(DmabufSyncModelState {
+            sync: DmabufSyncState.empty(), surface_live: true, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, state: DmabufSyncModelState, mut out: Vec<DmabufSyncModelAction>,
+    ) {
+        out.push(DmabufSyncModelAction.GetSurface)
+        out.push(DmabufSyncModelAction.DestroySyncobj(1u32))
+        out.push(DmabufSyncModelAction.DestroySyncobj(2u32))
+        for acquire in [false, true] {
+            for imported in [false, true] {
+                out.push(DmabufSyncModelAction.SetPoint(acquire, imported))
+            }
+        }
+        if state.surface_live {
+            out.push(DmabufSyncModelAction.DestroySurface)
+            out.push(DmabufSyncModelAction.Presented)
+            let flags: u32 = 0u32
+            while flags < 16u32 {
+                out.push(DmabufSyncModelAction.Commit(flags))
+                flags += 1u32
+            }
+            for can_apply in [false, true] {
+                for drm in [false, true] {
+                    for ready in [false, true] {
+                        out.push(DmabufSyncModelAction.Pump(can_apply, drm, ready))
+                    }
+                }
+            }
+        }
+    }
+
+    fn step(
+        _model: Self, state: DmabufSyncModelState, action: DmabufSyncModelAction,
+    ) -> Option<DmabufSyncModelState> {
+        let expected = state
+        let expected_sync: DmabufSyncState = DmabufSyncState.empty()
+        let expected_action: u32 = 0u32
+        let expected_live = state.surface_live
+        let mismatch = false
+        let actual_sync = state.sync
+        let actual_action: u32 = SYNC_ACT_NONE
+        match action {
+            .GetSurface => {
+                let want_action = if !state.surface_live {
+                    SYNC_GET_ACT_CREATE_INERT
+                } else if state.sync.syncobj_token != 0u64 {
+                    SYNC_GET_ACT_SURFACE_EXISTS
+                } else {
+                    SYNC_GET_ACT_CREATE_ATTACH
+                }
+                actual_action = sync_get_surface_decide(
+                    state.surface_live, state.sync.syncobj_token != 0u64,
+                )
+                if actual_action != want_action { mismatch = true }
+                expected_sync = state.sync
+                actual_sync = state.sync
+                if want_action == SYNC_GET_ACT_CREATE_ATTACH {
+                    expected_sync.syncobj_token = 1u64
+                }
+                if actual_action == SYNC_GET_ACT_CREATE_ATTACH {
+                    actual_sync.syncobj_token = 1u64
+                }
+                expected_action = want_action
+            },
+            .DestroySurface => {
+                let (want_sync, want_action) = sync_model_reset_expected(state.sync)
+                let (got_sync, got_action) = sync_surface_reset(state.sync)
+                actual_sync = got_sync
+                actual_action = got_action
+                expected_sync = want_sync
+                expected_action = want_action
+                expected_live = false
+            },
+            .DestroySyncobj(token_id) => {
+                let token = sync_model_token(token_id)
+                let (want_sync, want_action) = sync_model_destroy_expected(
+                    state.sync, token, state.surface_live,
+                )
+                let (got_sync, got_action) = sync_surface_destroy(
+                    state.sync, token, state.surface_live,
+                )
+                actual_sync = got_sync
+                actual_action = got_action
+                expected_sync = want_sync
+                expected_action = want_action
+            },
+            .SetPoint(acquire, imported) => {
+                let handle = sync_model_handle(imported)
+                let point = 1u64
+                let (want_sync, want_action) = sync_model_point_expected(
+                    state.sync, state.surface_live, acquire, handle, point,
+                )
+                let (got_sync, got_action) = sync_point_set(
+                    state.sync, state.surface_live, acquire, handle, point,
+                )
+                actual_sync = got_sync
+                actual_action = got_action
+                expected_sync = want_sync
+                expected_action = want_action
+            },
+            .Commit(flags) => {
+                let attach_pending = (flags & 1u32) != 0u32
+                let pending_buffer = (flags & 2u32) != 0u32
+                let buffer_present = (flags & 4u32) != 0u32
+                let pending_detach = (flags & 8u32) != 0u32
+                let committed = !pending_detach && (pending_buffer || buffer_present)
+                let (want_sync, want_action) = sync_model_commit_expected(
+                    state.sync, attach_pending, committed, pending_buffer,
+                )
+                let (got_sync, got_action) = sync_surface_commit(
+                    state.sync, attach_pending, committed, pending_buffer,
+                )
+                actual_sync = got_sync
+                actual_action = got_action
+                expected_sync = want_sync
+                expected_action = want_action
+            },
+            .Presented => {
+                let (want_sync, want_action) = sync_model_presented_expected(state.sync)
+                let (got_sync, got_action) = sync_surface_presented(state.sync)
+                actual_sync = got_sync
+                actual_action = got_action
+                expected_sync = want_sync
+                expected_action = want_action
+            },
+            .Pump(can_apply, drm_available, kernel_ready) => {
+                let (want_sync, want_action) = sync_model_pump_expected(
+                    state.sync, can_apply, drm_available, kernel_ready,
+                )
+                let mid = sync_pump_apply(state.sync, can_apply)
+                let got_sync = mid
+                let got_action: u32 = SYNC_ACT_NONE
+                if mid.acquire_set != 0u32 {
+                    let handle_valid = mid.acquire_handle >= 0i32
+                    let want_ready = !handle_valid || !drm_available || kernel_ready
+                    let got_ready = sync_point_ready_decision(
+                        handle_valid, drm_available, kernel_ready,
+                    )
+                    if got_ready != want_ready { mismatch = true }
+                    let (sampled, sampled_action) = sync_pump_sample(mid, got_ready)
+                    got_sync = sampled
+                    got_action = sampled_action
+                }
+                actual_sync = got_sync
+                actual_action = got_action
+                expected_sync = want_sync
+                expected_action = want_action
+            },
+        }
+        if actual_sync != expected_sync || actual_action != expected_action {
+            mismatch = true
+        }
+        let expected_ready = expected_sync.acquire_set == 0u32
+            || expected_sync.acquire_blocked == 0u32
+        if sync_surface_ready(actual_sync) != expected_ready { mismatch = true }
+        expected.sync = expected_sync
+        expected.surface_live = expected_live
+        expected.invalid = state.invalid || mismatch
+        .Some(expected)
+    }
+
+    fn check(_model: Self, state: DmabufSyncModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "dmabuf_sync", verify.FailureKind.Custom("sync-gating-stale-destroy"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct model tests
+// ---------------------------------------------------------------------------
+
+test "dmabuf params model explores planes create errors and reuse" {
+    let spec = verify.spec<DmabufParamsModel, DmabufParamsModelState, DmabufParamsModelAction>(
+        DmabufParamsModel {},
+    )
+    let space = spec.explore(.{ name: "dmabuf_params_planes_create_reuse" })
+    assert space.is_exhausted() && space.states_len() == 94u64
+
+    let s0 = DmabufParamsState.empty()
+    let (s1, a1) = dmabuf_params_add(s0, 0u32, 0u64)
+    assert a1 == DMABUF_PARAM_ACT_ADD_OK && s1.plane_state == 1u32 && s1.nplanes == 1u32
+    let (s2, a2) = dmabuf_params_add(s1, 0u32, 0u64)
+    assert s2 == s1 && a2 == DMABUF_PARAM_ACT_ADD_ERR_PLANE_SET
+    let (s3, a3) = dmabuf_params_add(s1, 4u32, 0u64)
+    assert s3 == s1 && a3 == DMABUF_PARAM_ACT_ADD_ERR_PLANE_IDX
+    // Missing plane 0 -> incomplete only after dimensions pass.
+    let (only_one, only_one_act) = dmabuf_params_add(s0, 1u32, 0u64)
+    assert only_one_act == DMABUF_PARAM_ACT_ADD_OK && only_one.nplanes == 2u32
+    let (s4, a4) = dmabuf_params_create(only_one, 64i32, 64i32, true, true, false)
+    assert a4 == DMABUF_PARAM_ACT_CREATE_ERR_INCOMPLETE && s4 == only_one
+    let (s5, a5) = dmabuf_params_create(only_one, 0i32, 64i32, true, true, false)
+    assert a5 == DMABUF_PARAM_ACT_CREATE_ERR_INVALID_DIMENSIONS && s5 == only_one
+    // Add plane 1 with a different modifier -> INVALID_FORMAT, state unchanged.
+    let (s6, a6) = dmabuf_params_add(s1, 1u32, 1u64)
+    assert a6 == DMABUF_PARAM_ACT_ADD_OK && s6.plane_state == 3u32 && s6.nplanes == 2u32
+    let (s7, a7) = dmabuf_params_create(s6, 64i32, 64i32, true, true, false)
+    assert a7 == DMABUF_PARAM_ACT_CREATE_ERR_INVALID_FORMAT && s7 == s6
+    // Agreeing modifiers consume params; later add/create see ALREADY_USED.
+    let (s8, a8) = dmabuf_params_add(s0, 1u32, 0u64)
+    let (s9, a9) = dmabuf_params_add(s8, 0u32, 0u64)
+    assert a9 == DMABUF_PARAM_ACT_ADD_OK && s9.plane_state == 3u32
+    let (s10, a10) = dmabuf_params_create(s9, 64i32, 64i32, true, false, false)
+    assert a10 == DMABUF_PARAM_ACT_FAILED && s10.plane_state == DMABUF_USED
+    assert s10.nplanes == 2u32
+    let (s11, a11) = dmabuf_params_create(s10, 64i32, 64i32, true, true, false)
+    assert a11 == DMABUF_PARAM_ACT_CREATE_ERR_ALREADY_USED && s11 == s10
+    let (s12, a12) = dmabuf_params_add(s10, 2u32, 0u64)
+    assert a12 == DMABUF_PARAM_ACT_ADD_ERR_ALREADY_USED && s12 == s10
+    // Successful create + take clears live plane count; immediate failed keeps.
+    let (s13, a13) = dmabuf_params_create(s9, 64i32, 64i32, true, true, false)
+    assert a13 == DMABUF_PARAM_ACT_CREATED && s13.plane_state == DMABUF_USED
+    assert s13.nplanes == 0u32
+    let (s14, a14) = dmabuf_params_create(s9, 64i32, 64i32, true, false, true)
+    assert a14 == DMABUF_PARAM_ACT_FAILED_IMMEDIATE && s14.plane_state == DMABUF_USED
+    assert s14.nplanes == 2u32
+    let (s15, a15) = dmabuf_params_create(s9, 64i32, 64i32, true, true, true)
+    assert a15 == DMABUF_PARAM_ACT_CREATED_IMMEDIATE && s15.plane_state == DMABUF_USED
+    assert s15.nplanes == 0u32
+}
+
+test "dmabuf feedback model explores tables version gates and counts" {
+    let spec = verify.spec<DmabufFeedbackModel, DmabufFeedbackModelState, DmabufFeedbackModelAction>(
+        DmabufFeedbackModel {},
+    )
+    let space = spec.explore(.{ name: "dmabuf_feedback_tables_versions" })
+    assert space.is_exhausted() && space.states_len() == 80u64
+
+    let formats: [u32; 2] = [DMABUF_FOURCC_ARGB8888, DMABUF_FOURCC_RGB565]
+    let counts: [i32; 2] = [2i32, 3i32]
+    let (entries, scanout) = dmabuf_feedback_counts(formats, counts)
+    assert entries == 5u32 && scanout == 2u32
+    let all: [u16; 8] = [0u16; 8]
+    let scan: [u16; 8] = [0u16; 8]
+    let (all_n, scan_n) = dmabuf_feedback_build_indices(formats, counts, mut all, mut scan)
+    assert all_n == 5u32 && scan_n == 2u32
+    assert all[0] == 0u16 && all[4] == 4u16 && scan[0] == 0u16 && scan[1] == 1u16
+    assert dmabuf_feedback_plan(false, true, 2u32) == DMABUF_FEEDBACK_ACT_DONE
+    assert dmabuf_feedback_plan(true, true, 2u32)
+        == (DMABUF_FEEDBACK_ACT_FORMAT_TABLE | DMABUF_FEEDBACK_ACT_MAIN_DEVICE
+            | DMABUF_FEEDBACK_ACT_RENDER_TRANCHE | DMABUF_FEEDBACK_ACT_DONE
+            | DMABUF_FEEDBACK_ACT_SCANOUT_TRANCHE)
+    assert dmabuf_feedback_plan(true, true, 0u32)
+        == (DMABUF_FEEDBACK_ACT_FORMAT_TABLE | DMABUF_FEEDBACK_ACT_MAIN_DEVICE
+            | DMABUF_FEEDBACK_ACT_RENDER_TRANCHE | DMABUF_FEEDBACK_ACT_DONE)
+    assert dmabuf_bind_plan(1u32) == DMABUF_BIND_ACT_FORMATS
+    assert dmabuf_bind_plan(2u32) == DMABUF_BIND_ACT_FORMATS
+    assert dmabuf_bind_plan(3u32)
+        == (DMABUF_BIND_ACT_FORMATS | DMABUF_BIND_ACT_MODIFIERS)
+    assert dmabuf_bind_plan(4u32) == DMABUF_BIND_ACT_NONE
+}
+
+test "dmabuf probe and prime model explores extension and wl_drm gating" {
+    let spec = verify.spec<DmabufProbeModel, DmabufProbeModelState, DmabufProbeModelAction>(
+        DmabufProbeModel {},
+    )
+    let space = spec.explore(.{ name: "dmabuf_probe_wl_drm_prime" })
+    assert space.is_exhausted() && space.states_len() == 48u64
+
+    assert dmabuf_probe_action(false, true) == DMABUF_PROBE_ACT_ABORT
+    assert dmabuf_probe_action(true, false) == DMABUF_PROBE_ACT_LEGACY
+    assert dmabuf_probe_action(true, true) == DMABUF_PROBE_ACT_MODIFIERS
+    assert wl_drm_bind_plan(1u32, true, 2u32)
+        == (WL_DRM_BIND_ACT_DEVICE | WL_DRM_BIND_ACT_FORMATS)
+    assert wl_drm_bind_plan(2u32, true, 2u32)
+        == (WL_DRM_BIND_ACT_DEVICE | WL_DRM_BIND_ACT_FORMATS
+            | WL_DRM_BIND_ACT_CAPABILITIES)
+    assert wl_drm_bind_plan(2u32, false, 2u32)
+        == (WL_DRM_BIND_ACT_DEVICE | WL_DRM_BIND_ACT_FORMATS)
+    assert wl_drm_bind_plan(2u32, true, 0u32) == WL_DRM_BIND_ACT_DEVICE
+    let (a0, n0) = wl_drm_prime_plan(true, true, 64i32, 64i32, true, true,
+                                     0i32, 256i32, 0i32, 0i32, 0i32, 0i32)
+    assert a0 == WL_DRM_PRIME_ACT_CREATE && n0 == 1u32
+    let (a1, n1) = wl_drm_prime_plan(true, true, 64i32, 64i32, true, true,
+                                     0i32, 256i32, 0i32, 64i32, 0i32, 64i32)
+    assert a1 == WL_DRM_PRIME_ACT_CREATE && n1 == 3u32
+    let (a2, _) = wl_drm_prime_plan(false, true, 64i32, 64i32, true, true,
+                                    0i32, 256i32, 0i32, 0i32, 0i32, 0i32)
+    assert a2 == WL_DRM_PRIME_ACT_ERROR
+    let (a3, _) = wl_drm_prime_plan(true, true, 0i32, 64i32, true, true,
+                                    0i32, 256i32, 0i32, 0i32, 0i32, 0i32)
+    assert a3 == WL_DRM_PRIME_ACT_REJECT
+    assert dmabuf_extension_token(b"A EGL_EXT_device_drm B", b"EGL_EXT_device_drm")
+    assert !dmabuf_extension_token(b"EGL_EXT_device_drm_render_node", b"EGL_EXT_device_drm")
+    assert !dmabuf_extension_token(b"EGL_EXT_device_drm", b"EGL_EXT_device_drm_render_node")
+}
+
+test "dmabuf sync model explores commit presentation destroy stale and fallback" {
+    let spec = verify.spec<DmabufSyncModel, DmabufSyncModelState, DmabufSyncModelAction>(
+        DmabufSyncModel {},
+    )
+    let space = spec.explore(.{ name: "dmabuf_sync_gating_stale_destroy" })
+    assert space.is_exhausted() && space.states_len() == 584u64
+
+    let s0 = DmabufSyncState.empty()
+    assert sync_surface_ready(s0)
+    // No syncobj object: commit only clears attach_pending, points untouched.
+    let (s1, a1) = sync_surface_commit(s0, true, true, false)
+    assert s1 == s0 && a1 == SYNC_ACT_CLEAR_ATTACH_PENDING
+    // Attach object token, stage points, duplicate get_surface rejected.
+    let att = s0
+    att.syncobj_token = 1u64
+    assert sync_get_surface_decide(true, true) == SYNC_GET_ACT_SURFACE_EXISTS
+    assert sync_get_surface_decide(true, false) == SYNC_GET_ACT_CREATE_ATTACH
+    assert sync_get_surface_decide(false, false) == SYNC_GET_ACT_CREATE_INERT
+    let (s2, a2) = sync_point_set(att, true, true, 1i32, 7u64)
+    assert a2 == SYNC_ACT_DROP_PENDING_ACQUIRE && s2.pending_acquire_set == 1u32
+    // Commit missing acquire point with buffer -> error, still resets.
+    let (s3, a3) = sync_surface_commit(att, true, true, false)
+    assert (a3 & SYNC_ACT_ERR_NO_ACQUIRE) != 0u32
+    // Stage both points then commit: moves pending to current; ready gate.
+    let (s4, _) = sync_point_set(s2, true, false, -1i32, 9u64)
+    let (s5, a5) = sync_surface_commit(s4, true, true, false)
+    assert (a5 & SYNC_ACT_CLEAR_ATTACH_PENDING) != 0u32
+    assert s5.acquire_handle == 1i32 && s5.acquire_set == 1u32 && s5.acquire_blocked == 1u32
+    assert s5.release_handle == -1i32 && s5.release_set == 1u32
+    assert !sync_surface_ready(s5)
+    let (s6, a6) = sync_surface_presented(s5)
+    assert a6 == SYNC_ACT_NONE && s6 == s5
+    // Fallback ready decision for unimported release handle (-1) and no drm.
+    assert sync_point_ready_decision(false, false, false)
+    assert sync_point_ready_decision(true, false, false)
+    assert !sync_point_ready_decision(true, true, false)
+    assert sync_point_ready_decision(true, true, true)
+    assert sync_should_import(true, true) && !sync_should_import(true, false)
+    assert !sync_signal_allowed(false, true) && sync_signal_allowed(true, true)
+    let (s7, a7) = sync_pump_sample(s5, false)
+    assert a7 == SYNC_ACT_NONE && s7.acquire_blocked == 1u32
+    let (s8, a8) = sync_pump_sample(s5, true)
+    assert a8 == SYNC_ACT_MARK_DIRTY && s8.acquire_blocked == 0u32
+    assert sync_surface_ready(s8)
+    let (s9, a9) = sync_surface_presented(s8)
+    assert (a9 & SYNC_ACT_SIGNAL_RELEASE) != 0u32
+    assert (a9 & (SYNC_ACT_DROP_ACQUIRE | SYNC_ACT_DROP_RELEASE)) != 0u32
+    assert s9.acquire_set == 0u32 && s9.release_set == 0u32
+    // Destroy syncobj resource: drops pending, preserves committed, clears token.
+    let (s10, _) = sync_point_set(s8, true, false, -1i32, 11u64)
+    assert s10.pending_release_set == 1u32
+    let (s11, a11) = sync_surface_destroy(s10, 1u64, true)
+    assert (a11 & SYNC_ACT_SIGNAL_PENDING_RELEASE) != 0u32
+    assert (a11 & SYNC_ACT_DROP_PENDING_ACQUIRE) != 0u32
+    assert s11.syncobj_token == 0u64 && s11.pending_release_set == 0u32
+    assert s11.acquire_set == 1u32 && s11.release_set == 1u32
+    // Stale surface operations are inert; reset signals both release points.
+    let (s12, a12) = sync_point_set(s11, false, true, 1i32, 3u64)
+    assert a12 == SYNC_ACT_NONE && s12 == s11
+    let (s13, a13) = sync_surface_destroy(s11, 1u64, false)
+    assert a13 == SYNC_ACT_NONE && s13 == s11
+    let att2 = s11
+    att2.syncobj_token = 1u64
+    let (s14, _) = sync_point_set(att2, true, false, 1i32, 12u64)
+    let (s15, a15) = sync_surface_reset(s14)
+    assert (a15 & SYNC_ACT_SIGNAL_RELEASE) != 0u32
+    assert (a15 & SYNC_ACT_SIGNAL_PENDING_RELEASE) != 0u32
+    assert (a15 & SYNC_ACT_DETACH_RESOURCE) != 0u32
+    assert s15.syncobj_token == 0u64 && s15.acquire_set == 0u32
+    assert s15.pending_release_set == 0u32 && s15.acquire_handle == -1i32
+}
