@@ -7,6 +7,7 @@
 
 #define _GNU_SOURCE
 #include "wayland_host.h"
+#include "host_text_util.h"
 
 
 

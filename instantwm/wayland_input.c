@@ -7,6 +7,7 @@
 
 #define _GNU_SOURCE
 #include "wayland_host.h"
+#include "host_text_util.h"
 
 /* Focus precedence is shared with backend/input_target.blood. */
 extern uint32_t wmwl_input_keyboard_target(uint32_t locked, uint32_t lock_id,

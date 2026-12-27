@@ -35,18 +35,28 @@ static int x_error_handler(Display *dpy, XErrorEvent *e) {
 int host_ready(void) { return g_host.open && g_host.conn != NULL; }
 
 /* One-shot capacity warnings from backend/x11_backend.blood. Slot numbers
- * are shared with the other host (see host_text_util.h). */
+ * are shared with the Wayland host. */
+static uint64_t g_x_warned_slots;
+
+static void x11_warn_once(uint32_t slot, const char *msg) {
+    if (slot >= 64u) return;
+    uint64_t bit = 1ull << slot;
+    if ((g_x_warned_slots & bit) != 0) return;
+    g_x_warned_slots |= bit;
+    if (msg != NULL) fprintf(stderr, "%s\n", msg);
+}
+
 void wm_warn_once(uint32_t slot) {
     if (slot == 0) {
-        host_warn_once(0,
+        x11_warn_once(0,
             "instantwm: x11 border table at capacity (512 windows); "
             "further windows get no tracked border state");
     } else if (slot == 1) {
-        host_warn_once(1,
+        x11_warn_once(1,
             "instantwm: x11 grab table at capacity; "
             "further grabs are not tracked for release");
     } else if (slot == 2) {
-        host_warn_once(2,
+        x11_warn_once(2,
             "instantwm: x11 managed window table at capacity (1024 windows); "
             "further windows are not tracked for configure/unmap bookkeeping");
     }

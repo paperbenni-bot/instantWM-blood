@@ -1518,7 +1518,6 @@ void push_event(WmwlHost *h, WmwlEvent ev);
 void wmwl_push_event_activation(WmwlHost *h, WmwlEvent ev);
 int pop_event(WmwlHost *h, WmwlEvent *out);
 WmwlEvent event_new(uint32_t kind, uint32_t win);
-const char *cstr_arg(const uint8_t *data, size_t len, char *buf, size_t cap);
 WmwlSurface *surface_by_id(WmwlHost *h, uint32_t id);
 WmwlBar *bar_by_id(WmwlHost *h, uint32_t id);
 struct wl_client *surface_client(WmwlSurface *s);
