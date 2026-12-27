@@ -302,6 +302,32 @@ _Static_assert(offsetof(WmHost, keysyms) == 8792, "WmHost.keysyms offset");
 _Static_assert(offsetof(WmHost, fonts) == 8880, "WmHost.fonts offset");
 _Static_assert(offsetof(WmHost, cursors) == 10464, "WmHost.cursors offset");
 _Static_assert(offsetof(WmHost, cursor_count) == 10720, "WmHost.cursor_count offset");
+_Static_assert(offsetof(WmHost, open) == 0, "WmHost.open offset");
+_Static_assert(offsetof(WmHost, xinput_event_base) == 37, "WmHost.xinput_event_base offset");
+_Static_assert(offsetof(WmHost, min_keycode) == 8784, "WmHost.min_keycode offset");
+_Static_assert(offsetof(WmHost, max_keycode) == 8785, "WmHost.max_keycode offset");
+_Static_assert(offsetof(WmHost, keysyms_per_code) == 8786, "WmHost.keysyms_per_code offset");
+_Static_assert(offsetof(WmHost, modmap) == 8800, "WmHost.modmap offset");
+_Static_assert(offsetof(WmHost, modmap_len) == 8864, "WmHost.modmap_len offset");
+_Static_assert(offsetof(WmHost, modmap_per) == 8868, "WmHost.modmap_per offset");
+_Static_assert(offsetof(WmHost, numlock_mask) == 8872, "WmHost.numlock_mask offset");
+_Static_assert(sizeof(xcb_void_cookie_t) == 4, "xcb_void_cookie_t layout");
+_Static_assert(sizeof(xcb_grab_pointer_cookie_t) == 4, "xcb_grab_pointer_cookie_t layout");
+_Static_assert(sizeof(xcb_query_pointer_cookie_t) == 4, "xcb_query_pointer_cookie_t layout");
+_Static_assert(sizeof(xcb_setup_t) == 40, "xcb_setup_t layout");
+_Static_assert(offsetof(xcb_setup_t, min_keycode) == 34, "xcb_setup_t.min_keycode offset");
+_Static_assert(offsetof(xcb_setup_t, max_keycode) == 35, "xcb_setup_t.max_keycode offset");
+_Static_assert(sizeof(xcb_get_keyboard_mapping_reply_t) == 32, "xcb keyboard mapping reply layout");
+_Static_assert(sizeof(xcb_get_modifier_mapping_reply_t) == 32, "xcb modifier mapping reply layout");
+_Static_assert(sizeof(xcb_grab_pointer_reply_t) == 8, "xcb_grab_pointer_reply_t layout");
+_Static_assert(offsetof(xcb_grab_pointer_reply_t, status) == 1, "xcb_grab_pointer_reply_t.status offset");
+_Static_assert(sizeof(xcb_query_pointer_reply_t) == 28, "xcb_query_pointer_reply_t layout");
+_Static_assert(offsetof(xcb_query_pointer_reply_t, root_x) == 16, "xcb_query_pointer_reply_t.root_x offset");
+_Static_assert(offsetof(xcb_query_pointer_reply_t, root_y) == 18, "xcb_query_pointer_reply_t.root_y offset");
+_Static_assert(sizeof(xcb_input_xi_query_version_reply_t) == 32, "xcb xi query version reply layout");
+_Static_assert(offsetof(xcb_input_xi_query_version_reply_t, major_version) == 8, "xcb xi version major offset");
+_Static_assert(offsetof(xcb_input_xi_query_version_reply_t, minor_version) == 10, "xcb xi version minor offset");
+_Static_assert(sizeof(xcb_input_event_mask_t) == 4, "xcb_input_event_mask_t layout");
 
 /* ------------------------------------------------------------------------- */
 /* Cross-module prototypes                                                    */
@@ -416,6 +442,8 @@ int32_t wm_ungrab_server(void);
 uint32_t wm_xi_query_version(uint64_t handle);
 int32_t wm_xi_select_raw_motion(uint64_t handle, uint32_t root);
 int32_t wm_xi_select_window_motion(uint64_t win);
+/* Release Blood-owned input state and free the keysym array (wm_close). */
+void wm_x11_input_teardown(void);
 
 /* --- x11_draw.c: Xft fonts, text measurement, drawing surface, rect/text/image drawing, graphics release --- */
 void release_draw(void);
