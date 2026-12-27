@@ -15,6 +15,26 @@
 #include "ext-foreign-toplevel-list-v1-server-protocol.h"
 #include "wlr-foreign-toplevel-management-unstable-v1-server-protocol.h"
 
+/* Handle phases, events and actions shared with backend/toplevel_ext.blood. */
+#define FOREIGN_PHASE_ABSENT 0u
+#define FOREIGN_EV_ANNOUNCE 1u
+#define FOREIGN_EV_PROPS 2u
+#define FOREIGN_EV_STATE 3u
+#define FOREIGN_EV_UNMAP 4u
+#define FOREIGN_EV_MANAGER_GONE 5u
+#define FOREIGN_EV_DESTROYED 6u
+#define FOREIGN_ACT_CREATE 1u
+#define FOREIGN_ACT_PROPS 2u
+#define FOREIGN_ACT_STATE 4u
+#define FOREIGN_ACT_CLOSED 8u
+#define FOREIGN_ACT_DESTROY 16u
+#define FOREIGN_ACT_OUTPUT 32u
+
+extern uint64_t wmwl_foreign_handle_step(uint32_t phase, uint32_t event);
+extern uint32_t wmwl_foreign_state_bits(uint32_t minimized, uint32_t activated,
+                                        uint32_t maximized_v, uint32_t maximized_h,
+                                        uint32_t fullscreen);
+
 typedef struct WmwlForeignManager {
     struct wl_list link;
     struct wl_resource *resource;
@@ -28,9 +48,16 @@ typedef struct WmwlForeignHandle {
     uint32_t surface_id;
     uint32_t identifier;
     int wlr;
+    uint32_t phase;
 } WmwlForeignHandle;
 
 static uint32_t foreign_identifier_counter;
+
+static uint32_t foreign_step(WmwlForeignHandle *hd, uint32_t event) {
+    uint64_t step = wmwl_foreign_handle_step(hd->phase, event);
+    hd->phase = (uint32_t)step;
+    return (uint32_t)(step >> 32u);
+}
 
 /* First handle for (manager, surface), or NULL. */
 static WmwlForeignHandle *handle_for(struct wl_resource *manager_res, uint32_t surface_id) {
@@ -44,6 +71,7 @@ static WmwlForeignHandle *handle_for(struct wl_resource *manager_res, uint32_t s
 static void handle_resource_destroy(struct wl_resource *res) {
     WmwlForeignHandle *hd = wl_resource_get_user_data(res);
     if (hd == NULL) return;
+    (void)foreign_step(hd, FOREIGN_EV_DESTROYED);
     wl_list_remove(&hd->link);
     free(hd);
 }
@@ -169,19 +197,23 @@ static void handle_send_props(WmwlForeignHandle *hd, WmwlSurface *s, int initial
         }
         struct wl_array states;
         wl_array_init(&states);
-        if (s->wm_minimized) {
+        uint32_t bits = wmwl_foreign_state_bits(
+            s->wm_minimized ? 1u : 0u, s->state_activated ? 1u : 0u,
+            s->state_maximized_v ? 1u : 0u, s->state_maximized_h ? 1u : 0u,
+            s->state_fullscreen ? 1u : 0u);
+        if ((bits & 1u) != 0u) {
             uint32_t *v = wl_array_add(&states, sizeof *v);
             if (v != NULL) *v = ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MINIMIZED;
         }
-        if (s->state_activated) {
+        if ((bits & 2u) != 0u) {
             uint32_t *v = wl_array_add(&states, sizeof *v);
             if (v != NULL) *v = ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED;
         }
-        if (s->state_maximized_v && s->state_maximized_h) {
+        if ((bits & 4u) != 0u) {
             uint32_t *v = wl_array_add(&states, sizeof *v);
             if (v != NULL) *v = ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MAXIMIZED;
         }
-        if (s->state_fullscreen) {
+        if ((bits & 8u) != 0u) {
             uint32_t *v = wl_array_add(&states, sizeof *v);
             if (v != NULL) *v = ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_FULLSCREEN;
         }
@@ -214,18 +246,23 @@ static void handle_create(WmwlForeignManager *m, WmwlSurface *s) {
     hd->surface_id = s->id;
     hd->identifier = ++foreign_identifier_counter;
     hd->wlr = m->wlr;
+    hd->phase = FOREIGN_PHASE_ABSENT;
     wl_list_insert(&g_host.foreign_handles, &hd->link);
     wl_resource_set_implementation(r,
         m->wlr ? (const void *)&wlr_handle_impl : (const void *)&ext_handle_impl,
         hd, handle_resource_destroy);
+    uint32_t actions = foreign_step(hd, FOREIGN_EV_ANNOUNCE);
+    if ((actions & FOREIGN_ACT_CREATE) == 0u) {
+        wl_resource_destroy(r);
+        return;
+    }
     if (m->wlr) {
         zwlr_foreign_toplevel_manager_v1_send_toplevel(m->resource, r);
     } else {
         ext_foreign_toplevel_list_v1_send_toplevel(m->resource, r);
     }
-    handle_send_props(hd, s, 1);
-    /* wlr: announce the output this client knows about */
-    if (m->wlr) {
+    if ((actions & FOREIGN_ACT_PROPS) != 0u) handle_send_props(hd, s, 1);
+    if ((actions & FOREIGN_ACT_OUTPUT) != 0u && m->wlr) {
         struct wl_resource *out = output_res_for_client(&g_host, cl);
         if (out != NULL) zwlr_foreign_toplevel_handle_v1_send_output_enter(r, out);
     }
@@ -257,9 +294,12 @@ void toplevel_ext_unmap(WmwlSurface *s) {
     WmwlForeignHandle *hd, *tmp;
     wl_list_for_each_safe(hd, tmp, &g_host.foreign_handles, link) {
         if (hd->surface_id != s->id) continue;
-        if (hd->wlr) zwlr_foreign_toplevel_handle_v1_send_closed(hd->resource);
-        else ext_foreign_toplevel_handle_v1_send_closed(hd->resource);
-        wl_resource_destroy(hd->resource);
+        uint32_t actions = foreign_step(hd, FOREIGN_EV_UNMAP);
+        if ((actions & FOREIGN_ACT_CLOSED) != 0u) {
+            if (hd->wlr) zwlr_foreign_toplevel_handle_v1_send_closed(hd->resource);
+            else ext_foreign_toplevel_handle_v1_send_closed(hd->resource);
+        }
+        if ((actions & FOREIGN_ACT_DESTROY) != 0u) wl_resource_destroy(hd->resource);
     }
 }
 
@@ -268,7 +308,9 @@ void toplevel_ext_props(WmwlSurface *s) {
     if (s == NULL) return;
     WmwlForeignHandle *hd;
     wl_list_for_each(hd, &g_host.foreign_handles, link) {
-        if (hd->surface_id == s->id) handle_send_props(hd, s, 0);
+        if (hd->surface_id != s->id) continue;
+        uint32_t actions = foreign_step(hd, FOREIGN_EV_PROPS);
+        if ((actions & FOREIGN_ACT_PROPS) != 0u) handle_send_props(hd, s, 0);
     }
 }
 
@@ -277,7 +319,9 @@ void toplevel_ext_state(WmwlSurface *s) {
     if (s == NULL) return;
     WmwlForeignHandle *hd;
     wl_list_for_each(hd, &g_host.foreign_handles, link) {
-        if (hd->surface_id == s->id && hd->wlr) handle_send_props(hd, s, 0);
+        if (hd->surface_id != s->id || !hd->wlr) continue;
+        uint32_t actions = foreign_step(hd, FOREIGN_EV_STATE);
+        if ((actions & FOREIGN_ACT_STATE) != 0u) handle_send_props(hd, s, 0);
     }
 }
 
@@ -291,7 +335,9 @@ static void foreign_manager_resource_destroy(struct wl_resource *res) {
     /* Handles created through this manager become inert and are destroyed. */
     WmwlForeignHandle *hd, *tmp;
     wl_list_for_each_safe(hd, tmp, &g_host.foreign_handles, link) {
-        if (hd->manager_res == res) wl_resource_destroy(hd->resource);
+        if (hd->manager_res != res) continue;
+        uint32_t actions = foreign_step(hd, FOREIGN_EV_MANAGER_GONE);
+        if ((actions & FOREIGN_ACT_DESTROY) != 0u) wl_resource_destroy(hd->resource);
     }
     wl_list_remove(&m->link);
     free(m);
