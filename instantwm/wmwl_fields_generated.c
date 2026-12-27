@@ -6335,6 +6335,31 @@ uint64_t wmwl_field_addr_WmwlPendingKey_serial(WmwlPendingKey *p) {
 uint64_t wmwl_field_size_WmwlPendingKey(void) {
     return (uint64_t)sizeof(WmwlPendingKey);
 }
+uint64_t wmwl_field_get_WmwlFallbackFace_face(const WmwlFallbackFace *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->face, sizeof p->face < 8u ? sizeof p->face : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlFallbackFace_face(WmwlFallbackFace *p, uint64_t v) {
+    memcpy(&p->face, &v, sizeof p->face < 8u ? sizeof p->face : 8u);
+}
+uint64_t wmwl_field_addr_WmwlFallbackFace_face(WmwlFallbackFace *p) {
+    return (uint64_t)(uintptr_t)&p->face;
+}
+uint64_t wmwl_field_get_WmwlFallbackFace_cp(const WmwlFallbackFace *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->cp, sizeof p->cp < 8u ? sizeof p->cp : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlFallbackFace_cp(WmwlFallbackFace *p, uint64_t v) {
+    memcpy(&p->cp, &v, sizeof p->cp < 8u ? sizeof p->cp : 8u);
+}
+uint64_t wmwl_field_addr_WmwlFallbackFace_cp(WmwlFallbackFace *p) {
+    return (uint64_t)(uintptr_t)&p->cp;
+}
+uint64_t wmwl_field_size_WmwlFallbackFace(void) {
+    return (uint64_t)sizeof(WmwlFallbackFace);
+}
 uint64_t wmwl_field_get_WmwlRegionRect_x(const WmwlRegionRect *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->x, sizeof p->x < 8u ? sizeof p->x : 8u);

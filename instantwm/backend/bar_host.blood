@@ -1,0 +1,1255 @@
+namespace instantwm
+
+// Compositor-drawn bar overlay host, owned by Blood through direct
+// FreeType/Fontconfig/libc FFI and generated WmwlHost/WmwlBar/WmwlFallbackFace
+// field accessors. Shared policy lives in backend/bar_policy.blood and
+// backend/raster_text.blood; this module owns the live FT_Face/FcPattern
+// objects, ARGB pixel buffers, per-pixel fill/image/glyph loops and the C ABI
+// entry points previously exported by wayland_bar.c.
+//
+// State and ownership:
+// - BLOOD_SLOT_BAR holds one C-allocated BarHostState pointer (WlHeap calloc,
+//   zeroed) created by bar_host_register during display setup and freed by
+//   bar_host_teardown. Teardown also frees every bar's pixel buffer, drops
+//   fallback faces, destroys the text/icon FcPattern and FT_Face objects and
+//   closes the shared FT_Library, matching the previous wayland_core.c cleanup
+//   order before host_clear memsets the host.
+// - Legacy WmwlHost/WmwlBar/WmwlFallbackFace fields are read/written only via
+//   the generated hostfield_* accessors. Getter results are raw low-8-byte
+//   bits: i32 fields use bar_i32_bits/bar_i32_get, pointers stay u64 and
+//   arrays are addressed with hostfield_addr_* plus the pinned WmwlBar (64)
+//   and WmwlFallbackFace (16) strides asserted in wayland_host.h and
+//   bar_host_tests.blood.
+// - FreeType's FT_FaceRec/FT_GlyphSlotRec/FT_SizeRec layouts and the FT_Bitmap/
+//   FT_Glyph_Metrics/FT_Size_Metrics/FT_Vector nested records are mirrored
+//   below as @repr(C) prefixes, layout-tested against the installed headers.
+//   Those pointers are borrowed for one synchronous call/loop iteration.
+// - Pixel buffers are malloc/calloc owned by WmwlBar.pixels and freed on
+//   replacement/teardown; bitmap buffers and fontconfig patterns belong to
+//   FreeType/libfontconfig and are released with their matching destroy calls.
+// - All raw pointer casts, byte/word accesses and mirror reads are confined to
+//   the documented helpers below. Nothing is retained past the call except
+//   the C-owned pointers stored back into the host fields.
+
+// ---------------------------------------------------------------------------
+// Constants and ABI mirrors
+// ---------------------------------------------------------------------------
+
+const BAR_NOMATCH_CPS: i32 = 64i32
+const BAR_RECORD_STRIDE: u64 = 64u64
+const BAR_FALLBACK_FACE_STRIDE: u64 = 16u64
+const BAR_FT_LOAD_DEFAULT: i32 = 0i32
+const BAR_FT_LOAD_RENDER: i32 = 4i32
+const BAR_FC_MATCH_PATTERN: i32 = 0i32
+const BAR_FC_RESULT_MATCH: i32 = 0i32
+const BAR_FC_TRUE: i32 = 1i32
+
+@repr(C) @derive(std.Copy)
+pub struct BarHostState {
+    pub host: u64,
+    pub ready: u32,
+    pub pad: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct BarPtrBox {
+    pub value: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct BarI32Box {
+    pub value: i32,
+}
+
+// Stack-resident NUL-terminated family buffer matching cstr_arg's 128-byte cap.
+// Passed by reference to FcNameParse; the first byte is the C string start.
+@repr(C) @derive(std.Copy)
+pub struct BarCString {
+    pub bytes: [u8; 128],
+}
+
+// Mirror of WmwlFallbackFace in wayland_host.h (16 bytes, face at 0, cp at 8).
+@repr(C) @derive(std.Copy)
+pub struct BarFallbackFaceMirror {
+    pub face: u64,
+    pub cp: u32,
+    pub pad: u32,
+}
+
+// FreeType ABI mirrors: prefixes of the installed headers up to the fields the
+// raster path reads. Each nested record mirrors the C layout exactly.
+@repr(C) @derive(std.Copy)
+pub struct BarFTVector {
+    pub x: i64,
+    pub y: i64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct BarFTBitmap {
+    pub rows: u32,
+    pub width: u32,
+    pub pitch: i32,
+    pub buffer: u64,
+    pub num_grays: u16,
+    pub pixel_mode: u8,
+    pub palette_mode: u8,
+    pub palette: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct BarFTGlyphMetrics {
+    pub width: i64,
+    pub height: i64,
+    pub hori_bearing_x: i64,
+    pub hori_bearing_y: i64,
+    pub hori_advance: i64,
+    pub vert_bearing_x: i64,
+    pub vert_bearing_y: i64,
+    pub vert_advance: i64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct BarFTGlyphSlotPrefix {
+    pub library: u64,
+    pub face: u64,
+    pub next: u64,
+    pub glyph_index: u32,
+    pub generic_data: u64,
+    pub generic_finalizer: u64,
+    pub metrics: BarFTGlyphMetrics,
+    pub linear_hori_advance: i64,
+    pub linear_vert_advance: i64,
+    pub advance: BarFTVector,
+    pub format: i32,
+    pub bitmap: BarFTBitmap,
+    pub bitmap_left: i32,
+    pub bitmap_top: i32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct BarFTSizeMetrics {
+    pub x_ppem: u16,
+    pub y_ppem: u16,
+    pub pad: u32,
+    pub x_scale: i64,
+    pub y_scale: i64,
+    pub ascender: i64,
+    pub descender: i64,
+    pub height: i64,
+    pub max_advance: i64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct BarFTSizePrefix {
+    pub face: u64,
+    pub generic_data: u64,
+    pub generic_finalizer: u64,
+    pub metrics: BarFTSizeMetrics,
+    pub internal_ptr: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct BarFTFacePrefix {
+    pub num_faces: i64,
+    pub face_index: i64,
+    pub face_flags: i64,
+    pub style_flags: i64,
+    pub num_glyphs: i64,
+    pub family_name: u64,
+    pub style_name: u64,
+    pub num_fixed_sizes: i32,
+    pub available_sizes: u64,
+    pub num_charmaps: i32,
+    pub charmaps: u64,
+    pub generic_data: u64,
+    pub generic_finalizer: u64,
+    pub bbox_x_min: i64,
+    pub bbox_y_min: i64,
+    pub bbox_x_max: i64,
+    pub bbox_y_max: i64,
+    pub units_per_em: u16,
+    pub ascender: i16,
+    pub descender: i16,
+    pub height: i16,
+    pub max_advance_width: i16,
+    pub max_advance_height: i16,
+    pub underline_position: i16,
+    pub underline_thickness: i16,
+    pub glyph: u64,
+    pub size: u64,
+    pub charmap: u64,
+}
+
+// ---------------------------------------------------------------------------
+// FFI services
+// ---------------------------------------------------------------------------
+
+extern service BarCHost {
+    fn host_of(handle: u64) -> u64 = "host_of"
+    fn bar_by_id(host: u64, id: u32) -> u64 = "bar_by_id"
+    fn mark_dirty(host: u64) = "mark_dirty"
+}
+
+extern service BarLibc {
+    fn memset_raw(dst: u64, value: i32, count: u64) = "memset"
+}
+
+extern service BarFT {
+    fn init_freetype(mut library: BarPtrBox) -> i32 = "FT_Init_FreeType"
+    fn done_freetype(library: u64) -> i32 = "FT_Done_FreeType"
+    fn new_face(library: u64, file_path: u64, face_index: i64,
+                mut face: BarPtrBox) -> i32 = "FT_New_Face"
+    fn done_face(face: u64) -> i32 = "FT_Done_Face"
+    fn set_pixel_sizes(face: u64, pixel_width: u32,
+                       pixel_height: u32) -> i32 = "FT_Set_Pixel_Sizes"
+    fn get_char_index(face: u64, char_code: u64) -> u32 = "FT_Get_Char_Index"
+    fn load_char(face: u64, char_code: u64, load_flags: i32) -> i32 = "FT_Load_Char"
+}
+
+extern service BarFc {
+    fn name_parse(family: BarCString) -> u64 = "FcNameParse"
+    fn config_substitute(config: u64, pat: u64, kind: i32) -> i32 = "FcConfigSubstitute"
+    fn default_substitute(pat: u64) = "FcDefaultSubstitute"
+    fn pattern_duplicate(pat: u64) -> u64 = "FcPatternDuplicate"
+    fn font_match(config: u64, pat: u64, mut result: BarI32Box) -> u64 = "FcFontMatch"
+    fn pattern_destroy(pat: u64) = "FcPatternDestroy"
+    fn pattern_get_string(pat: u64, object: std.ffi.CStr, n: i32,
+                          mut out: BarPtrBox) -> i32 = "FcPatternGetString"
+    fn pattern_get_integer(pat: u64, object: std.ffi.CStr, n: i32,
+                           mut out: BarI32Box) -> i32 = "FcPatternGetInteger"
+    fn pattern_get_charset(pat: u64, object: std.ffi.CStr, n: i32,
+                           mut out: BarPtrBox) -> i32 = "FcPatternGetCharSet"
+    fn pattern_create() -> u64 = "FcPatternCreate"
+    fn charset_create() -> u64 = "FcCharSetCreate"
+    fn charset_destroy(charset: u64) = "FcCharSetDestroy"
+    fn charset_add_char(charset: u64, cp: u32) -> i32 = "FcCharSetAddChar"
+    fn charset_has_char(charset: u64, cp: u32) -> i32 = "FcCharSetHasChar"
+    fn pattern_add_charset(pat: u64, object: std.ffi.CStr, charset: u64) -> i32 = "FcPatternAddCharSet"
+    fn pattern_add_bool(pat: u64, object: std.ffi.CStr, value: i32) -> i32 = "FcPatternAddBool"
+}
+
+// ---------------------------------------------------------------------------
+// Scalar, memory and layout helpers
+// ---------------------------------------------------------------------------
+
+fn bar_i32_bits(value: i32) -> u64 {
+    if value >= 0i32 {
+        value.to_u64()
+    } else {
+        (0x100000000i64 + value.to_i64()).to_u64()
+    }
+}
+
+fn bar_i32_get(raw: u64) -> i32 {
+    raw.to_u32().to_i32()
+}
+
+fn bar_read_u8(ptr: u64, offset: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u8>(ptr).read_at(offset)
+}
+
+fn bar_read_u32(ptr: u64, index: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(ptr).read_at(index)
+}
+
+fn bar_write_u32(ptr: u64, index: u64, value: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(ptr).write_at(index, value)
+}
+
+fn bar_ft_face_load(face: u64) -> BarFTFacePrefix needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<BarFTFacePrefix>(face).read()
+}
+
+fn bar_ft_glyph_load(slot: u64) -> BarFTGlyphSlotPrefix needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<BarFTGlyphSlotPrefix>(slot).read()
+}
+
+fn bar_ft_size_load(size: u64) -> BarFTSizePrefix needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<BarFTSizePrefix>(size).read()
+}
+
+fn bar_state_raw() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_BAR)
+}
+
+// ---------------------------------------------------------------------------
+// Text decoding and Fontconfig/FreeType face management
+// ---------------------------------------------------------------------------
+
+// Decode one scalar from a raw byte span, mirroring host_utf8_step. A missing
+// pointer or end-of-buffer yields U+FFFD with a one-byte advance; a four-byte
+// zero-padded window is enough because NUL is never a valid continuation.
+fn bar_utf8_step(ptr: u64, len: u64, at: u64) -> (u32, u64) needs { std.Unsafe } {
+    if ptr == 0u64 || at >= len {
+        return (0xfffdu32, 1u64)
+    }
+    let avail = len - at
+    let take = if avail < 4u64 { avail } else { 4u64 }
+    let bytes: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let src = std.ffi.Ptr.from_raw<u8>(ptr + at)
+    let i: u64 = 0u64
+    while i < take {
+        bytes[i] = src.read_at(i)
+        i += 1u64
+    }
+    raster_scalar(bytes)
+}
+
+fn bar_empty_cstring() -> BarCString {
+    BarCString { bytes: [0u8; 128] }
+}
+
+fn bar_monospace_cstring() -> BarCString {
+    let out = bar_empty_cstring()
+    let text = b"monospace"
+    let i: u64 = 0u64
+    while i < text.len() {
+        out.bytes[i] = text[i]
+        i += 1u64
+    }
+    out
+}
+
+// cstr_arg: NUL-terminated copy of an FFI string span (an empty/NULL span
+// leaves the caller with the monospace fallback).
+fn bar_cstr_arg(data_ptr: u64, data_len: u64) -> BarCString needs { std.Unsafe } {
+    let out = bar_empty_cstring()
+    if data_ptr == 0u64 || data_len == 0u64 {
+        return out
+    }
+    let n = if data_len < 127u64 { data_len } else { 127u64 }
+    let src = std.ffi.Ptr.from_raw<u8>(data_ptr)
+    let i: u64 = 0u64
+    while i < n {
+        out.bytes[i] = src.read_at(i)
+        i += 1u64
+    }
+    out.bytes[n] = 0u8
+    out
+}
+
+fn bar_face_covers(face: u64, cp: u32) -> bool needs { BarFT } {
+    if face == 0u64 { return false }
+    BarFT.get_char_index(face, cp.to_u64()) != 0u32
+}
+
+// Load one face for `family` (fontconfig resolves the name). Returns
+// (face, duplicated pattern, pattern_was_written): the duplicate anchors the
+// per-codepoint fallback search and is written even when matching later fails,
+// matching the original out-parameter contract.
+fn bar_load_face_pattern(
+    h: u64, family: BarCString, px: i32,
+) -> (u64, u64, bool) needs {
+    HostFieldAccessors, BarFT, BarFc,
+} {
+    let library = hostfield_get_WmwlHost_ft(h)
+    if library == 0u64 {
+        let lib_box = BarPtrBox { value: 0u64 }
+        if BarFT.init_freetype(mut lib_box) != 0i32 {
+            hostfield_set_WmwlHost_ft(h, 0u64)
+            return (0u64, 0u64, false)
+        }
+        hostfield_set_WmwlHost_ft(h, lib_box.value)
+    }
+    let effective = if family.bytes[0] != 0u8 {
+        family
+    } else {
+        bar_monospace_cstring()
+    }
+    let pat = BarFc.name_parse(effective)
+    if pat == 0u64 { return (0u64, 0u64, false) }
+    let _ = BarFc.config_substitute(0u64, pat, BAR_FC_MATCH_PATTERN)
+    BarFc.default_substitute(pat)
+    let duplicate = BarFc.pattern_duplicate(pat)
+    let result_box = BarI32Box { value: 0i32 }
+    let match_pat = BarFc.font_match(0u64, pat, mut result_box)
+    BarFc.pattern_destroy(pat)
+    if match_pat == 0u64 { return (0u64, duplicate, true) }
+    let file_box = BarPtrBox { value: 0u64 }
+    if BarFc.pattern_get_string(match_pat, c"file", 0i32, mut file_box) !=
+        BAR_FC_RESULT_MATCH {
+        BarFc.pattern_destroy(match_pat)
+        return (0u64, duplicate, true)
+    }
+    let index_box = BarI32Box { value: 0i32 }
+    let _ = BarFc.pattern_get_integer(match_pat, c"index", 0i32, mut index_box)
+    let face_box = BarPtrBox { value: 0u64 }
+    let err = BarFT.new_face(
+        hostfield_get_WmwlHost_ft(h), file_box.value,
+        index_box.value.to_i64(), mut face_box,
+    )
+    BarFc.pattern_destroy(match_pat)
+    if err != 0i32 { return (0u64, duplicate, true) }
+    let face = face_box.value
+    let _ = BarFT.set_pixel_sizes(face, 0u32, bar_font_clamp_px(px).to_u32())
+    (face, duplicate, true)
+}
+
+fn bar_font_face(h: u64, role: u32) -> u64 needs {
+    HostFieldAccessors, BarFT, BarFc, std.Unsafe,
+} {
+    if role == 1u32 {
+        let current = hostfield_get_WmwlHost_ft_icon(h)
+        if current != 0u64 { return current }
+        let (face, pattern, wrote) = bar_load_face_pattern(
+            h, bar_monospace_cstring(), bar_font_px(0i32, 1u32),
+        )
+        if wrote { hostfield_set_WmwlHost_ft_icon_pattern(h, pattern) }
+        hostfield_set_WmwlHost_ft_icon(h, face)
+        face
+    } else {
+        let current = hostfield_get_WmwlHost_ft_text(h)
+        if current != 0u64 { return current }
+        let (face, pattern, wrote) = bar_load_face_pattern(
+            h, bar_monospace_cstring(), bar_font_px(0i32, 0u32),
+        )
+        if wrote { hostfield_set_WmwlHost_ft_text_pattern(h, pattern) }
+        hostfield_set_WmwlHost_ft_text(h, face)
+        face
+    }
+}
+
+fn bar_font_pattern(h: u64, role: u32) -> u64 needs { HostFieldAccessors } {
+    if role == 1u32 {
+        hostfield_get_WmwlHost_ft_icon_pattern(h)
+    } else {
+        hostfield_get_WmwlHost_ft_text_pattern(h)
+    }
+}
+
+fn bar_fallbacks_clear_impl(h: u64) needs {
+    HostFieldAccessors, BarFT,
+} {
+    let count = bar_i32_get(hostfield_get_WmwlHost_fallback_count(h))
+    let base = hostfield_addr_WmwlHost_fallbacks(h)
+    let limit = if count > BAR_FALLBACK_CAP.to_i32() {
+        BAR_FALLBACK_CAP.to_i32()
+    } else {
+        count
+    }
+    let i: i32 = 0i32
+    while i < limit {
+        let elem = base + i.to_u64() * BAR_FALLBACK_FACE_STRIDE
+        let face = hostfield_get_WmwlFallbackFace_face(elem)
+        if face != 0u64 { let _ = BarFT.done_face(face) }
+        hostfield_set_WmwlFallbackFace_face(elem, 0u64)
+        hostfield_set_WmwlFallbackFace_cp(elem, 0u64)
+        i += 1i32
+    }
+    hostfield_set_WmwlHost_fallback_count(h, 0u64)
+    hostfield_set_WmwlHost_nomatch_count(h, 0u64)
+}
+
+fn bar_nomatch_contains(h: u64, cp: u32) -> bool needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    let count = bar_i32_get(hostfield_get_WmwlHost_nomatch_count(h))
+    if count <= 0i32 { return false }
+    let base = hostfield_addr_WmwlHost_nomatch_cps(h)
+    if base == 0u64 { return false }
+    let cps: [u32; 64] = [0u32; 64]
+    let limit = if count > BAR_NOMATCH_CPS { BAR_NOMATCH_CPS } else { count }
+    let i: i32 = 0i32
+    while i < limit {
+        cps[i.to_u64()] = bar_read_u32(base, i.to_u64())
+        i += 1i32
+    }
+    raster_contains_count(cps, limit, cp)
+}
+
+fn bar_nomatch_add(h: u64, cp: u32) needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    let count = bar_i32_get(hostfield_get_WmwlHost_nomatch_count(h))
+    if count < 0i32 || count > BAR_NOMATCH_CPS { return }
+    let base = hostfield_addr_WmwlHost_nomatch_cps(h)
+    if base == 0u64 { return }
+    let cps: [u32; 64] = [0u32; 64]
+    let i: i32 = 0i32
+    while i < count {
+        cps[i.to_u64()] = bar_read_u32(base, i.to_u64())
+        i += 1i32
+    }
+    let next = raster_add(mut cps, count, cp)
+    let n = if next > BAR_NOMATCH_CPS { BAR_NOMATCH_CPS } else { next }
+    let j: i32 = 0i32
+    while j < n {
+        bar_write_u32(base, j.to_u64(), cps[j.to_u64()])
+        j += 1i32
+    }
+    hostfield_set_WmwlHost_nomatch_count(h, bar_i32_bits(next))
+}
+
+fn bar_face_pixel_size(face: u64) -> i32 needs { std.Unsafe } {
+    if face == 0u64 { return 12i32 }
+    let prefix = bar_ft_face_load(face)
+    if prefix.size == 0u64 { return 12i32 }
+    bar_ft_size_load(prefix.size).metrics.y_ppem.to_i32()
+}
+
+fn bar_fallback_face(h: u64, cp: u32, role: u32) -> u64 needs {
+    HostFieldAccessors, BarFT, BarFc, std.Unsafe,
+} {
+    let count = bar_i32_get(hostfield_get_WmwlHost_fallback_count(h))
+    let base = hostfield_addr_WmwlHost_fallbacks(h)
+    let limit = if count > BAR_FALLBACK_CAP.to_i32() {
+        BAR_FALLBACK_CAP.to_i32()
+    } else {
+        count
+    }
+    let i: i32 = 0i32
+    while i < limit {
+        let elem = base + i.to_u64() * BAR_FALLBACK_FACE_STRIDE
+        if hostfield_get_WmwlFallbackFace_cp(elem).to_u32() == cp {
+            return hostfield_get_WmwlFallbackFace_face(elem)
+        }
+        i += 1i32
+    }
+    if bar_nomatch_contains(h, cp) { return 0u64 }
+    let anchor = bar_font_pattern(h, role)
+    let library = hostfield_get_WmwlHost_ft(h)
+    if anchor == 0u64 || library == 0u64 { return 0u64 }
+    let found: u64 = 0u64
+    let pat = BarFc.pattern_duplicate(anchor)
+    let charset = BarFc.charset_create()
+    if pat != 0u64 && charset != 0u64 {
+        let _ = BarFc.charset_add_char(charset, cp)
+        let _ = BarFc.pattern_add_charset(pat, c"charset", charset)
+        let _ = BarFc.pattern_add_bool(pat, c"scalable", BAR_FC_TRUE)
+        let _ = BarFc.config_substitute(0u64, pat, BAR_FC_MATCH_PATTERN)
+        BarFc.default_substitute(pat)
+        let result_box = BarI32Box { value: 0i32 }
+        let match_pat = BarFc.font_match(0u64, pat, mut result_box)
+        if match_pat != 0u64 {
+            let file_box = BarPtrBox { value: 0u64 }
+            if BarFc.pattern_get_string(
+                match_pat, c"file", 0i32, mut file_box,
+            ) == BAR_FC_RESULT_MATCH {
+                let index_box = BarI32Box { value: 0i32 }
+                let _ = BarFc.pattern_get_integer(
+                    match_pat, c"index", 0i32, mut index_box,
+                )
+                let face_box = BarPtrBox { value: 0u64 }
+                if BarFT.new_face(
+                    library, file_box.value, index_box.value.to_i64(), mut face_box,
+                ) == 0i32 {
+                    let candidate = face_box.value
+                    let base_face = bar_font_face(h, role)
+                    let px = bar_face_pixel_size(base_face)
+                    let _ = BarFT.set_pixel_sizes(
+                        candidate, 0u32, bar_font_clamp_px(px).to_u32(),
+                    )
+                    if bar_face_covers(candidate, cp) {
+                        found = candidate
+                    } else {
+                        let _ = BarFT.done_face(candidate)
+                    }
+                }
+            }
+            BarFc.pattern_destroy(match_pat)
+        }
+    }
+    if charset != 0u64 { BarFc.charset_destroy(charset) }
+    if pat != 0u64 { BarFc.pattern_destroy(pat) }
+    if found == 0u64 {
+        bar_nomatch_add(h, cp)
+        return 0u64
+    }
+    let plan = bar_fallback_add_plan(count.to_u32(), BAR_FALLBACK_CAP)
+    if plan.evict != 0u32 {
+        let oldest = hostfield_get_WmwlFallbackFace_face(base)
+        if oldest != 0u64 { let _ = BarFT.done_face(oldest) }
+        let j: u32 = 0u32
+        while j + 1u32 < BAR_FALLBACK_CAP {
+            let dst = base + j.to_u64() * BAR_FALLBACK_FACE_STRIDE
+            let src = base + (j + 1u32).to_u64() * BAR_FALLBACK_FACE_STRIDE
+            hostfield_set_WmwlFallbackFace_face(
+                dst, hostfield_get_WmwlFallbackFace_face(src),
+            )
+            hostfield_set_WmwlFallbackFace_cp(
+                dst, hostfield_get_WmwlFallbackFace_cp(src),
+            )
+            j += 1u32
+        }
+    }
+    let slot = base + plan.index.to_u64() * BAR_FALLBACK_FACE_STRIDE
+    hostfield_set_WmwlFallbackFace_cp(slot, cp.to_u64())
+    hostfield_set_WmwlFallbackFace_face(slot, found)
+    hostfield_set_WmwlHost_fallback_count(h, plan.count.to_u64())
+    found
+}
+
+fn bar_face_for_cp(h: u64, role: u32, cp: u32) -> u64 needs {
+    HostFieldAccessors, BarFT, BarFc, std.Unsafe,
+} {
+    let plan = bar_face_plan(role, cp)
+    let order: [u32; 2] = [plan.primary, plan.secondary]
+    let i: u64 = 0u64
+    while i < 2u64 {
+        let face = bar_font_face(h, order[i])
+        if bar_face_covers(face, cp) { return face }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 2u64 {
+        let face = bar_fallback_face(h, cp, order[j])
+        if face != 0u64 { return face }
+        j += 1u64
+    }
+    bar_font_face(h, order[0])
+}
+
+// ---------------------------------------------------------------------------
+// Pixel fill, image and text rasterization
+// ---------------------------------------------------------------------------
+
+fn bar_fill(
+    bar: u64, x: i32, y: i32, w: i32, height: i32, argb: u32,
+) needs { HostFieldAccessors, std.Unsafe } {
+    let pixels = hostfield_get_WmwlBar_pixels(bar)
+    if pixels == 0u64 { return }
+    let bar_w = bar_i32_get(hostfield_get_WmwlBar_w(bar))
+    let bar_h = bar_i32_get(hostfield_get_WmwlBar_h(bar))
+    let plan = bar_fill_plan(bar_w, bar_h, x, y, w, height, argb)
+    if plan.mode == BAR_PLAN_NONE { return }
+    let ptr = std.ffi.MutPtr.from_raw<u32>(pixels)
+    let yy = plan.y0
+    while yy < plan.y1 {
+        let row = yy.to_u64().wrapping_mul(bar_w.to_u64())
+        let xx = plan.x0
+        while xx < plan.x1 {
+            let idx = row + xx.to_u64()
+            let old = ptr.read_at(idx)
+            ptr.write_at(
+                idx,
+                if plan.mode == BAR_PLAN_OPAQUE {
+                    argb
+                } else {
+                    bar_blend_argb(old, argb)
+                },
+            )
+            xx += 1i32
+        }
+        yy += 1i32
+    }
+}
+
+fn bar_draw_text(
+    h: u64, bar: u64, role: u32, x: i32, baseline: i32,
+    text_ptr: u64, text_len: u64, argb: u32, clip_w: i32,
+) needs { HostFieldAccessors, BarFT, BarFc, std.Unsafe } {
+    let bar_w = bar_i32_get(hostfield_get_WmwlBar_w(bar))
+    let bar_h = bar_i32_get(hostfield_get_WmwlBar_h(bar))
+    let pixels = hostfield_get_WmwlBar_pixels(bar)
+    let pen: i32 = x
+    let at: u64 = 0u64
+    while at < text_len {
+        let (cp, width) = bar_utf8_step(text_ptr, text_len, at)
+        at += width
+        let face = bar_face_for_cp(h, role, cp)
+        if face == 0u64 ||
+            BarFT.load_char(face, cp.to_u64(), BAR_FT_LOAD_RENDER) != 0i32 {
+            continue
+        }
+        let face_prefix = bar_ft_face_load(face)
+        let glyph = face_prefix.glyph
+        if glyph == 0u64 { continue }
+        let slot = bar_ft_glyph_load(glyph)
+        let gx = pen + slot.bitmap_left
+        let gy = baseline - slot.bitmap_top
+        let plan = bar_glyph_plan(
+            bar_w, bar_h, pen, x, baseline, slot.bitmap_left, slot.bitmap_top,
+            slot.bitmap.width, slot.bitmap.rows, clip_w,
+        )
+        if plan.mode != BAR_PLAN_NONE {
+            let pix = std.ffi.MutPtr.from_raw<u32>(pixels)
+            let pitch_u64 = slot.bitmap.pitch.to_u64()
+            let yy = plan.y0
+            while yy < plan.y1 {
+                let row = (yy.to_i64() - gy.to_i64()).to_u32()
+                let src_row = slot.bitmap.buffer.wrapping_add(
+                    row.to_u64().wrapping_mul(pitch_u64),
+                )
+                let dst_row = yy.to_u64().wrapping_mul(bar_w.to_u64())
+                let xx = plan.x0
+                while xx < plan.x1 {
+                    let col = (xx.to_i64() - gx.to_i64()).to_u32()
+                    let coverage = bar_read_u8(src_row, col.to_u64())
+                    if coverage != 0u8 {
+                        let src = bar_glyph_src(argb, coverage.to_u32())
+                        let idx = dst_row + xx.to_u64()
+                        let old = pix.read_at(idx)
+                        pix.write_at(idx, bar_blend_argb(old, src))
+                    }
+                    xx += 1i32
+                }
+                yy += 1i32
+            }
+        }
+        pen += bar_font_advance(slot.advance.x)
+        if bar_text_clip_done(pen, x, clip_w) { break }
+    }
+}
+
+fn bar_text_advance(
+    h: u64, role: u32, text_ptr: u64, text_len: u64,
+) -> i32 needs { HostFieldAccessors, BarFT, BarFc, std.Unsafe } {
+    let pen: i32 = 0i32
+    let at: u64 = 0u64
+    while at < text_len {
+        let (cp, width) = bar_utf8_step(text_ptr, text_len, at)
+        at += width
+        let face = bar_face_for_cp(h, role, cp)
+        if face == 0u64 ||
+            BarFT.load_char(face, cp.to_u64(), BAR_FT_LOAD_DEFAULT) != 0i32 {
+            continue
+        }
+        let face_prefix = bar_ft_face_load(face)
+        let glyph = face_prefix.glyph
+        if glyph == 0u64 { continue }
+        let slot = bar_ft_glyph_load(glyph)
+        pen += bar_font_advance(slot.advance.x)
+    }
+    pen
+}
+
+// ---------------------------------------------------------------------------
+// Bar lifecycle and draw entry points
+// ---------------------------------------------------------------------------
+
+fn bar_create_bar_impl(
+    handle: u64, x: i32, y: i32, w: i32, h: i32,
+) -> u32 needs { HostFieldAccessors, BarCHost, WlHeap } {
+    let host = BarCHost.host_of(handle)
+    if host == 0u64 || w <= 0i32 || h <= 0i32 { return 0u32 }
+    let count = bar_i32_get(hostfield_get_WmwlHost_bar_count(host))
+    let base = hostfield_addr_WmwlHost_bars(host)
+    let dead_mask: u32 = 0u32
+    let i: i32 = 0i32
+    while i < count && i < BAR_MAX.to_i32() {
+        let bar = base + i.to_u64() * BAR_RECORD_STRIDE
+        if hostfield_get_WmwlBar_dead(bar).to_u32() != 0u32 {
+            dead_mask |= 1u32 << i.to_u32()
+        }
+        i += 1i32
+    }
+    let slot = bar_slot_choose(count.to_u32(), dead_mask, BAR_MAX)
+    if slot < 0i32 { return 0u32 }
+    if slot >= count {
+        hostfield_set_WmwlHost_bar_count(host, bar_i32_bits(slot + 1i32))
+    }
+    let bar = base + slot.to_u64() * BAR_RECORD_STRIDE
+    let id = hostfield_get_WmwlHost_next_bar(host).to_u32()
+    hostfield_set_WmwlHost_next_bar(host, id.wrapping_add(1u32).to_u64())
+    hostfield_set_WmwlBar_id(bar, id.to_u64())
+    hostfield_set_WmwlBar_x(bar, bar_i32_bits(x))
+    hostfield_set_WmwlBar_y(bar, bar_i32_bits(y))
+    hostfield_set_WmwlBar_w(bar, bar_i32_bits(w))
+    hostfield_set_WmwlBar_h(bar, bar_i32_bits(h))
+    hostfield_set_WmwlBar_want_w(bar, bar_i32_bits(w))
+    hostfield_set_WmwlBar_want_h(bar, bar_i32_bits(h))
+    hostfield_set_WmwlBar_buf_w(bar, bar_i32_bits(w))
+    hostfield_set_WmwlBar_buf_h(bar, bar_i32_bits(h))
+    hostfield_set_WmwlBar_mapped(bar, 1u64)
+    hostfield_set_WmwlBar_dead(bar, 0u64)
+    hostfield_set_WmwlBar_pixels(bar, 0u64)
+    hostfield_set_WmwlBar_tex(bar, 0u64)
+    hostfield_set_WmwlBar_tex_valid(bar, 0u64)
+    let count_pixels = w.to_u64().wrapping_mul(h.to_u64())
+    let pixels = match WlHeap.calloc(count_pixels, 4u64) {
+        .None => 0u64,
+        .Some(ptr) => ptr.raw(),
+    }
+    if pixels == 0u64 {
+        hostfield_set_WmwlBar_dead(bar, 1u64)
+        hostfield_set_WmwlBar_mapped(bar, 0u64)
+        hostfield_set_WmwlBar_w(bar, 0u64)
+        hostfield_set_WmwlBar_h(bar, 0u64)
+        return 0u32
+    }
+    hostfield_set_WmwlBar_pixels(bar, pixels)
+    BarCHost.mark_dirty(host)
+    id
+}
+
+fn bar_draw_begin_impl(
+    handle: u64, bar: u32, w: i32, h: i32,
+) -> i32 needs {
+    HostFieldAccessors, BarCHost, WlHeap, BarLibc,
+} {
+    let host = BarCHost.host_of(handle)
+    if host == 0u64 { return 0i32 }
+    let b = BarCHost.bar_by_id(host, bar)
+    if b == 0u64 || hostfield_get_WmwlBar_dead(b).to_u32() != 0u32 {
+        return 0i32
+    }
+    let mapped = hostfield_get_WmwlBar_mapped(b).to_u32() != 0u32
+    let want_w = bar_i32_get(hostfield_get_WmwlBar_want_w(b))
+    let want_h = bar_i32_get(hostfield_get_WmwlBar_want_h(b))
+    let buf_w = bar_i32_get(hostfield_get_WmwlBar_buf_w(b))
+    let buf_h = bar_i32_get(hostfield_get_WmwlBar_buf_h(b))
+    let has_pixels = hostfield_get_WmwlBar_pixels(b) != 0u64
+    let plan = bar_draw_plan(
+        mapped, w, h, want_w, want_h, buf_w, buf_h, has_pixels,
+    )
+    if plan.alloc != 0u32 {
+        let count = plan.alloc_w.to_u64().wrapping_mul(plan.alloc_h.to_u64())
+        let pixels = match WlHeap.calloc(count, 4u64) {
+            .None => 0u64,
+            .Some(ptr) => ptr.raw(),
+        }
+        if pixels == 0u64 { return 0i32 }
+        wl_free_raw(hostfield_get_WmwlBar_pixels(b))
+        hostfield_set_WmwlBar_pixels(b, pixels)
+        hostfield_set_WmwlBar_buf_w(b, bar_i32_bits(plan.alloc_w))
+        hostfield_set_WmwlBar_buf_h(b, bar_i32_bits(plan.alloc_h))
+    }
+    hostfield_set_WmwlBar_want_w(b, bar_i32_bits(plan.want_w))
+    hostfield_set_WmwlBar_want_h(b, bar_i32_bits(plan.want_h))
+    hostfield_set_WmwlBar_w(b, bar_i32_bits(plan.active_w))
+    hostfield_set_WmwlBar_h(b, bar_i32_bits(plan.active_h))
+    let pixels = hostfield_get_WmwlBar_pixels(b)
+    if pixels != 0u64 {
+        let new_buf_w = bar_i32_get(hostfield_get_WmwlBar_buf_w(b))
+        let new_buf_h = bar_i32_get(hostfield_get_WmwlBar_buf_h(b))
+        let bytes = new_buf_w.to_u64()
+            .wrapping_mul(new_buf_h.to_u64())
+            .wrapping_mul(4u64)
+        BarLibc.memset_raw(pixels, 0i32, bytes)
+    }
+    hostfield_set_WmwlHost_draw_bar(host, b)
+    hostfield_set_WmwlHost_draw_w(host, bar_i32_bits(plan.want_w))
+    hostfield_set_WmwlHost_draw_h(host, bar_i32_bits(plan.want_h))
+    1i32
+}
+
+fn bar_draw_rect_impl(
+    handle: u64, x: i32, y: i32, w: i32, h: i32, argb: u32,
+) -> i32 needs { HostFieldAccessors, BarCHost, std.Unsafe } {
+    let host = BarCHost.host_of(handle)
+    if host == 0u64 { return 0i32 }
+    let bar = hostfield_get_WmwlHost_draw_bar(host)
+    if bar == 0u64 { return 0i32 }
+    bar_fill(bar, x, y, w, h, argb)
+    1i32
+}
+
+fn bar_draw_text_impl(
+    handle: u64, x: i32, baseline: i32, text_ptr: u64, text_len: u64,
+    argb: u32, role: u32, clip_w: i32,
+) -> i32 needs {
+    HostFieldAccessors, BarCHost, BarFT, BarFc, std.Unsafe,
+} {
+    let host = BarCHost.host_of(handle)
+    if host == 0u64 { return 0i32 }
+    let bar = hostfield_get_WmwlHost_draw_bar(host)
+    if bar == 0u64 { return 0i32 }
+    bar_draw_text(
+        host, bar, role, x, baseline, text_ptr, text_len, argb, clip_w,
+    )
+    1i32
+}
+
+fn bar_draw_image_impl(
+    handle: u64, rgba_ptr: u64, rgba_len: u64,
+    x: i32, y: i32, w: i32, h: i32,
+) -> i32 needs { HostFieldAccessors, BarCHost, std.Unsafe } {
+    let host = BarCHost.host_of(handle)
+    if host == 0u64 { return 0i32 }
+    let bar = hostfield_get_WmwlHost_draw_bar(host)
+    if bar == 0u64 || rgba_ptr == 0u64 { return 0i32 }
+    let bar_w = bar_i32_get(hostfield_get_WmwlBar_w(bar))
+    let bar_h = bar_i32_get(hostfield_get_WmwlBar_h(bar))
+    let plan = bar_image_plan(bar_w, bar_h, x, y, w, h, rgba_len)
+    if plan.mode == BAR_PLAN_NONE { return 0i32 }
+    let pixels = hostfield_get_WmwlBar_pixels(bar)
+    let dst = std.ffi.MutPtr.from_raw<u32>(pixels)
+    let ty = plan.y0
+    while ty < plan.y1 {
+        let yy = (ty.to_i64() - y.to_i64()).to_u32()
+        let tx = plan.x0
+        while tx < plan.x1 {
+            let xx = (tx.to_i64() - x.to_i64()).to_u32()
+            let si = (yy.to_u64().wrapping_mul(w.to_u64()) + xx.to_u64())
+                .wrapping_mul(4u64)
+            let alpha = bar_read_u8(rgba_ptr, si + 3u64)
+            if alpha != 0u8 {
+                let red = bar_read_u8(rgba_ptr, si)
+                let green = bar_read_u8(rgba_ptr, si + 1u64)
+                let blue = bar_read_u8(rgba_ptr, si + 2u64)
+                let src = alpha.to_u32() << 24u32 |
+                    red.to_u32() << 16u32 |
+                    green.to_u32() << 8u32 |
+                    blue.to_u32()
+                let idx = ty.to_u64().wrapping_mul(bar_w.to_u64()) + tx.to_u64()
+                let old = dst.read_at(idx)
+                dst.write_at(idx, bar_blend_argb(old, src))
+            }
+            tx += 1i32
+        }
+        ty += 1i32
+    }
+    1i32
+}
+
+fn bar_draw_present_impl(handle: u64, bar: u32) -> i32 needs {
+    HostFieldAccessors, BarCHost,
+} {
+    let host = BarCHost.host_of(handle)
+    if host == 0u64 { return 0i32 }
+    let b = BarCHost.bar_by_id(host, bar)
+    if b == 0u64 { return 0i32 }
+    hostfield_set_WmwlBar_tex_valid(b, 0u64)
+    hostfield_set_WmwlHost_draw_bar(host, 0u64)
+    BarCHost.mark_dirty(host)
+    1i32
+}
+
+fn bar_fonts_load_impl(
+    handle: u64, text_family_ptr: u64, text_family_len: u64,
+    text_size_x10: i32, icon_family_ptr: u64, icon_family_len: u64,
+    icon_size_x10: i32,
+) -> i32 needs {
+    HostFieldAccessors, BarCHost, BarFT, BarFc, std.Unsafe,
+} {
+    let h = BarCHost.host_of(handle)
+    if h == 0u64 { return 0i32 }
+    let text_family = bar_cstr_arg(text_family_ptr, text_family_len)
+    let icon_family = bar_cstr_arg(icon_family_ptr, icon_family_len)
+    let (new_text, tp_val, wrote_tp) = bar_load_face_pattern(
+        h, text_family, bar_font_px(text_size_x10, 0u32),
+    )
+    let tp = if wrote_tp { tp_val } else { 0u64 }
+    let (new_icon, ip_val, wrote_ip) = bar_load_face_pattern(
+        h, icon_family, bar_font_px(icon_size_x10, 1u32),
+    )
+    let ip = if wrote_ip { ip_val } else { 0u64 }
+    let remaining_tp = tp
+    let remaining_ip = ip
+    if new_text != 0u64 {
+        let old_face = hostfield_get_WmwlHost_ft_text(h)
+        if old_face != 0u64 { let _ = BarFT.done_face(old_face) }
+        hostfield_set_WmwlHost_ft_text(h, new_text)
+        let old_pattern = hostfield_get_WmwlHost_ft_text_pattern(h)
+        if old_pattern != 0u64 { BarFc.pattern_destroy(old_pattern) }
+        hostfield_set_WmwlHost_ft_text_pattern(h, tp)
+    }
+    if new_icon != 0u64 {
+        let old_face = hostfield_get_WmwlHost_ft_icon(h)
+        if old_face != 0u64 { let _ = BarFT.done_face(old_face) }
+        hostfield_set_WmwlHost_ft_icon(h, new_icon)
+        let old_pattern = hostfield_get_WmwlHost_ft_icon_pattern(h)
+        if old_pattern != 0u64 { BarFc.pattern_destroy(old_pattern) }
+        hostfield_set_WmwlHost_ft_icon_pattern(h, ip)
+    }
+    if new_text == 0u64 && remaining_tp != 0u64 {
+        BarFc.pattern_destroy(remaining_tp)
+    }
+    if new_icon == 0u64 && remaining_ip != 0u64 {
+        BarFc.pattern_destroy(remaining_ip)
+    }
+    bar_fallbacks_clear_impl(h)
+    if hostfield_get_WmwlHost_ft_text(h) != 0u64 { 1i32 } else { 0i32 }
+}
+
+fn bar_text_width_impl(handle: u64, text_ptr: u64, text_len: u64, role: u32) -> i32 needs {
+    HostFieldAccessors, BarCHost, BarFT, BarFc, std.Unsafe,
+} {
+    let h = BarCHost.host_of(handle)
+    if h == 0u64 { return 0i32 }
+    bar_text_advance(h, role, text_ptr, text_len)
+}
+
+fn bar_font_height_impl(handle: u64, role: u32) -> i32 needs {
+    HostFieldAccessors, BarCHost, BarFT, BarFc, std.Unsafe,
+} {
+    let h = BarCHost.host_of(handle)
+    if h == 0u64 { return 0i32 }
+    let face = bar_font_face(h, role)
+    if face == 0u64 { return 0i32 }
+    let prefix = bar_ft_face_load(face)
+    if prefix.size == 0u64 { return 0i32 }
+    let metrics = bar_ft_size_load(prefix.size).metrics
+    bar_font_height(metrics.ascender, metrics.descender)
+}
+
+fn bar_font_ascent_impl(handle: u64, role: u32) -> i32 needs {
+    HostFieldAccessors, BarCHost, BarFT, BarFc, std.Unsafe,
+} {
+    let h = BarCHost.host_of(handle)
+    if h == 0u64 { return 0i32 }
+    let face = bar_font_face(h, role)
+    if face == 0u64 { return 0i32 }
+    let prefix = bar_ft_face_load(face)
+    if prefix.size == 0u64 { return 0i32 }
+    let metrics = bar_ft_size_load(prefix.size).metrics
+    bar_font_ascent(metrics.ascender)
+}
+
+fn bar_test_glyph_index_impl(handle: u64, role: u32, cp: u32) -> u32 needs {
+    HostFieldAccessors, BarCHost, BarFT, BarFc, std.Unsafe,
+} {
+    let h = BarCHost.host_of(handle)
+    if h == 0u64 { return 0u32 }
+    let face = bar_face_for_cp(h, role, cp)
+    if face == 0u64 { return 0u32 }
+    BarFT.get_char_index(face, cp.to_u64())
+}
+
+fn bar_test_font_available_impl(cp: u32) -> i32 needs { BarFc, std.Unsafe } {
+    let pat = BarFc.pattern_create()
+    let charset = BarFc.charset_create()
+    if pat == 0u64 || charset == 0u64 {
+        if pat != 0u64 { BarFc.pattern_destroy(pat) }
+        if charset != 0u64 { BarFc.charset_destroy(charset) }
+        return 0i32
+    }
+    let _ = BarFc.charset_add_char(charset, cp)
+    let _ = BarFc.pattern_add_charset(pat, c"charset", charset)
+    let _ = BarFc.pattern_add_bool(pat, c"scalable", BAR_FC_TRUE)
+    let _ = BarFc.config_substitute(0u64, pat, BAR_FC_MATCH_PATTERN)
+    BarFc.default_substitute(pat)
+    let result_box = BarI32Box { value: 0i32 }
+    let match_pat = BarFc.font_match(0u64, pat, mut result_box)
+    let ok: i32 = 0i32
+    if match_pat != 0u64 {
+        let got_box = BarPtrBox { value: 0u64 }
+        if BarFc.pattern_get_charset(match_pat, c"charset", 0i32, mut got_box) ==
+            BAR_FC_RESULT_MATCH {
+            ok = if BarFc.charset_has_char(got_box.value, cp) != 0i32 {
+                1i32
+            } else {
+                0i32
+            }
+        }
+        BarFc.pattern_destroy(match_pat)
+    }
+    BarFc.pattern_destroy(pat)
+    BarFc.charset_destroy(charset)
+    ok
+}
+
+fn bar_test_text_decode_impl(
+    text_ptr: u64, text_len: u64, out_ptr: u64, cap: u64,
+) -> u32 needs { std.Unsafe } {
+    let at: u64 = 0u64
+    let n: u64 = 0u64
+    while at < text_len {
+        let (cp, width) = bar_utf8_step(text_ptr, text_len, at)
+        at += width
+        if out_ptr != 0u64 && n < cap {
+            bar_write_u32(out_ptr, n, cp)
+        }
+        n += 1u64
+    }
+    n.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Registration, teardown and C ABI exports
+// ---------------------------------------------------------------------------
+
+fn bar_host_register_impl(host: u64) needs {
+    WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let old = bar_state_raw()
+    if old != 0u64 {
+        wl_free_raw(old)
+        blood_slot_write(BLOOD_SLOT_BAR, 0u64)
+    }
+    if host == 0u64 { return }
+    let state = match wl_alloc_zeroed<BarHostState>(std.mem.size_of<BarHostState>()) {
+        .None => return,
+        .Some(ptr) => ptr,
+    }
+    state.write(BarHostState { host: host, ready: 1u32, pad: 0u32 })
+    blood_slot_write(BLOOD_SLOT_BAR, state.raw())
+}
+
+fn bar_host_teardown_impl(host: u64) needs {
+    HostFieldAccessors, BarFT, BarFc, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    if host != 0u64 {
+        let count = bar_i32_get(hostfield_get_WmwlHost_bar_count(host))
+        let base = hostfield_addr_WmwlHost_bars(host)
+        let limit = if count > BAR_MAX.to_i32() { BAR_MAX.to_i32() } else { count }
+        let i: i32 = 0i32
+        while i < limit {
+            let bar = base + i.to_u64() * BAR_RECORD_STRIDE
+            let pixels = hostfield_get_WmwlBar_pixels(bar)
+            if pixels != 0u64 { wl_free_raw(pixels) }
+            hostfield_set_WmwlBar_pixels(bar, 0u64)
+            hostfield_set_WmwlBar_tex(bar, 0u64)
+            i += 1i32
+        }
+        hostfield_set_WmwlHost_bar_count(host, 0u64)
+        bar_fallbacks_clear_impl(host)
+        let text_pattern = hostfield_get_WmwlHost_ft_text_pattern(host)
+        if text_pattern != 0u64 { BarFc.pattern_destroy(text_pattern) }
+        hostfield_set_WmwlHost_ft_text_pattern(host, 0u64)
+        let icon_pattern = hostfield_get_WmwlHost_ft_icon_pattern(host)
+        if icon_pattern != 0u64 { BarFc.pattern_destroy(icon_pattern) }
+        hostfield_set_WmwlHost_ft_icon_pattern(host, 0u64)
+        let text_face = hostfield_get_WmwlHost_ft_text(host)
+        if text_face != 0u64 { let _ = BarFT.done_face(text_face) }
+        let icon_face = hostfield_get_WmwlHost_ft_icon(host)
+        if icon_face != 0u64 { let _ = BarFT.done_face(icon_face) }
+        let library = hostfield_get_WmwlHost_ft(host)
+        if library != 0u64 { let _ = BarFT.done_freetype(library) }
+        hostfield_set_WmwlHost_ft_text(host, 0u64)
+        hostfield_set_WmwlHost_ft_icon(host, 0u64)
+        hostfield_set_WmwlHost_ft(host, 0u64)
+    }
+    let state = bar_state_raw()
+    if state != 0u64 {
+        wl_free_raw(state)
+        blood_slot_write(BLOOD_SLOT_BAR, 0u64)
+    }
+}
+
+@c_fn("bar_host_register")
+pub fn bar_host_register(host: u64) {
+    provide { WlHeap, BloodGlobals, std.Unsafe } {
+        bar_host_register_impl(host)
+    }
+}
+
+@c_fn("bar_host_teardown")
+pub fn bar_host_teardown(host: u64) {
+    provide {
+        HostFieldAccessors, BarFT, BarFc, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        bar_host_teardown_impl(host)
+    }
+}
+
+@c_fn("fallbacks_clear")
+pub fn bar_fallbacks_clear_entry(h: u64) {
+    provide { HostFieldAccessors, BarFT } {
+        bar_fallbacks_clear_impl(h)
+    }
+}
+
+@c_fn("wmwl_create_bar")
+pub fn bar_create_bar_entry(
+    handle: u64, x: i32, y: i32, w: i32, h: i32,
+) -> u32 {
+    provide { HostFieldAccessors, BarCHost, WlHeap } {
+        bar_create_bar_impl(handle, x, y, w, h)
+    }
+}
+
+@c_fn("wmwl_draw_begin")
+pub fn bar_draw_begin_entry(handle: u64, bar: u32, w: i32, h: i32) -> i32 {
+    provide { HostFieldAccessors, BarCHost, WlHeap, BarLibc } {
+        bar_draw_begin_impl(handle, bar, w, h)
+    }
+}
+
+@c_fn("wmwl_draw_rect")
+pub fn bar_draw_rect_entry(
+    handle: u64, x: i32, y: i32, w: i32, h: i32, argb: u32,
+) -> i32 {
+    provide { HostFieldAccessors, BarCHost, std.Unsafe } {
+        bar_draw_rect_impl(handle, x, y, w, h, argb)
+    }
+}
+
+@c_fn("wmwl_draw_text")
+pub fn bar_draw_text_entry(
+    handle: u64, x: i32, baseline: i32, text_ptr: u64, text_len: u64,
+    argb: u32, role: u32, clip_w: i32,
+) -> i32 {
+    provide {
+        HostFieldAccessors, BarCHost, BarFT, BarFc, std.Unsafe,
+    } {
+        bar_draw_text_impl(
+            handle, x, baseline, text_ptr, text_len, argb, role, clip_w,
+        )
+    }
+}
+
+@c_fn("wmwl_draw_image")
+pub fn bar_draw_image_entry(
+    handle: u64, rgba_ptr: u64, rgba_len: u64,
+    x: i32, y: i32, w: i32, h: i32,
+) -> i32 {
+    provide { HostFieldAccessors, BarCHost, std.Unsafe } {
+        bar_draw_image_impl(handle, rgba_ptr, rgba_len, x, y, w, h)
+    }
+}
+
+@c_fn("wmwl_draw_present")
+pub fn bar_draw_present_entry(handle: u64, bar: u32) -> i32 {
+    provide { HostFieldAccessors, BarCHost } {
+        bar_draw_present_impl(handle, bar)
+    }
+}
+
+@c_fn("wmwl_fonts_load")
+pub fn bar_fonts_load_entry(
+    handle: u64, text_family_ptr: u64, text_family_len: u64,
+    text_size_x10: i32, icon_family_ptr: u64, icon_family_len: u64,
+    icon_size_x10: i32,
+) -> i32 {
+    provide {
+        HostFieldAccessors, BarCHost, BarFT, BarFc, std.Unsafe,
+    } {
+        bar_fonts_load_impl(
+            handle, text_family_ptr, text_family_len, text_size_x10,
+            icon_family_ptr, icon_family_len, icon_size_x10,
+        )
+    }
+}
+
+@c_fn("wmwl_text_width")
+pub fn bar_text_width_entry(
+    handle: u64, text_ptr: u64, text_len: u64, role: u32,
+) -> i32 {
+    provide { HostFieldAccessors, BarCHost, BarFT, BarFc, std.Unsafe } {
+        bar_text_width_impl(handle, text_ptr, text_len, role)
+    }
+}
+
+@c_fn("wmwl_font_height")
+pub fn bar_font_height_entry(handle: u64, role: u32) -> i32 {
+    provide {
+        HostFieldAccessors, BarCHost, BarFT, BarFc, std.Unsafe,
+    } {
+        bar_font_height_impl(handle, role)
+    }
+}
+
+@c_fn("wmwl_font_ascent")
+pub fn bar_font_ascent_entry(handle: u64, role: u32) -> i32 {
+    provide {
+        HostFieldAccessors, BarCHost, BarFT, BarFc, std.Unsafe,
+    } {
+        bar_font_ascent_impl(handle, role)
+    }
+}
+
+@c_fn("wmwl_test_glyph_index")
+pub fn bar_test_glyph_index_entry(handle: u64, role: u32, cp: u32) -> u32 {
+    provide {
+        HostFieldAccessors, BarCHost, BarFT, BarFc, std.Unsafe,
+    } {
+        bar_test_glyph_index_impl(handle, role, cp)
+    }
+}
+
+@c_fn("wmwl_test_font_available")
+pub fn bar_test_font_available_entry(cp: u32) -> i32 {
+    provide { BarFc, std.Unsafe } {
+        bar_test_font_available_impl(cp)
+    }
+}
+
+@c_fn("wmwl_test_text_decode")
+pub fn bar_test_text_decode_entry(
+    text_ptr: u64, text_len: u64, out_ptr: u64, cap: u64,
+) -> u32 {
+    provide { std.Unsafe } {
+        bar_test_text_decode_impl(text_ptr, text_len, out_ptr, cap)
+    }
+}

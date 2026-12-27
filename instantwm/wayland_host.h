@@ -97,7 +97,7 @@
  *   wayland_data.c           data device manager: clipboard, primary selection and drag-and-drop
  *   wayland_extra.c          compatibility globals: xdg-decoration, xdg-activation, cursor-shape, fractional-scale, text-input-v3, toplevel-icon
  *   wayland_render.c         wl_shm buffers, GLES2 scene renderer (shaders, textures, capture FBO)
- *   wayland_bar.c            compositor-drawn bar overlay: fonts/fallback faces, text and fill, draw entry points
+ *   backend/bar_host.blood   compositor-drawn bar overlay: fonts/fallback faces, text and fill, draw entry points
  *   wayland_xwayland.c       XWayland display reservation, XWM over xcb, xwayland-shell, X11 clipboard bridge
  *   backend/window_host.blood flat per-window ABI shared by Wayland surfaces, bars and X11 windows
  *   wayland_tests.c          selftest and per-feature protocol tests (in-process clients)
@@ -1342,6 +1342,7 @@ typedef struct WmwlPendingKey {
     uint64_t serial; /* distinguish re-press before the first verdict */
 } WmwlPendingKey;
 _Static_assert(sizeof(WmwlPendingKey) == 24u, "WmwlPendingKey layout");
+_Static_assert(sizeof(WmwlFallbackFace) == 16u, "WmwlFallbackFace array element stride");
 
 struct WmwlHost {
     int open;
@@ -2539,7 +2540,9 @@ int capture_cursor_tree_rgba(WmwlHost *h, WmwlSurface *root,
                              int32_t box_x, int32_t box_y,
                              int32_t cw, int32_t ch, uint8_t *out);
 
-/* --- wayland_bar.c: compositor-drawn bar overlay: fonts/fallback faces, text and fill, draw entry points --- */
+/* --- backend/bar_host.blood: compositor-drawn bar overlay: fonts/fallback faces, text and fill, draw entry points --- */
+void bar_host_register(WmwlHost *h);
+void bar_host_teardown(WmwlHost *h);
 void fallbacks_clear(WmwlHost *h);
 uint32_t wmwl_create_bar(uint64_t handle, int32_t x, int32_t y, int32_t w, int32_t h);
 int32_t wmwl_draw_begin(uint64_t handle, uint32_t bar, int32_t w, int32_t h);

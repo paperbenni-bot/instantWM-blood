@@ -823,6 +823,7 @@ static int display_setup(WmwlHost *h, const char *sock_name) {
     desktop_host_register(h);
     surface_host_register(h);
     xdg_host_register(h);
+    bar_host_register(h);
     data_control_register(h);
     toplevel_ext_register(h);
     output_ext_register(h);
@@ -870,6 +871,7 @@ static void display_teardown(WmwlHost *h) {
     dmabuf_teardown(h);
     input_host_teardown(h);
     touch_host_teardown(h);
+    bar_host_teardown(h);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1075,24 +1077,9 @@ void wmwl_close(uint64_t handle) {
     if (h == NULL) return;
     h->open = 0;
 
-    /* Clients' surfaces die with wl_display_destroy_clients below; bars are
-     * ours to free. */
-    for (int i = 0; i < h->bar_count; i++) {
-        free(h->bars[i].pixels);
-        h->bars[i].pixels = NULL;
-        h->bars[i].tex = 0;
-    }
-    h->bar_count = 0;
-
-    fallbacks_clear(h);
-    if (h->ft_text_pattern != NULL) { FcPatternDestroy(h->ft_text_pattern); h->ft_text_pattern = NULL; }
-    if (h->ft_icon_pattern != NULL) { FcPatternDestroy(h->ft_icon_pattern); h->ft_icon_pattern = NULL; }
-    if (h->ft_text != NULL) FT_Done_Face(h->ft_text);
-    if (h->ft_icon != NULL) FT_Done_Face(h->ft_icon);
-    if (h->ft != NULL) FT_Done_FreeType(h->ft);
-    h->ft_text = NULL;
-    h->ft_icon = NULL;
-    h->ft = NULL;
+    /* Clients' surfaces die with wl_display_destroy_clients below; bars and
+     * fonts are ours to free (Blood bar host owns pixels/faces/patterns). */
+    bar_host_teardown(h);
 
     xwl_shutdown(h);
     host_disconnect(h);

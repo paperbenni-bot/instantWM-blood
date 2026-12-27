@@ -19,7 +19,7 @@ STRUCTS = [
     "WmwlHost", "WmwlSurface", "WmwlBuffer", "WmwlShmPool", "WmwlPtr", "WmwlKbd", "WmwlBar",
     "WmwlOutputRes", "WmwlParentOutput", "WmwlLockSurface", "WmwlSessionLock",
     "WmwlTouch", "WmwlSeatRes", "WmwlPositioner", "WmwlEvent",
-    "WmwlDataSource", "WmwlPendingKey",
+    "WmwlDataSource", "WmwlPendingKey", "WmwlFallbackFace",
     "WmwlRegionRect", "WmwlRegion", "WmwlSyncState",
 ]
 CLANG_ARGS = [
