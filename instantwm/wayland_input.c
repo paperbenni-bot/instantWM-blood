@@ -1006,17 +1006,6 @@ void seat_capabilities_update(WmwlHost *h) {
     }
 }
 
-static const struct wl_touch_interface touch_impl = {
-    .release = wmwl_resource_release,
-};
-
-static void touch_resource_destroy(struct wl_resource *res) {
-    WmwlTouch *t = wl_resource_get_user_data(res);
-    if (t == NULL) return;
-    wl_list_remove(&t->link);
-    free(t);
-}
-
 static WmwlHost *seat_res_host(struct wl_resource *res) {
     WmwlSeatRes *sr = wl_resource_get_user_data(res);
     return sr != NULL && sr->host != NULL ? sr->host : &g_host;
@@ -1092,17 +1081,7 @@ static void seat_get_keyboard(struct wl_client *client, struct wl_resource *res,
 
 static void seat_get_touch(struct wl_client *client, struct wl_resource *res, uint32_t id) {
     WmwlHost *h = seat_res_host(res);
-    struct wl_resource *r = wl_resource_create(client, &wl_touch_interface,
-                                              wl_resource_get_version(res), id);
-    if (r == NULL) {
-        wl_client_post_no_memory(client);
-        return;
-    }
-    WmwlTouch *t = calloc(1, sizeof *t);
-    if (t == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
-    t->resource = r;
-    wl_list_insert(&h->touch_resources, &t->link);
-    wl_resource_set_implementation(r, &touch_impl, t, touch_resource_destroy);
+    touch_resource_create(h, client, (uint32_t)wl_resource_get_version(res), id);
 }
 
 static void seat_resource_destroy(struct wl_resource *res) {

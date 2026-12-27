@@ -1007,6 +1007,15 @@ typedef struct TouchDeliveryState {
     TouchPendingEntry pending[WM_TOUCH_PENDING_CAP];
 } TouchDeliveryState;
 
+_Static_assert(sizeof(TouchPointState) == 96, "TouchPointState layout");
+_Static_assert(offsetof(TouchPointState, x) == 16, "TouchPointState x offset");
+_Static_assert(offsetof(TouchPointState, down_x) == 64, "TouchPointState down_x offset");
+_Static_assert(offsetof(TouchPointState, win) == 92, "TouchPointState win offset");
+_Static_assert(sizeof(TouchPendingEntry) == 20, "TouchPendingEntry layout");
+_Static_assert(sizeof(TouchDeliveryState) == 2832, "TouchDeliveryState layout");
+_Static_assert(offsetof(TouchDeliveryState, points) == 16, "TouchDeliveryState points offset");
+_Static_assert(offsetof(TouchDeliveryState, pending) == 1552, "TouchDeliveryState pending offset");
+
 #define WM_TOUCH_PENDING_OVER_BORDER 1u
 #define WM_TOUCH_PENDING_AUTO_DELIVER 2u
 #define WM_TOUCH_PENDING_OTHER_CLAIMED 4u
@@ -1961,9 +1970,13 @@ int key_policy_defer(WmwlHost *h, uint32_t evdev_code, int pressed);
 void modifiers_send(WmwlHost *h);
 void seat_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void seat_capabilities_update(WmwlHost *h);
-/* Touch focusing/delivery (wayland_touch.c). Parent wl_touch and DRM libinput
- * both feed these; inner wl_touch resources receive version-gated events and
- * clients without wl_touch get pointer-button emulation. */
+/* Touch focusing/delivery (backend/touch_host.blood). Parent wl_touch and DRM
+ * libinput both feed these; inner wl_touch resources receive version-gated
+ * events and clients without wl_touch get pointer-button emulation. */
+void touch_resource_create(WmwlHost *h, struct wl_client *client,
+                           uint32_t version, uint32_t id);
+void touch_host_register(WmwlHost *h);
+void touch_host_teardown(WmwlHost *h);
 void host_touch_down(WmwlHost *h, int32_t id, uint32_t time, double x, double y);
 void host_touch_motion(WmwlHost *h, int32_t id, uint32_t time, double x, double y);
 void host_touch_up(WmwlHost *h, int32_t id, uint32_t time);

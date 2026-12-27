@@ -1,0 +1,1519 @@
+namespace instantwm
+
+// wl_touch delivery for the nested host and DRM backend, owned by Blood
+// through direct libwayland-server/libc FFI and generated host-field
+// accessors. Policy (contact slots/focus lock, native vs pointer-emulation
+// selection, WM pending ring/verdict/consume/capture transitions, pseudo
+// release codes, cancellation and shape/orientation version checks) lives in
+// backend/touch_delivery.blood; this module owns live wl_resource/wl_client
+// pointers, the touch_resources/pointer_resources intrusive lists, pointer
+// emulation event emission, coordinate conversion and wire sends.
+//
+// State and lifetime rules:
+// - BLOOD_SLOT_TOUCH holds one C-allocated TouchHostState pointer
+//   (WlHeap.calloc, zeroed). It owns the borrowed host/display pointers and
+//   one C-allocated wl_touch_interface dispatch table (TouchImpl). The module
+//   registers/tears it down from wayland_core.c display_setup/display_teardown
+//   after wl_display_destroy has destroyed all client resources. Teardown frees
+//   every leftover TouchResourceRecord, the dispatch table, the state and
+//   clears the slot.
+// - TouchResourceRecord mirrors WmwlTouch in wayland_host.h (resource at
+//   offset 0, then wl_list link prev/next). Records are C-allocated through
+//   WlHeap, linked into WmwlHost.touch_resources via its generated address
+//   accessor, and freed by the resource destroy callback. Record fields are
+//   read/written through the generated WmwlTouch field accessors.
+// - WmwlHost/WmwlSurface/WmwlPtr/WmwlBar fields are accessed only through the
+//   generated hostfield_* ABI accessors. The embedded WmwlHost.touch state is
+//   addressed with hostfield_addr_WmwlHost_touch and read/written as the
+//   layout-matched Blood TouchDeliveryState from touch_delivery.blood.
+// - Raw pointer casts, record reads/writes, list pointer reads and doubles
+//   through host-field words stay in documented std.Unsafe helpers below.
+//   wl_resource/wl_client handles are borrowed for one synchronous call.
+// - Wire events marshal synchronous stack arrays of WlArgumentWord (8-byte
+//   union wl_argument mirrors). uint/fixed/object values occupy the low word
+//   bits or raw pointer as required by libwayland's event signatures.
+//
+// Layout checks live in backend/touch_host_tests.blood.
+
+const TOUCH_EV_DOWN: u32 = 0u32
+const TOUCH_EV_UP: u32 = 1u32
+const TOUCH_EV_MOTION: u32 = 2u32
+const TOUCH_EV_FRAME: u32 = 3u32
+const TOUCH_EV_CANCEL: u32 = 4u32
+const TOUCH_EV_SHAPE: u32 = 5u32
+const TOUCH_EV_ORIENTATION: u32 = 6u32
+
+const POINTER_EV_ENTER: u32 = 0u32
+const POINTER_EV_LEAVE: u32 = 1u32
+const POINTER_EV_MOTION: u32 = 2u32
+const POINTER_EV_BUTTON: u32 = 3u32
+const POINTER_EV_FRAME: u32 = 5u32
+
+const POINTER_BUTTON_RELEASED: u32 = 0u32
+const POINTER_BUTTON_PRESSED: u32 = 1u32
+
+const TOUCH_SEND_NATIVE_DOWN: i32 = 0i32
+const TOUCH_SEND_NATIVE_MOTION: i32 = 1i32
+const TOUCH_SEND_NATIVE_UP: i32 = 2i32
+
+@repr(C) @derive(std.Copy)
+pub struct TouchHostState {
+    pub host: u64,
+    pub display: u64,
+    pub touch_impl: u64,
+}
+
+// Mirror of WmwlTouch in wayland_host.h: resource, then wl_list link.
+// Records are zeroed by WlHeap and mutated through generated field accessors.
+@repr(C) @derive(std.Copy)
+pub struct TouchResourceRecord {
+    pub resource: u64,
+    pub link_prev: u64,
+    pub link_next: u64,
+}
+
+// Mirrors struct wl_touch_interface in wayland-server-protocol.h: release
+// is the only request handler.
+@repr(C) @derive(std.Copy)
+pub struct TouchImpl {
+    pub release: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+extern service TouchHostCHost {
+    fn host_of(handle: u64) -> u64 = "host_of"
+    fn surface_by_id(host: u64, id: u32) -> u64 = "surface_by_id"
+    fn surface_client(surface: u64) -> u64 = "surface_client"
+    fn surface_geo_x(surface: u64) -> i32 = "surface_geo_x"
+    fn surface_geo_y(surface: u64) -> i32 = "surface_geo_y"
+    fn surface_at(host: u64, x: i32, y: i32) -> u64 = "surface_at"
+    fn window_at(host: u64, x: i32, y: i32) -> u32 = "window_at"
+    fn wmwl_border_ring_surface_at(host: u64, x: i32, y: i32) -> u64 = "wmwl_border_ring_surface_at"
+    fn layer_focus_user_request(host: u64, surface: u64) = "layer_focus_user_request"
+    fn idle_activity(host: u64) = "idle_activity"
+    fn seat_capabilities_update(host: u64) = "seat_capabilities_update"
+    fn mark_dirty(host: u64) = "mark_dirty"
+    fn now_ms() -> u32 = "now_ms"
+    fn x11_mods_of(state: u64) -> u16 = "x11_mods_of"
+    fn event_new(kind: u32, win: u32) -> WmwlEvent = "event_new"
+    fn push_event_activation(host: u64, move ev: WmwlEvent) = "wmwl_push_event_activation"
+}
+
+extern service TouchSymbols {
+    @c_symbol("wmwl_resource_release")
+    fn release() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_touch_resource_destroy")
+    fn resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+}
+
+// --- pure word/fixed conversions and list helpers --------------------------
+
+fn touch_word_u32(value: u32) -> u64 {
+    value.to_u64()
+}
+
+fn touch_word_i32(value: i32) -> u64 {
+    if value >= 0i32 {
+        value.to_u64()
+    } else {
+        (0x100000000i64 + value.to_i64()).to_u64()
+    }
+}
+
+// Matches libwayland's inline wl_fixed_from_double bit trick: add 3<<43 to
+// the double, then reinterpret the low 32 bits as the signed wl_fixed_t.
+fn touch_wl_fixed_from_double(d: f64) -> i32 {
+    let bits = (d + (3i64 << 43i64).to_f64()).to_bits()
+    bits.to_u32().to_i32()
+}
+
+fn touch_read_u64(addr: u64, index: u64) -> u64 needs { std.Unsafe } {
+    if addr == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<u64>(addr).read_at(index)
+}
+
+fn touch_list_first(head: u64) -> u64 needs { std.Unsafe } {
+    if head == 0u64 { return 0u64 }
+    touch_read_u64(head, 1u64)
+}
+
+fn touch_list_next(link: u64) -> u64 needs { std.Unsafe } {
+    if link == 0u64 { return 0u64 }
+    touch_read_u64(link, 1u64)
+}
+
+// --- state/record allocation helpers ---------------------------------------
+
+fn touch_slot_raw() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_TOUCH)
+}
+
+fn touch_state_load_raw(raw: u64) -> TouchHostState needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<TouchHostState>(raw).read()
+}
+
+fn touch_state_store_raw(raw: u64, state: TouchHostState) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<TouchHostState>(raw).write(state)
+}
+
+fn touch_alloc_raw<T: std.Copy>(size: u64) -> u64 needs { WlHeap, std.Unsafe } {
+    match wl_alloc_zeroed<T>(size) {
+        .None => 0u64,
+        .Some(p) => p.raw(),
+    }
+}
+
+fn touch_state_ensure(host: u64) -> u64 needs {
+    HostFieldAccessors, WlHeap, BloodGlobals, TouchSymbols, std.Unsafe,
+} {
+    if host == 0u64 { return 0u64 }
+    let existing = touch_slot_raw()
+    if existing != 0u64 { return existing }
+    let state_raw = touch_alloc_raw<TouchHostState>(
+        std.mem.size_of<TouchHostState>(),
+    )
+    if state_raw == 0u64 { return 0u64 }
+    let impl_raw = touch_alloc_raw<TouchImpl>(std.mem.size_of<TouchImpl>())
+    if impl_raw == 0u64 {
+        wl_free_raw(state_raw)
+        return 0u64
+    }
+    std.ffi.MutPtr.from_raw<TouchImpl>(impl_raw).write(TouchImpl {
+        release: TouchSymbols.release(),
+    })
+    touch_state_store_raw(state_raw, TouchHostState {
+        host: host,
+        display: hostfield_get_WmwlHost_display(host),
+        touch_impl: impl_raw,
+    })
+    blood_slot_write(BLOOD_SLOT_TOUCH, state_raw)
+    state_raw
+}
+
+fn touch_teardown_impl(host_arg: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, std.Unsafe,
+} {
+    let state_raw = touch_slot_raw()
+    let host = if state_raw != 0u64 {
+        touch_state_load_raw(state_raw).host
+    } else {
+        host_arg
+    }
+    if host != 0u64 {
+        let head = hostfield_addr_WmwlHost_touch_resources(host)
+        let link_off = hostfield_addr_WmwlTouch_link(0u64)
+        let link = touch_list_first(head)
+        while link != 0u64 && link != head {
+            let next = touch_list_next(link)
+            let rec = link - link_off
+            WlServerDirect.list_remove(link)
+            wl_free_raw(rec)
+            link = next
+        }
+    }
+    if state_raw != 0u64 {
+        let st = touch_state_load_raw(state_raw)
+        if st.touch_impl != 0u64 { wl_free_raw(st.touch_impl) }
+        wl_free_raw(state_raw)
+        blood_slot_write(BLOOD_SLOT_TOUCH, 0u64)
+    }
+}
+
+// --- generated host-field helpers ------------------------------------------
+
+fn touch_state_at(host: u64) -> TouchDeliveryState needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    std.ffi.MutPtr.from_raw<TouchDeliveryState>(
+        hostfield_addr_WmwlHost_touch(host),
+    ).read()
+}
+
+fn touch_state_put(host: u64, state: TouchDeliveryState) needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    std.ffi.MutPtr.from_raw<TouchDeliveryState>(
+        hostfield_addr_WmwlHost_touch(host),
+    ).write(state)
+}
+
+fn touch_host_display(host: u64) -> u64 needs { HostFieldAccessors } {
+    hostfield_get_WmwlHost_display(host)
+}
+
+fn touch_host_xkb_state(host: u64) -> u64 needs { HostFieldAccessors } {
+    hostfield_get_WmwlHost_xkb_state(host)
+}
+
+fn touch_host_pointer_set(host: u64, x: f64, y: f64) needs { HostFieldAccessors } {
+    hostfield_set_WmwlHost_pointer_x(host, std.f64.to_bits(x))
+    hostfield_set_WmwlHost_pointer_y(host, std.f64.to_bits(y))
+}
+
+fn touch_host_last_pointer_serial_set(host: u64, serial: u32) needs { HostFieldAccessors } {
+    hostfield_set_WmwlHost_last_pointer_serial(host, serial.to_u64())
+}
+
+fn touch_surface_resource(surface: u64) -> u64 needs { HostFieldAccessors } {
+    hostfield_get_WmwlSurface_resource(surface)
+}
+
+fn touch_surface_id(surface: u64) -> u32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlSurface_id(surface).to_u32()
+}
+
+fn touch_surface_role(surface: u64) -> u32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlSurface_role(surface).to_u32()
+}
+
+fn touch_surface_sx(surface: u64) -> i32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlSurface_sx(surface).to_u32().to_i32()
+}
+
+fn touch_surface_sy(surface: u64) -> i32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlSurface_sy(surface).to_u32().to_i32()
+}
+
+fn touch_ptr_resource(ptr: u64) -> u64 needs { HostFieldAccessors } {
+    hostfield_get_WmwlPtr_resource(ptr)
+}
+
+fn touch_ptr_focused(ptr: u64) -> u64 needs { HostFieldAccessors } {
+    hostfield_get_WmwlPtr_focused(ptr)
+}
+
+fn touch_ptr_focused_set(ptr: u64, surface: u64) needs { HostFieldAccessors } {
+    hostfield_set_WmwlPtr_focused(ptr, surface)
+}
+
+fn touch_ptr_sxy_set(ptr: u64, x: f64, y: f64) needs { HostFieldAccessors } {
+    hostfield_set_WmwlPtr_sx(ptr, std.f64.to_bits(x))
+    hostfield_set_WmwlPtr_sy(ptr, std.f64.to_bits(y))
+}
+
+fn touch_ptr_link_offset() -> u64 needs { HostFieldAccessors } {
+    hostfield_addr_WmwlPtr_link(0u64)
+}
+
+fn touch_pointer_list_head(host: u64) -> u64 needs { HostFieldAccessors } {
+    hostfield_addr_WmwlHost_pointer_resources(host)
+}
+
+fn touch_touch_list_head(host: u64) -> u64 needs { HostFieldAccessors } {
+    hostfield_addr_WmwlHost_touch_resources(host)
+}
+
+fn touch_touch_link_offset() -> u64 needs { HostFieldAccessors } {
+    hostfield_addr_WmwlTouch_link(0u64)
+}
+
+fn touch_touch_resource(rec: u64) -> u64 needs { HostFieldAccessors } {
+    hostfield_get_WmwlTouch_resource(rec)
+}
+
+fn touch_bar_size() -> u64 needs { HostFieldAccessors } {
+    // WmwlBar ends in int tex_valid at offset 60; sizeof is 64.
+    hostfield_addr_WmwlBar_tex_valid(0u64) + 4u64
+}
+
+// --- libwayland event posting helpers --------------------------------------
+
+fn touch_post_event_words(
+    res_raw: u64, opcode: u32, words: [WlArgumentWord],
+) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    WlServerDirect.resource_post_event_words(
+        wire_resource_of(res_raw), opcode, words,
+    )
+}
+
+fn touch_post_empty(res_raw: u64, opcode: u32) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    wl_post_event_empty(wire_resource_of(res_raw), opcode)
+}
+
+fn touch_post_pointer_leave(res_raw: u64, serial: u32, surface_res: u64)
+    needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    let args: [WlArgumentWord; 2] = [
+        WlArgumentWord { word: touch_word_u32(serial) },
+        WlArgumentWord { word: surface_res },
+    ]
+    WlServerDirect.resource_post_event_words(
+        wire_resource_of(res_raw), POINTER_EV_LEAVE, args,
+    )
+}
+
+fn touch_post_pointer_enter(
+    res_raw: u64, serial: u32, surface_res: u64, fx: i32, fy: i32,
+) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    let args: [WlArgumentWord; 4] = [
+        WlArgumentWord { word: touch_word_u32(serial) },
+        WlArgumentWord { word: surface_res },
+        WlArgumentWord { word: touch_word_i32(fx) },
+        WlArgumentWord { word: touch_word_i32(fy) },
+    ]
+    WlServerDirect.resource_post_event_words(
+        wire_resource_of(res_raw), POINTER_EV_ENTER, args,
+    )
+}
+
+fn touch_post_pointer_motion(
+    res_raw: u64, time: u32, fx: i32, fy: i32,
+) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    let args: [WlArgumentWord; 3] = [
+        WlArgumentWord { word: touch_word_u32(time) },
+        WlArgumentWord { word: touch_word_i32(fx) },
+        WlArgumentWord { word: touch_word_i32(fy) },
+    ]
+    WlServerDirect.resource_post_event_words(
+        wire_resource_of(res_raw), POINTER_EV_MOTION, args,
+    )
+}
+
+fn touch_post_pointer_button(
+    res_raw: u64, serial: u32, time: u32, button: u32, state: u32,
+) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    let args: [WlArgumentWord; 4] = [
+        WlArgumentWord { word: touch_word_u32(serial) },
+        WlArgumentWord { word: touch_word_u32(time) },
+        WlArgumentWord { word: touch_word_u32(button) },
+        WlArgumentWord { word: touch_word_u32(state) },
+    ]
+    WlServerDirect.resource_post_event_words(
+        wire_resource_of(res_raw), POINTER_EV_BUTTON, args,
+    )
+}
+
+fn touch_pointer_frame_send(res_raw: u64, version: i32)
+    needs { WlServerDirect } {
+    if pointer_frame_supported(version.to_u32()) {
+        touch_post_empty(res_raw, POINTER_EV_FRAME)
+    }
+}
+
+fn touch_client_has_native_impl(host: u64, cl: u64) -> bool needs {
+    WlServerDirect, HostFieldAccessors, std.Unsafe,
+} {
+    if host == 0u64 || cl == 0u64 { return false }
+    let head = touch_touch_list_head(host)
+    let link_off = touch_touch_link_offset()
+    let cur = touch_list_first(head)
+    while cur != 0u64 && cur != head {
+        let rec = cur - link_off
+        let res = touch_touch_resource(rec)
+        if res != 0u64 &&
+            WlServerDirect.resource_get_client(wire_resource_of(res)) == cl {
+            return true
+        }
+        cur = touch_list_next(cur)
+    }
+    false
+}
+
+// --- coordinates, focus and target lookup ----------------------------------
+
+fn touch_local_coords(surface: u64, gx: f64, gy: f64) -> (f64, f64, i32, i32)
+    needs { HostFieldAccessors, TouchHostCHost } {
+    let ox = (touch_surface_sx(surface) - TouchHostCHost.surface_geo_x(surface)).to_f64()
+    let oy = (touch_surface_sy(surface) - TouchHostCHost.surface_geo_y(surface)).to_f64()
+    let lx = gx - ox
+    let ly = gy - oy
+    let fx = touch_wl_fixed_from_double(lx)
+    let fy = touch_wl_fixed_from_double(ly)
+    (lx, ly, fx, fy)
+}
+
+fn touch_target_at(host: u64, x: f64, y: f64) -> u64 needs {
+    HostFieldAccessors, TouchHostCHost,
+} {
+    if hostfield_get_WmwlHost_session_lock(host) != 0u64 {
+        return hostfield_get_WmwlHost_lock_focus(host)
+    }
+    if hostfield_get_WmwlHost_popup_grab(host) != 0u64 {
+        return hostfield_get_WmwlHost_popup_grab(host)
+    }
+    let ix = x.to_i32()
+    let iy = y.to_i32()
+    if TouchHostCHost.wmwl_border_ring_surface_at(host, ix, iy) != 0u64 {
+        return 0u64
+    }
+    TouchHostCHost.surface_at(host, ix, iy)
+}
+
+fn touch_bar_at_point(host: u64, x: f64, y: f64) -> u32 needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    let ix = x.to_i32()
+    let iy = y.to_i32()
+    let count = hostfield_get_WmwlHost_bar_count(host).to_u32().to_i32()
+    let bars = hostfield_addr_WmwlHost_bars(host)
+    let stride = touch_bar_size()
+    let i = 0i32
+    while i < count {
+        let bar = bars + i.to_u64() * stride
+        let id = hostfield_get_WmwlBar_id(bar).to_u32()
+        let dead = hostfield_get_WmwlBar_dead(bar).to_u32().to_i32()
+        if id != 0u32 && dead == 0i32 {
+            let bx = hostfield_get_WmwlBar_x(bar).to_u32().to_i32()
+            let by = hostfield_get_WmwlBar_y(bar).to_u32().to_i32()
+            let bw = hostfield_get_WmwlBar_w(bar).to_u32().to_i32()
+            let bh = hostfield_get_WmwlBar_h(bar).to_u32().to_i32()
+            if ix >= bx && ix < bx + bw && iy >= by && iy < by + bh {
+                return id
+            }
+        }
+        i += 1i32
+    }
+    0u32
+}
+
+// --- native wl_touch event senders -----------------------------------------
+
+fn touch_send_native_impl(
+    host: u64, cl: u64, surface_res: u64, id: i32, serial: u32,
+    time: u32, fx: i32, fy: i32, event_kind: i32,
+) needs {
+    WlServerDirect, HostFieldAccessors, std.Unsafe,
+} {
+    if host == 0u64 || cl == 0u64 || surface_res == 0u64 { return }
+    let head = touch_touch_list_head(host)
+    let link_off = touch_touch_link_offset()
+    let cur = touch_list_first(head)
+    while cur != 0u64 && cur != head {
+        let rec = cur - link_off
+        let res = touch_touch_resource(rec)
+        if res != 0u64 &&
+            WlServerDirect.resource_get_client(wire_resource_of(res)) == cl {
+            if event_kind == TOUCH_SEND_NATIVE_DOWN {
+                let args: [WlArgumentWord; 6] = [
+                    WlArgumentWord { word: touch_word_u32(serial) },
+                    WlArgumentWord { word: touch_word_u32(time) },
+                    WlArgumentWord { word: surface_res },
+                    WlArgumentWord { word: touch_word_i32(id) },
+                    WlArgumentWord { word: touch_word_i32(fx) },
+                    WlArgumentWord { word: touch_word_i32(fy) },
+                ]
+                WlServerDirect.resource_post_event_words(
+                    wire_resource_of(res), TOUCH_EV_DOWN, args,
+                )
+            } else if event_kind == TOUCH_SEND_NATIVE_MOTION {
+                let args: [WlArgumentWord; 4] = [
+                    WlArgumentWord { word: touch_word_u32(time) },
+                    WlArgumentWord { word: touch_word_i32(id) },
+                    WlArgumentWord { word: touch_word_i32(fx) },
+                    WlArgumentWord { word: touch_word_i32(fy) },
+                ]
+                WlServerDirect.resource_post_event_words(
+                    wire_resource_of(res), TOUCH_EV_MOTION, args,
+                )
+            } else if event_kind == TOUCH_SEND_NATIVE_UP {
+                let args: [WlArgumentWord; 3] = [
+                    WlArgumentWord { word: touch_word_u32(serial) },
+                    WlArgumentWord { word: touch_word_u32(time) },
+                    WlArgumentWord { word: touch_word_i32(id) },
+                ]
+                WlServerDirect.resource_post_event_words(
+                    wire_resource_of(res), TOUCH_EV_UP, args,
+                )
+            }
+        }
+        cur = touch_list_next(cur)
+    }
+}
+
+fn touch_shape_send_impl(
+    host: u64, cl: u64, id: i32, major: i32, minor: i32,
+) needs {
+    WlServerDirect, HostFieldAccessors, std.Unsafe,
+} {
+    if cl == 0u64 { return }
+    let head = touch_touch_list_head(host)
+    let link_off = touch_touch_link_offset()
+    let cur = touch_list_first(head)
+    while cur != 0u64 && cur != head {
+        let rec = cur - link_off
+        let res = touch_touch_resource(rec)
+        if res != 0u64 &&
+            WlServerDirect.resource_get_client(wire_resource_of(res)) == cl {
+            let version = WlServerDirect.resource_get_version(
+                wire_resource_of(res),
+            )
+            if touch_shape_version_ok(version.to_u32()) {
+                let args: [WlArgumentWord; 3] = [
+                    WlArgumentWord { word: touch_word_i32(id) },
+                    WlArgumentWord { word: touch_word_i32(major) },
+                    WlArgumentWord { word: touch_word_i32(minor) },
+                ]
+                WlServerDirect.resource_post_event_words(
+                    wire_resource_of(res), TOUCH_EV_SHAPE, args,
+                )
+            }
+        }
+        cur = touch_list_next(cur)
+    }
+}
+
+fn touch_orientation_send_impl(
+    host: u64, cl: u64, id: i32, orientation: i32,
+) needs {
+    WlServerDirect, HostFieldAccessors, std.Unsafe,
+} {
+    if cl == 0u64 { return }
+    let head = touch_touch_list_head(host)
+    let link_off = touch_touch_link_offset()
+    let cur = touch_list_first(head)
+    while cur != 0u64 && cur != head {
+        let rec = cur - link_off
+        let res = touch_touch_resource(rec)
+        if res != 0u64 &&
+            WlServerDirect.resource_get_client(wire_resource_of(res)) == cl {
+            let version = WlServerDirect.resource_get_version(
+                wire_resource_of(res),
+            )
+            if touch_shape_version_ok(version.to_u32()) {
+                let args: [WlArgumentWord; 2] = [
+                    WlArgumentWord { word: touch_word_i32(id) },
+                    WlArgumentWord { word: touch_word_i32(orientation) },
+                ]
+                WlServerDirect.resource_post_event_words(
+                    wire_resource_of(res), TOUCH_EV_ORIENTATION, args,
+                )
+            }
+        }
+        cur = touch_list_next(cur)
+    }
+}
+
+// --- WM event pushes -------------------------------------------------------
+
+fn touch_push_motion_impl(host: u64, x: f64, y: f64) needs {
+    HostFieldAccessors, TouchHostCHost, std.Unsafe,
+} {
+    touch_host_pointer_set(host, x, y)
+    let ev = TouchHostCHost.event_new(WLEV_MOTION, 0u32)
+    ev.x = x.to_i32()
+    ev.y = y.to_i32()
+    TouchHostCHost.push_event_activation(host, move ev)
+}
+
+fn touch_push_release_impl(
+    host: u64, win: u32, x: f64, y: f64, code: u32,
+) needs {
+    HostFieldAccessors, TouchHostCHost, WlServerDirect, std.Unsafe,
+} {
+    touch_host_pointer_set(host, x, y)
+    let ev = TouchHostCHost.event_new(WLEV_BUTTON_RELEASE, win)
+    ev.x = x.to_i32()
+    ev.y = y.to_i32()
+    ev.code = code
+    ev.mods = TouchHostCHost.x11_mods_of(
+        touch_host_xkb_state(host),
+    ).to_u32()
+    ev.serial = WlServerDirect.display_next_serial(
+        touch_host_display(host),
+    ).to_u64()
+    TouchHostCHost.push_event_activation(host, move ev)
+}
+
+// --- pointer emulation for clients that never bound wl_touch ----------------
+
+fn touch_emulate_down_impl(
+    host: u64, surface: u64, x: f64, y: f64, time: u32,
+) needs {
+    HostFieldAccessors, WlServerDirect, TouchHostCHost, std.Unsafe,
+} {
+    let cl = TouchHostCHost.surface_client(surface)
+    if cl == 0u64 { return }
+    let (ldx, ldy, lx, ly) = touch_local_coords(surface, x, y)
+    let head = touch_pointer_list_head(host)
+    let link_off = touch_ptr_link_offset()
+    let display = touch_host_display(host)
+    let cur = touch_list_first(head)
+    while cur != 0u64 && cur != head {
+        let ptr = cur - link_off
+        let res = touch_ptr_resource(ptr)
+        if res != 0u64 &&
+            WlServerDirect.resource_get_client(wire_resource_of(res)) == cl {
+            let serial = WlServerDirect.display_next_serial(display)
+            if touch_ptr_focused(ptr) != surface {
+                let prev = touch_ptr_focused(ptr)
+                if prev != 0u64 {
+                    let prev_res = touch_surface_resource(prev)
+                    if prev_res != 0u64 {
+                        touch_post_pointer_leave(res, serial, prev_res)
+                    }
+                }
+                touch_ptr_focused_set(ptr, surface)
+                touch_ptr_sxy_set(ptr, ldx, ldy)
+                touch_post_pointer_enter(
+                    res, serial, touch_surface_resource(surface), lx, ly,
+                )
+                let version = WlServerDirect.resource_get_version(
+                    wire_resource_of(res),
+                )
+                touch_pointer_frame_send(res, version)
+            } else {
+                touch_ptr_sxy_set(ptr, ldx, ldy)
+                touch_post_pointer_motion(res, time, lx, ly)
+                let version = WlServerDirect.resource_get_version(
+                    wire_resource_of(res),
+                )
+                touch_pointer_frame_send(res, version)
+            }
+            let bserial = WlServerDirect.display_next_serial(display)
+            touch_host_last_pointer_serial_set(host, bserial)
+            touch_post_pointer_button(
+                res, bserial, time, BTN_LEFT, POINTER_BUTTON_PRESSED,
+            )
+            let version = WlServerDirect.resource_get_version(
+                wire_resource_of(res),
+            )
+            touch_pointer_frame_send(res, version)
+        }
+        cur = touch_list_next(cur)
+    }
+    touch_host_pointer_set(host, x, y)
+}
+
+fn touch_emulate_motion_impl(
+    host: u64, surface: u64, x: f64, y: f64, time: u32,
+) needs {
+    HostFieldAccessors, WlServerDirect, TouchHostCHost, std.Unsafe,
+} {
+    let cl = TouchHostCHost.surface_client(surface)
+    if cl == 0u64 { return }
+    let (ldx, ldy, lx, ly) = touch_local_coords(surface, x, y)
+    let head = touch_pointer_list_head(host)
+    let link_off = touch_ptr_link_offset()
+    let cur = touch_list_first(head)
+    while cur != 0u64 && cur != head {
+        let ptr = cur - link_off
+        let res = touch_ptr_resource(ptr)
+        if res != 0u64 &&
+            WlServerDirect.resource_get_client(wire_resource_of(res)) == cl &&
+            touch_ptr_focused(ptr) == surface {
+            touch_ptr_sxy_set(ptr, ldx, ldy)
+            touch_post_pointer_motion(res, time, lx, ly)
+            let version = WlServerDirect.resource_get_version(
+                wire_resource_of(res),
+            )
+            touch_pointer_frame_send(res, version)
+        }
+        cur = touch_list_next(cur)
+    }
+    touch_host_pointer_set(host, x, y)
+}
+
+fn touch_emulate_up_impl(host: u64, surface: u64, time: u32) needs {
+    WlServerDirect, HostFieldAccessors, TouchHostCHost, std.Unsafe,
+} {
+    let cl = if surface != 0u64 {
+        TouchHostCHost.surface_client(surface)
+    } else {
+        0u64
+    }
+    if cl == 0u64 { return }
+    let head = touch_pointer_list_head(host)
+    let link_off = touch_ptr_link_offset()
+    let display = touch_host_display(host)
+    let cur = touch_list_first(head)
+    while cur != 0u64 && cur != head {
+        let ptr = cur - link_off
+        let res = touch_ptr_resource(ptr)
+        if res != 0u64 &&
+            WlServerDirect.resource_get_client(wire_resource_of(res)) == cl &&
+            touch_ptr_focused(ptr) == surface {
+            let serial = WlServerDirect.display_next_serial(display)
+            touch_post_pointer_button(
+                res, serial, time, BTN_LEFT, POINTER_BUTTON_RELEASED,
+            )
+            let version = WlServerDirect.resource_get_version(
+                wire_resource_of(res),
+            )
+            touch_pointer_frame_send(res, version)
+        }
+        cur = touch_list_next(cur)
+    }
+}
+
+// --- delivery execution (Blood side of the policy decisions) ---------------
+
+fn touch_execute_down_impl(host: u64, slot: i32, mode: u32) needs {
+    WlServerDirect, HostFieldAccessors, TouchHostCHost, std.Unsafe,
+} {
+    if slot < 0i32 || slot >= TOUCH_MAX_POINTS.to_i32() { return }
+    let state = touch_state_at(host)
+    let pt = state.points[slot.to_u32().to_u64()]
+    let surface = if pt.surface_id != 0u32 {
+        TouchHostCHost.surface_by_id(host, pt.surface_id)
+    } else {
+        0u64
+    }
+    if surface == 0u64 || touch_surface_resource(surface) == 0u64 { return }
+    if mode == TOUCH_MODE_NATIVE {
+        let cl = TouchHostCHost.surface_client(surface)
+        if cl == 0u64 { return }
+        let (_, _, fx, fy) = touch_local_coords(surface, pt.down_x, pt.down_y)
+        touch_send_native_impl(
+            host, cl, touch_surface_resource(surface), pt.id,
+            pt.down_serial, pt.down_time, fx, fy, TOUCH_SEND_NATIVE_DOWN,
+        )
+    } else if mode == TOUCH_MODE_EMULATE {
+        touch_emulate_down_impl(host, surface, pt.down_x, pt.down_y, pt.down_time)
+    }
+}
+
+fn touch_execute_motion_impl(host: u64, slot: i32, mode: u32) needs {
+    WlServerDirect, HostFieldAccessors, TouchHostCHost, std.Unsafe,
+} {
+    if slot < 0i32 || slot >= TOUCH_MAX_POINTS.to_i32() { return }
+    let state = touch_state_at(host)
+    let pt = state.points[slot.to_u32().to_u64()]
+    let surface = if pt.surface_id != 0u32 {
+        TouchHostCHost.surface_by_id(host, pt.surface_id)
+    } else {
+        0u64
+    }
+    if surface == 0u64 || touch_surface_resource(surface) == 0u64 { return }
+    if mode == TOUCH_MODE_EMULATE {
+        touch_emulate_motion_impl(host, surface, pt.x, pt.y, pt.time)
+    } else if mode == TOUCH_MODE_NATIVE {
+        let (_, _, fx, fy) = touch_local_coords(surface, pt.x, pt.y)
+        touch_send_native_impl(
+            host, TouchHostCHost.surface_client(surface),
+            touch_surface_resource(surface), pt.id, 0u32, pt.time,
+            fx, fy, TOUCH_SEND_NATIVE_MOTION,
+        )
+    }
+}
+
+fn touch_execute_up_impl(host: u64, slot: i32, mode: u32, time: u32) needs {
+    WlServerDirect, HostFieldAccessors, TouchHostCHost, std.Unsafe,
+} {
+    if slot < 0i32 || slot >= TOUCH_MAX_POINTS.to_i32() { return }
+    let state = touch_state_at(host)
+    let pt = state.points[slot.to_u32().to_u64()]
+    let surface = if pt.surface_id != 0u32 {
+        TouchHostCHost.surface_by_id(host, pt.surface_id)
+    } else {
+        0u64
+    }
+    if surface == 0u64 || touch_surface_resource(surface) == 0u64 { return }
+    if mode == TOUCH_MODE_EMULATE {
+        touch_emulate_up_impl(host, surface, time)
+    } else if mode == TOUCH_MODE_NATIVE {
+        let serial = WlServerDirect.display_next_serial(
+            touch_host_display(host),
+        )
+        touch_send_native_impl(
+            host, TouchHostCHost.surface_client(surface),
+            touch_surface_resource(surface), pt.id, serial, time,
+            0i32, 0i32, TOUCH_SEND_NATIVE_UP,
+        )
+    }
+}
+
+fn touch_execute_pseudo_release_impl(host: u64, slot: i32, code: u32) needs {
+    HostFieldAccessors, TouchHostCHost, WlServerDirect, std.Unsafe,
+} {
+    if slot < 0i32 || slot >= TOUCH_MAX_POINTS.to_i32() { return }
+    let state = touch_state_at(host)
+    let pt = state.points[slot.to_u32().to_u64()]
+    touch_push_release_impl(host, pt.win, pt.x, pt.y, code)
+}
+
+// --- host touch entry points -----------------------------------------------
+
+fn host_touch_down_impl(host: u64, id: i32, time: u32, x: f64, y: f64) needs {
+    HostFieldAccessors, WlServerDirect, TouchHostCHost, std.Unsafe,
+} {
+    if host == 0u64 { return }
+    TouchHostCHost.idle_activity(host)
+    let ix = x.to_i32()
+    let iy = y.to_i32()
+    let target = touch_target_at(host, x, y)
+    if target != 0u64 && touch_surface_role(target) == WM_ROLE_LAYER {
+        TouchHostCHost.layer_focus_user_request(host, target)
+    }
+    let ring = TouchHostCHost.wmwl_border_ring_surface_at(host, ix, iy)
+    let win = if ring != 0u64 {
+        touch_surface_id(ring)
+    } else {
+        TouchHostCHost.window_at(host, ix, iy)
+    }
+    let bar_win = touch_bar_at_point(host, x, y)
+    let serial = WlServerDirect.display_next_serial(touch_host_display(host))
+    let ev = TouchHostCHost.event_new(WLEV_TOUCH_BEGIN, win)
+    ev.x = ix
+    ev.y = iy
+    ev.code = id.to_u32()
+    ev.serial = serial.to_u64()
+    TouchHostCHost.push_event_activation(host, move ev)
+
+    let cl = if target != 0u64 {
+        TouchHostCHost.surface_client(target)
+    } else {
+        0u64
+    }
+    let target_role = if target != 0u64 { touch_surface_role(target) } else { 0u32 }
+    let target_live = target != 0u64 && touch_surface_resource(target) != 0u64
+    let has_native = cl != 0u64 && touch_client_has_native_impl(host, cl)
+    let over_border = ring != 0u64
+    let bar_hit = bar_win != 0u32
+    let layer_target = target != 0u64 && target_role == WM_ROLE_LAYER
+    let auto_client = hostfield_get_WmwlHost_session_lock(host) != 0u64 ||
+        hostfield_get_WmwlHost_popup_grab(host) != 0u64 ||
+        (target != 0u64 && target_role != WM_ROLE_TOPLEVEL)
+    let surface_id = if target != 0u64 { touch_surface_id(target) } else { 0u32 }
+
+    let input = TouchDownInput {
+        id: id, time: time, x: x, y: y, ix: ix, iy: iy,
+        serial: serial, surface_id: surface_id, win: win,
+        target_live: target_live, has_native: has_native,
+        over_border: over_border, bar_hit: bar_hit,
+        layer_target: layer_target, auto_client: auto_client,
+    }
+    let state = touch_state_at(host)
+    let decision = TouchDecision.none()
+    touch_down_transition(
+        mut state, input, TOUCH_MAX_POINTS, TOUCH_PENDING_CAP, mut decision,
+    )
+    touch_state_put(host, state)
+    if (decision.action & TOUCH_ACT_DELIVER_DOWN) != 0u32 {
+        touch_execute_down_impl(host, decision.slot, decision.mode)
+    }
+    if (decision.action & TOUCH_ACT_MARK_DIRTY) != 0u32 {
+        TouchHostCHost.mark_dirty(host)
+    }
+}
+
+fn host_touch_motion_impl(host: u64, id: i32, time: u32, x: f64, y: f64) needs {
+    WlServerDirect, HostFieldAccessors, TouchHostCHost, std.Unsafe,
+} {
+    if host == 0u64 { return }
+    let state = touch_state_at(host)
+    let slot = touch_find_index(state, id, TOUCH_MAX_POINTS)
+    let surface_live = if slot >= 0i32 {
+        let sid = state.points[slot.to_u32().to_u64()].surface_id
+        if sid != 0u32 {
+            let s = TouchHostCHost.surface_by_id(host, sid)
+            s != 0u64 && touch_surface_resource(s) != 0u64
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    let decision = TouchDecision.none()
+    touch_motion_transition(
+        mut state, id, time, x, y, surface_live, TOUCH_MAX_POINTS,
+        mut decision,
+    )
+    touch_state_put(host, state)
+    if (decision.action & TOUCH_ACT_PSEUDO_MOTION) != 0u32 {
+        touch_push_motion_impl(host, x, y)
+    }
+    if (decision.action & TOUCH_ACT_SEND_MOTION) != 0u32 {
+        touch_execute_motion_impl(host, decision.slot, decision.mode)
+    }
+    if (decision.action & TOUCH_ACT_MARK_DIRTY) != 0u32 {
+        TouchHostCHost.mark_dirty(host)
+    }
+}
+
+fn host_touch_up_impl(host: u64, id: i32, time: u32) needs {
+    WlServerDirect, HostFieldAccessors, TouchHostCHost, std.Unsafe,
+} {
+    if host == 0u64 { return }
+    let state = touch_state_at(host)
+    let slot = touch_find_index(state, id, TOUCH_MAX_POINTS)
+    let surface_live = if slot >= 0i32 {
+        let sid = state.points[slot.to_u32().to_u64()].surface_id
+        if sid != 0u32 {
+            let s = TouchHostCHost.surface_by_id(host, sid)
+            s != 0u64 && touch_surface_resource(s) != 0u64
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    let decision = TouchDecision.none()
+    touch_up_transition(
+        mut state, id, time, surface_live, TOUCH_MAX_POINTS, mut decision,
+    )
+    touch_state_put(host, state)
+    let ev = TouchHostCHost.event_new(WLEV_TOUCH_END, 0u32)
+    ev.code = id.to_u32()
+    if decision.slot >= 0i32 &&
+        decision.slot < TOUCH_MAX_POINTS.to_i32() {
+        let pt = state.points[decision.slot.to_u32().to_u64()]
+        ev.x = pt.x.to_i32()
+        ev.y = pt.y.to_i32()
+    }
+    TouchHostCHost.push_event_activation(host, move ev)
+    if (decision.action & TOUCH_ACT_PSEUDO_RELEASE) != 0u32 {
+        touch_execute_pseudo_release_impl(host, decision.slot, decision.code)
+    }
+    if (decision.action & TOUCH_ACT_SEND_UP) != 0u32 {
+        touch_execute_up_impl(host, decision.slot, decision.mode, time)
+    }
+    if (decision.action & TOUCH_ACT_MARK_DIRTY) != 0u32 {
+        TouchHostCHost.mark_dirty(host)
+    }
+}
+
+fn touch_client_has_active_point(host: u64, state: TouchDeliveryState, cl: u64)
+    -> bool needs { HostFieldAccessors, TouchHostCHost, std.Unsafe } {
+    let i = 0u32
+    while i < TOUCH_MAX_POINTS {
+        let pt = state.points[i.to_u64()]
+        if touch_point_frame_eligible(pt) {
+            let s = TouchHostCHost.surface_by_id(host, pt.surface_id)
+            if s != 0u64 && TouchHostCHost.surface_client(s) == cl {
+                return true
+            }
+        }
+        i += 1u32
+    }
+    false
+}
+
+fn host_touch_frame_impl(host: u64) needs {
+    WlServerDirect, HostFieldAccessors, TouchHostCHost, std.Unsafe,
+} {
+    if host == 0u64 { return }
+    let state = touch_state_at(host)
+    let head = touch_touch_list_head(host)
+    let link_off = touch_touch_link_offset()
+    let cur = touch_list_first(head)
+    while cur != 0u64 && cur != head {
+        let rec = cur - link_off
+        let res = touch_touch_resource(rec)
+        if res != 0u64 {
+            let cl = WlServerDirect.resource_get_client(wire_resource_of(res))
+            if touch_client_has_active_point(host, state, cl) {
+                touch_post_empty(res, TOUCH_EV_FRAME)
+            }
+        }
+        cur = touch_list_next(cur)
+    }
+    TouchHostCHost.mark_dirty(host)
+}
+
+fn host_touch_cancel_impl(host: u64) needs {
+    WlServerDirect, HostFieldAccessors, TouchHostCHost, std.Unsafe,
+} {
+    if host == 0u64 { return }
+    let now = TouchHostCHost.now_ms()
+    let state = touch_state_at(host)
+    let batch = TouchBatchDecision.none()
+    touch_cancel_transition(mut state, TOUCH_MAX_POINTS, mut batch)
+    touch_state_put(host, state)
+    let clients: [u64; 16] = [
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    ]
+    let cancel_count = 0u32
+    let a = 0u32
+    while a < batch.count {
+        let act = batch.actions[a.to_u64()]
+        if act.slot >= 0i32 && act.slot < TOUCH_MAX_POINTS.to_i32() {
+            let pt = state.points[act.slot.to_u32().to_u64()]
+            if (act.action & TOUCH_SLOT_ACTION_EMULATE_UP) != 0u32 {
+                let s = if pt.surface_id != 0u32 {
+                    TouchHostCHost.surface_by_id(host, pt.surface_id)
+                } else {
+                    0u64
+                }
+                if s != 0u64 {
+                    touch_emulate_up_impl(host, s, now)
+                }
+            }
+            if (act.action & TOUCH_SLOT_ACTION_PSEUDO_RELEASE) != 0u32 {
+                touch_push_release_impl(
+                    host, pt.win, pt.x, pt.y, act.code,
+                )
+            }
+            if (act.action & TOUCH_SLOT_ACTION_CANCEL_CLIENT) != 0u32 {
+                let s = if act.surface_id != 0u32 {
+                    TouchHostCHost.surface_by_id(host, act.surface_id)
+                } else {
+                    0u64
+                }
+                if s != 0u64 {
+                    let cl = TouchHostCHost.surface_client(s)
+                    if cl != 0u64 {
+                        let found = false
+                        let i = 0u32
+                        while i < cancel_count {
+                            if clients[i.to_u64()] == cl { found = true }
+                            i += 1u32
+                        }
+                        if !found && cancel_count < TOUCH_MAX_POINTS {
+                            clients[cancel_count.to_u64()] = cl
+                            cancel_count += 1u32
+                        }
+                    }
+                }
+            }
+        }
+        a += 1u32
+    }
+    let head = touch_touch_list_head(host)
+    let link_off = touch_touch_link_offset()
+    if batch.cancel_all == 0u32 {
+        let c = 0u32
+        while c < cancel_count {
+            let cur = touch_list_first(head)
+            while cur != 0u64 && cur != head {
+                let rec = cur - link_off
+                let res = touch_touch_resource(rec)
+                if res != 0u64 && WlServerDirect.resource_get_client(
+                    wire_resource_of(res),
+                ) == clients[c.to_u64()] {
+                    touch_post_empty(res, TOUCH_EV_CANCEL)
+                }
+                cur = touch_list_next(cur)
+            }
+            c += 1u32
+        }
+    } else {
+        let cur = touch_list_first(head)
+        while cur != 0u64 && cur != head {
+            let rec = cur - link_off
+            let res = touch_touch_resource(rec)
+            if res != 0u64 { touch_post_empty(res, TOUCH_EV_CANCEL) }
+            cur = touch_list_next(cur)
+        }
+    }
+    TouchHostCHost.mark_dirty(host)
+}
+
+fn host_touch_shape_impl(
+    host: u64, id: i32, major: i32, minor: i32,
+) needs {
+    WlServerDirect, HostFieldAccessors, TouchHostCHost, std.Unsafe,
+} {
+    if host == 0u64 { return }
+    let state = touch_state_at(host)
+    let slot = touch_find_index(state, id, TOUCH_MAX_POINTS)
+    if slot < 0i32 { return }
+    let sid = state.points[slot.to_u32().to_u64()].surface_id
+    let s = if sid != 0u32 {
+        TouchHostCHost.surface_by_id(host, sid)
+    } else {
+        0u64
+    }
+    if s == 0u64 { return }
+    touch_shape_send_impl(
+        host, TouchHostCHost.surface_client(s), id, major, minor,
+    )
+}
+
+fn host_touch_orientation_impl(host: u64, id: i32, orientation: i32) needs {
+    WlServerDirect, HostFieldAccessors, TouchHostCHost, std.Unsafe,
+} {
+    if host == 0u64 { return }
+    let state = touch_state_at(host)
+    let slot = touch_find_index(state, id, TOUCH_MAX_POINTS)
+    if slot < 0i32 { return }
+    let sid = state.points[slot.to_u32().to_u64()].surface_id
+    let s = if sid != 0u32 {
+        TouchHostCHost.surface_by_id(host, sid)
+    } else {
+        0u64
+    }
+    if s == 0u64 { return }
+    touch_orientation_send_impl(
+        host, TouchHostCHost.surface_client(s), id, orientation,
+    )
+}
+
+fn touch_surface_gone_impl(host: u64, surface: u64) needs {
+    WlServerDirect, HostFieldAccessors, TouchHostCHost, std.Unsafe,
+} {
+    if host == 0u64 || surface == 0u64 { return }
+    let cl = TouchHostCHost.surface_client(surface)
+    let state = touch_state_at(host)
+    let batch = TouchBatchDecision.none()
+    touch_surface_gone_transition(
+        mut state, touch_surface_id(surface), TOUCH_MAX_POINTS, mut batch,
+    )
+    touch_state_put(host, state)
+    let a = 0u32
+    while a < batch.count {
+        let act = batch.actions[a.to_u64()]
+        if act.slot >= 0i32 && act.slot < TOUCH_MAX_POINTS.to_i32() {
+            let pt = state.points[act.slot.to_u32().to_u64()]
+            if (act.action & TOUCH_SLOT_ACTION_EMULATE_UP) != 0u32 {
+                touch_emulate_up_impl(host, surface, TouchHostCHost.now_ms())
+            }
+            if (act.action & TOUCH_SLOT_ACTION_PSEUDO_RELEASE) != 0u32 {
+                touch_push_release_impl(
+                    host, pt.win, pt.x, pt.y, act.code,
+                )
+            }
+        }
+        a += 1u32
+    }
+    if batch.touched != 0u32 && cl != 0u64 {
+        let head = touch_touch_list_head(host)
+        let link_off = touch_touch_link_offset()
+        let cur = touch_list_first(head)
+        while cur != 0u64 && cur != head {
+            let rec = cur - link_off
+            let res = touch_touch_resource(rec)
+            if res != 0u64 && WlServerDirect.resource_get_client(
+                wire_resource_of(res),
+            ) == cl {
+                touch_post_empty(res, TOUCH_EV_CANCEL)
+            }
+            cur = touch_list_next(cur)
+        }
+    }
+}
+
+fn touch_lock_reset_impl(host: u64) needs {
+    WlServerDirect, HostFieldAccessors, TouchHostCHost, std.Unsafe,
+} {
+    if host == 0u64 { return }
+    let now = TouchHostCHost.now_ms()
+    let state = touch_state_at(host)
+    let batch = TouchBatchDecision.none()
+    touch_lock_reset_transition(mut state, TOUCH_MAX_POINTS, mut batch)
+    touch_state_put(host, state)
+    let a = 0u32
+    while a < batch.count {
+        let act = batch.actions[a.to_u64()]
+        if act.slot >= 0i32 && act.slot < TOUCH_MAX_POINTS.to_i32() {
+            let pt = state.points[act.slot.to_u32().to_u64()]
+            if (act.action & TOUCH_SLOT_ACTION_EMULATE_UP) != 0u32 {
+                let s = if pt.surface_id != 0u32 {
+                    TouchHostCHost.surface_by_id(host, pt.surface_id)
+                } else {
+                    0u64
+                }
+                if s != 0u64 {
+                    touch_emulate_up_impl(host, s, now)
+                }
+            }
+            if (act.action & TOUCH_SLOT_ACTION_PSEUDO_RELEASE) != 0u32 {
+                touch_push_release_impl(
+                    host, pt.win, pt.x, pt.y, act.code,
+                )
+            }
+        }
+        a += 1u32
+    }
+}
+
+// --- WM touch handshake ----------------------------------------------------
+
+fn wmwl_touch_enable_impl(handle: u64, on: i32) -> i32 needs {
+    HostFieldAccessors, TouchHostCHost, std.Unsafe,
+} {
+    let host = TouchHostCHost.host_of(handle)
+    if host == 0u64 { return 0i32 }
+    let state = touch_state_at(host)
+    touch_enable_transition(mut state, on != 0i32)
+    touch_state_put(host, state)
+    1i32
+}
+
+fn wmwl_touch_pending_take_impl(handle: u64, win: u32, out: u64) -> i32 needs {
+    HostFieldAccessors, TouchHostCHost, std.Unsafe,
+} {
+    let host = TouchHostCHost.host_of(handle)
+    if host == 0u64 || out == 0u64 { return 0i32 }
+    let state = touch_state_at(host)
+    let decision = TouchPendingDecision.none()
+    let ok = touch_pending_take_transition(
+        mut state, win, TOUCH_MAX_POINTS, TOUCH_PENDING_CAP, mut decision,
+    )
+    touch_state_put(host, state)
+    if ok == 0u32 { return 0i32 }
+    let entry = TouchPendingEntry {
+        slot: decision.slot, x: decision.x, y: decision.y,
+        win: decision.win, flags: decision.flags,
+    }
+    std.ffi.MutPtr.from_raw<TouchPendingEntry>(out).write(entry)
+    1i32
+}
+
+fn wmwl_touch_verdict_impl(handle: u64, slot_id: i32, outcome: i32) -> i32 needs {
+    WlServerDirect, HostFieldAccessors, TouchHostCHost, std.Unsafe,
+} {
+    let host = TouchHostCHost.host_of(handle)
+    if host == 0u64 { return 0i32 }
+    let state = touch_state_at(host)
+    let index = touch_find_index(state, slot_id, TOUCH_MAX_POINTS)
+    let target_live = false
+    let has_native = false
+    if index >= 0i32 {
+        let sid = state.points[index.to_u32().to_u64()].surface_id
+        let s = if sid != 0u32 {
+            TouchHostCHost.surface_by_id(host, sid)
+        } else {
+            0u64
+        }
+        if s != 0u64 && touch_surface_resource(s) != 0u64 {
+            target_live = true
+            let cl = TouchHostCHost.surface_client(s)
+            if cl != 0u64 && touch_client_has_native_impl(host, cl) {
+                has_native = true
+            }
+        }
+    }
+    let decision = TouchDecision.none()
+    let ok = touch_verdict_transition(
+        mut state, slot_id, outcome, target_live, has_native,
+        TOUCH_MAX_POINTS, mut decision,
+    )
+    touch_state_put(host, state)
+    if ok == 0u32 { return 0i32 }
+    if (decision.action & TOUCH_ACT_DELIVER_DOWN) != 0u32 {
+        touch_execute_down_impl(host, decision.slot, decision.mode)
+    }
+    if (decision.action & TOUCH_ACT_SEND_MOTION) != 0u32 {
+        touch_execute_motion_impl(host, decision.slot, decision.mode)
+    }
+    if (decision.action & TOUCH_ACT_SEND_UP) != 0u32 {
+        let up_time = if decision.slot >= 0i32 &&
+            decision.slot < TOUCH_MAX_POINTS.to_i32() {
+            state.points[decision.slot.to_u32().to_u64()].up_time
+        } else {
+            0u32
+        }
+        touch_execute_up_impl(host, decision.slot, decision.mode, up_time)
+    }
+    if (decision.action & TOUCH_ACT_PSEUDO_RELEASE) != 0u32 {
+        touch_execute_pseudo_release_impl(
+            host, decision.slot, decision.code,
+        )
+    }
+    if (decision.action & TOUCH_ACT_MARK_DIRTY) != 0u32 {
+        TouchHostCHost.mark_dirty(host)
+    }
+    1i32
+}
+
+// --- exports ---------------------------------------------------------------
+
+@c_fn("host_touch_down")
+pub fn touch_host_down_entry(host: u64, id: i32, time: u32, x: f64, y: f64) {
+    provide {
+        HostFieldAccessors, WlServerDirect, WlHeap, BloodGlobals,
+        TouchHostCHost, TouchSymbols, std.Unsafe,
+    } {
+        host_touch_down_impl(host, id, time, x, y)
+    }
+}
+
+@c_fn("host_touch_motion")
+pub fn touch_host_motion_entry(host: u64, id: i32, time: u32, x: f64, y: f64) {
+    provide {
+        HostFieldAccessors, WlServerDirect, WlHeap, BloodGlobals,
+        TouchHostCHost, TouchSymbols, std.Unsafe,
+    } {
+        host_touch_motion_impl(host, id, time, x, y)
+    }
+}
+
+@c_fn("host_touch_up")
+pub fn touch_host_up_entry(host: u64, id: i32, time: u32) {
+    provide {
+        HostFieldAccessors, WlServerDirect, WlHeap, BloodGlobals,
+        TouchHostCHost, TouchSymbols, std.Unsafe,
+    } {
+        host_touch_up_impl(host, id, time)
+    }
+}
+
+@c_fn("host_touch_frame")
+pub fn touch_host_frame_entry(host: u64) {
+    provide {
+        HostFieldAccessors, WlServerDirect, WlHeap, BloodGlobals,
+        TouchHostCHost, TouchSymbols, std.Unsafe,
+    } {
+        host_touch_frame_impl(host)
+    }
+}
+
+@c_fn("host_touch_cancel")
+pub fn touch_host_cancel_entry(host: u64) {
+    provide {
+        HostFieldAccessors, WlServerDirect, WlHeap, BloodGlobals,
+        TouchHostCHost, TouchSymbols, std.Unsafe,
+    } {
+        host_touch_cancel_impl(host)
+    }
+}
+
+@c_fn("host_touch_shape")
+pub fn touch_host_shape_entry(host: u64, id: i32, major: i32, minor: i32) {
+    provide {
+        HostFieldAccessors, WlServerDirect, WlHeap, BloodGlobals,
+        TouchHostCHost, TouchSymbols, std.Unsafe,
+    } {
+        host_touch_shape_impl(host, id, major, minor)
+    }
+}
+
+@c_fn("host_touch_orientation")
+pub fn touch_host_orientation_entry(host: u64, id: i32, orientation: i32) {
+    provide {
+        HostFieldAccessors, WlServerDirect, WlHeap, BloodGlobals,
+        TouchHostCHost, TouchSymbols, std.Unsafe,
+    } {
+        host_touch_orientation_impl(host, id, orientation)
+    }
+}
+
+@c_fn("touch_surface_gone")
+pub fn touch_host_surface_gone_entry(host: u64, surface: u64) {
+    provide {
+        HostFieldAccessors, WlServerDirect, WlHeap, BloodGlobals,
+        TouchHostCHost, TouchSymbols, std.Unsafe,
+    } {
+        touch_surface_gone_impl(host, surface)
+    }
+}
+
+@c_fn("touch_lock_reset")
+pub fn touch_host_lock_reset_entry(host: u64) {
+    provide {
+        HostFieldAccessors, WlServerDirect, WlHeap, BloodGlobals,
+        TouchHostCHost, TouchSymbols, std.Unsafe,
+    } {
+        touch_lock_reset_impl(host)
+    }
+}
+
+@c_fn("wmwl_touch_enable")
+pub fn touch_host_enable_entry(handle: u64, on: i32) -> i32 {
+    provide {
+        HostFieldAccessors, WlServerDirect, WlHeap, BloodGlobals,
+        TouchHostCHost, TouchSymbols, std.Unsafe,
+    } {
+        wmwl_touch_enable_impl(handle, on)
+    }
+}
+
+@c_fn("wmwl_touch_pending_take")
+pub fn touch_host_pending_take_entry(handle: u64, win: u32, out: u64) -> i32 {
+    provide {
+        HostFieldAccessors, WlServerDirect, WlHeap, BloodGlobals,
+        TouchHostCHost, TouchSymbols, std.Unsafe,
+    } {
+        wmwl_touch_pending_take_impl(handle, win, out)
+    }
+}
+
+@c_fn("wmwl_touch_verdict")
+pub fn touch_host_verdict_entry(handle: u64, slot: i32, outcome: i32) -> i32 {
+    provide {
+        HostFieldAccessors, WlServerDirect, WlHeap, BloodGlobals,
+        TouchHostCHost, TouchSymbols, std.Unsafe,
+    } {
+        wmwl_touch_verdict_impl(handle, slot, outcome)
+    }
+}
+
+@c_fn("wmwl_test_set_touch_capable")
+pub fn touch_host_set_capable_entry(handle: u64, on: i32) -> i32 {
+    provide {
+        HostFieldAccessors, WlServerDirect, WlHeap, BloodGlobals,
+        TouchHostCHost, TouchSymbols, std.Unsafe,
+    } {
+        let host = TouchHostCHost.host_of(handle)
+        if host == 0u64 { return 0i32 }
+        hostfield_set_WmwlHost_touch_available(
+            host, if on != 0i32 { 1u64 } else { 0u64 },
+        )
+        TouchHostCHost.seat_capabilities_update(host)
+        1i32
+    }
+}
+
+@c_fn("touch_host_register")
+pub fn touch_host_register_entry(host: u64) {
+    provide {
+        HostFieldAccessors, WlServerDirect, WlHeap, BloodGlobals,
+        TouchHostCHost, TouchSymbols, std.Unsafe,
+    } {
+        if host == 0u64 { return }
+        if touch_slot_raw() != 0u64 { touch_teardown_impl(host) }
+        let _ = touch_state_ensure(host)
+    }
+}
+
+@c_fn("touch_host_teardown")
+pub fn touch_host_teardown_entry(host: u64) {
+    provide {
+        HostFieldAccessors, WlServerDirect, WlHeap, BloodGlobals,
+        TouchHostCHost, TouchSymbols, std.Unsafe,
+    } {
+        touch_teardown_impl(host)
+    }
+}
+
+@c_fn("touch_resource_create")
+pub fn touch_host_resource_create_entry(
+    host: u64, client_raw: u64, version: u32, id: u32,
+) {
+    provide {
+        HostFieldAccessors, WlServerDirect, WlHeap, BloodGlobals,
+        TouchHostCHost, TouchSymbols, std.Unsafe,
+    } {
+        if host == 0u64 { return }
+        let client = wire_client_of(client_raw)
+        let iface = WlServerDirect.wl_touch_interface().raw()
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state_raw = touch_state_ensure(host)
+        if state_raw == 0u64 {
+            WlServerDirect.resource_destroy(wire_resource_of(r_raw))
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let rec_raw = touch_alloc_raw<TouchResourceRecord>(
+            std.mem.size_of<TouchResourceRecord>(),
+        )
+        if rec_raw == 0u64 {
+            WlServerDirect.resource_destroy(wire_resource_of(r_raw))
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let st = touch_state_load_raw(state_raw)
+        hostfield_set_WmwlTouch_resource(rec_raw, r_raw)
+        let list_head = touch_touch_list_head(host)
+        WlServerDirect.list_insert(
+            list_head, hostfield_addr_WmwlTouch_link(rec_raw),
+        )
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw), st.touch_impl, rec_raw,
+            TouchSymbols.resource_destroy().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_touch_resource_destroy")
+pub fn touch_host_resource_destroy_entry(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, std.Unsafe,
+    } {
+        let rec_raw = WlServerDirect.resource_get_user_data(res)
+        if rec_raw == 0u64 { return }
+        WlServerDirect.list_remove(hostfield_addr_WmwlTouch_link(rec_raw))
+        wl_free_raw(rec_raw)
+    }
+}
