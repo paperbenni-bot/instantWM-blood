@@ -2610,6 +2610,9 @@ void wmwl_field_set_WmwlHost_leave_null_attempts(WmwlHost *p, uint64_t v) {
 uint64_t wmwl_field_addr_WmwlHost_leave_null_attempts(WmwlHost *p) {
     return (uint64_t)(uintptr_t)&p->leave_null_attempts;
 }
+uint64_t wmwl_field_size_WmwlHost(void) {
+    return (uint64_t)sizeof(WmwlHost);
+}
 uint64_t wmwl_field_get_WmwlSurface_resource(const WmwlSurface *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->resource, sizeof p->resource < 8u ? sizeof p->resource : 8u);
@@ -5041,6 +5044,9 @@ void wmwl_field_set_WmwlSurface_drag_y_offset(WmwlSurface *p, uint64_t v) {
 uint64_t wmwl_field_addr_WmwlSurface_drag_y_offset(WmwlSurface *p) {
     return (uint64_t)(uintptr_t)&p->drag_y_offset;
 }
+uint64_t wmwl_field_size_WmwlSurface(void) {
+    return (uint64_t)sizeof(WmwlSurface);
+}
 uint64_t wmwl_field_get_WmwlBuffer_resource(const WmwlBuffer *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->resource, sizeof p->resource < 8u ? sizeof p->resource : 8u);
@@ -5272,6 +5278,9 @@ void wmwl_field_set_WmwlBuffer_link(WmwlBuffer *p, uint64_t v) {
 uint64_t wmwl_field_addr_WmwlBuffer_link(WmwlBuffer *p) {
     return (uint64_t)(uintptr_t)&p->link;
 }
+uint64_t wmwl_field_size_WmwlBuffer(void) {
+    return (uint64_t)sizeof(WmwlBuffer);
+}
 uint64_t wmwl_field_get_WmwlShmPool_refs(const WmwlShmPool *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->refs, sizeof p->refs < 8u ? sizeof p->refs : 8u);
@@ -5315,6 +5324,9 @@ void wmwl_field_set_WmwlShmPool_fd(WmwlShmPool *p, uint64_t v) {
 }
 uint64_t wmwl_field_addr_WmwlShmPool_fd(WmwlShmPool *p) {
     return (uint64_t)(uintptr_t)&p->fd;
+}
+uint64_t wmwl_field_size_WmwlShmPool(void) {
+    return (uint64_t)sizeof(WmwlShmPool);
 }
 uint64_t wmwl_field_get_WmwlPtr_resource(const WmwlPtr *p) {
     uint64_t v = 0u;
@@ -5404,6 +5416,9 @@ void wmwl_field_set_WmwlPtr_has_enter(WmwlPtr *p, uint64_t v) {
 uint64_t wmwl_field_addr_WmwlPtr_has_enter(WmwlPtr *p) {
     return (uint64_t)(uintptr_t)&p->has_enter;
 }
+uint64_t wmwl_field_size_WmwlPtr(void) {
+    return (uint64_t)sizeof(WmwlPtr);
+}
 uint64_t wmwl_field_get_WmwlKbd_resource(const WmwlKbd *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->resource, sizeof p->resource < 8u ? sizeof p->resource : 8u);
@@ -5436,6 +5451,9 @@ void wmwl_field_set_WmwlKbd_focused(WmwlKbd *p, uint64_t v) {
 }
 uint64_t wmwl_field_addr_WmwlKbd_focused(WmwlKbd *p) {
     return (uint64_t)(uintptr_t)&p->focused;
+}
+uint64_t wmwl_field_size_WmwlKbd(void) {
+    return (uint64_t)sizeof(WmwlKbd);
 }
 uint64_t wmwl_field_get_WmwlBar_id(const WmwlBar *p) {
     uint64_t v = 0u;
@@ -5591,6 +5609,9 @@ void wmwl_field_set_WmwlBar_tex_valid(WmwlBar *p, uint64_t v) {
 uint64_t wmwl_field_addr_WmwlBar_tex_valid(WmwlBar *p) {
     return (uint64_t)(uintptr_t)&p->tex_valid;
 }
+uint64_t wmwl_field_size_WmwlBar(void) {
+    return (uint64_t)sizeof(WmwlBar);
+}
 uint64_t wmwl_field_get_WmwlOutputRes_resource(const WmwlOutputRes *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->resource, sizeof p->resource < 8u ? sizeof p->resource : 8u);
@@ -5612,6 +5633,9 @@ void wmwl_field_set_WmwlOutputRes_link(WmwlOutputRes *p, uint64_t v) {
 }
 uint64_t wmwl_field_addr_WmwlOutputRes_link(WmwlOutputRes *p) {
     return (uint64_t)(uintptr_t)&p->link;
+}
+uint64_t wmwl_field_size_WmwlOutputRes(void) {
+    return (uint64_t)sizeof(WmwlOutputRes);
 }
 uint64_t wmwl_field_get_WmwlParentOutput_link(const WmwlParentOutput *p) {
     uint64_t v = 0u;
@@ -5679,6 +5703,9 @@ void wmwl_field_set_WmwlParentOutput_entered(WmwlParentOutput *p, uint64_t v) {
 uint64_t wmwl_field_addr_WmwlParentOutput_entered(WmwlParentOutput *p) {
     return (uint64_t)(uintptr_t)&p->entered;
 }
+uint64_t wmwl_field_size_WmwlParentOutput(void) {
+    return (uint64_t)sizeof(WmwlParentOutput);
+}
 uint64_t wmwl_field_get_WmwlLockSurface_resource(const WmwlLockSurface *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->resource, sizeof p->resource < 8u ? sizeof p->resource : 8u);
@@ -5734,6 +5761,9 @@ void wmwl_field_set_WmwlLockSurface_configured(WmwlLockSurface *p, uint64_t v) {
 uint64_t wmwl_field_addr_WmwlLockSurface_configured(WmwlLockSurface *p) {
     return (uint64_t)(uintptr_t)&p->configured;
 }
+uint64_t wmwl_field_size_WmwlLockSurface(void) {
+    return (uint64_t)sizeof(WmwlLockSurface);
+}
 uint64_t wmwl_field_get_WmwlSessionLock_resource(const WmwlSessionLock *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->resource, sizeof p->resource < 8u ? sizeof p->resource : 8u);
@@ -5767,6 +5797,9 @@ void wmwl_field_set_WmwlSessionLock_active(WmwlSessionLock *p, uint64_t v) {
 uint64_t wmwl_field_addr_WmwlSessionLock_active(WmwlSessionLock *p) {
     return (uint64_t)(uintptr_t)&p->active;
 }
+uint64_t wmwl_field_size_WmwlSessionLock(void) {
+    return (uint64_t)sizeof(WmwlSessionLock);
+}
 uint64_t wmwl_field_get_WmwlTouch_resource(const WmwlTouch *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->resource, sizeof p->resource < 8u ? sizeof p->resource : 8u);
@@ -5788,6 +5821,9 @@ void wmwl_field_set_WmwlTouch_link(WmwlTouch *p, uint64_t v) {
 }
 uint64_t wmwl_field_addr_WmwlTouch_link(WmwlTouch *p) {
     return (uint64_t)(uintptr_t)&p->link;
+}
+uint64_t wmwl_field_size_WmwlTouch(void) {
+    return (uint64_t)sizeof(WmwlTouch);
 }
 uint64_t wmwl_field_get_WmwlSeatRes_resource(const WmwlSeatRes *p) {
     uint64_t v = 0u;
@@ -5821,6 +5857,9 @@ void wmwl_field_set_WmwlSeatRes_link(WmwlSeatRes *p, uint64_t v) {
 }
 uint64_t wmwl_field_addr_WmwlSeatRes_link(WmwlSeatRes *p) {
     return (uint64_t)(uintptr_t)&p->link;
+}
+uint64_t wmwl_field_size_WmwlSeatRes(void) {
+    return (uint64_t)sizeof(WmwlSeatRes);
 }
 uint64_t wmwl_field_get_WmwlPositioner_width(const WmwlPositioner *p) {
     uint64_t v = 0u;
@@ -5987,6 +6026,9 @@ void wmwl_field_set_WmwlPositioner_reactive(WmwlPositioner *p, uint64_t v) {
 uint64_t wmwl_field_addr_WmwlPositioner_reactive(WmwlPositioner *p) {
     return (uint64_t)(uintptr_t)&p->reactive;
 }
+uint64_t wmwl_field_size_WmwlPositioner(void) {
+    return (uint64_t)sizeof(WmwlPositioner);
+}
 uint64_t wmwl_field_get_WmwlEvent_kind(const WmwlEvent *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->kind, sizeof p->kind < 8u ? sizeof p->kind : 8u);
@@ -6130,6 +6172,9 @@ void wmwl_field_set_WmwlEvent_data(WmwlEvent *p, uint64_t v) {
 uint64_t wmwl_field_addr_WmwlEvent_data(WmwlEvent *p) {
     return (uint64_t)(uintptr_t)&p->data;
 }
+uint64_t wmwl_field_size_WmwlEvent(void) {
+    return (uint64_t)sizeof(WmwlEvent);
+}
 uint64_t wmwl_field_get_WmwlDataSource_resource(const WmwlDataSource *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->resource, sizeof p->resource < 8u ? sizeof p->resource : 8u);
@@ -6240,6 +6285,9 @@ void wmwl_field_set_WmwlDataSource_drag_reserved(WmwlDataSource *p, uint64_t v) 
 uint64_t wmwl_field_addr_WmwlDataSource_drag_reserved(WmwlDataSource *p) {
     return (uint64_t)(uintptr_t)&p->drag_reserved;
 }
+uint64_t wmwl_field_size_WmwlDataSource(void) {
+    return (uint64_t)sizeof(WmwlDataSource);
+}
 uint64_t wmwl_field_get_WmwlPendingKey_code(const WmwlPendingKey *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->code, sizeof p->code < 8u ? sizeof p->code : 8u);
@@ -6283,4 +6331,269 @@ void wmwl_field_set_WmwlPendingKey_serial(WmwlPendingKey *p, uint64_t v) {
 }
 uint64_t wmwl_field_addr_WmwlPendingKey_serial(WmwlPendingKey *p) {
     return (uint64_t)(uintptr_t)&p->serial;
+}
+uint64_t wmwl_field_size_WmwlPendingKey(void) {
+    return (uint64_t)sizeof(WmwlPendingKey);
+}
+uint64_t wmwl_field_get_WmwlRegionRect_x(const WmwlRegionRect *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->x, sizeof p->x < 8u ? sizeof p->x : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlRegionRect_x(WmwlRegionRect *p, uint64_t v) {
+    memcpy(&p->x, &v, sizeof p->x < 8u ? sizeof p->x : 8u);
+}
+uint64_t wmwl_field_addr_WmwlRegionRect_x(WmwlRegionRect *p) {
+    return (uint64_t)(uintptr_t)&p->x;
+}
+uint64_t wmwl_field_get_WmwlRegionRect_y(const WmwlRegionRect *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->y, sizeof p->y < 8u ? sizeof p->y : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlRegionRect_y(WmwlRegionRect *p, uint64_t v) {
+    memcpy(&p->y, &v, sizeof p->y < 8u ? sizeof p->y : 8u);
+}
+uint64_t wmwl_field_addr_WmwlRegionRect_y(WmwlRegionRect *p) {
+    return (uint64_t)(uintptr_t)&p->y;
+}
+uint64_t wmwl_field_get_WmwlRegionRect_w(const WmwlRegionRect *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->w, sizeof p->w < 8u ? sizeof p->w : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlRegionRect_w(WmwlRegionRect *p, uint64_t v) {
+    memcpy(&p->w, &v, sizeof p->w < 8u ? sizeof p->w : 8u);
+}
+uint64_t wmwl_field_addr_WmwlRegionRect_w(WmwlRegionRect *p) {
+    return (uint64_t)(uintptr_t)&p->w;
+}
+uint64_t wmwl_field_get_WmwlRegionRect_h(const WmwlRegionRect *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->h, sizeof p->h < 8u ? sizeof p->h : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlRegionRect_h(WmwlRegionRect *p, uint64_t v) {
+    memcpy(&p->h, &v, sizeof p->h < 8u ? sizeof p->h : 8u);
+}
+uint64_t wmwl_field_addr_WmwlRegionRect_h(WmwlRegionRect *p) {
+    return (uint64_t)(uintptr_t)&p->h;
+}
+uint64_t wmwl_field_size_WmwlRegionRect(void) {
+    return (uint64_t)sizeof(WmwlRegionRect);
+}
+uint64_t wmwl_field_get_WmwlRegion_count(const WmwlRegion *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->count, sizeof p->count < 8u ? sizeof p->count : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlRegion_count(WmwlRegion *p, uint64_t v) {
+    memcpy(&p->count, &v, sizeof p->count < 8u ? sizeof p->count : 8u);
+}
+uint64_t wmwl_field_addr_WmwlRegion_count(WmwlRegion *p) {
+    return (uint64_t)(uintptr_t)&p->count;
+}
+uint64_t wmwl_field_get_WmwlRegion_cap(const WmwlRegion *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->cap, sizeof p->cap < 8u ? sizeof p->cap : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlRegion_cap(WmwlRegion *p, uint64_t v) {
+    memcpy(&p->cap, &v, sizeof p->cap < 8u ? sizeof p->cap : 8u);
+}
+uint64_t wmwl_field_addr_WmwlRegion_cap(WmwlRegion *p) {
+    return (uint64_t)(uintptr_t)&p->cap;
+}
+uint64_t wmwl_field_get_WmwlRegion_rects(const WmwlRegion *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->rects, sizeof p->rects < 8u ? sizeof p->rects : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlRegion_rects(WmwlRegion *p, uint64_t v) {
+    memcpy(&p->rects, &v, sizeof p->rects < 8u ? sizeof p->rects : 8u);
+}
+uint64_t wmwl_field_addr_WmwlRegion_rects(WmwlRegion *p) {
+    return (uint64_t)(uintptr_t)&p->rects;
+}
+uint64_t wmwl_field_size_WmwlRegion(void) {
+    return (uint64_t)sizeof(WmwlRegion);
+}
+uint64_t wmwl_field_get_WmwlSyncState_syncobj_res(const WmwlSyncState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->syncobj_res, sizeof p->syncobj_res < 8u ? sizeof p->syncobj_res : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSyncState_syncobj_res(WmwlSyncState *p, uint64_t v) {
+    memcpy(&p->syncobj_res, &v, sizeof p->syncobj_res < 8u ? sizeof p->syncobj_res : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSyncState_syncobj_res(WmwlSyncState *p) {
+    return (uint64_t)(uintptr_t)&p->syncobj_res;
+}
+uint64_t wmwl_field_get_WmwlSyncState_acquire_point(const WmwlSyncState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->acquire_point, sizeof p->acquire_point < 8u ? sizeof p->acquire_point : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSyncState_acquire_point(WmwlSyncState *p, uint64_t v) {
+    memcpy(&p->acquire_point, &v, sizeof p->acquire_point < 8u ? sizeof p->acquire_point : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSyncState_acquire_point(WmwlSyncState *p) {
+    return (uint64_t)(uintptr_t)&p->acquire_point;
+}
+uint64_t wmwl_field_get_WmwlSyncState_release_point(const WmwlSyncState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->release_point, sizeof p->release_point < 8u ? sizeof p->release_point : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSyncState_release_point(WmwlSyncState *p, uint64_t v) {
+    memcpy(&p->release_point, &v, sizeof p->release_point < 8u ? sizeof p->release_point : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSyncState_release_point(WmwlSyncState *p) {
+    return (uint64_t)(uintptr_t)&p->release_point;
+}
+uint64_t wmwl_field_get_WmwlSyncState_pending_acquire_point(const WmwlSyncState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->pending_acquire_point, sizeof p->pending_acquire_point < 8u ? sizeof p->pending_acquire_point : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSyncState_pending_acquire_point(WmwlSyncState *p, uint64_t v) {
+    memcpy(&p->pending_acquire_point, &v, sizeof p->pending_acquire_point < 8u ? sizeof p->pending_acquire_point : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSyncState_pending_acquire_point(WmwlSyncState *p) {
+    return (uint64_t)(uintptr_t)&p->pending_acquire_point;
+}
+uint64_t wmwl_field_get_WmwlSyncState_pending_release_point(const WmwlSyncState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->pending_release_point, sizeof p->pending_release_point < 8u ? sizeof p->pending_release_point : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSyncState_pending_release_point(WmwlSyncState *p, uint64_t v) {
+    memcpy(&p->pending_release_point, &v, sizeof p->pending_release_point < 8u ? sizeof p->pending_release_point : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSyncState_pending_release_point(WmwlSyncState *p) {
+    return (uint64_t)(uintptr_t)&p->pending_release_point;
+}
+uint64_t wmwl_field_get_WmwlSyncState_acquire_handle(const WmwlSyncState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->acquire_handle, sizeof p->acquire_handle < 8u ? sizeof p->acquire_handle : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSyncState_acquire_handle(WmwlSyncState *p, uint64_t v) {
+    memcpy(&p->acquire_handle, &v, sizeof p->acquire_handle < 8u ? sizeof p->acquire_handle : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSyncState_acquire_handle(WmwlSyncState *p) {
+    return (uint64_t)(uintptr_t)&p->acquire_handle;
+}
+uint64_t wmwl_field_get_WmwlSyncState_release_handle(const WmwlSyncState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->release_handle, sizeof p->release_handle < 8u ? sizeof p->release_handle : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSyncState_release_handle(WmwlSyncState *p, uint64_t v) {
+    memcpy(&p->release_handle, &v, sizeof p->release_handle < 8u ? sizeof p->release_handle : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSyncState_release_handle(WmwlSyncState *p) {
+    return (uint64_t)(uintptr_t)&p->release_handle;
+}
+uint64_t wmwl_field_get_WmwlSyncState_pending_acquire_handle(const WmwlSyncState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->pending_acquire_handle, sizeof p->pending_acquire_handle < 8u ? sizeof p->pending_acquire_handle : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSyncState_pending_acquire_handle(WmwlSyncState *p, uint64_t v) {
+    memcpy(&p->pending_acquire_handle, &v, sizeof p->pending_acquire_handle < 8u ? sizeof p->pending_acquire_handle : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSyncState_pending_acquire_handle(WmwlSyncState *p) {
+    return (uint64_t)(uintptr_t)&p->pending_acquire_handle;
+}
+uint64_t wmwl_field_get_WmwlSyncState_pending_release_handle(const WmwlSyncState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->pending_release_handle, sizeof p->pending_release_handle < 8u ? sizeof p->pending_release_handle : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSyncState_pending_release_handle(WmwlSyncState *p, uint64_t v) {
+    memcpy(&p->pending_release_handle, &v, sizeof p->pending_release_handle < 8u ? sizeof p->pending_release_handle : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSyncState_pending_release_handle(WmwlSyncState *p) {
+    return (uint64_t)(uintptr_t)&p->pending_release_handle;
+}
+uint64_t wmwl_field_get_WmwlSyncState_acquire_set(const WmwlSyncState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->acquire_set, sizeof p->acquire_set < 8u ? sizeof p->acquire_set : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSyncState_acquire_set(WmwlSyncState *p, uint64_t v) {
+    memcpy(&p->acquire_set, &v, sizeof p->acquire_set < 8u ? sizeof p->acquire_set : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSyncState_acquire_set(WmwlSyncState *p) {
+    return (uint64_t)(uintptr_t)&p->acquire_set;
+}
+uint64_t wmwl_field_get_WmwlSyncState_acquire_blocked(const WmwlSyncState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->acquire_blocked, sizeof p->acquire_blocked < 8u ? sizeof p->acquire_blocked : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSyncState_acquire_blocked(WmwlSyncState *p, uint64_t v) {
+    memcpy(&p->acquire_blocked, &v, sizeof p->acquire_blocked < 8u ? sizeof p->acquire_blocked : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSyncState_acquire_blocked(WmwlSyncState *p) {
+    return (uint64_t)(uintptr_t)&p->acquire_blocked;
+}
+uint64_t wmwl_field_get_WmwlSyncState_release_set(const WmwlSyncState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->release_set, sizeof p->release_set < 8u ? sizeof p->release_set : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSyncState_release_set(WmwlSyncState *p, uint64_t v) {
+    memcpy(&p->release_set, &v, sizeof p->release_set < 8u ? sizeof p->release_set : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSyncState_release_set(WmwlSyncState *p) {
+    return (uint64_t)(uintptr_t)&p->release_set;
+}
+uint64_t wmwl_field_get_WmwlSyncState_pending_acquire_set(const WmwlSyncState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->pending_acquire_set, sizeof p->pending_acquire_set < 8u ? sizeof p->pending_acquire_set : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSyncState_pending_acquire_set(WmwlSyncState *p, uint64_t v) {
+    memcpy(&p->pending_acquire_set, &v, sizeof p->pending_acquire_set < 8u ? sizeof p->pending_acquire_set : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSyncState_pending_acquire_set(WmwlSyncState *p) {
+    return (uint64_t)(uintptr_t)&p->pending_acquire_set;
+}
+uint64_t wmwl_field_get_WmwlSyncState_pending_release_set(const WmwlSyncState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->pending_release_set, sizeof p->pending_release_set < 8u ? sizeof p->pending_release_set : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSyncState_pending_release_set(WmwlSyncState *p, uint64_t v) {
+    memcpy(&p->pending_release_set, &v, sizeof p->pending_release_set < 8u ? sizeof p->pending_release_set : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSyncState_pending_release_set(WmwlSyncState *p) {
+    return (uint64_t)(uintptr_t)&p->pending_release_set;
+}
+uint64_t wmwl_field_get_WmwlSyncState_pad(const WmwlSyncState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->pad, sizeof p->pad < 8u ? sizeof p->pad : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSyncState_pad(WmwlSyncState *p, uint64_t v) {
+    memcpy(&p->pad, &v, sizeof p->pad < 8u ? sizeof p->pad : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSyncState_pad(WmwlSyncState *p) {
+    return (uint64_t)(uintptr_t)&p->pad;
+}
+uint64_t wmwl_field_get_WmwlSyncState_acquire_source(const WmwlSyncState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->acquire_source, sizeof p->acquire_source < 8u ? sizeof p->acquire_source : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSyncState_acquire_source(WmwlSyncState *p, uint64_t v) {
+    memcpy(&p->acquire_source, &v, sizeof p->acquire_source < 8u ? sizeof p->acquire_source : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSyncState_acquire_source(WmwlSyncState *p) {
+    return (uint64_t)(uintptr_t)&p->acquire_source;
+}
+uint64_t wmwl_field_size_WmwlSyncState(void) {
+    return (uint64_t)sizeof(WmwlSyncState);
 }

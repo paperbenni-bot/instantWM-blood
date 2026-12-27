@@ -1912,6 +1912,8 @@ int32_t surface_logical_h(WmwlSurface *s);
  * input region (infinite when no region was ever set). */
 int surface_accepts_input(WmwlSurface *s, int32_t x, int32_t y);
 void compositor_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+void surface_host_register(WmwlHost *h);
+void surface_host_teardown(WmwlHost *h);
 void subcompositor_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 int32_t wmwl_test_geometry_select(int32_t has_geometry, int32_t geo, int32_t buffer_len, int32_t scale, int32_t fallback);
 

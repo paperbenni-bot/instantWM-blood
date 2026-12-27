@@ -20,6 +20,7 @@ STRUCTS = [
     "WmwlOutputRes", "WmwlParentOutput", "WmwlLockSurface", "WmwlSessionLock",
     "WmwlTouch", "WmwlSeatRes", "WmwlPositioner", "WmwlEvent",
     "WmwlDataSource", "WmwlPendingKey",
+    "WmwlRegionRect", "WmwlRegion", "WmwlSyncState",
 ]
 CLANG_ARGS = [
     "clang-19", "-std=c11", "-Iinstantwm", "-I/usr/include/freetype2",
@@ -102,6 +103,17 @@ def main():
                 f"pub fn hostfield_set_{fn_stem}(p: u64, v: u64) needs {{ HostFieldAccessors }} {{ HostFieldAccessors.set_{fn_stem}(p, v) }}",
                 f"pub fn hostfield_addr_{fn_stem}(p: u64) -> u64 needs {{ HostFieldAccessors }} {{ HostFieldAccessors.addr_{fn_stem}(p) }}",
             ]
+        c_lines += [
+            f"uint64_t wmwl_field_size_{struct}(void) {{",
+            f"    return (uint64_t)sizeof({struct});",
+            "}",
+        ]
+        b_lines += [
+            f"    fn size_{struct}() -> u64 = \"wmwl_field_size_{struct}\"",
+        ]
+        wrappers += [
+            f"pub fn hostfield_size_{struct}() -> u64 needs {{ HostFieldAccessors }} {{ HostFieldAccessors.size_{struct}() }}",
+        ]
     b_lines.append("}")
     b_lines.append("")
     b_text = "\n".join(b_lines + wrappers) + "\n"
