@@ -19,6 +19,18 @@ extern int32_t wmwl_region_bounds(int32_t x, int32_t y, int32_t w, int32_t h,
 extern uint32_t wmwl_region_subtract(const RegionBloodRect *rect, int32_t x, int32_t y,
                                      int32_t w, int32_t h, RegionBloodRect *out,
                                      size_t out_len);
+
+/* xdg_surface window-geometry latch policy is shared with
+ * backend/xdg_shell.blood (same layout as XdgGeometryState there). */
+typedef struct XdgGeometryState {
+    uint32_t has_geometry;
+    int32_t geo_x, geo_y, geo_w, geo_h;
+    uint32_t pending_valid;
+    int32_t pending_x, pending_y, pending_w, pending_h;
+} XdgGeometryState;
+
+_Static_assert(sizeof(XdgGeometryState) == 40, "XdgGeometryState layout");
+extern uint32_t wmwl_xdg_geometry_commit(XdgGeometryState *state);
 typedef struct WmwlFrameCallback {
     struct wl_list link;
     struct wl_resource *resource;
@@ -932,15 +944,31 @@ static void surface_commit_apply_now(WmwlSurface *s) {
     }
 
     /* The window geometry is double-buffered: set_window_geometry staged it,
-     * commit makes it current. */
-    if (s->geo_pending_valid) {
-        s->geo_pending_valid = 0;
-        s->has_geometry = 1;
-        s->geo_x = s->geo_pending_x;
-        s->geo_y = s->geo_pending_y;
-        s->geo_w = s->geo_pending_w;
-        s->geo_h = s->geo_pending_h;
-        mark_dirty(h);
+     * commit makes it current (latched through backend/xdg_shell.blood). */
+    {
+        XdgGeometryState g;
+        g.has_geometry = s->has_geometry ? 1u : 0u;
+        g.geo_x = s->geo_x;
+        g.geo_y = s->geo_y;
+        g.geo_w = s->geo_w;
+        g.geo_h = s->geo_h;
+        g.pending_valid = s->geo_pending_valid ? 1u : 0u;
+        g.pending_x = s->geo_pending_x;
+        g.pending_y = s->geo_pending_y;
+        g.pending_w = s->geo_pending_w;
+        g.pending_h = s->geo_pending_h;
+        uint32_t act = wmwl_xdg_geometry_commit(&g);
+        s->has_geometry = g.has_geometry != 0u ? 1 : 0;
+        s->geo_x = g.geo_x;
+        s->geo_y = g.geo_y;
+        s->geo_w = g.geo_w;
+        s->geo_h = g.geo_h;
+        s->geo_pending_valid = g.pending_valid != 0u ? 1 : 0;
+        s->geo_pending_x = g.pending_x;
+        s->geo_pending_y = g.pending_y;
+        s->geo_pending_w = g.pending_w;
+        s->geo_pending_h = g.pending_h;
+        if (act != 0u) mark_dirty(h);
     }
 
     /* Double-buffered input region (set_input_region). */
