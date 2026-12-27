@@ -1,0 +1,2406 @@
+namespace instantwm
+
+// Independent finite model for text-input-v3 and input-method-v2 policy.
+// Two text inputs (same client, two seat surfaces), one primary input method
+// plus a competing unavailable input-method object, one popup surface and
+// bounded commit/done/grab tokens are explored. Counters stop at 3 commits
+// and 3 input-method done events so the state space stays finite.
+
+pub const TI_MODEL_MAX_COMMITS: u32 = 2u32
+pub const TI_MODEL_MAX_DONE: u32 = 2u32
+pub const TI_MODEL_MAX_GRAB: u32 = 2u32
+pub const TI_MODEL_SURFACE_1: u64 = 101u64
+pub const TI_MODEL_SURFACE_2: u64 = 102u64
+pub const TI_MODEL_SURFACE_3: u64 = 103u64
+pub const TI_MODEL_PARENT_X: i32 = 7i32
+pub const TI_MODEL_PARENT_Y: i32 = 9i32
+pub const TI_MODEL_POPUP_W: i32 = 40i32
+pub const TI_MODEL_POPUP_H: i32 = 16i32
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct TextInputModelTi {
+    pub live: bool,
+    pub entered: u32,
+    pub enabled: bool,
+    pub commits: u32,
+    pub pending_op: u32,
+    pub pending_tag: u32,
+    pub pending_surround: u32,
+    pub latched_tag: u32,
+    pub last_preedit: bool,
+}
+
+pub fn TextInputModelTi.empty() -> TextInputModelTi {
+    TextInputModelTi {
+        live: false,
+        entered: 0u32,
+        enabled: false,
+        commits: 0u32,
+        pending_op: 0u32,
+        pending_tag: 0u32,
+        pending_surround: 0u32,
+        latched_tag: 0u32,
+        last_preedit: false,
+    }
+}
+
+pub fn TextInputModelTi.live_empty() -> TextInputModelTi {
+    let ti = TextInputModelTi.empty()
+    ti.live = true
+    ti
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct TextInputModelIm {
+    pub live: bool,
+    pub unavailable: bool,
+    pub active: bool,
+    pub active_ti: u32,
+    pub done: u32,
+    pub pending_tag: u32,
+    pub grab: u32,
+}
+
+pub fn TextInputModelIm.empty() -> TextInputModelIm {
+    TextInputModelIm {
+        live: false,
+        unavailable: false,
+        active: false,
+        active_ti: 0u32,
+        done: 0u32,
+        pending_tag: 0u32,
+        grab: 0u32,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct TextInputModelState {
+    pub ti0: TextInputModelTi,
+    pub ti1: TextInputModelTi,
+    pub im0: TextInputModelIm,
+    pub im1_live: bool,
+    pub core_active_ti: u32,
+    pub core_grab_res: u32,
+    pub core_grab_im: u32,
+    pub popup_live: bool,
+    pub popup_linked: bool,
+    pub surface_present: bool,
+    pub surface_role: u32,
+    pub surface_input: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum TextInputModelAction {
+    Focus(u32),
+    SurfaceGone(u32),
+    TiEnable(u32),
+    TiDisable(u32),
+    TiSetData(u32, u32),
+    TiCommit(u32),
+    TiPeerEnable,
+    TiPeerDisable,
+    TiDestroy(u32),
+    ImAcquire(u32),
+    ImDestroy(u32),
+    ImSetPending(u32),
+    ImCommit(u32),
+    ImGrab(u32),
+    GrabDestroy(u32),
+    PopupRole(u32),
+    PopupGet,
+    PopupDestroy,
+    PopupSync(bool),
+}
+
+@derive(std.Copy)
+pub struct TextInputModel {}
+
+fn ti_model_token(slot: u32) -> u64 {
+    (slot + 1u32).to_u64()
+}
+
+fn im_model_token(slot: u32) -> u64 {
+    11u64 + slot.to_u64()
+}
+
+fn grab_model_token(id: u32) -> u64 {
+    1000u64 + id.to_u64()
+}
+
+fn surface_model_token(surface: u32) -> u64 {
+    100u64 + surface.to_u64()
+}
+
+fn ti_model_prod(ti: TextInputModelTi, slot: u32) -> TextInputTiState {
+    let st = TextInputTiState.empty()
+    if ti.entered != 0u32 { st.entered = surface_model_token(ti.entered) }
+    st.enabled = if ti.enabled { 1u32 } else { 0u32 }
+    st.commit_count = ti.commits
+    st.pending_enable = if ti.pending_op == 1u32 { 1u32 } else { 0u32 }
+    st.pending_disable = if ti.pending_op == 2u32 { 1u32 } else { 0u32 }
+    if ti.pending_tag != 0u32 {
+        st.pending_cause = ti.pending_tag
+        st.pending_hint = ti.pending_tag
+        st.pending_purpose = ti.pending_tag + 10u32
+        st.pending_rect = 1u32
+        st.pending_rx = (ti.pending_tag * 10u32).to_i32()
+        st.pending_ry = (ti.pending_tag * 20u32).to_i32()
+        st.pending_rw = ti.pending_tag.to_i32()
+        st.pending_rh = (ti.pending_tag * 2u32).to_i32()
+    }
+    if ti.pending_surround != 0u32 {
+        st.pending_set_surrounding = 1u32
+        st.pending_cursor = ti.pending_surround
+        st.pending_anchor = ti.pending_surround + 5u32
+    }
+    if ti.latched_tag != 0u32 {
+        st.cause = ti.latched_tag
+        st.hint = ti.latched_tag
+        st.purpose = ti.latched_tag + 10u32
+        st.has_rect = 1u32
+        st.rx = (ti.latched_tag * 10u32).to_i32()
+        st.ry = (ti.latched_tag * 20u32).to_i32()
+        st.rw = ti.latched_tag.to_i32()
+        st.rh = (ti.latched_tag * 2u32).to_i32()
+        st.cursor = ti.latched_tag
+        st.anchor = ti.latched_tag + 5u32
+    }
+    st.last_preedit_len = if ti.last_preedit { 1u32 } else { 0u32 }
+    st
+}
+
+fn ti_model_entered_id(token: u64) -> u32 {
+    if token == 0u64 { return 0u32 }
+    if token == TI_MODEL_SURFACE_1 { return 1u32 }
+    if token == TI_MODEL_SURFACE_2 { return 2u32 }
+    if token == TI_MODEL_SURFACE_3 { return 3u32 }
+    99u32
+}
+
+fn ti_model_view_matches(prod: TextInputTiState, expected: TextInputModelTi) -> bool {
+    if ti_model_entered_id(prod.entered) != expected.entered { return false }
+    if (prod.enabled != 0u32) != expected.enabled { return false }
+    if prod.commit_count != expected.commits { return false }
+    let pending_op = if prod.pending_enable != 0u32 {
+        1u32
+    } else if prod.pending_disable != 0u32 {
+        2u32
+    } else {
+        0u32
+    }
+    if pending_op != expected.pending_op { return false }
+    let pending_tag = prod.pending_cause
+    if pending_tag > 2u32 { return false }
+    if pending_tag != 0u32 {
+        if prod.pending_hint != pending_tag
+            || prod.pending_purpose != pending_tag + 10u32
+            || prod.pending_rect != 1u32
+            || prod.pending_rx != (pending_tag * 10u32).to_i32()
+            || prod.pending_ry != (pending_tag * 20u32).to_i32()
+            || prod.pending_rw != pending_tag.to_i32()
+            || prod.pending_rh != (pending_tag * 2u32).to_i32() {
+            return false
+        }
+    } else if prod.pending_hint != 0u32 || prod.pending_purpose != 0u32
+        || prod.pending_rect != 0u32 {
+        return false
+    }
+    if pending_tag != expected.pending_tag { return false }
+    let pending_surround = if prod.pending_set_surrounding != 0u32 {
+        prod.pending_cursor
+    } else {
+        0u32
+    }
+    if pending_surround > 2u32 { return false }
+    if pending_surround != 0u32
+        && prod.pending_anchor != pending_surround + 5u32 {
+        return false
+    }
+    if pending_surround != expected.pending_surround { return false }
+    let latched_tag = prod.cause
+    if latched_tag > 2u32 { return false }
+    if latched_tag != 0u32 {
+        if prod.hint != latched_tag
+            || prod.purpose != latched_tag + 10u32
+            || prod.has_rect != 1u32
+            || prod.rx != (latched_tag * 10u32).to_i32()
+            || prod.ry != (latched_tag * 20u32).to_i32()
+            || prod.rw != latched_tag.to_i32()
+            || prod.rh != (latched_tag * 2u32).to_i32()
+            || prod.cursor != latched_tag
+            || prod.anchor != latched_tag + 5u32 {
+            return false
+        }
+    } else if prod.hint != 0u32 || prod.purpose != 0u32 || prod.has_rect != 0u32
+        || prod.rx != 0i32 || prod.ry != 0i32 || prod.rw != 0i32 || prod.rh != 0i32
+        || prod.cursor != 0u32 || prod.anchor != 0u32 {
+        return false
+    }
+    if latched_tag != expected.latched_tag { return false }
+    if (prod.last_preedit_len != 0u32) != expected.last_preedit { return false }
+    true
+}
+
+fn im_model_prod(im: TextInputModelIm) -> TextInputImState {
+    let st = TextInputImState.empty()
+    st.unavailable = if im.unavailable { 1u32 } else { 0u32 }
+    st.active = if im.active { 1u32 } else { 0u32 }
+    st.active_ti = if im.active_ti == 0u32 { 0u64 } else { im.active_ti.to_u64() }
+    st.done_count = im.done
+    if im.pending_tag != 0u32 {
+        st.has_commit_string = 1u32
+        st.commit_len = im.pending_tag
+        st.has_preedit = 1u32
+        st.preedit_len = im.pending_tag
+        st.preedit_begin = im.pending_tag.to_i32()
+        st.preedit_end = (im.pending_tag + 10u32).to_i32()
+        st.has_delete = 1u32
+        st.del_before = im.pending_tag
+        st.del_after = im.pending_tag + 20u32
+    }
+    if im.grab != 0u32 { st.keyboard_grab = grab_model_token(im.grab) }
+    st
+}
+
+fn im_model_view_matches(prod: TextInputImState, expected: TextInputModelIm) -> bool {
+    if (prod.unavailable != 0u32) != expected.unavailable { return false }
+    if (prod.active != 0u32) != expected.active { return false }
+    let active_ti = if prod.active_ti == 0u64 {
+        0u32
+    } else if prod.active_ti <= 2u64 {
+        prod.active_ti.to_u32()
+    } else {
+        99u32
+    }
+    if active_ti != expected.active_ti { return false }
+    if prod.done_count != expected.done { return false }
+    let grab = if prod.keyboard_grab == 0u64 {
+        0u32
+    } else if prod.keyboard_grab > 1000u64 && prod.keyboard_grab <= 1000u64 + TI_MODEL_MAX_GRAB.to_u64() {
+        (prod.keyboard_grab - 1000u64).to_u32()
+    } else {
+        99u32
+    }
+    if grab != expected.grab { return false }
+    let has_any = prod.has_commit_string != 0u32 || prod.has_preedit != 0u32
+        || prod.has_delete != 0u32
+    if !has_any {
+        if expected.pending_tag != 0u32 { return false }
+        if prod.commit_len != 0u32 || prod.preedit_len != 0u32
+            || prod.has_delete != 0u32 {
+            return false
+        }
+        return true
+    }
+    if expected.pending_tag == 0u32 { return false }
+    let tag = expected.pending_tag
+    if prod.has_commit_string == 0u32 || prod.has_preedit == 0u32
+        || prod.has_delete == 0u32 || prod.commit_len != tag
+        || prod.preedit_len != tag || prod.preedit_begin != tag.to_i32()
+        || prod.preedit_end != (tag + 10u32).to_i32()
+        || prod.del_before != tag || prod.del_after != tag + 20u32 {
+        return false
+    }
+    true
+}
+
+fn core_model_prod(state: TextInputModelState) -> TextInputCoreState {
+    let core = TextInputCoreState.empty()
+    if state.core_active_ti != 0u32 { core.active_ti = state.core_active_ti.to_u64() }
+    if state.im0.live { core.primary_im = im_model_token(0u32) }
+    if state.core_grab_res != 0u32 {
+        core.grab_res = grab_model_token(state.core_grab_res)
+    }
+    if state.core_grab_im != 0u32 { core.grab_im = im_model_token(state.core_grab_im - 1u32) }
+    core
+}
+
+fn core_model_view_matches(
+    core: TextInputCoreState, active_ti: u32, primary_im_live: bool,
+    grab_res: u32, grab_im: u32,
+) -> bool {
+    if core.active_ti != active_ti.to_u64() { return false }
+    let primary_ok = if primary_im_live {
+        core.primary_im == im_model_token(0u32)
+    } else {
+        core.primary_im == 0u64
+    }
+    if !primary_ok { return false }
+    let res = if core.grab_res == 0u64 {
+        0u32
+    } else if core.grab_res > 1000u64 && core.grab_res <= 1000u64 + TI_MODEL_MAX_GRAB.to_u64() {
+        (core.grab_res - 1000u64).to_u32()
+    } else {
+        99u32
+    }
+    if res != grab_res { return false }
+    let im = if core.grab_im == 0u64 {
+        0u32
+    } else if core.grab_im == im_model_token(0u32) {
+        1u32
+    } else if core.grab_im == im_model_token(1u32) {
+        2u32
+    } else {
+        99u32
+    }
+    im == grab_im
+}
+
+fn ti_model_get(state: TextInputModelState, slot: u32) -> TextInputModelTi {
+    if slot == 0u32 { state.ti0 } else { state.ti1 }
+}
+
+fn ti_model_set(state: TextInputModelState, slot: u32, ti: TextInputModelTi) -> TextInputModelState {
+    let next = state
+    if slot == 0u32 { next.ti0 = ti } else { next.ti1 = ti }
+    next
+}
+
+fn ti_model_surface_entered(ti: TextInputModelTi, surface: u32) -> bool {
+    surface != 0u32 && ti.entered == surface
+}
+
+fn ti_clear_all_model(ti: TextInputModelTi) -> TextInputModelTi {
+    let next = ti
+    next.enabled = false
+    next.pending_op = 0u32
+    next.pending_tag = 0u32
+    next.pending_surround = 0u32
+    next.latched_tag = 0u32
+    next.last_preedit = false
+    next
+}
+
+fn ti_clear_pending_model(ti: TextInputModelTi) -> TextInputModelTi {
+    let next = ti
+    next.pending_op = 0u32
+    next.pending_tag = 0u32
+    next.pending_surround = 0u32
+    next
+}
+
+fn ti_model_latched_rect(ti: TextInputModelTi) -> (i32, i32, i32, i32) {
+    if ti.latched_tag == 0u32 { return (0i32, 0i32, 0i32, 0i32) }
+    let t = ti.latched_tag.to_i32()
+    (t * 10i32, t * 20i32, t, t * 2i32)
+}
+
+fn im_model_deactivate_expected(im: TextInputModelIm) -> (TextInputModelIm, u32, u32) {
+    if !im.live || im.unavailable || !im.active {
+        return (im, TEXT_INPUT_ACT_NONE, 0u32)
+    }
+    let next = im
+    next.active = false
+    next.active_ti = 0u32
+    next.pending_tag = 0u32
+    next.done = im.done + 1u32
+    (next, TEXT_INPUT_ACT_IM_DEACTIVATE | TEXT_INPUT_ACT_IM_CLEAR_PENDING_TEXT, 1u32)
+}
+
+impl verify.Model<TextInputModelState, TextInputModelAction> for TextInputModel {
+    fn init(_model: Self, mut out: Vec<TextInputModelState>) {
+        out.push(TextInputModelState {
+            ti0: TextInputModelTi.live_empty(),
+            ti1: TextInputModelTi.empty(),
+            im0: TextInputModelIm.empty(),
+            im1_live: false,
+            core_active_ti: 0u32,
+            core_grab_res: 0u32,
+            core_grab_im: 0u32,
+            popup_live: false,
+            popup_linked: false,
+            surface_present: true,
+            surface_role: WM_ROLE_NONE,
+            surface_input: false,
+            invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, state: TextInputModelState, mut out: Vec<TextInputModelAction>,
+    ) {
+        let im_bound = !(state.im0.live && state.im0.done >= TI_MODEL_MAX_DONE)
+        if im_bound {
+            out.push(TextInputModelAction.Focus(0u32))
+            out.push(TextInputModelAction.Focus(1u32))
+            out.push(TextInputModelAction.Focus(2u32))
+            out.push(TextInputModelAction.SurfaceGone(1u32))
+            out.push(TextInputModelAction.SurfaceGone(2u32))
+        }
+        let ti = state.ti0
+        if ti.live {
+            if ti.entered != 0u32 && !ti.enabled && ti.pending_op != 1u32 {
+                out.push(TextInputModelAction.TiEnable(0u32))
+            }
+            if ti.pending_op != 2u32 {
+                out.push(TextInputModelAction.TiDisable(0u32))
+                out.push(TextInputModelAction.TiSetData(0u32, 1u32))
+                out.push(TextInputModelAction.TiSetData(0u32, 2u32))
+            }
+            if im_bound && ti.commits < TI_MODEL_MAX_COMMITS {
+                out.push(TextInputModelAction.TiCommit(0u32))
+            }
+            if im_bound || state.core_active_ti != 1u32 {
+                out.push(TextInputModelAction.TiDestroy(0u32))
+            }
+        }
+        if !state.im0.live {
+            out.push(TextInputModelAction.ImAcquire(0u32))
+        } else {
+            out.push(TextInputModelAction.ImDestroy(0u32))
+            out.push(TextInputModelAction.ImSetPending(1u32))
+            out.push(TextInputModelAction.ImSetPending(2u32))
+            out.push(TextInputModelAction.ImCommit(state.im0.done))
+            out.push(TextInputModelAction.ImCommit(
+                if state.im0.done == 0u32 { 1u32 } else { 0u32 },
+            ))
+            for tok in 1u32..TI_MODEL_MAX_GRAB + 1u32 {
+                if tok != state.im0.grab {
+                    out.push(TextInputModelAction.ImGrab(tok))
+                }
+                out.push(TextInputModelAction.GrabDestroy(tok))
+            }
+        }
+    }
+
+    fn step(
+        _model: Self, state: TextInputModelState, action: TextInputModelAction,
+    ) -> Option<TextInputModelState> {
+        let next = state
+        let mismatch = false
+        let core_before = core_model_prod(state)
+        let im0_prod_before = if state.im0.live {
+            im_model_prod(state.im0)
+        } else {
+            TextInputImState.empty()
+        }
+        match action {
+            .Focus(surface) => {
+                let core = core_before
+                let im0_prod = im0_prod_before
+                let cur_state = state
+                for slot in 0u32..2u32 {
+                    let ti_before = ti_model_get(cur_state, slot)
+                    if !ti_before.live { continue }
+                    let want = if surface == 0u32 { 0u64 } else { surface_model_token(surface) }
+                    let before_prod = ti_model_prod(ti_before, slot)
+                    let (ac, at, ai, act) = ti_focus_transition(
+                        core, before_prod, im0_prod, ti_model_token(slot), want,
+                    )
+                    // Independent expectation for this slot.
+                    let exp_ti = ti_before
+                    let exp_core = cur_state.core_active_ti
+                    let exp_im = cur_state.im0
+                    let exp_act = TEXT_INPUT_ACT_NONE
+                    let old_token = if ti_before.entered == 0u32 {
+                        0u64
+                    } else {
+                        surface_model_token(ti_before.entered)
+                    }
+                    if old_token != want {
+                        if old_token != 0u64 {
+                            exp_act = exp_act | TEXT_INPUT_ACT_SEND_LEAVE
+                            if ti_before.enabled && exp_core == slot + 1u32 {
+                                let (new_im, a, changed) = im_model_deactivate_expected(cur_state.im0)
+                                if changed != 0u32 {
+                                    exp_act = exp_act | a
+                                    exp_im = new_im
+                                    if exp_im.done > TI_MODEL_MAX_DONE { return .None }
+                                }
+                                exp_core = 0u32
+                            }
+                            exp_ti = ti_clear_all_model(ti_before)
+                            exp_ti.entered = 0u32
+                            exp_act = exp_act | TEXT_INPUT_ACT_CLEAR_PENDING_TEXT
+                                | TEXT_INPUT_ACT_CLEAR_LATCHED_TEXT
+                        }
+                        if want != 0u64 {
+                            exp_act = exp_act | TEXT_INPUT_ACT_SEND_ENTER
+                            exp_ti = ti_clear_all_model(exp_ti)
+                            exp_ti.entered = ti_model_entered_id(want)
+                            exp_act = exp_act | TEXT_INPUT_ACT_CLEAR_PENDING_TEXT
+                                | TEXT_INPUT_ACT_CLEAR_LATCHED_TEXT
+                        }
+                    }
+                    if act != exp_act { mismatch = true }
+                    if !core_model_view_matches(
+                        ac, exp_core, cur_state.im0.live, cur_state.core_grab_res,
+                        cur_state.core_grab_im,
+                    ) {
+                        mismatch = true
+                    }
+                    if cur_state.im0.live && !im_model_view_matches(ai, exp_im) {
+                        mismatch = true
+                    }
+                    if !ti_model_view_matches(at, exp_ti) { mismatch = true }
+                    cur_state.core_active_ti = exp_core
+                    cur_state.im0 = exp_im
+                    cur_state = ti_model_set(cur_state, slot, exp_ti)
+                    core = ac
+                    im0_prod = ai
+                }
+                next.ti0 = cur_state.ti0
+                next.ti1 = cur_state.ti1
+                next.im0 = cur_state.im0
+                next.core_active_ti = cur_state.core_active_ti
+            },
+            .SurfaceGone(surface) => {
+                let core = core_before
+                let im0_prod = im0_prod_before
+                let cur_state = state
+                for slot in 0u32..2u32 {
+                    let ti_before = ti_model_get(cur_state, slot)
+                    if !ti_before.live { continue }
+                    let before_prod = ti_model_prod(ti_before, slot)
+                    let surface_token = surface_model_token(surface)
+                    let (ac, at, ai, act) = ti_surface_gone_transition(
+                        core, before_prod, im0_prod, ti_model_token(slot), surface_token,
+                    )
+                    let exp_ti = ti_before
+                    let exp_core = cur_state.core_active_ti
+                    let exp_im = cur_state.im0
+                    let exp_act = TEXT_INPUT_ACT_NONE
+                    if ti_model_surface_entered(ti_before, surface) {
+                        exp_act = TEXT_INPUT_ACT_SEND_LEAVE
+                        if ti_before.enabled && exp_core == slot + 1u32 {
+                            let (new_im, a, changed) = im_model_deactivate_expected(cur_state.im0)
+                            if changed != 0u32 {
+                                exp_act = exp_act | a
+                                exp_im = new_im
+                                if exp_im.done > TI_MODEL_MAX_DONE { return .None }
+                            }
+                            exp_core = 0u32
+                        }
+                        exp_ti = ti_clear_all_model(ti_before)
+                        exp_ti.entered = 0u32
+                        exp_act = exp_act | TEXT_INPUT_ACT_CLEAR_PENDING_TEXT
+                            | TEXT_INPUT_ACT_CLEAR_LATCHED_TEXT
+                    }
+                    if act != exp_act { mismatch = true }
+                    if !core_model_view_matches(
+                        ac, exp_core, cur_state.im0.live, cur_state.core_grab_res,
+                        cur_state.core_grab_im,
+                    ) {
+                        mismatch = true
+                    }
+                    if cur_state.im0.live && !im_model_view_matches(ai, exp_im) {
+                        mismatch = true
+                    }
+                    if !ti_model_view_matches(at, exp_ti) { mismatch = true }
+                    cur_state.core_active_ti = exp_core
+                    cur_state.im0 = exp_im
+                    cur_state = ti_model_set(cur_state, slot, exp_ti)
+                    core = ac
+                    im0_prod = ai
+                }
+                next.ti0 = cur_state.ti0
+                next.ti1 = cur_state.ti1
+                next.im0 = cur_state.im0
+                next.core_active_ti = cur_state.core_active_ti
+                if surface == 3u32 {
+                    let popup_referenced = state.popup_live && state.popup_linked
+                    let role = popup_surface_gone_role(
+                        TextPopupRole {
+                            role: state.surface_role,
+                            input_popup_role: if state.surface_input { 1u32 } else { 0u32 },
+                        },
+                        popup_referenced, false,
+                    )
+                    if state.popup_live && state.popup_linked {
+                        next.popup_linked = false
+                    }
+                    next.surface_role = role.role
+                    next.surface_input = role.input_popup_role != 0u32
+                    next.surface_present = false
+                }
+            },
+            .TiEnable(slot) => {
+                let ti = ti_model_get(state, slot)
+                let before = ti_model_prod(ti, slot)
+                let (actual, actions) = ti_request_transition(before, TextInputTiEvent.Enable)
+                let exp_ti = ti
+                let exp_act = TEXT_INPUT_REQ_NONE
+                if ti.live && ti.entered != 0u32 {
+                    exp_ti = ti_clear_pending_model(ti)
+                    exp_ti.pending_op = 1u32
+                    exp_act = TEXT_INPUT_REQ_CLEAR_PENDING_TEXT
+                }
+                if actions != exp_act { mismatch = true }
+                if !ti_model_view_matches(actual, exp_ti) { mismatch = true }
+                next = ti_model_set(next, slot, exp_ti)
+            },
+            .TiDisable(slot) => {
+                let ti = ti_model_get(state, slot)
+                let before = ti_model_prod(ti, slot)
+                let (actual, actions) = ti_request_transition(before, TextInputTiEvent.Disable)
+                let exp_ti = ti
+                let exp_act = TEXT_INPUT_REQ_NONE
+                if ti.live && ti.entered != 0u32 {
+                    exp_ti = ti_clear_pending_model(ti)
+                    exp_ti.pending_op = 2u32
+                    exp_act = TEXT_INPUT_REQ_CLEAR_PENDING_TEXT
+                }
+                if actions != exp_act { mismatch = true }
+                if !ti_model_view_matches(actual, exp_ti) { mismatch = true }
+                next = ti_model_set(next, slot, exp_ti)
+            },
+            .TiSetData(slot, tag) => {
+                let ti = ti_model_get(state, slot)
+                let prod = ti_model_prod(ti, slot)
+                let exp_act = if ti.live && ti.entered != 0u32 {
+                    TEXT_INPUT_REQ_ACCEPT
+                } else {
+                    TEXT_INPUT_REQ_NONE
+                }
+                let (p1, a1) = ti_request_transition(
+                    prod, TextInputTiEvent.SetSurrounding(tag.to_i32(), (tag + 5u32).to_i32()),
+                )
+                if a1 != exp_act { mismatch = true }
+                let (p2, a2) = ti_request_transition(
+                    p1, TextInputTiEvent.SetCause(tag),
+                )
+                if a2 != exp_act { mismatch = true }
+                let (p3, a3) = ti_request_transition(
+                    p2, TextInputTiEvent.SetContentType(tag, tag + 10u32),
+                )
+                if a3 != exp_act { mismatch = true }
+                let (p4, a4) = ti_request_transition(
+                    p3, TextInputTiEvent.SetRect(
+                        (tag * 10u32).to_i32(), (tag * 20u32).to_i32(),
+                        tag.to_i32(), (tag * 2u32).to_i32(),
+                    ),
+                )
+                if a4 != exp_act { mismatch = true }
+                prod = p4
+                let exp_ti = ti
+                if ti.live && ti.entered != 0u32 {
+                    exp_ti.pending_tag = tag
+                    exp_ti.pending_surround = tag
+                }
+                if !ti_model_view_matches(prod, exp_ti) { mismatch = true }
+                next = ti_model_set(next, slot, exp_ti)
+            },
+            .TiCommit(slot) => {
+                let ti = ti_model_get(state, slot)
+                let before = ti_model_prod(ti, slot)
+                let (ac, at, ai, act) = ti_commit_transition(
+                    core_before, before, im0_prod_before, ti_model_token(slot),
+                )
+                let exp_ti = ti
+                let exp_im = state.im0
+                let exp_core = state.core_active_ti
+                let exp_act = TEXT_INPUT_ACT_NONE
+                if ti.live && ti.entered != 0u32 {
+                    exp_ti.commits = ti.commits + 1u32
+                    let enabled = ti.enabled
+                    let just_enabled = false
+                    let pending_tag = ti.pending_tag
+                    let pending_surround = ti.pending_surround
+                    let latched_tag = ti.latched_tag
+                    let last_preedit = ti.last_preedit
+                    if ti.pending_op == 1u32 {
+                        if exp_core == 0u32 || exp_core == slot + 1u32 {
+                            if !enabled { just_enabled = true }
+                            enabled = true
+                            exp_core = slot + 1u32
+                        } else {
+                            enabled = false
+                        }
+                    }
+                    if ti.pending_op == 2u32 && enabled {
+                        enabled = false
+                        if exp_core == slot + 1u32 {
+                            let (new_im, a, changed) = im_model_deactivate_expected(state.im0)
+                            if changed != 0u32 {
+                                if new_im.done > TI_MODEL_MAX_DONE { return .None }
+                                exp_im = new_im
+                                exp_act = exp_act | a
+                            }
+                            exp_core = 0u32
+                        }
+                        pending_tag = 0u32
+                        pending_surround = 0u32
+                        latched_tag = 0u32
+                        last_preedit = false
+                        exp_act = exp_act | TEXT_INPUT_ACT_CLEAR_PENDING_TEXT
+                            | TEXT_INPUT_ACT_CLEAR_LATCHED_TEXT
+                    }
+                    if enabled {
+                        if pending_surround != 0u32 {
+                            pending_surround = 0u32
+                            exp_act = exp_act | TEXT_INPUT_ACT_LATCH_SURROUNDING
+                        }
+                        latched_tag = pending_tag
+                        if exp_core == slot + 1u32 && state.im0.live
+                            && !state.im0.unavailable {
+                            if just_enabled || !state.im0.active
+                                || state.im0.active_ti != slot + 1u32 {
+                                exp_im.active = true
+                                exp_im.active_ti = slot + 1u32
+                                exp_im.pending_tag = 0u32
+                                exp_act = exp_act | TEXT_INPUT_ACT_IM_ACTIVATE
+                                    | TEXT_INPUT_ACT_IM_CLEAR_PENDING_TEXT
+                            }
+                            exp_im.done = exp_im.done + 1u32
+                            if exp_im.done > TI_MODEL_MAX_DONE { return .None }
+                            exp_act = exp_act | TEXT_INPUT_ACT_IM_STATE
+                        }
+                    }
+                    exp_act = exp_act | TEXT_INPUT_ACT_SEND_DONE
+                    exp_ti.enabled = enabled
+                    exp_ti.pending_op = 0u32
+                    exp_ti.pending_tag = pending_tag
+                    exp_ti.pending_surround = pending_surround
+                    exp_ti.latched_tag = latched_tag
+                    exp_ti.last_preedit = last_preedit
+                }
+                if act != exp_act { mismatch = true }
+                if !core_model_view_matches(
+                    ac, exp_core, state.im0.live, state.core_grab_res,
+                    state.core_grab_im,
+                ) {
+                    mismatch = true
+                }
+                if state.im0.live && !im_model_view_matches(ai, exp_im) {
+                    mismatch = true
+                }
+                if !ti_model_view_matches(at, exp_ti) { mismatch = true }
+                next.core_active_ti = exp_core
+                next.im0 = exp_im
+                next = ti_model_set(next, slot, exp_ti)
+            },
+            .TiPeerEnable => {
+                let ti = state.ti1
+                let before = ti_model_prod(ti, 1u32)
+                let (req, req_act) = ti_request_transition(before, TextInputTiEvent.Enable)
+                let (ac, at, ai, act) = ti_commit_transition(
+                    core_before, req, im0_prod_before, ti_model_token(1u32),
+                )
+                let exp_req_act = if ti.entered != 0u32 {
+                    TEXT_INPUT_REQ_CLEAR_PENDING_TEXT
+                } else {
+                    TEXT_INPUT_REQ_NONE
+                }
+                if req_act != exp_req_act { mismatch = true }
+                let exp_ti = ti
+                let exp_im = state.im0
+                let exp_core = state.core_active_ti
+                let exp_act = TEXT_INPUT_ACT_NONE
+                if ti.entered != 0u32 {
+                    let enabled = false
+                    if exp_core == 0u32 || exp_core == 2u32 {
+                        enabled = true
+                        exp_core = 2u32
+                    }
+                    exp_ti.enabled = enabled
+                    exp_ti.pending_op = 0u32
+                    exp_ti.pending_tag = 0u32
+                    exp_ti.pending_surround = 0u32
+                    exp_ti.latched_tag = 0u32
+                    exp_ti.last_preedit = false
+                    if enabled && exp_core == 2u32 && state.im0.live
+                        && !state.im0.unavailable {
+                        exp_im.active = true
+                        exp_im.active_ti = 2u32
+                        exp_im.pending_tag = 0u32
+                        exp_act = exp_act | TEXT_INPUT_ACT_IM_ACTIVATE
+                            | TEXT_INPUT_ACT_IM_CLEAR_PENDING_TEXT
+                        exp_im.done = exp_im.done + 1u32
+                        if exp_im.done > TI_MODEL_MAX_DONE { return .None }
+                        exp_act = exp_act | TEXT_INPUT_ACT_IM_STATE
+                    }
+                    exp_act = exp_act | TEXT_INPUT_ACT_SEND_DONE
+                }
+                if act != exp_act { mismatch = true }
+                if !core_model_view_matches(
+                    ac, exp_core, state.im0.live, state.core_grab_res,
+                    state.core_grab_im,
+                ) {
+                    mismatch = true
+                }
+                if state.im0.live && !im_model_view_matches(ai, exp_im) {
+                    mismatch = true
+                }
+                let view_expected = exp_ti
+                view_expected.commits = if ti.entered != 0u32 { 1u32 } else { 0u32 }
+                if !ti_model_view_matches(at, view_expected) { mismatch = true }
+                exp_ti.commits = 0u32
+                next.ti1 = exp_ti
+                next.im0 = exp_im
+                next.core_active_ti = exp_core
+            },
+            .TiPeerDisable => {
+                let ti = state.ti1
+                let before = ti_model_prod(ti, 1u32)
+                let (req, req_act) = ti_request_transition(before, TextInputTiEvent.Disable)
+                let (ac, at, ai, act) = ti_commit_transition(
+                    core_before, req, im0_prod_before, ti_model_token(1u32),
+                )
+                let exp_req_act = if ti.entered != 0u32 {
+                    TEXT_INPUT_REQ_CLEAR_PENDING_TEXT
+                } else {
+                    TEXT_INPUT_REQ_NONE
+                }
+                if req_act != exp_req_act { mismatch = true }
+                let exp_ti = ti
+                let exp_im = state.im0
+                let exp_core = state.core_active_ti
+                let exp_act = TEXT_INPUT_ACT_NONE
+                if ti.entered != 0u32 {
+                    if ti.enabled {
+                        exp_ti.enabled = false
+                        if exp_core == 2u32 {
+                            if state.im0.live && !state.im0.unavailable
+                                && state.im0.active && state.im0.active_ti == 2u32 {
+                                exp_im.active = false
+                                exp_im.active_ti = 0u32
+                                exp_im.pending_tag = 0u32
+                                exp_im.done = exp_im.done + 1u32
+                                if exp_im.done > TI_MODEL_MAX_DONE { return .None }
+                                exp_act = exp_act | TEXT_INPUT_ACT_IM_DEACTIVATE
+                                    | TEXT_INPUT_ACT_IM_CLEAR_PENDING_TEXT
+                            }
+                            exp_core = 0u32
+                        }
+                        exp_act = exp_act | TEXT_INPUT_ACT_CLEAR_PENDING_TEXT
+                            | TEXT_INPUT_ACT_CLEAR_LATCHED_TEXT
+                    }
+                    exp_ti.pending_op = 0u32
+                    exp_ti.pending_tag = 0u32
+                    exp_ti.pending_surround = 0u32
+                    exp_ti.latched_tag = 0u32
+                    exp_ti.last_preedit = false
+                    exp_act = exp_act | TEXT_INPUT_ACT_SEND_DONE
+                }
+                if act != exp_act { mismatch = true }
+                if !core_model_view_matches(
+                    ac, exp_core, state.im0.live, state.core_grab_res,
+                    state.core_grab_im,
+                ) {
+                    mismatch = true
+                }
+                if state.im0.live && !im_model_view_matches(ai, exp_im) {
+                    mismatch = true
+                }
+                let view_expected = exp_ti
+                view_expected.commits = if ti.entered != 0u32 { 1u32 } else { 0u32 }
+                if !ti_model_view_matches(at, view_expected) { mismatch = true }
+                exp_ti.commits = 0u32
+                next.ti1 = exp_ti
+                next.im0 = exp_im
+                next.core_active_ti = exp_core
+            },
+            .TiDestroy(slot) => {
+                let ti = ti_model_get(state, slot)
+                let before = ti_model_prod(ti, slot)
+                let (ac, ai, act) = ti_destroy_transition(
+                    core_before, im0_prod_before, ti_model_token(slot),
+                )
+                let exp_core = state.core_active_ti
+                let exp_im = state.im0
+                let exp_act = TEXT_INPUT_ACT_NONE
+                if ti.live && state.core_active_ti == slot + 1u32 {
+                    if state.im0.live && !state.im0.unavailable && state.im0.active
+                        && state.im0.active_ti == slot + 1u32 {
+                        let im = state.im0
+                        im.active = false
+                        im.active_ti = 0u32
+                        im.pending_tag = 0u32
+                        im.done = im.done + 1u32
+                        if im.done > TI_MODEL_MAX_DONE { return .None }
+                        exp_im = im
+                        exp_act = TEXT_INPUT_ACT_IM_DEACTIVATE
+                            | TEXT_INPUT_ACT_IM_CLEAR_PENDING_TEXT
+                    }
+                    exp_core = 0u32
+                }
+                if act != exp_act { mismatch = true }
+                if !core_model_view_matches(
+                    ac, exp_core, state.im0.live, state.core_grab_res,
+                    state.core_grab_im,
+                ) {
+                    mismatch = true
+                }
+                if state.im0.live && !im_model_view_matches(ai, exp_im) {
+                    mismatch = true
+                }
+                next.core_active_ti = exp_core
+                next.im0 = exp_im
+                next = ti_model_set(next, slot, TextInputModelTi.empty())
+            },
+            .ImAcquire(slot) => {
+                if slot == 0u32 {
+                    let active_ti = state.core_active_ti
+                    let active_enabled = if active_ti == 0u32 {
+                        false
+                    } else {
+                        ti_model_get(state, active_ti - 1u32).live
+                            && ti_model_get(state, active_ti - 1u32).enabled
+                    }
+                    let (ac, ai, act) = im_acquire_transition(
+                        core_before, TextInputImState.empty(), im_model_token(0u32),
+                        active_ti.to_u64(), active_enabled,
+                    )
+                    let exp_im = TextInputModelIm.empty()
+                    exp_im.live = true
+                    let exp_act = TEXT_INPUT_ACT_NONE
+                    if active_ti != 0u32 && active_enabled {
+                        exp_im.active = true
+                        exp_im.active_ti = active_ti
+                        exp_im.done = 1u32
+                        exp_act = TEXT_INPUT_ACT_IM_ACTIVATE | TEXT_INPUT_ACT_IM_STATE
+                            | TEXT_INPUT_ACT_IM_CLEAR_PENDING_TEXT
+                    }
+                    if act != exp_act { mismatch = true }
+                    if !core_model_view_matches(
+                        ac, state.core_active_ti, true, state.core_grab_res,
+                        state.core_grab_im,
+                    ) {
+                        mismatch = true
+                    }
+                    if !im_model_view_matches(ai, exp_im) { mismatch = true }
+                    next.im0 = exp_im
+                } else {
+                    let (ac, ai, act) = im_acquire_transition(
+                        core_before, TextInputImState.empty(), im_model_token(1u32),
+                        0u64, false,
+                    )
+                    if act != TEXT_INPUT_ACT_IM_UNAVAILABLE { mismatch = true }
+                    if !core_model_view_matches(
+                        ac, state.core_active_ti, state.im0.live,
+                        state.core_grab_res, state.core_grab_im,
+                    ) {
+                        mismatch = true
+                    }
+                    let exp_im = TextInputModelIm.empty()
+                    exp_im.live = true
+                    exp_im.unavailable = true
+                    if !im_model_view_matches(ai, exp_im) { mismatch = true }
+                    next.im1_live = true
+                }
+            },
+            .ImDestroy(slot) => {
+                if slot == 0u32 {
+                    let (ac, ai, act) = im_destroy_transition(
+                        core_before, im0_prod_before, im_model_token(0u32),
+                    )
+                    let exp_core_grab_res = state.core_grab_res
+                    let exp_core_grab_im = state.core_grab_im
+                    if state.core_grab_im == 1u32 {
+                        exp_core_grab_res = 0u32
+                        exp_core_grab_im = 0u32
+                    }
+                    if act != TEXT_INPUT_ACT_NONE { mismatch = true }
+                    if !core_model_view_matches(
+                        ac, state.core_active_ti, false, exp_core_grab_res,
+                        exp_core_grab_im,
+                    ) {
+                        mismatch = true
+                    }
+                    if !im_model_view_matches(ai, TextInputModelIm.empty()) {
+                        mismatch = true
+                    }
+                    // The host destroys the input method's popup resources
+                    // and clears the surface role they owned.
+                    if state.popup_live && state.popup_linked {
+                        let role = popup_destroy_role(TextPopupRole {
+                            role: state.surface_role,
+                            input_popup_role: if state.surface_input { 1u32 } else { 0u32 },
+                        })
+                        next.surface_role = role.role
+                        next.surface_input = role.input_popup_role != 0u32
+                    }
+                    next.popup_live = false
+                    next.popup_linked = false
+                    next.im0 = TextInputModelIm.empty()
+                    next.core_grab_res = exp_core_grab_res
+                    next.core_grab_im = exp_core_grab_im
+                } else {
+                    if !state.im1_live { return .None }
+                    next.im1_live = false
+                }
+            },
+            .ImSetPending(tag) => {
+                let prod = im0_prod_before
+                let (p1, a1) = im_pending_transition(
+                    prod, TextInputImEvent.CommitString(tag),
+                )
+                if a1 != TEXT_INPUT_REQ_ACCEPT { mismatch = true }
+                let (p2, a2) = im_pending_transition(
+                    p1, TextInputImEvent.SetPreedit(
+                        tag, tag.to_i32(), (tag + 10u32).to_i32(),
+                    ),
+                )
+                if a2 != TEXT_INPUT_REQ_ACCEPT { mismatch = true }
+                let (p3, a3) = im_pending_transition(
+                    p2, TextInputImEvent.Delete(tag, tag + 20u32),
+                )
+                if a3 != TEXT_INPUT_REQ_ACCEPT { mismatch = true }
+                prod = p3
+                let exp_im = state.im0
+                exp_im.pending_tag = tag
+                if !im_model_view_matches(prod, exp_im) { mismatch = true }
+                next.im0 = exp_im
+            },
+            .ImCommit(serial) => {
+                let active_ti = state.core_active_ti
+                let ti_slot = if active_ti == 0u32 { 0u32 } else { active_ti - 1u32 }
+                let ti_before = if active_ti == 0u32 {
+                    TextInputModelTi.empty()
+                } else {
+                    ti_model_get(state, ti_slot)
+                }
+                let ti_prod_before = if active_ti == 0u32 {
+                    TextInputTiState.empty()
+                } else {
+                    ti_model_prod(ti_before, ti_slot)
+                }
+                let ti_token = if active_ti == 0u32 { 0u64 } else { ti_model_token(ti_slot) }
+                let (ai, at, act) = im_commit_transition(
+                    core_before, im0_prod_before, ti_prod_before, ti_token, serial,
+                )
+                let exp_im = state.im0
+                let exp_ti = ti_before
+                let exp_act = TEXT_INPUT_ACT_NONE
+                if serial != state.im0.done {
+                    exp_im.pending_tag = 0u32
+                    exp_act = TEXT_INPUT_ACT_IM_CLEAR_PENDING_TEXT
+                } else {
+                    if active_ti != 0u32 && ti_before.live && ti_before.enabled
+                        && ti_before.entered != 0u32 {
+                        let mask = state.im0.pending_tag != 0u32
+                        if mask || ti_before.last_preedit {
+                            if mask {
+                                exp_act = exp_act | TEXT_INPUT_ACT_SEND_PREEDIT
+                                exp_ti.last_preedit = true
+                            } else {
+                                exp_act = exp_act | TEXT_INPUT_ACT_SEND_PREEDIT_CLEAR
+                                exp_ti.last_preedit = false
+                            }
+                        }
+                        if mask {
+                            exp_act = exp_act | TEXT_INPUT_ACT_SEND_COMMIT
+                                | TEXT_INPUT_ACT_SEND_DELETE
+                        }
+                        exp_act = exp_act | TEXT_INPUT_ACT_SEND_DONE
+                    }
+                    exp_im.pending_tag = 0u32
+                    exp_act = exp_act | TEXT_INPUT_ACT_IM_CLEAR_PENDING_TEXT
+                }
+                if act != exp_act { mismatch = true }
+                if !im_model_view_matches(ai, exp_im) { mismatch = true }
+                if active_ti != 0u32 {
+                    if !ti_model_view_matches(at, exp_ti) { mismatch = true }
+                    next = ti_model_set(next, ti_slot, exp_ti)
+                } else if !ti_model_view_matches(at, TextInputModelTi.empty()) {
+                    // Dummy TiState is returned untouched.
+                    if at != TextInputTiState.empty() { mismatch = true }
+                }
+                next.im0 = exp_im
+            },
+            .ImGrab(tok) => {
+                let (ac, ai, act) = im_grab_transition(
+                    core_before, im0_prod_before, im_model_token(0u32),
+                    grab_model_token(tok),
+                )
+                let exp_im = state.im0
+                let exp_grab_res = state.core_grab_res
+                let exp_grab_im = state.core_grab_im
+                let exp_act = TEXT_INPUT_ACT_NONE
+                if exp_im.grab != 0u32 {
+                    let old = exp_im.grab
+                    exp_im.grab = 0u32
+                    if exp_grab_res == old {
+                        exp_grab_res = 0u32
+                        exp_grab_im = 0u32
+                    }
+                    exp_act = exp_act | TEXT_INPUT_ACT_DESTROY_OLD_GRAB
+                }
+                exp_im.grab = tok
+                exp_grab_res = tok
+                exp_grab_im = 1u32
+                exp_act = exp_act | TEXT_INPUT_ACT_SEND_KEYMAP
+                    | TEXT_INPUT_ACT_SEND_MODIFIERS | TEXT_INPUT_ACT_SEND_REPEAT
+                if act != exp_act { mismatch = true }
+                if !core_model_view_matches(
+                    ac, state.core_active_ti, state.im0.live, exp_grab_res,
+                    exp_grab_im,
+                ) {
+                    mismatch = true
+                }
+                if !im_model_view_matches(ai, exp_im) { mismatch = true }
+                next.im0 = exp_im
+                next.core_grab_res = exp_grab_res
+                next.core_grab_im = exp_grab_im
+            },
+            .GrabDestroy(tok) => {
+                let im_prod = if state.im0.live {
+                    im0_prod_before
+                } else {
+                    TextInputImState.empty()
+                }
+                let (ac, ai, act) = grab_destroy_transition(
+                    core_before, im_prod, grab_model_token(tok),
+                )
+                let exp_im = state.im0
+                let exp_grab_res = state.core_grab_res
+                let exp_grab_im = state.core_grab_im
+                if state.im0.live && exp_im.grab == tok { exp_im.grab = 0u32 }
+                if exp_grab_res == tok {
+                    exp_grab_res = 0u32
+                    exp_grab_im = 0u32
+                }
+                if act != TEXT_INPUT_ACT_NONE { mismatch = true }
+                if !core_model_view_matches(
+                    ac, state.core_active_ti, state.im0.live, exp_grab_res,
+                    exp_grab_im,
+                ) {
+                    mismatch = true
+                }
+                if state.im0.live && !im_model_view_matches(ai, exp_im) {
+                    mismatch = true
+                }
+                next.im0 = exp_im
+                next.core_grab_res = exp_grab_res
+                next.core_grab_im = exp_grab_im
+            },
+            .PopupRole(pattern) => {
+                let present = pattern != 5u32
+                let role = if pattern == 1u32 {
+                    WM_ROLE_TOPLEVEL
+                } else if pattern == 2u32 {
+                    WM_ROLE_POPUP
+                } else {
+                    WM_ROLE_NONE
+                }
+                let input_role = pattern == 3u32
+                let same_client = pattern != 4u32
+                let decision = popup_role_decision(
+                    present, role, input_role, same_client,
+                )
+                let expected = if pattern == 0u32 || pattern == 5u32 {
+                    TEXT_POPUP_ROLE_ALLOW
+                } else {
+                    TEXT_POPUP_ROLE_ERROR
+                }
+                if decision != expected { mismatch = true }
+            },
+            .PopupGet => {
+                let decision = popup_role_decision(
+                    state.surface_present, state.surface_role, state.surface_input,
+                    true,
+                )
+                let expected = if !state.surface_present
+                    || (state.surface_role == WM_ROLE_NONE && !state.surface_input) {
+                    TEXT_POPUP_ROLE_ALLOW
+                } else {
+                    TEXT_POPUP_ROLE_ERROR
+                }
+                if decision != expected { mismatch = true }
+                if decision == TEXT_POPUP_ROLE_ALLOW {
+                    next.popup_live = true
+                    if state.surface_present {
+                        next.popup_linked = true
+                        next.surface_role = WM_ROLE_POPUP
+                        next.surface_input = true
+                    } else {
+                        next.popup_linked = false
+                    }
+                }
+            },
+            .PopupDestroy => {
+                if state.popup_live {
+                    let role = popup_destroy_role(TextPopupRole {
+                        role: state.surface_role,
+                        input_popup_role: if state.surface_input { 1u32 } else { 0u32 },
+                    })
+                    let expected_role = if state.surface_input {
+                        if state.surface_role == WM_ROLE_POPUP { WM_ROLE_NONE } else { state.surface_role }
+                    } else {
+                        state.surface_role
+                    }
+                    let expected_input = if state.surface_input { 0u32 } else { 0u32 }
+                    if role.role != expected_role || role.input_popup_role != expected_input {
+                        mismatch = true
+                    }
+                    next.surface_role = role.role
+                    next.surface_input = role.input_popup_role != 0u32
+                    next.popup_live = false
+                    next.popup_linked = false
+                }
+            },
+            .PopupSync(has_buffer) => {
+                if !(state.popup_live && state.popup_linked) { return .None }
+                let im_active = state.im0.live && state.im0.active
+                let active_ti_present = state.im0.live && state.im0.active_ti != 0u32
+                let ti = if active_ti_present {
+                    ti_model_get(state, state.im0.active_ti - 1u32)
+                } else {
+                    TextInputModelTi.empty()
+                }
+                let ti_entered_present = active_ti_present && ti.live
+                    && ti.entered != 0u32
+                let has_rect = active_ti_present && ti.latched_tag != 0u32
+                let (rx, ry, rw, rh) = ti_model_latched_rect(ti)
+                let bw = if has_buffer { TI_MODEL_POPUP_W } else { 0i32 }
+                let bh = if has_buffer { TI_MODEL_POPUP_H } else { 0i32 }
+                let placement = popup_placement(
+                    im_active, active_ti_present, ti_entered_present,
+                    has_buffer, bw, bh, has_rect, rx, ry,
+                    TI_MODEL_PARENT_X, TI_MODEL_PARENT_Y,
+                )
+                let exp_visible = im_active && active_ti_present && ti_entered_present
+                    && has_buffer && bw > 0i32 && bh > 0i32
+                let exp_x = 0i32
+                let exp_y = 0i32
+                if exp_visible {
+                    exp_x = TI_MODEL_PARENT_X + (if has_rect { rx } else { 0i32 })
+                    exp_y = TI_MODEL_PARENT_Y + (if has_rect { ry } else { 0i32 })
+                }
+                let exp_visible_flag = if exp_visible { 1u32 } else { 0u32 }
+                if placement.visible != exp_visible_flag
+                    || placement.x != exp_x || placement.y != exp_y {
+                    mismatch = true
+                }
+                let rect = popup_rect(has_rect, rx, ry, rw, rh)
+                let exp_rect_valid = if has_rect { 1u32 } else { 0u32 }
+                if rect.valid != exp_rect_valid {
+                    mismatch = true
+                }
+                if exp_rect_valid != 0u32 {
+                    if rect.x != rx || rect.y != ry || rect.w != rw || rect.h != rh {
+                        mismatch = true
+                    }
+                } else if rect.x != 0i32 || rect.y != 0i32 || rect.w != 0i32 || rect.h != 0i32 {
+                    mismatch = true
+                }
+            },
+        }
+        next.invalid = state.invalid || mismatch
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: TextInputModelState, mut broken: Vec<verify.FailureId>) {
+        let ti0_enabled_ok = !state.ti0.enabled
+            || (state.ti0.live && state.ti0.entered != 0u32 && state.core_active_ti == 1u32)
+        let ti1_enabled_ok = !state.ti1.enabled
+            || (state.ti1.live && state.ti1.entered != 0u32 && state.core_active_ti == 2u32)
+        let active_ok = state.core_active_ti == 0u32
+            || (state.core_active_ti == 1u32 && state.ti0.enabled)
+            || (state.core_active_ti == 2u32 && state.ti1.enabled)
+        let im_active_ok = !state.im0.active
+            || (state.im0.live && !state.im0.unavailable && state.im0.active_ti != 0u32
+                && state.im0.active_ti == state.core_active_ti)
+        let dead_ti_ok = (state.ti0.live || state.ti0.entered == 0u32) && (state.ti1.live || state.ti1.entered == 0u32)
+        if !ti0_enabled_ok || !ti1_enabled_ok || !active_ok || !im_active_ok
+            || !dead_ti_ok || state.ti0.commits > TI_MODEL_MAX_COMMITS
+            || state.ti1.commits > TI_MODEL_MAX_COMMITS
+            || state.im0.done > TI_MODEL_MAX_DONE {
+            broken.push(verify.FailureId.invariant(
+                "text_input", verify.FailureKind.Custom("invariant"),
+            ))
+        }
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "text_input", verify.FailureKind.Custom("transition-mismatch"),
+            ))
+        }
+    }
+}
+
+test "text input protocol model explores pending, serial, focus, im and grab policy" {
+    let spec = verify.spec<TextInputModel, TextInputModelState, TextInputModelAction>(
+        TextInputModel {},
+    )
+    let space = spec.explore(.{ name: "text_input_protocol" })
+    assert space.is_exhausted() && space.states_len() == 2131u64
+}
+
+// --- Competing text inputs and input-method seat ownership ---------------
+
+pub const TI_PEER_MAX_DONE: u32 = 2u32;
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct TextInputPeerState {
+    pub ti0_live: bool,
+    pub ti1_live: bool,
+    pub ti0_enabled: bool,
+    pub ti1_enabled: bool,
+    pub focus_surface: u32,
+    pub active_ti: u32,
+    pub im_live: bool,
+    pub im_active_ti: u32,
+    pub im_done: u32,
+    pub im2_live: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum TextInputPeerAction {
+    Focus(u32),
+    SurfaceGone(u32),
+    Enable(u32),
+    Disable(u32),
+    DestroyTi(u32),
+    ImAcquire,
+    ImDestroy,
+    Im2Acquire,
+    Im2Destroy,
+}
+
+@derive(std.Copy)
+pub struct TextInputPeerModel {}
+
+fn peer_ti_live(state: TextInputPeerState, slot: u32) -> bool {
+    if slot == 0u32 { state.ti0_live } else { state.ti1_live }
+}
+
+fn peer_ti_enabled(state: TextInputPeerState, slot: u32) -> bool {
+    if slot == 0u32 { state.ti0_enabled } else { state.ti1_enabled }
+}
+
+fn peer_ti_prod(state: TextInputPeerState, slot: u32) -> TextInputTiState {
+    let st = TextInputTiState.empty()
+    if state.focus_surface != 0u32 {
+        st.entered = surface_model_token(state.focus_surface)
+    }
+    st.enabled = if peer_ti_enabled(state, slot) { 1u32 } else { 0u32 }
+    st
+}
+
+fn peer_im_prod(state: TextInputPeerState) -> TextInputImState {
+    let st = TextInputImState.empty()
+    if state.im_live {
+        st.active = if state.im_active_ti != 0u32 { 1u32 } else { 0u32 }
+        st.active_ti = state.im_active_ti.to_u64()
+        st.done_count = state.im_done
+    }
+    st
+}
+
+fn peer_core_prod(state: TextInputPeerState) -> TextInputCoreState {
+    let core = TextInputCoreState.empty()
+    if state.active_ti != 0u32 { core.active_ti = state.active_ti.to_u64() }
+    if state.im_live { core.primary_im = im_model_token(0u32) }
+    core
+}
+
+fn peer_im_view_ok(prod: TextInputImState, live: bool, active_ti: u32, done: u32) -> bool {
+    let exp = TextInputModelIm.empty()
+    exp.live = live
+    exp.active = active_ti != 0u32
+    exp.active_ti = active_ti
+    exp.done = done
+    im_model_view_matches(prod, exp)
+}
+
+fn peer_ti_view_ok(prod: TextInputTiState, entered: u32, enabled: bool, commits: u32) -> bool {
+    let exp = TextInputModelTi.empty()
+    exp.live = true
+    exp.entered = entered
+    exp.enabled = enabled
+    exp.commits = commits
+    ti_model_view_matches(prod, exp)
+}
+
+impl verify.Model<TextInputPeerState, TextInputPeerAction> for TextInputPeerModel {
+    fn init(_model: Self, mut out: Vec<TextInputPeerState>) {
+        out.push(TextInputPeerState {
+            ti0_live: true,
+            ti1_live: true,
+            ti0_enabled: false,
+            ti1_enabled: false,
+            focus_surface: 0u32,
+            active_ti: 0u32,
+            im_live: false,
+            im_active_ti: 0u32,
+            im_done: 0u32,
+            im2_live: false,
+            invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, state: TextInputPeerState, mut out: Vec<TextInputPeerAction>,
+    ) {
+        let live_count = (if state.ti0_live { 1u32 } else { 0u32 })
+            + (if state.ti1_live { 1u32 } else { 0u32 })
+        let im_bound = !(state.im_live && state.im_done >= TI_PEER_MAX_DONE)
+        if live_count != 0u32 {
+            if im_bound {
+                out.push(TextInputPeerAction.Focus(0u32))
+                out.push(TextInputPeerAction.Focus(1u32))
+                out.push(TextInputPeerAction.Focus(2u32))
+                out.push(TextInputPeerAction.SurfaceGone(1u32))
+                out.push(TextInputPeerAction.SurfaceGone(2u32))
+            }
+            out.push(TextInputPeerAction.SurfaceGone(3u32))
+            for slot in 0u32..2u32 {
+                if !peer_ti_live(state, slot) { continue }
+                if im_bound && state.focus_surface != 0u32
+                    && !peer_ti_enabled(state, slot) {
+                    out.push(TextInputPeerAction.Enable(slot))
+                }
+                if im_bound && peer_ti_enabled(state, slot) {
+                    out.push(TextInputPeerAction.Disable(slot))
+                }
+                if im_bound || state.active_ti != slot + 1u32 {
+                    out.push(TextInputPeerAction.DestroyTi(slot))
+                }
+            }
+        }
+        if !state.im_live {
+            out.push(TextInputPeerAction.ImAcquire)
+        } else {
+            if !state.im2_live {
+                out.push(TextInputPeerAction.Im2Acquire)
+            }
+            out.push(TextInputPeerAction.ImDestroy)
+            if state.im2_live {
+                out.push(TextInputPeerAction.Im2Destroy)
+            }
+        }
+    }
+
+    fn step(
+        _model: Self, state: TextInputPeerState, action: TextInputPeerAction,
+    ) -> Option<TextInputPeerState> {
+        let next = state
+        let mismatch = false
+        let core_before = peer_core_prod(state)
+        let im_before = peer_im_prod(state)
+        match action {
+            .Focus(surface) => {
+                let cur = state
+                let core = core_before
+                let im_prod = im_before
+                for slot in 0u32..2u32 {
+                    if !peer_ti_live(cur, slot) { continue }
+                    let want = if surface == 0u32 { 0u64 } else { surface_model_token(surface) }
+                    let before = peer_ti_prod(cur, slot)
+                    let (ac, at, ai, act) = ti_focus_transition(
+                        core, before, im_prod, ti_model_token(slot), want,
+                    )
+                    let old_token = if cur.focus_surface != 0u32 {
+                        surface_model_token(cur.focus_surface)
+                    } else {
+                        0u64
+                    }
+                    let exp_act = TEXT_INPUT_ACT_NONE
+                    let exp_enabled = peer_ti_enabled(cur, slot)
+                    let exp_core = cur.active_ti
+                    let exp_im_ti = cur.im_active_ti
+                    let exp_done = cur.im_done
+                    if old_token != want {
+                        if old_token != 0u64 {
+                            exp_act = exp_act | TEXT_INPUT_ACT_SEND_LEAVE
+                            if exp_enabled && exp_core == slot + 1u32 {
+                                if cur.im_live && cur.im_active_ti == slot + 1u32 {
+                                    exp_im_ti = 0u32
+                                    exp_done = exp_done + 1u32
+                                    if exp_done > TI_PEER_MAX_DONE { return .None }
+                                    exp_act = exp_act | TEXT_INPUT_ACT_IM_DEACTIVATE
+                                        | TEXT_INPUT_ACT_IM_CLEAR_PENDING_TEXT
+                                }
+                                exp_core = 0u32
+                            }
+                            exp_enabled = false
+                            exp_act = exp_act | TEXT_INPUT_ACT_CLEAR_PENDING_TEXT
+                                | TEXT_INPUT_ACT_CLEAR_LATCHED_TEXT
+                        }
+                        if want != 0u64 {
+                            exp_act = exp_act | TEXT_INPUT_ACT_SEND_ENTER
+                                | TEXT_INPUT_ACT_CLEAR_PENDING_TEXT
+                                | TEXT_INPUT_ACT_CLEAR_LATCHED_TEXT
+                        }
+                    }
+                    if act != exp_act { mismatch = true }
+                    if !core_model_view_matches(
+                        ac, exp_core, cur.im_live, 0u32,
+                        0u32,
+                    ) {
+                        mismatch = true
+                    }
+                    if cur.im_live && !peer_im_view_ok(ai, true, exp_im_ti, exp_done) {
+                        mismatch = true
+                    }
+                    if !cur.im_live && ai != TextInputImState.empty() { mismatch = true }
+                    let exp_entered = if want != 0u64 {
+                        ti_model_entered_id(want)
+                    } else {
+                        0u32
+                    }
+                    if !peer_ti_view_ok(at, exp_entered, exp_enabled, 0u32) {
+                        mismatch = true
+                    }
+                    if slot == 0u32 { cur.ti0_enabled = exp_enabled } else { cur.ti1_enabled = exp_enabled }
+                    cur.active_ti = exp_core
+                    cur.im_active_ti = exp_im_ti
+                    cur.im_done = exp_done
+                    core = ac
+                    im_prod = ai
+                }
+                next.ti0_enabled = cur.ti0_enabled
+                next.ti1_enabled = cur.ti1_enabled
+                next.active_ti = cur.active_ti
+                next.im_active_ti = cur.im_active_ti
+                next.im_done = cur.im_done
+                next.focus_surface = surface
+            },
+            .SurfaceGone(surface) => {
+                let cur = state
+                let core = core_before
+                let im_prod = im_before
+                let matches = state.focus_surface != 0u32
+                    && state.focus_surface == surface
+                for slot in 0u32..2u32 {
+                    if !peer_ti_live(cur, slot) { continue }
+                    let before = peer_ti_prod(cur, slot)
+                    let (ac, at, ai, act) = ti_surface_gone_transition(
+                        core, before, im_prod, ti_model_token(slot),
+                        surface_model_token(surface),
+                    )
+                    let exp_act = TEXT_INPUT_ACT_NONE
+                    let exp_enabled = peer_ti_enabled(cur, slot)
+                    let exp_core = cur.active_ti
+                    let exp_im_ti = cur.im_active_ti
+                    let exp_done = cur.im_done
+                    if matches {
+                        exp_act = exp_act | TEXT_INPUT_ACT_SEND_LEAVE
+                        if exp_enabled && exp_core == slot + 1u32 {
+                            if cur.im_live && cur.im_active_ti == slot + 1u32 {
+                                exp_im_ti = 0u32
+                                exp_done = exp_done + 1u32
+                                if exp_done > TI_PEER_MAX_DONE { return .None }
+                                exp_act = exp_act | TEXT_INPUT_ACT_IM_DEACTIVATE
+                                    | TEXT_INPUT_ACT_IM_CLEAR_PENDING_TEXT
+                            }
+                            exp_core = 0u32
+                        }
+                        exp_enabled = false
+                        exp_act = exp_act | TEXT_INPUT_ACT_CLEAR_PENDING_TEXT
+                            | TEXT_INPUT_ACT_CLEAR_LATCHED_TEXT
+                    }
+                    if act != exp_act { mismatch = true }
+                    if !core_model_view_matches(
+                        ac, exp_core, cur.im_live, 0u32,
+                        0u32,
+                    ) {
+                        mismatch = true
+                    }
+                    if cur.im_live && !peer_im_view_ok(ai, true, exp_im_ti, exp_done) {
+                        mismatch = true
+                    }
+                    if !cur.im_live && ai != TextInputImState.empty() { mismatch = true }
+                    let exp_entered = if matches {
+                        0u32
+                    } else if cur.focus_surface != 0u32 {
+                        cur.focus_surface
+                    } else {
+                        0u32
+                    }
+                    if !peer_ti_view_ok(at, exp_entered, exp_enabled, 0u32) {
+                        mismatch = true
+                    }
+                    if slot == 0u32 { cur.ti0_enabled = exp_enabled } else { cur.ti1_enabled = exp_enabled }
+                    cur.active_ti = exp_core
+                    cur.im_active_ti = exp_im_ti
+                    cur.im_done = exp_done
+                    core = ac
+                    im_prod = ai
+                }
+                next.ti0_enabled = cur.ti0_enabled
+                next.ti1_enabled = cur.ti1_enabled
+                next.active_ti = cur.active_ti
+                next.im_active_ti = cur.im_active_ti
+                next.im_done = cur.im_done
+                if matches { next.focus_surface = 0u32 }
+            },
+            .Enable(slot) => {
+                if !peer_ti_live(state, slot) { return .None }
+                let before = peer_ti_prod(state, slot)
+                let (req, req_act) = ti_request_transition(before, TextInputTiEvent.Enable)
+                let (ac, at, ai, act) = ti_commit_transition(
+                    core_before, req, im_before, ti_model_token(slot),
+                )
+                let exp_req_act = if state.focus_surface != 0u32 {
+                    TEXT_INPUT_REQ_CLEAR_PENDING_TEXT
+                } else {
+                    TEXT_INPUT_REQ_NONE
+                }
+                if req_act != exp_req_act { mismatch = true }
+                let exp_enabled = false
+                let exp_core = state.active_ti
+                let exp_im_ti = state.im_active_ti
+                let exp_done = state.im_done
+                let exp_act = TEXT_INPUT_ACT_NONE
+                if state.focus_surface != 0u32 {
+                    exp_act = exp_act | TEXT_INPUT_ACT_SEND_DONE
+                    if state.active_ti == 0u32 || state.active_ti == slot + 1u32 {
+                        exp_enabled = true
+                        exp_core = slot + 1u32
+                        if state.im_live {
+                            exp_im_ti = slot + 1u32
+                            exp_done = exp_done + 1u32
+                            if exp_done > TI_PEER_MAX_DONE { return .None }
+                            exp_act = exp_act | TEXT_INPUT_ACT_IM_ACTIVATE
+                                | TEXT_INPUT_ACT_IM_STATE
+                                | TEXT_INPUT_ACT_IM_CLEAR_PENDING_TEXT
+                        }
+                    }
+                }
+                if act != exp_act { mismatch = true }
+                if !core_model_view_matches(
+                    ac, exp_core, state.im_live, 0u32,
+                    0u32,
+                ) {
+                    mismatch = true
+                }
+                if state.im_live && !peer_im_view_ok(ai, true, exp_im_ti, exp_done) {
+                    mismatch = true
+                }
+                if !state.im_live && ai != TextInputImState.empty() { mismatch = true }
+                if !peer_ti_view_ok(at, if state.focus_surface != 0u32 { state.focus_surface } else { 0u32 }, exp_enabled, if state.focus_surface != 0u32 { 1u32 } else { 0u32 }) {
+                    mismatch = true
+                }
+                if slot == 0u32 { next.ti0_enabled = exp_enabled } else { next.ti1_enabled = exp_enabled }
+                next.active_ti = exp_core
+                next.im_active_ti = exp_im_ti
+                next.im_done = exp_done
+            },
+            .Disable(slot) => {
+                if !peer_ti_live(state, slot) { return .None }
+                let before = peer_ti_prod(state, slot)
+                let (req, req_act) = ti_request_transition(before, TextInputTiEvent.Disable)
+                let (ac, at, ai, act) = ti_commit_transition(
+                    core_before, req, im_before, ti_model_token(slot),
+                )
+                let exp_req_act = if state.focus_surface != 0u32 {
+                    TEXT_INPUT_REQ_CLEAR_PENDING_TEXT
+                } else {
+                    TEXT_INPUT_REQ_NONE
+                }
+                if req_act != exp_req_act { mismatch = true }
+                let exp_enabled = peer_ti_enabled(state, slot)
+                let exp_core = state.active_ti
+                let exp_im_ti = state.im_active_ti
+                let exp_done = state.im_done
+                let exp_act = TEXT_INPUT_ACT_NONE
+                if state.focus_surface != 0u32 {
+                    exp_act = exp_act | TEXT_INPUT_ACT_SEND_DONE
+                    if exp_enabled {
+                        exp_enabled = false
+                        exp_act = exp_act | TEXT_INPUT_ACT_CLEAR_PENDING_TEXT
+                            | TEXT_INPUT_ACT_CLEAR_LATCHED_TEXT
+                        if exp_core == slot + 1u32 {
+                            if state.im_live && state.im_active_ti == slot + 1u32 {
+                                exp_im_ti = 0u32
+                                exp_done = exp_done + 1u32
+                                if exp_done > TI_PEER_MAX_DONE { return .None }
+                                exp_act = exp_act | TEXT_INPUT_ACT_IM_DEACTIVATE
+                                    | TEXT_INPUT_ACT_IM_CLEAR_PENDING_TEXT
+                            }
+                            exp_core = 0u32
+                        }
+                    }
+                }
+                if act != exp_act { mismatch = true }
+                if !core_model_view_matches(
+                    ac, exp_core, state.im_live, 0u32,
+                    0u32,
+                ) {
+                    mismatch = true
+                }
+                if state.im_live && !peer_im_view_ok(ai, true, exp_im_ti, exp_done) {
+                    mismatch = true
+                }
+                if !state.im_live && ai != TextInputImState.empty() { mismatch = true }
+                if !peer_ti_view_ok(at, if state.focus_surface != 0u32 { state.focus_surface } else { 0u32 }, exp_enabled, if state.focus_surface != 0u32 { 1u32 } else { 0u32 }) {
+                    mismatch = true
+                }
+                if slot == 0u32 { next.ti0_enabled = exp_enabled } else { next.ti1_enabled = exp_enabled }
+                next.active_ti = exp_core
+                next.im_active_ti = exp_im_ti
+                next.im_done = exp_done
+            },
+            .DestroyTi(slot) => {
+                if !peer_ti_live(state, slot) { return .None }
+                let (ac, ai, act) = ti_destroy_transition(
+                    core_before, im_before, ti_model_token(slot),
+                )
+                let exp_core = state.active_ti
+                let exp_im_ti = state.im_active_ti
+                let exp_done = state.im_done
+                let exp_act = TEXT_INPUT_ACT_NONE
+                if state.active_ti == slot + 1u32 {
+                    if state.im_live && state.im_active_ti == slot + 1u32 {
+                        exp_im_ti = 0u32
+                        exp_done = exp_done + 1u32
+                        if exp_done > TI_PEER_MAX_DONE { return .None }
+                        exp_act = TEXT_INPUT_ACT_IM_DEACTIVATE
+                            | TEXT_INPUT_ACT_IM_CLEAR_PENDING_TEXT
+                    }
+                    exp_core = 0u32
+                }
+                if act != exp_act { mismatch = true }
+                if !core_model_view_matches(
+                    ac, exp_core, state.im_live, 0u32,
+                    0u32,
+                ) {
+                    mismatch = true
+                }
+                if state.im_live && !peer_im_view_ok(ai, true, exp_im_ti, exp_done) {
+                    mismatch = true
+                }
+                if !state.im_live && ai != TextInputImState.empty() { mismatch = true }
+                if slot == 0u32 {
+                    next.ti0_live = false
+                    next.ti0_enabled = false
+                } else {
+                    next.ti1_live = false
+                    next.ti1_enabled = false
+                }
+                next.active_ti = exp_core
+                next.im_active_ti = exp_im_ti
+                next.im_done = exp_done
+            },
+            .ImAcquire => {
+                if state.im_live { return .None }
+                let active_enabled = state.active_ti != 0u32
+                let (ac, ai, act) = im_acquire_transition(
+                    core_before, TextInputImState.empty(), im_model_token(0u32),
+                    state.active_ti.to_u64(), active_enabled,
+                )
+                let exp_act = TEXT_INPUT_ACT_NONE
+                let exp_im_ti = 0u32
+                let exp_done = 0u32
+                if active_enabled {
+                    exp_im_ti = state.active_ti
+                    exp_done = 1u32
+                    exp_act = TEXT_INPUT_ACT_IM_ACTIVATE | TEXT_INPUT_ACT_IM_STATE
+                        | TEXT_INPUT_ACT_IM_CLEAR_PENDING_TEXT
+                }
+                if act != exp_act { mismatch = true }
+                if !core_model_view_matches(
+                    ac, state.active_ti, true, 0u32,
+                    0u32,
+                ) {
+                    mismatch = true
+                }
+                if !peer_im_view_ok(ai, true, exp_im_ti, exp_done) { mismatch = true }
+                next.im_live = true
+                next.im_active_ti = exp_im_ti
+                next.im_done = exp_done
+            },
+            .ImDestroy => {
+                if !state.im_live { return .None }
+                let (ac, ai, act) = im_destroy_transition(
+                    core_before, im_before, im_model_token(0u32),
+                )
+                if act != TEXT_INPUT_ACT_NONE { mismatch = true }
+                if !core_model_view_matches(
+                    ac, state.active_ti, false, 0u32,
+                    0u32,
+                ) {
+                    mismatch = true
+                }
+                if ai != TextInputImState.empty() { mismatch = true }
+                next.im_live = false
+                next.im_active_ti = 0u32
+                next.im_done = 0u32
+            },
+            .Im2Acquire => {
+                if state.im2_live { return .None }
+                let (ac, ai, act) = im_acquire_transition(
+                    core_before, TextInputImState.empty(), im_model_token(1u32),
+                    0u64, false,
+                )
+                if act != TEXT_INPUT_ACT_IM_UNAVAILABLE { mismatch = true }
+                if !core_model_view_matches(
+                    ac, state.active_ti, state.im_live, 0u32,
+                    0u32,
+                ) {
+                    mismatch = true
+                }
+                let exp_im = TextInputModelIm.empty()
+                exp_im.live = true
+                exp_im.unavailable = true
+                if !im_model_view_matches(ai, exp_im) { mismatch = true }
+                next.im2_live = true
+            },
+            .Im2Destroy => {
+                if !state.im2_live { return .None }
+                let (ac, _ai, act) = im_destroy_transition(
+                    core_before, TextInputImState.empty(), im_model_token(1u32),
+                )
+                if act != TEXT_INPUT_ACT_NONE { mismatch = true }
+                if !core_model_view_matches(
+                    ac, state.active_ti, state.im_live, 0u32,
+                    0u32,
+                ) {
+                    mismatch = true
+                }
+                next.im2_live = false
+            },
+        }
+        next.invalid = state.invalid || mismatch
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: TextInputPeerState, mut broken: Vec<verify.FailureId>) {
+        let ti0_ok = !state.ti0_enabled
+            || (state.ti0_live && state.focus_surface != 0u32 && state.active_ti == 1u32)
+        let ti1_ok = !state.ti1_enabled
+            || (state.ti1_live && state.focus_surface != 0u32 && state.active_ti == 2u32)
+        let active_ok = state.active_ti == 0u32
+            || (state.active_ti == 1u32 && state.ti0_live && state.ti0_enabled)
+            || (state.active_ti == 2u32 && state.ti1_live && state.ti1_enabled)
+        let im_ok = state.im_active_ti == 0u32
+            || (state.im_live && state.im_active_ti == state.active_ti
+                && state.active_ti != 0u32)
+        let im_done_ok = state.im_done <= TI_PEER_MAX_DONE
+            && (!state.im_live || state.im_active_ti != 0u32
+                || state.active_ti == 0u32)
+        if !ti0_ok {
+            broken.push(verify.FailureId.invariant("text_input_peer", verify.FailureKind.Custom("ti0")))
+        }
+        if !ti1_ok {
+            broken.push(verify.FailureId.invariant("text_input_peer", verify.FailureKind.Custom("ti1")))
+        }
+        if !active_ok {
+            broken.push(verify.FailureId.invariant("text_input_peer", verify.FailureKind.Custom("active")))
+        }
+        if !im_ok {
+            broken.push(verify.FailureId.invariant("text_input_peer", verify.FailureKind.Custom("im")))
+        }
+        if !im_done_ok {
+            broken.push(verify.FailureId.invariant("text_input_peer", verify.FailureKind.Custom("im_done")))
+        }
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "text_input_peer", verify.FailureKind.Custom("transition-mismatch"),
+            ))
+        }
+    }
+}
+
+test "text input peer model explores competing inputs and unavailable input methods" {
+    let spec = verify.spec<TextInputPeerModel, TextInputPeerState, TextInputPeerAction>(
+        TextInputPeerModel {},
+    )
+    let space = spec.explore(.{ name: "text_input_peer_protocol" })
+    assert space.is_exhausted() && space.states_len() == 104u64
+}
+
+// --- Popup role, role clearing, visibility, placement and rectangle -------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct TextInputPopupState {
+    pub popup_live: bool,
+    pub popup_linked: bool,
+    pub surface_present: bool,
+    pub surface_role: u32,
+    pub surface_input: bool,
+    pub context: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum TextInputPopupAction {
+    RoleCheck(u32),
+    PopupGet,
+    PopupDestroy,
+    SurfaceGone(bool),
+    SetContext(u32),
+    PopupCheck,
+}
+
+@derive(std.Copy)
+pub struct TextInputPopupModel {}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct PopupModelContext {
+    pub im_active: bool,
+    pub active_ti_present: bool,
+    pub ti_entered_present: bool,
+    pub has_buffer: bool,
+    pub buffer_width: i32,
+    pub buffer_height: i32,
+    pub has_rect: bool,
+    pub rx: i32,
+    pub ry: i32,
+    pub rw: i32,
+    pub rh: i32,
+}
+
+fn popup_model_context(context: u32) -> PopupModelContext {
+    let ctx = PopupModelContext {
+        im_active: true,
+        active_ti_present: true,
+        ti_entered_present: true,
+        has_buffer: true,
+        buffer_width: TI_MODEL_POPUP_W,
+        buffer_height: TI_MODEL_POPUP_H,
+        has_rect: true,
+        rx: 10i32,
+        ry: 20i32,
+        rw: 1i32,
+        rh: 2i32,
+    }
+    if context == 1u32 {
+        ctx.has_rect = false
+        ctx.rx = 0i32
+        ctx.ry = 0i32
+        ctx.rw = 0i32
+        ctx.rh = 0i32
+    } else if context == 2u32 {
+        ctx.im_active = false
+        ctx.rx = 20i32
+        ctx.ry = 40i32
+        ctx.rw = 2i32
+        ctx.rh = 4i32
+    } else if context == 3u32 {
+        ctx.active_ti_present = false
+        ctx.ti_entered_present = false
+        ctx.has_rect = false
+        ctx.rx = 0i32
+        ctx.ry = 0i32
+        ctx.rw = 0i32
+        ctx.rh = 0i32
+    } else if context == 4u32 {
+        ctx.ti_entered_present = false
+    } else if context == 5u32 {
+        ctx.has_buffer = false
+        ctx.buffer_width = 0i32
+        ctx.buffer_height = 0i32
+        ctx.rx = 20i32
+        ctx.ry = 40i32
+        ctx.rw = 2i32
+        ctx.rh = 4i32
+    } else if context == 6u32 {
+        ctx.rx = 20i32
+        ctx.ry = 40i32
+        ctx.rw = 2i32
+        ctx.rh = 4i32
+    }
+    ctx
+}
+
+fn popup_model_context_ok(context: u32) -> bool {
+    let ctx = popup_model_context(context)
+    let placement = popup_placement(
+        ctx.im_active, ctx.active_ti_present, ctx.ti_entered_present,
+        ctx.has_buffer, ctx.buffer_width, ctx.buffer_height, ctx.has_rect,
+        ctx.rx, ctx.ry, TI_MODEL_PARENT_X, TI_MODEL_PARENT_Y,
+    )
+    let exp_visible = ctx.im_active && ctx.active_ti_present
+        && ctx.ti_entered_present && ctx.has_buffer && ctx.buffer_width > 0i32
+        && ctx.buffer_height > 0i32
+    let exp_visible_flag = if exp_visible { 1u32 } else { 0u32 }
+    let exp_x = if exp_visible {
+        TI_MODEL_PARENT_X + (if ctx.has_rect { ctx.rx } else { 0i32 })
+    } else {
+        0i32
+    }
+    let exp_y = if exp_visible {
+        TI_MODEL_PARENT_Y + (if ctx.has_rect { ctx.ry } else { 0i32 })
+    } else {
+        0i32
+    }
+    let rect = popup_rect(ctx.has_rect, ctx.rx, ctx.ry, ctx.rw, ctx.rh)
+    let exp_valid = if ctx.has_rect { 1u32 } else { 0u32 }
+    if placement.visible != exp_visible_flag || placement.x != exp_x
+        || placement.y != exp_y || rect.valid != exp_valid {
+        return false
+    }
+    if exp_valid != 0u32 {
+        rect.x == ctx.rx && rect.y == ctx.ry && rect.w == ctx.rw && rect.h == ctx.rh
+    } else {
+        rect.x == 0i32 && rect.y == 0i32 && rect.w == 0i32 && rect.h == 0i32
+    }
+}
+
+impl verify.Model<TextInputPopupState, TextInputPopupAction> for TextInputPopupModel {
+    fn init(_model: Self, mut out: Vec<TextInputPopupState>) {
+        out.push(TextInputPopupState {
+            popup_live: false,
+            popup_linked: false,
+            surface_present: true,
+            surface_role: WM_ROLE_NONE,
+            surface_input: false,
+            context: 0u32,
+            invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, state: TextInputPopupState, mut out: Vec<TextInputPopupAction>,
+    ) {
+        for pattern in 0u32..6u32 {
+            out.push(TextInputPopupAction.RoleCheck(pattern))
+        }
+        if !state.popup_live && state.surface_present {
+            out.push(TextInputPopupAction.PopupGet)
+        }
+        if state.popup_live {
+            out.push(TextInputPopupAction.PopupDestroy)
+        }
+        out.push(TextInputPopupAction.SurfaceGone(false))
+        out.push(TextInputPopupAction.SurfaceGone(true))
+        for context in 0u32..7u32 {
+            out.push(TextInputPopupAction.SetContext(context))
+        }
+        out.push(TextInputPopupAction.PopupCheck)
+    }
+
+    fn step(
+        _model: Self, state: TextInputPopupState, action: TextInputPopupAction,
+    ) -> Option<TextInputPopupState> {
+        let next = state
+        let mismatch = false
+        match action {
+            .RoleCheck(pattern) => {
+                let present = pattern != 5u32
+                let role = if pattern == 1u32 {
+                    WM_ROLE_TOPLEVEL
+                } else if pattern == 2u32 {
+                    WM_ROLE_POPUP
+                } else {
+                    WM_ROLE_NONE
+                }
+                let input_role = pattern == 3u32
+                let same_client = pattern != 4u32
+                let decision = popup_role_decision(present, role, input_role, same_client)
+                let expected = if pattern == 0u32 || pattern == 5u32 {
+                    TEXT_POPUP_ROLE_ALLOW
+                } else {
+                    TEXT_POPUP_ROLE_ERROR
+                }
+                if decision != expected { mismatch = true }
+            },
+            .PopupGet => {
+                if state.popup_live || !state.surface_present { return .None }
+                let decision = popup_role_decision(
+                    true, state.surface_role, state.surface_input, true,
+                )
+                let expected = if state.surface_role == WM_ROLE_NONE
+                    && !state.surface_input {
+                    TEXT_POPUP_ROLE_ALLOW
+                } else {
+                    TEXT_POPUP_ROLE_ERROR
+                }
+                if decision != expected { mismatch = true }
+                if decision == TEXT_POPUP_ROLE_ALLOW {
+                    next.popup_live = true
+                    next.popup_linked = true
+                    next.surface_role = WM_ROLE_POPUP
+                    next.surface_input = true
+                }
+            },
+            .PopupDestroy => {
+                if !state.popup_live { return .None }
+                let actual = popup_destroy_role(TextPopupRole {
+                    role: state.surface_role,
+                    input_popup_role: if state.surface_input { 1u32 } else { 0u32 },
+                })
+                let exp_role = if state.surface_input && state.surface_role == WM_ROLE_POPUP {
+                    WM_ROLE_NONE
+                } else {
+                    state.surface_role
+                }
+                let exp_input = 0u32
+                if actual.role != exp_role || actual.input_popup_role != exp_input {
+                    mismatch = true
+                }
+                next.surface_role = actual.role
+                next.surface_input = actual.input_popup_role != 0u32
+                next.popup_live = false
+                next.popup_linked = false
+            },
+            .SurfaceGone(xdg_popup_present) => {
+                let popup_referenced = state.popup_live && state.popup_linked
+                let actual = popup_surface_gone_role(
+                    TextPopupRole {
+                        role: state.surface_role,
+                        input_popup_role: if state.surface_input { 1u32 } else { 0u32 },
+                    },
+                    popup_referenced, xdg_popup_present,
+                )
+                let exp_role = if state.surface_role == WM_ROLE_POPUP
+                    && (popup_referenced || !xdg_popup_present) {
+                    WM_ROLE_NONE
+                } else {
+                    state.surface_role
+                }
+                if actual.role != exp_role || actual.input_popup_role != 0u32 {
+                    mismatch = true
+                }
+                next.surface_role = actual.role
+                next.surface_input = actual.input_popup_role != 0u32
+                if popup_referenced { next.popup_linked = false }
+                next.surface_present = false
+            },
+            .SetContext(context) => {
+                if context > 6u32 { return .None }
+                next.context = context
+                if !popup_model_context_ok(context) { mismatch = true }
+            },
+            .PopupCheck => {
+                if !popup_model_context_ok(state.context) { mismatch = true }
+            },
+        }
+        next.invalid = state.invalid || mismatch
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: TextInputPopupState, mut broken: Vec<verify.FailureId>) {
+        let ok = !state.invalid
+        let linked_ok = !state.popup_linked || state.popup_live
+        let input_ok = !state.surface_input || state.surface_present
+            || state.popup_live
+        if !linked_ok || !input_ok || state.context > 6u32 {
+            ok = false
+        }
+        if ok == false {
+            broken.push(verify.FailureId.invariant(
+                "text_input_popup", verify.FailureKind.Custom("invariant"),
+            ))
+        }
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "text_input_popup", verify.FailureKind.Custom("transition-mismatch"),
+            ))
+        }
+    }
+}
+
+test "text input popup model explores role clearing, visibility and rectangle decisions" {
+    let spec = verify.spec<TextInputPopupModel, TextInputPopupState, TextInputPopupAction>(
+        TextInputPopupModel {},
+    )
+    let space = spec.explore(.{ name: "text_input_popup_protocol" })
+    assert space.is_exhausted() && space.states_len() == 28u64
+}
+
+// --- Direct transition regressions ----------------------------------------
+
+test "text input commits latch pending state and increment serials" {
+    let ti = TextInputTiState.empty()
+    let (ignored, ignored_act) = ti_request_transition(ti, TextInputTiEvent.Enable)
+    assert ignored_act == TEXT_INPUT_REQ_NONE && ignored == ti
+
+    let core = TextInputCoreState.empty()
+    let im = TextInputImState.empty()
+    let (c1, t1, _i1, enter_act) = ti_focus_transition(
+        core, ti, im, 1u64, TI_MODEL_SURFACE_1,
+    )
+    assert enter_act == (TEXT_INPUT_ACT_SEND_ENTER | TEXT_INPUT_ACT_CLEAR_PENDING_TEXT
+        | TEXT_INPUT_ACT_CLEAR_LATCHED_TEXT)
+    assert t1.entered == TI_MODEL_SURFACE_1
+
+    // Pending requests overwrite earlier values; enable/disable requests clear
+    // pending data, and negative surrounding cursor/anchor clamp to zero.
+    let (t2, a2) = ti_request_transition(t1, TextInputTiEvent.Enable)
+    assert a2 == TEXT_INPUT_REQ_CLEAR_PENDING_TEXT && t2.pending_enable == 1u32
+    let (t3, _) = ti_request_transition(t2, TextInputTiEvent.SetSurrounding(5i32, 3i32))
+    let (t4, _) = ti_request_transition(t3, TextInputTiEvent.SetSurrounding(-4i32, -3i32))
+    assert t4.pending_cursor == 0u32 && t4.pending_anchor == 0u32
+    let (t5, _) = ti_request_transition(t4, TextInputTiEvent.SetSurrounding(5i32, 3i32))
+    let (t6, _) = ti_request_transition(t5, TextInputTiEvent.SetCause(1u32))
+    let (t7, _) = ti_request_transition(t6, TextInputTiEvent.SetCause(2u32))
+    let (t8, _) = ti_request_transition(t7, TextInputTiEvent.SetContentType(9u32, 9u32))
+    let (t9, _) = ti_request_transition(t8, TextInputTiEvent.SetContentType(3u32, 4u32))
+    let (t10, _) = ti_request_transition(t9, TextInputTiEvent.SetRect(1i32, 2i32, 3i32, 4i32))
+    let (t11, _) = ti_request_transition(
+        t10, TextInputTiEvent.SetRect(10i32, 20i32, 30i32, 40i32),
+    )
+    let (t12, _) = ti_request_transition(t11, TextInputTiEvent.Disable)
+    assert t12.pending_disable == 1u32 && t12.pending_enable == 0u32
+    assert t12.pending_set_surrounding == 0u32 && t12.pending_rect == 0u32
+    let (t13, _) = ti_request_transition(t12, TextInputTiEvent.Enable)
+    let (t14, _) = ti_request_transition(t13, TextInputTiEvent.SetSurrounding(5i32, 3i32))
+    let (t15, _) = ti_request_transition(t14, TextInputTiEvent.SetCause(2u32))
+    let (t16, _) = ti_request_transition(t15, TextInputTiEvent.SetContentType(3u32, 4u32))
+    let (t17, _) = ti_request_transition(
+        t16, TextInputTiEvent.SetRect(10i32, 20i32, 30i32, 40i32),
+    )
+
+    let (c2, t18, _i2, a18) = ti_commit_transition(c1, t17, im, 1u64)
+    assert c2.active_ti == 1u64 && t18.enabled == 1u32 && t18.commit_count == 1u32
+    assert (a18 & TEXT_INPUT_ACT_SEND_DONE) != 0u32
+    assert (a18 & TEXT_INPUT_ACT_LATCH_SURROUNDING) != 0u32
+    assert (a18 & TEXT_INPUT_ACT_IM_STATE) == 0u32
+    assert t18.cursor == 5u32 && t18.anchor == 3u32
+    assert t18.cause == 2u32 && t18.hint == 3u32 && t18.purpose == 4u32
+    assert t18.has_rect == 1u32 && t18.rx == 10i32 && t18.ry == 20i32
+    assert t18.rw == 30i32 && t18.rh == 40i32
+    assert t18.pending_set_surrounding == 0u32 && t18.pending_cause == 2u32
+
+    let (c3, t19, _i3, a19) = ti_commit_transition(c2, t18, im, 1u64)
+    assert t19.commit_count == 2u32 && (a19 & TEXT_INPUT_ACT_SEND_DONE) != 0u32
+    assert (a19 & TEXT_INPUT_ACT_LATCH_SURROUNDING) == 0u32
+    assert t19.cursor == 5u32 && t19.anchor == 3u32 && t19.rx == 10i32
+
+    // Surface destruction for a different token is stale and sends nothing.
+    let (sc, st, _si, sa) = ti_surface_gone_transition(
+        c3, t19, im, 1u64, 999u64,
+    )
+    assert sa == TEXT_INPUT_ACT_NONE && sc == c3 && st == t19
+
+    let (c4, t20, _i4, leave_act) = ti_focus_transition(
+        c3, t19, im, 1u64, 0u64,
+    )
+    assert (leave_act & TEXT_INPUT_ACT_SEND_LEAVE) != 0u32
+    assert t20.entered == 0u64 && t20.enabled == 0u32 && t20.has_rect == 0u32
+    assert t20.last_preedit_len == 0u32 && c4.active_ti == 0u64
+}
+
+test "text input input method handshake applies pending only on matching serial" {
+    let (c0, t0, i0, _) = ti_focus_transition(
+        TextInputCoreState.empty(), TextInputTiState.empty(), TextInputImState.empty(),
+        1u64, TI_MODEL_SURFACE_1,
+    )
+    let (t1, _) = ti_request_transition(t0, TextInputTiEvent.Enable)
+    let (c1, t2, i1, _) = ti_commit_transition(c0, t1, i0, 1u64)
+    assert c1.active_ti == 1u64 && t2.enabled == 1u32 && t2.commit_count == 1u32
+
+    let (c2, i2, acquire_act) = im_acquire_transition(
+        c1, i1, 11u64, c1.active_ti, true,
+    )
+    assert acquire_act == (TEXT_INPUT_ACT_IM_ACTIVATE | TEXT_INPUT_ACT_IM_STATE
+        | TEXT_INPUT_ACT_IM_CLEAR_PENDING_TEXT)
+    assert i2.active == 1u32 && i2.active_ti == 1u64 && i2.done_count == 1u32
+
+    // A second input method receives unavailable and does not steal the slot.
+    let (c_busy, i_busy, busy_act) = im_acquire_transition(
+        c2, TextInputImState.empty(), 12u64, 1u64, true,
+    )
+    assert busy_act == TEXT_INPUT_ACT_IM_UNAVAILABLE && i_busy.unavailable == 1u32
+    assert c_busy.primary_im == 11u64
+
+    let (p1, _) = im_pending_transition(i2, TextInputImEvent.CommitString(3u32))
+    let (p2, _) = im_pending_transition(p1, TextInputImEvent.CommitString(5u32))
+    let (p3, _) = im_pending_transition(p2, TextInputImEvent.SetPreedit(2u32, 1i32, 2i32))
+    let (p4, _) = im_pending_transition(p3, TextInputImEvent.Delete(1u32, 2u32))
+    assert p4.has_commit_string == 1u32 && p4.commit_len == 5u32
+    assert p4.has_preedit == 1u32 && p4.preedit_len == 2u32
+    assert p4.preedit_begin == 1i32 && p4.preedit_end == 2i32
+    assert p4.has_delete == 1u32 && p4.del_before == 1u32 && p4.del_after == 2u32
+
+    let (i_stale, t_stale, stale_act) = im_commit_transition(c2, p4, t2, 1u64, 0u32)
+    assert stale_act == TEXT_INPUT_ACT_IM_CLEAR_PENDING_TEXT
+    assert i_stale.has_commit_string == 0u32 && i_stale.has_preedit == 0u32
+    assert i_stale.has_delete == 0u32 && t_stale == t2
+
+    let (i3, t3, act3) = im_commit_transition(c2, p4, t2, 1u64, 1u32)
+    assert (act3 & TEXT_INPUT_ACT_SEND_PREEDIT) != 0u32
+    assert (act3 & TEXT_INPUT_ACT_SEND_COMMIT) != 0u32
+    assert (act3 & TEXT_INPUT_ACT_SEND_DELETE) != 0u32
+    assert (act3 & TEXT_INPUT_ACT_SEND_DONE) != 0u32
+    assert (act3 & TEXT_INPUT_ACT_IM_CLEAR_PENDING_TEXT) != 0u32
+    assert i3.has_commit_string == 0u32 && i3.has_preedit == 0u32
+    assert t3.last_preedit_len == 2u32
+
+    let (i4, t4, act4) = im_commit_transition(c2, i3, t3, 1u64, 1u32)
+    assert (act4 & TEXT_INPUT_ACT_SEND_PREEDIT_CLEAR) != 0u32
+    assert (act4 & TEXT_INPUT_ACT_SEND_PREEDIT) == 0u32
+    assert (act4 & TEXT_INPUT_ACT_SEND_DONE) != 0u32
+    assert t4.last_preedit_len == 0u32
+
+    // Disable commit tears down the active input method and clears state.
+    let (req, req_act) = ti_request_transition(t4, TextInputTiEvent.Disable)
+    assert req_act == TEXT_INPUT_REQ_CLEAR_PENDING_TEXT
+    let (c4, t5, i5, act5) = ti_commit_transition(c2, req, i4, 1u64)
+    assert (act5 & TEXT_INPUT_ACT_IM_DEACTIVATE) != 0u32
+    assert (act5 & TEXT_INPUT_ACT_SEND_DONE) != 0u32
+    assert i5.active == 0u32 && i5.active_ti == 0u64 && i5.done_count == 2u32
+    assert c4.active_ti == 0u64 && t5.enabled == 0u32 && t5.has_rect == 0u32
+
+    // Keyboard grab replacement keeps only the newest grab; destroying the
+    // stale resource is a no-op and destroying the current one clears it.
+    let (gc1, gi1, ga1) = im_grab_transition(c2, i5, 11u64, 1001u64)
+    assert ga1 == (TEXT_INPUT_ACT_SEND_KEYMAP | TEXT_INPUT_ACT_SEND_MODIFIERS
+        | TEXT_INPUT_ACT_SEND_REPEAT)
+    assert gi1.keyboard_grab == 1001u64 && gc1.grab_res == 1001u64
+    assert gc1.grab_im == 11u64
+    let (gc2, gi2, ga2) = im_grab_transition(gc1, gi1, 11u64, 1002u64)
+    assert (ga2 & TEXT_INPUT_ACT_DESTROY_OLD_GRAB) != 0u32
+    assert gi2.keyboard_grab == 1002u64 && gc2.grab_res == 1002u64
+    let (gc3, gi3, ga3) = grab_destroy_transition(gc2, gi2, 1001u64)
+    assert ga3 == TEXT_INPUT_ACT_NONE && gi3.keyboard_grab == 1002u64
+    assert gc3.grab_res == 1002u64 && gc3.grab_im == 11u64
+    let (gc4, gi4, _) = grab_destroy_transition(gc3, gi3, 1002u64)
+    assert gi4.keyboard_grab == 0u64 && gc4.grab_res == 0u64
+    assert gc4.grab_im == 0u64 && im_keyboard_grab_active(gc4) == false
+
+    let (dc, di, da) = im_destroy_transition(c2, gi4, 11u64)
+    assert da == TEXT_INPUT_ACT_NONE && dc.primary_im == 0u64
+    assert dc.active_ti == 1u64 && di == TextInputImState.empty()
+    let (tc, _ti, ta) = ti_destroy_transition(dc, di, 1u64)
+    assert tc.active_ti == 0u64 && ta == TEXT_INPUT_ACT_NONE
+}
+
+test "text input popup role, placement and rectangle decisions" {
+    assert popup_role_decision(false, WM_ROLE_POPUP, true, false)
+        == TEXT_POPUP_ROLE_ALLOW
+    assert popup_role_decision(true, WM_ROLE_NONE, false, true)
+        == TEXT_POPUP_ROLE_ALLOW
+    assert popup_role_decision(true, WM_ROLE_TOPLEVEL, false, true)
+        == TEXT_POPUP_ROLE_ERROR
+    assert popup_role_decision(true, WM_ROLE_POPUP, false, true)
+        == TEXT_POPUP_ROLE_ERROR
+    assert popup_role_decision(true, WM_ROLE_NONE, true, true)
+        == TEXT_POPUP_ROLE_ERROR
+    assert popup_role_decision(true, WM_ROLE_NONE, false, false)
+        == TEXT_POPUP_ROLE_ERROR
+
+    let destroyed = popup_destroy_role(TextPopupRole {
+        role: WM_ROLE_POPUP, input_popup_role: 1u32,
+    })
+    assert destroyed.role == WM_ROLE_NONE && destroyed.input_popup_role == 0u32
+    let kept = popup_destroy_role(TextPopupRole {
+        role: WM_ROLE_TOPLEVEL, input_popup_role: 0u32,
+    })
+    assert kept.role == WM_ROLE_TOPLEVEL && kept.input_popup_role == 0u32
+
+    let gone_ref = popup_surface_gone_role(
+        TextPopupRole { role: WM_ROLE_POPUP, input_popup_role: 1u32 }, true, true,
+    )
+    assert gone_ref.role == WM_ROLE_NONE && gone_ref.input_popup_role == 0u32
+    let gone_xdg = popup_surface_gone_role(
+        TextPopupRole { role: WM_ROLE_POPUP, input_popup_role: 1u32 }, false, true,
+    )
+    assert gone_xdg.role == WM_ROLE_POPUP && gone_xdg.input_popup_role == 0u32
+    let gone_plain = popup_surface_gone_role(
+        TextPopupRole { role: WM_ROLE_POPUP, input_popup_role: 1u32 }, false, false,
+    )
+    assert gone_plain.role == WM_ROLE_NONE && gone_plain.input_popup_role == 0u32
+
+    let placed = popup_placement(
+        true, true, true, true, 40i32, 16i32, true, 20i32, 10i32, 7i32, 9i32,
+    )
+    assert placed.visible == 1u32 && placed.x == 27i32 && placed.y == 19i32
+    let no_rect = popup_placement(
+        true, true, true, true, 40i32, 16i32, false, 20i32, 10i32, 7i32, 9i32,
+    )
+    assert no_rect.visible == 1u32 && no_rect.x == 7i32 && no_rect.y == 9i32
+    let inactive = popup_placement(
+        false, true, true, true, 40i32, 16i32, true, 20i32, 10i32, 7i32, 9i32,
+    )
+    assert inactive.visible == 0u32 && inactive.x == 0i32 && inactive.y == 0i32
+    let unentered = popup_placement(
+        true, true, false, true, 40i32, 16i32, true, 20i32, 10i32, 7i32, 9i32,
+    )
+    assert unentered.visible == 0u32
+    let empty_buffer = popup_placement(
+        true, true, true, false, 0i32, 0i32, true, 20i32, 10i32, 7i32, 9i32,
+    )
+    assert empty_buffer.visible == 0u32
+
+    let rect = popup_rect(true, 4i32, 5i32, 20i32, 30i32)
+    assert rect.valid == 1u32 && rect.x == 4i32 && rect.y == 5i32
+    assert rect.w == 20i32 && rect.h == 30i32
+    let no_rect_event = popup_rect(false, 4i32, 5i32, 20i32, 30i32)
+    assert no_rect_event.valid == 0u32 && no_rect_event.x == 0i32
+}
