@@ -385,3 +385,253 @@ test "drm touch mapper prefers id name type wildcard then libinput output" {
         0.5, 0.5, mut out) == 1i32
     assert out.x == 2560.0 && out.y == 360.0
 }
+
+// ---------------------------------------------------------------------------
+// DRM host runtime: VT session events, held keys, pad gating and hotplug
+// ---------------------------------------------------------------------------
+
+// Model bounded to two keys (Ctrl=29, F3=61), generation 0..2 and a fixed
+// modifier chord. Production shares the transition helpers with the C host;
+// libinput devices, xkb state and libseat callbacks remain unmodeled.
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct DrmRuntimeModelState {
+    pub active: bool,
+    pub seat_event: u32,
+    pub hotplug: bool,
+    pub devices: bool,
+    pub generation: u32,
+    pub held_ctrl: bool,
+    pub held_f3: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum DrmRuntimeAction {
+    Pause,
+    Resume,
+    Hotplug,
+    TakeEvent,
+    PollGate,
+    DeviceAdded,
+    DeviceRemoved(bool),
+    KeyCtrl(bool, bool),
+    KeyF3(bool, bool),
+    ReleaseKeys,
+    PadQueue(bool, bool),
+    PadKeep(bool, bool),
+}
+
+@derive(std.Copy)
+pub struct DrmRuntimeModel {}
+
+impl verify.Model<DrmRuntimeModelState, DrmRuntimeAction> for DrmRuntimeModel {
+    fn init(_model: Self, mut out: Vec<DrmRuntimeModelState>) {
+        out.push(DrmRuntimeModelState {
+            active: false, seat_event: 0u32, hotplug: false, devices: false,
+            generation: 0u32, held_ctrl: false, held_f3: false, invalid: false,
+        })
+    }
+
+    fn actions(_model: Self, state: DrmRuntimeModelState, mut out: Vec<DrmRuntimeAction>) {
+        out.push(DrmRuntimeAction.Pause)
+        out.push(DrmRuntimeAction.Resume)
+        out.push(DrmRuntimeAction.Hotplug)
+        out.push(DrmRuntimeAction.TakeEvent)
+        out.push(DrmRuntimeAction.PollGate)
+        out.push(DrmRuntimeAction.DeviceAdded)
+        out.push(DrmRuntimeAction.DeviceRemoved(false))
+        if state.generation < 2u32 { out.push(DrmRuntimeAction.DeviceRemoved(true)) }
+        for pressed in [false, true] {
+            for mods_valid in [false, true] {
+                out.push(DrmRuntimeAction.KeyCtrl(pressed, mods_valid))
+                out.push(DrmRuntimeAction.KeyF3(pressed, mods_valid))
+            }
+        }
+        out.push(DrmRuntimeAction.ReleaseKeys)
+        for pressed in [false, true] {
+            for locked in [false, true] {
+                out.push(DrmRuntimeAction.PadQueue(pressed, locked))
+                out.push(DrmRuntimeAction.PadKeep(false, locked))
+                out.push(DrmRuntimeAction.PadKeep(true, locked))
+            }
+        }
+    }
+
+    fn step(
+        _model: Self, state: DrmRuntimeModelState, action: DrmRuntimeAction,
+    ) -> Option<DrmRuntimeModelState> {
+        let next = state
+        next.invalid = false
+        match action {
+            .Pause => {
+                let (seat, hotplug) = drm_session_event_push(
+                    next.seat_event, next.hotplug, DRM_SESSION_EVENT_PAUSE)
+                if seat != DRM_SESSION_EVENT_PAUSE || next.hotplug != hotplug {
+                    next.invalid = true
+                }
+                next.seat_event = seat
+                next.hotplug = hotplug
+                next.active = false
+            },
+            .Resume => {
+                let (seat, hotplug) = drm_session_event_push(
+                    next.seat_event, next.hotplug, DRM_SESSION_EVENT_RESUME)
+                if seat != DRM_SESSION_EVENT_RESUME || next.hotplug != hotplug {
+                    next.invalid = true
+                }
+                next.seat_event = seat
+                next.hotplug = hotplug
+                next.active = true
+            },
+            .Hotplug => {
+                let (seat, hotplug) = drm_session_event_push(
+                    next.seat_event, next.hotplug, DRM_SESSION_EVENT_HOTPLUG)
+                if seat != next.seat_event || !hotplug {
+                    next.invalid = true
+                }
+                next.seat_event = seat
+                next.hotplug = hotplug
+            },
+            .TakeEvent => {
+                let (event, seat, hotplug) =
+                    drm_session_event_take(next.seat_event, next.hotplug)
+                let want_event = if next.seat_event != 0u32 {
+                    next.seat_event
+                } else if next.hotplug {
+                    DRM_SESSION_EVENT_HOTPLUG
+                } else { 0u32 }
+                if event != want_event {
+                    next.invalid = true
+                }
+                next.seat_event = seat
+                next.hotplug = hotplug
+            },
+            .PollGate => {
+                let (gate, consume) = drm_poll_gate_decision(
+                    next.seat_event, next.hotplug, next.devices)
+                let want_gate = if next.seat_event != 0u32 || next.hotplug {
+                    DRM_POLL_GATE_DRAIN
+                } else if next.devices { DRM_POLL_GATE_DEVICES } else { DRM_POLL_GATE_IDLE }
+                if gate != want_gate || consume != (want_gate == DRM_POLL_GATE_DEVICES) {
+                    next.invalid = true
+                }
+                if consume { next.devices = false }
+            },
+            .DeviceAdded => {
+                next.devices = true
+            },
+            .DeviceRemoved(found) => {
+                let next_gen = drm_device_removed_generation(
+                    next.generation.to_u64(), found)
+                let want = next.generation + (if found { 1u32 } else { 0u32 })
+                if next_gen != want.to_u64() { next.invalid = true }
+                next.generation = next_gen.to_u32()
+            },
+            .KeyCtrl(pressed, mods_valid) => {
+                let decision = drm_keyboard_transition(
+                    next.active, 29u32, true, if next.held_ctrl { 1u8 } else { 0u8 },
+                    pressed, mods_valid,
+                    if mods_valid { MOD_CONTROL | MOD_ALT } else { 0u16 })
+                let want = if pressed { 1u8 } else { 0u8 }
+                let held = if next.held_ctrl { 1u8 } else { 0u8 }
+                let expected_action = if !next.active || held == want {
+                    DRM_KEY_ACT_NONE
+                } else { DRM_KEY_ACT_SEND }
+                if decision.action != expected_action || decision.vt != 0u32
+                    || (expected_action == DRM_KEY_ACT_SEND && decision.held != want)
+                    || (expected_action == DRM_KEY_ACT_NONE && decision.held != held) {
+                    next.invalid = true
+                }
+                if expected_action == DRM_KEY_ACT_SEND {
+                    next.held_ctrl = decision.held != 0u8
+                }
+            },
+            .KeyF3(pressed, mods_valid) => {
+                let decision = drm_keyboard_transition(
+                    next.active, 61u32, true, if next.held_f3 { 1u8 } else { 0u8 },
+                    pressed, mods_valid,
+                    if mods_valid { MOD_CONTROL | MOD_ALT } else { 0u16 })
+                let want = if pressed { 1u8 } else { 0u8 }
+                let held = if next.held_f3 { 1u8 } else { 0u8 }
+                let vt = pressed && mods_valid
+                let expected_action = if !next.active || held == want {
+                    DRM_KEY_ACT_NONE
+                } else if vt { DRM_KEY_ACT_VT } else { DRM_KEY_ACT_SEND }
+                let expected_vt = if expected_action == DRM_KEY_ACT_VT { 3u32 } else { 0u32 }
+                if decision.action != expected_action || decision.vt != expected_vt
+                    || (expected_action == DRM_KEY_ACT_SEND && decision.held != want)
+                    || (expected_action != DRM_KEY_ACT_SEND && decision.held != held) {
+                    next.invalid = true
+                }
+                if expected_action == DRM_KEY_ACT_SEND {
+                    next.held_f3 = decision.held != 0u8
+                }
+            },
+            .ReleaseKeys => {
+                let held: [u8; 2] = [
+                    if next.held_ctrl { 1u8 } else { 0u8 },
+                    if next.held_f3 { 1u8 } else { 0u8 },
+                ]
+                let out: [u32; 2] = [0u32; 2]
+                let n = drm_release_held_keys(mut held, mut out)
+                let want_n = (if next.held_ctrl { 1u32 } else { 0u32 })
+                    + (if next.held_f3 { 1u32 } else { 0u32 })
+                if n != want_n || held[0] != 0u8 || held[1] != 0u8 {
+                    next.invalid = true
+                }
+                if next.held_ctrl {
+                    if n == 0u32 || out[0] != 0u32 { next.invalid = true }
+                }
+                if next.held_f3 {
+                    let at = if next.held_ctrl { 1u64 } else { 0u64 }
+                    if at >= n.to_u64() || out[at] != 1u32 { next.invalid = true }
+                }
+                next.held_ctrl = false
+                next.held_f3 = false
+            },
+            .PadQueue(pressed, locked) => {
+                let allow = drm_pad_queue_decision(pressed, next.active, locked)
+                if allow != (pressed && next.active && !locked) { next.invalid = true }
+            },
+            .PadKeep(stale, locked) => {
+                let serial = if stale { next.generation.to_u64() + 1u64 }
+                             else { next.generation.to_u64() }
+                let keep = drm_pad_keep_decision(
+                    serial, next.generation.to_u64(), next.active, locked)
+                let want = !stale && next.active && !locked
+                if keep != want { next.invalid = true }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: DrmRuntimeModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.generation > 2u32 {
+            broken.push(verify.FailureId.invariant(
+                "drm_runtime", verify.FailureKind.Custom("session-key-pad-state"),
+            ))
+        }
+    }
+}
+
+test "drm host runtime model covers session keys pad and hotplug transitions" {
+    let spec = verify.spec<DrmRuntimeModel, DrmRuntimeModelState, DrmRuntimeAction>(
+        DrmRuntimeModel {},
+    )
+    let space = spec.explore(.{ name: "drm_host_runtime" })
+    assert space.is_exhausted() && space.states_len() > 100u64
+}
+
+test "drm host runtime release clears held keys in ascending code order" {
+    let held: [u8; 4] = [0u8, 1u8, 0u8, 1u8]
+    let out: [u32; 4] = [0u32; 4]
+    let n = drm_release_held_keys(mut held, mut out)
+    assert n == 2u32 && out[0] == 1u32 && out[1] == 3u32
+    assert held[0] == 0u8 && held[1] == 0u8 && held[2] == 0u8 && held[3] == 0u8
+    // Full capacity still clears every flag.
+    let all: [u8; 4] = [1u8, 1u8, 1u8, 1u8]
+    let small: [u32; 2] = [0u32; 2]
+    assert drm_release_held_keys(mut all, mut small) == 2u32
+    assert all[0] == 0u8 && all[3] == 0u8
+    assert small[0] == 0u32 && small[1] == 1u32
+}

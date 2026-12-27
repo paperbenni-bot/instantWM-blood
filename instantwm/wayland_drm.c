@@ -75,6 +75,10 @@
 #define WMDRM_SESSION_EVENT_RESUME 2u
 #define WMDRM_SESSION_EVENT_HOTPLUG 3u
 
+/* Key action low bits (match DRM_KEY_ACT_* in backend/drm_host_policy.blood). */
+#define WMDRM_KEY_ACT_SEND 1u
+#define WMDRM_KEY_ACT_VT 2u
+
 /* Input capability bits (match DRM_DEV_CAP_* in wayland_drm.blood). */
 #define WMDRM_CAP_KEYBOARD 1u
 #define WMDRM_CAP_POINTER 2u
@@ -284,11 +288,22 @@ typedef struct WmDrmPointF {
     double x, y;
 } WmDrmPointF;
 
+/* Mirrors DrmHostRuntime in backend/drm_host_policy.blood. */
+typedef struct WmDrmRuntime {
+    uint32_t session_active;
+    uint32_t seat_event;
+    uint32_t hotplug_pending;
+    uint32_t devices_changed;
+    uint64_t input_generation;
+    uint8_t held_keys[WM_KEY_STATE_CAP];
+} WmDrmRuntime;
+
 _Static_assert(sizeof(WmDrmTouchRule) == 160, "WmDrmTouchRule layout");
 _Static_assert(sizeof(WmDrmTouchOutputCfg) == 92, "WmDrmTouchOutputCfg layout");
 _Static_assert(sizeof(WmDrmTouchLiveOutput) == 96, "WmDrmTouchLiveOutput layout");
 _Static_assert(sizeof(WmDrmTouchConfig) == 19928, "WmDrmTouchConfig layout");
 _Static_assert(sizeof(WmDrmPointF) == 16, "WmDrmPointF layout");
+_Static_assert(sizeof(WmDrmRuntime) == 1048, "WmDrmRuntime layout");
 
 typedef struct WmDrm {
     int open;
@@ -311,12 +326,8 @@ typedef struct WmDrm {
     struct wl_event_source *drm_source;
     struct libinput *li;
     struct wl_event_source *li_source;
-    int session_active;
+    WmDrmRuntime runtime;
     int (*submit)(WmwlHost *);
-    int devices_changed;
-    uint8_t held_keys[WM_KEY_STATE_CAP];
-    uint32_t seat_event;
-    int hotplug_pending;
     int lid;                 /* -1 no switch known, 0 open, 1 closed */
     WmDrmLid lids[WMDRM_MAX_LIDS];
     int lid_count;
@@ -326,7 +337,6 @@ typedef struct WmDrm {
     int tablet_tool_count;
     WmDrmDev devs[WMDRM_MAX_DEVICES + 2 * WMDRM_MAX_OUTPUTS + 1];
     int dev_count;
-    uint64_t input_generation; /* invalidate queued pad indices on removal */
     struct libinput_device *input_devs[WMDRM_MAX_DEVICES];
     int input_dev_count;
     WmDrmTouchConfig touch_cfg;
@@ -395,6 +405,23 @@ void wmwl_set_drm_hooks(WmwlDrmAssignCrtcsFn assign_crtcs,
     g_wmwl_drm_sort_paths = sort_paths ? sort_paths : wmwl_drm_sort_paths;
 }
 
+/* DRM host runtime hooks (backend/drm_host_policy.blood). */
+extern void wmwl_drm_session_push(WmDrmRuntime *state, uint32_t kind);
+extern void wmwl_drm_state_set_active(WmDrmRuntime *state, uint32_t active);
+extern uint32_t wmwl_drm_state_take_event(WmDrmRuntime *state);
+extern int32_t wmwl_drm_state_poll_gate(WmDrmRuntime *state);
+extern void wmwl_drm_state_device_added(WmDrmRuntime *state);
+extern void wmwl_drm_state_device_removed(WmDrmRuntime *state, uint32_t found);
+extern uint64_t wmwl_drm_state_key_step(WmDrmRuntime *state, uint32_t code,
+    uint32_t pressed, uint32_t mods_valid, uint32_t mods);
+extern uint32_t wmwl_drm_state_release_keys(WmDrmRuntime *state, uint32_t *out,
+    size_t out_len);
+extern uint32_t wmwl_drm_state_pad_queue_allowed(WmDrmRuntime *state,
+    uint32_t pressed, uint32_t session_locked);
+extern uint32_t wmwl_drm_state_pad_keep(WmDrmRuntime *state, uint64_t serial,
+    uint32_t session_locked);
+extern uint32_t wmwl_drm_state_reprobe_allowed(WmDrmRuntime *state);
+
 static WmDrm *drm_of(uint64_t handle) {
     /* The DRM and Wayland services share one session handle. */
     if (handle != host_handle()) return NULL;
@@ -410,10 +437,9 @@ static void drm_mark_all(WmDrm *d) {
 /* --- session event queue ------------------------------------------------- */
 
 static void drm_push_session_event(WmDrm *d, uint32_t kind) {
-    /* Seat callbacks already performed the suspend/resume. Blood only
-     * needs the final ownership and whether connectors changed. */
-    if (kind == WMDRM_SESSION_EVENT_HOTPLUG) d->hotplug_pending = 1;
-    else d->seat_event = kind;
+    /* Seat callbacks already performed the suspend/resume. Blood owns the
+     * coalesced event queue and whether connectors changed. */
+    wmwl_drm_session_push(&d->runtime, kind);
 }
 
 /* Coalesce device and connector changes across the seat. The Blood session
@@ -457,7 +483,7 @@ static void drm_restore_outputs(WmDrm *d);
 static void drm_seat_enable(struct libseat *seat, void *data) {
     (void)seat;
     WmDrm *d = data;
-    d->session_active = 1;
+    wmwl_drm_state_set_active(&d->runtime, 1u);
     if (d->li != NULL) libinput_resume(d->li);
     /* Master was re-acquired: re-commit every output that has a buffer, then
      * repaint. The Blood session state machine marks the repaint. */
@@ -482,11 +508,9 @@ static void drm_retire_flip(WmDrmOut *o) {
  * suspends. Their physical releases may happen on a different VT. */
 static void drm_release_keys(WmDrm *d, WmwlHost *h) {
     shortcut_cancel(h);
-    for (uint32_t code = 0; code < WM_KEY_STATE_CAP; ++code) {
-        if (!d->held_keys[code]) continue;
-        d->held_keys[code] = 0;
-        host_key(h, code, 0);
-    }
+    uint32_t codes[WM_KEY_STATE_CAP];
+    uint32_t n = wmwl_drm_state_release_keys(&d->runtime, codes, WM_KEY_STATE_CAP);
+    for (uint32_t i = 0; i < n; ++i) host_key(h, codes[i], 0);
     if (h->xkb_state) {
         xkb_state_update_mask(h->xkb_state, 0, 0, h->mods_locked, 0, 0, h->mods_group);
         drm_send_modifiers(h);
@@ -496,7 +520,7 @@ static void drm_release_keys(WmDrm *d, WmwlHost *h) {
 static void drm_seat_disable(struct libseat *seat, void *data) {
     WmDrm *d = data;
     drm_lease_finish_all();
-    d->session_active = 0;
+    wmwl_drm_state_set_active(&d->runtime, 0u);
     drm_lease_refresh();
     drm_release_keys(d, &g_host);
     if (d->li != NULL) libinput_suspend(d->li);
@@ -1171,7 +1195,7 @@ static void drm_retire_outputs(WmDrm *d, uint32_t keep) {
     for (int i = 0; i < d->out_count; i++) {
         WmDrmOut *o = &d->outs[i];
         if (!o->in_use || (keep & (1u << i))) continue;
-        if (o->crtc_index >= 0 && d->session_active)
+        if (o->crtc_index >= 0 && d->runtime.session_active)
             drmModeSetCrtc(o->fd, d->crtcs[o->crtc_index].id, 0, 0, 0, NULL, 0, NULL);
         drm_release_scanout(d, o);
         memset(o, 0, sizeof *o);
@@ -1778,17 +1802,16 @@ static void drm_send_modifiers(WmwlHost *h) {
     modifiers_send(h);
 }
 
-extern uint32_t wmwl_switch_vt(uint32_t code, uint32_t mods);
-
 static void drm_queue_pad_binding(WmDrm *d, WmwlHost *h, struct libinput_device *dev,
                                   uint32_t button, int pressed) {
-    if (!pressed || !d->session_active || (h->session_lock && h->session_lock->active)) return;
+    uint32_t locked = (h->session_lock && h->session_lock->active) ? 1u : 0u;
+    if (!wmwl_drm_state_pad_queue_allowed(&d->runtime, pressed ? 1u : 0u, locked)) return;
     for (int i = 0; i < d->input_dev_count; i++) {
         if (d->input_devs[i] != dev) continue;
         WmwlEvent press = event_new(WM_EVENT_TABLET_PAD_PRESS, 0);
         press.button = button;
         press.mode = (uint32_t)i;
-        press.serial = d->input_generation;
+        press.serial = d->runtime.input_generation;
         push_event(h, press);
         return;
     }
@@ -1797,16 +1820,20 @@ static void drm_queue_pad_binding(WmDrm *d, WmwlHost *h, struct libinput_device 
 /* Only keys passed to XKB own a release. This also suppresses the
  * function-key release after a VT request and late releases on resume. */
 static uint32_t drm_keyboard_event(WmDrm *d, WmwlHost *h, uint32_t code, int pressed) {
-    if (!d->session_active || code >= WM_KEY_STATE_CAP || d->held_keys[code] == pressed) return 0;
-    uint32_t vt = pressed && h->xkb_state ? wmwl_switch_vt(code, x11_mods_of(h->xkb_state)) : 0;
-    if (vt) {
+    uint32_t mods_valid = h->xkb_state != NULL ? 1u : 0u;
+    uint32_t mods = h->xkb_state != NULL ? x11_mods_of(h->xkb_state) : 0u;
+    uint64_t plan = wmwl_drm_state_key_step(
+        &d->runtime, code, pressed ? 1u : 0u, mods_valid, mods);
+    uint32_t action = (uint32_t)plan;
+    if ((action & WMDRM_KEY_ACT_VT) != 0u) {
         shortcut_cancel(h);
-        return vt;
+        return (uint32_t)(plan >> 32u);
     }
-    d->held_keys[code] = pressed;
-    host_key(h, code, pressed);
-    drm_send_modifiers(h);
-    mark_dirty(h);
+    if ((action & WMDRM_KEY_ACT_SEND) != 0u) {
+        host_key(h, code, pressed);
+        drm_send_modifiers(h);
+        mark_dirty(h);
+    }
     return 0;
 }
 
@@ -1823,7 +1850,7 @@ static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
         }
         drm_tablet_register_device(d, dev);
         drm_lid_device_added(d, dev);
-        d->devices_changed = 1;
+        wmwl_drm_state_device_added(&d->runtime);
         return;
     case LIBINPUT_EVENT_DEVICE_REMOVED:
         if (libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_KEYBOARD))
@@ -1832,7 +1859,7 @@ static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
             if (d->input_devs[i] == dev) {
                 d->input_devs[i] = d->input_devs[d->input_dev_count - 1];
                 d->input_dev_count--;
-                d->input_generation++;
+                wmwl_drm_state_device_removed(&d->runtime, 1u);
                 break;
             }
         }
@@ -2490,7 +2517,7 @@ int32_t wmwl_drm_flush(uint64_t handle) {
     if (d == NULL) return 0;
     WmwlHost *h = host_of(handle);
     if (!h) return 0;
-    if (!d->session_active) {
+    if (!d->runtime.session_active) {
         wl_display_flush_clients(h->display);
         return 1;
     }
@@ -2503,15 +2530,13 @@ int32_t wmwl_drm_poll_event(uint64_t handle, WmwlEvent *ev) {
     WmwlHost *h = &g_host;
     /* Render once at runtime flush, after the queued input is applied. */
     host_pump_events(h);
-    if (d->seat_event || d->hotplug_pending) return -2; /* drain before popping input */
-    if (d->devices_changed) {
-        d->devices_changed = 0;
-        return -1; /* reapply Blood device rules before the first input */
-    }
+    int32_t gate = wmwl_drm_state_poll_gate(&d->runtime);
+    if (gate != 0) return gate;
     while (pop_event(h, ev)) {
         if (ev->kind == WM_EVENT_TABLET_PAD_PRESS &&
-            (ev->serial != d->input_generation || !d->session_active ||
-             (h->session_lock && h->session_lock->active))) continue;
+            !wmwl_drm_state_pad_keep(
+                &d->runtime, ev->serial,
+                (h->session_lock && h->session_lock->active) ? 1u : 0u)) continue;
         return 1;
     }
     return 0;
@@ -2554,20 +2579,13 @@ uint32_t wmwl_drm_outputs(uint64_t handle, WmDrmOutput *out, size_t out_len) {
 uint32_t wmwl_drm_take_session_event(uint64_t handle) {
     WmDrm *d = drm_of(handle);
     if (d == NULL) return 0;
-    if (d->seat_event) {
-        uint32_t kind = d->seat_event;
-        d->seat_event = 0;
-        return kind;
-    }
-    if (!d->hotplug_pending) return 0;
-    d->hotplug_pending = 0;
-    return WMDRM_SESSION_EVENT_HOTPLUG;
+    return wmwl_drm_state_take_event(&d->runtime);
 }
 
 uint32_t wmwl_drm_session_state(uint64_t handle) {
     WmDrm *d = drm_of(handle);
     if (d == NULL) return 0;
-    return d->session_active ? 1u : 0u;
+    return d->runtime.session_active ? 1u : 0u;
 }
 
 int32_t wmwl_drm_repaint(uint64_t handle) {
@@ -2580,7 +2598,7 @@ int32_t wmwl_drm_repaint(uint64_t handle) {
 int32_t wmwl_drm_reprobe(uint64_t handle) {
     WmDrm *d = drm_of(handle);
     if (d == NULL) return 0;
-    if (!d->session_active) return 0;
+    if (!wmwl_drm_state_reprobe_allowed(&d->runtime)) return 0;
     WmDrm *next = calloc(1, sizeof *next);
     if (!next) return 0;
     next->drm_fd = d->drm_fd;
@@ -2711,7 +2729,7 @@ int32_t wmwl_drm_set_mode(uint64_t handle, uint32_t index, uint32_t mode_index) 
     WmDrmConn *connector = &d->conns[output->conn_index];
     if (mode_index >= (uint32_t)connector->mode_count) return 0;
     if (mode_index == (uint32_t)connector->mode_index) return 1;
-    if (!d->session_active || !output->enabled) return 0;
+    if (!d->runtime.session_active || !output->enabled) return 0;
     if (output->flip_cookie) {
         struct pollfd fd = { .fd = d->drm_fd, .events = POLLIN };
         if (poll(&fd, 1, 100) <= 0 || !(fd.revents & POLLIN)) return 0;
@@ -2799,7 +2817,7 @@ int32_t wmwl_drm_set_output_enabled(uint64_t handle, uint32_t index, int32_t ena
     // Disabling detaches the CRTC even if we still own its front buffer.
     o->needs_modeset = 1;
     o->dirty = 0;
-    if (d->session_active &&
+    if (d->runtime.session_active &&
         drmModeSetCrtc(o->fd, d->crtcs[o->crtc_index].id, 0, 0, 0, NULL, 0, NULL) == 0)
         drm_retire_flip(o);
     drm_relayout(d);
@@ -2992,7 +3010,7 @@ int32_t wmwl_test_drm_frame(uint64_t handle, int32_t active, int32_t dirty,
                             int32_t accepted, int32_t blocked, int32_t *out, size_t count) {
     WmwlHost *h = host_of(handle);
     if (!h || !g_test_drm_active || !out || count < 3) return 0;
-    g_test_drm.session_active = active;
+    wmwl_drm_state_set_active(&g_test_drm.runtime, active != 0 ? 1u : 0u);
     test_submit_ok = accepted;
     test_submit_blocked = blocked;
     test_submit_calls = 0;
@@ -3010,13 +3028,13 @@ int32_t wmwl_test_drm_vt_keys(uint64_t handle) {
     WmDrm *d = drm_of(handle);
     WmwlHost *h = &g_host;
     if (d != &g_test_drm || !h->xkb_state) return 0;
-    d->session_active = 1;
+    wmwl_drm_state_set_active(&d->runtime, 1u);
     drm_keyboard_event(d, h, 29, 1); /* left Ctrl */
     drm_keyboard_event(d, h, 56, 1); /* left Alt */
     if (drm_keyboard_event(d, h, 61, 1) != 3) return 0; /* F3 */
-    d->session_active = 0;
+    wmwl_drm_state_set_active(&d->runtime, 0u);
     drm_release_keys(d, h);
-    d->session_active = 1;
+    wmwl_drm_state_set_active(&d->runtime, 1u);
     drm_keyboard_event(d, h, 61, 0);
     drm_keyboard_event(d, h, 29, 0);
     drm_keyboard_event(d, h, 56, 0);
@@ -3042,18 +3060,18 @@ int32_t wmwl_test_drm_pad_queue(uint64_t handle) {
     struct libinput_device *device = (void *)&event;
     d->input_dev_count = 2;
     d->input_devs[1] = device;
-    d->session_active = 1;
+    wmwl_drm_state_set_active(&d->runtime, 1u);
     drm_queue_pad_binding(d, h, device, 7, 0);
     drm_queue_pad_binding(d, h, device, 8, 1);
     int ok = wmwl_drm_poll_event(handle, &event) == 1 &&
              event.kind == WM_EVENT_TABLET_PAD_PRESS && event.mode == 1 && event.button == 8;
     drm_queue_pad_binding(d, h, device, 9, 1);
-    ++d->input_generation;
+    wmwl_drm_state_device_removed(&d->runtime, 1u);
     ok &= wmwl_drm_poll_event(handle, &event) == 0;
     drm_queue_pad_binding(d, h, device, 10, 1);
-    d->session_active = 0;
+    wmwl_drm_state_set_active(&d->runtime, 0u);
     ok &= wmwl_drm_poll_event(handle, &event) == 0;
-    d->session_active = 1;
+    wmwl_drm_state_set_active(&d->runtime, 1u);
     drm_queue_pad_binding(d, h, device, 11, 1);
     h->session_lock = &lock;
     ok &= wmwl_drm_poll_event(handle, &event) == 0;
@@ -3277,7 +3295,7 @@ int wmwl_drm_lease_has_card(void) {
  * of the KMS card. A dup of either our master or sync fd shares handles. */
 int wmwl_drm_lease_discovery_fd(void) {
     WmDrm *d = &g_drm;
-    if (!d->open || !d->session_active || d->drm_fd < 0 || !drmIsMaster(d->drm_fd)) return -1;
+    if (!d->open || !d->runtime.session_active || d->drm_fd < 0 || !drmIsMaster(d->drm_fd)) return -1;
     int fd = open(d->drm_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return -1;
     struct stat card, opened;
@@ -3297,7 +3315,7 @@ int32_t wmwl_drm_lease_connector_count(void) {
 int32_t wmwl_drm_lease_connector_info(int32_t index, uint32_t *id,
                                       char *name, size_t name_cap,
                                       char *desc, size_t desc_cap) {
-    if (!g_drm.open || !g_drm.session_active || index < 0 || index >= g_drm.conn_count) return 0;
+    if (!g_drm.open || !g_drm.runtime.session_active || index < 0 || index >= g_drm.conn_count) return 0;
     WmDrmConn *c = &g_drm.conns[index];
     if (c->fd != g_drm.drm_fd || !c->non_desktop || c->lessee || c->crtc_index < 0 ||
         !g_drm.crtcs[c->crtc_index].plane_id) return 0;
@@ -3313,7 +3331,7 @@ int32_t wmwl_drm_lease_create(const uint32_t *connector_ids, uint32_t count, uin
     if (!g_drm.open || g_drm.drm_fd < 0 || connector_ids == NULL || count == 0u) return -1;
     /* Lease only kernel-designated non-desktop heads. They never enter
      * compositor scanout and each has a dedicated CRTC and primary plane. */
-    if (!g_drm.session_active || count > WMDRM_MAX_OUTPUTS ||
+    if (!g_drm.runtime.session_active || count > WMDRM_MAX_OUTPUTS ||
         (g_host.session_lock && g_host.session_lock->active)) return -1;
     uint32_t objects[WMDRM_MAX_OUTPUTS * 3];
     WmDrmConn *selected[WMDRM_MAX_OUTPUTS];

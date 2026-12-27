@@ -1,0 +1,209 @@
+namespace instantwm
+
+// DRM host runtime state and policy extracted from wayland_drm.c: VT session
+// event coalescing, keyboard held-key/VT-switch handling, seat input gating
+// and hotplug/reprobe bookkeeping. Live seat/input/KMS objects stay in C.
+
+pub const DRM_KEY_STATE_CAP: u64 = 1024u64
+
+pub const DRM_KEY_ACT_NONE: u32 = 0u32
+pub const DRM_KEY_ACT_SEND: u32 = 1u32
+pub const DRM_KEY_ACT_VT: u32 = 2u32
+
+pub const DRM_POLL_GATE_IDLE: i32 = 0i32
+pub const DRM_POLL_GATE_DEVICES: i32 = -1i32
+pub const DRM_POLL_GATE_DRAIN: i32 = -2i32
+
+// Mirrors WmDrmRuntime in wayland_drm.c. held_keys is one byte per evdev key
+// code (0 released / 1 held); input_generation invalidates queued pad presses.
+@repr(C)
+pub struct DrmHostRuntime {
+    pub session_active: u32,
+    pub seat_event: u32,
+    pub hotplug_pending: u32,
+    pub devices_changed: u32,
+    pub input_generation: u64,
+    pub held_keys: [u8; 1024],
+}
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct DrmKeyDecision {
+    pub held: u8,
+    pub action: u32,
+    pub vt: u32,
+}
+
+/// Coalesce session notifications: hotplug ORs a pending flag, pause/resume
+/// replaces the single latest seat event.
+pub fn drm_session_event_push(seat_event: u32, hotplug: bool, kind: u32) -> (u32, bool) {
+    if kind == DRM_SESSION_EVENT_HOTPLUG {
+        (seat_event, true)
+    } else {
+        (kind, hotplug)
+    }
+}
+
+/// Take the next queued session event: seat pause/resume first, then hotplug.
+pub fn drm_session_event_take(seat_event: u32, hotplug: bool) -> (u32, u32, bool) {
+    if seat_event != 0u32 {
+        (seat_event, 0u32, hotplug)
+    } else if hotplug {
+        (DRM_SESSION_EVENT_HOTPLUG, 0u32, false)
+    } else {
+        (0u32, 0u32, hotplug)
+    }
+}
+
+/// Poll-time precedence: drain session events before reporting a device-list
+/// reconfigure. The device flag is consumed only when it is reported.
+pub fn drm_poll_gate_decision(
+    seat_event: u32, hotplug: bool, devices_changed: bool,
+) -> (i32, bool) {
+    if seat_event != 0u32 || hotplug {
+        (DRM_POLL_GATE_DRAIN, false)
+    } else if devices_changed {
+        (DRM_POLL_GATE_DEVICES, true)
+    } else {
+        (DRM_POLL_GATE_IDLE, false)
+    }
+}
+
+/// Shared key event transition. A press whose modifiers match a VT chord is
+/// cancelled without entering held state; duplicate presses/releases and
+/// events while paused are ignored.
+pub fn drm_keyboard_transition(
+    active: bool, code: u32, code_valid: bool, held: u8, pressed: bool,
+    mods_valid: bool, mods: u16,
+) -> DrmKeyDecision {
+    let want: u8 = if pressed { 1u8 } else { 0u8 }
+    if !active || !code_valid || held == want {
+        return DrmKeyDecision { held: held, action: DRM_KEY_ACT_NONE, vt: 0u32 }
+    }
+    if pressed && mods_valid {
+        let vt = drm_switch_vt(code, mods)
+        if vt != 0u32 {
+            return DrmKeyDecision { held: held, action: DRM_KEY_ACT_VT, vt: vt }
+        }
+    }
+    DrmKeyDecision { held: want, action: DRM_KEY_ACT_SEND, vt: 0u32 }
+}
+
+/// Clear held key flags in ascending code order and report each released code
+/// up to `out` capacity.
+pub fn drm_release_held_keys(mut held: [u8], mut out: [u32]) -> u32 {
+    let n: u32 = 0u32
+    let i: u64 = 0u64
+    while i < held.len() {
+        if held[i] != 0u8 {
+            held[i] = 0u8
+            if n.to_u64() < out.len() {
+                out[n.to_u64()] = i.to_u32()
+                n += 1u32
+            }
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Tablet pad button bindings only queue presses while the seat is active and
+/// un-locked; releases and lock-screen input are discarded.
+pub fn drm_pad_queue_decision(pressed: bool, active: bool, session_locked: bool) -> bool {
+    pressed && active && !session_locked
+}
+
+/// Queued pad presses carry the input generation of their device list.
+pub fn drm_pad_keep_decision(
+    serial: u64, generation: u64, active: bool, session_locked: bool,
+) -> bool {
+    serial == generation && active && !session_locked
+}
+
+/// Removing a tracked libinput device advances the generation that queued
+/// tablet-pad presses carry; an unknown device leaves it unchanged.
+pub fn drm_device_removed_generation(generation: u64, found: bool) -> u64 {
+    if found { generation + 1u64 } else { generation }
+}
+
+@c_fn("wmwl_drm_session_push")
+pub fn drm_session_push_host(mut state: DrmHostRuntime, kind: u32) {
+    let (seat, hotplug) = drm_session_event_push(
+        state.seat_event, state.hotplug_pending != 0u32, kind)
+    state.seat_event = seat
+    state.hotplug_pending = if hotplug { 1u32 } else { 0u32 }
+}
+
+@c_fn("wmwl_drm_state_set_active")
+pub fn drm_state_set_active_host(mut state: DrmHostRuntime, active: u32) {
+    state.session_active = if active != 0u32 { 1u32 } else { 0u32 }
+}
+
+@c_fn("wmwl_drm_state_take_event")
+pub fn drm_state_take_event_host(mut state: DrmHostRuntime) -> u32 {
+    let (event, seat, hotplug) = drm_session_event_take(
+        state.seat_event, state.hotplug_pending != 0u32)
+    state.seat_event = seat
+    state.hotplug_pending = if hotplug { 1u32 } else { 0u32 }
+    event
+}
+
+@c_fn("wmwl_drm_state_poll_gate")
+pub fn drm_state_poll_gate_host(mut state: DrmHostRuntime) -> i32 {
+    let (gate, consume) = drm_poll_gate_decision(
+        state.seat_event, state.hotplug_pending != 0u32, state.devices_changed != 0u32)
+    if consume { state.devices_changed = 0u32 }
+    gate
+}
+
+@c_fn("wmwl_drm_state_device_added")
+pub fn drm_state_device_added_host(mut state: DrmHostRuntime) {
+    state.devices_changed = 1u32
+}
+
+@c_fn("wmwl_drm_state_device_removed")
+pub fn drm_state_device_removed_host(mut state: DrmHostRuntime, found: u32) {
+    state.input_generation = drm_device_removed_generation(
+        state.input_generation, found != 0u32)
+}
+
+@c_fn("wmwl_drm_state_key_step")
+pub fn drm_state_key_step_host(
+    mut state: DrmHostRuntime, code: u32, pressed: u32,
+    mods_valid: u32, mods: u32,
+) -> u64 {
+    if code.to_u64() >= DRM_KEY_STATE_CAP { return 0u64 }
+    let idx = code.to_u64()
+    let held = state.held_keys[idx]
+    let decision = drm_keyboard_transition(
+        state.session_active != 0u32, code, true, held,
+        pressed != 0u32, mods_valid != 0u32, mods.to_u16())
+    state.held_keys[idx] = decision.held
+    decision.action.to_u64() | (decision.vt.to_u64() << 32u64)
+}
+
+@c_fn("wmwl_drm_state_release_keys")
+pub fn drm_state_release_keys_host(mut state: DrmHostRuntime, mut out: [u32]) -> u32 {
+    drm_release_held_keys(mut state.held_keys, mut out)
+}
+
+@c_fn("wmwl_drm_state_pad_queue_allowed")
+pub fn drm_state_pad_queue_allowed_host(
+    state: DrmHostRuntime, pressed: u32, session_locked: u32,
+) -> u32 {
+    if drm_pad_queue_decision(pressed != 0u32, state.session_active != 0u32,
+                              session_locked != 0u32) { 1u32 } else { 0u32 }
+}
+
+@c_fn("wmwl_drm_state_pad_keep")
+pub fn drm_state_pad_keep_host(
+    state: DrmHostRuntime, serial: u64, session_locked: u32,
+) -> u32 {
+    if drm_pad_keep_decision(serial, state.input_generation,
+                             state.session_active != 0u32,
+                             session_locked != 0u32) { 1u32 } else { 0u32 }
+}
+
+@c_fn("wmwl_drm_state_reprobe_allowed")
+pub fn drm_state_reprobe_allowed_host(state: DrmHostRuntime) -> u32 {
+    if state.session_active != 0u32 { 1u32 } else { 0u32 }
+}
