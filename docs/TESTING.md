@@ -130,6 +130,10 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `WorkspaceProtocolModel` | Request queue, commit batches, create/remove, active fallback and sync | Two items/actions, bounded seq; strings and resource lifetimes stay C |
 | `ImageCaptureModel` | Session source/constraints, frame reuse/attach/capture/complete and cursor lifecycle | One capture or cursor session, fixed buffer descriptors; GL/pixel/resource lifetimes stay C |
 | `ViewportValidationModel` | Viewport source/destination/buffer error order | One surface state; live wl_resource and buffer contents stay C |
+| `LayerShellModel` | set_layer pending, commit, same-layer, invalid-layer, clear and get_layer_surface validation | Four layers, one pending slot and eight validation patterns; live wl_resource pointers stay in C |
+| `LockPolicyModel` | Lock request/refusal, release, lock-surface add/remove/gone, focus precedence and teardown | Two lock tokens and surface ids, one output surface slot; pointer identity and protocol errors stay in C |
+| `IdleNotifierModel` | Create, activity, timeout, inhibit/uninhibit and disable transitions | Two inhibitor resources and one notification with symbolic 50/200 ms clock; timers and wire sends stay in C |
+| `ScreencopyFrameModel` | Copy transition, buffer format/size rejection and already-used refusal | One frame used flag plus valid/invalid buffer result; region clamping tested directly; shm/GL stays in C |
 | `CommitSchedule` | FIFO, timed commits and buffer replacement | Two buffer identities |
 | `ClientStartup` | Bind, enter, leave, layout, selection updates and withdrawal | One client. Native configure and clipboard roundtrips check wire events and stale offers |
 | `ApprovalModel` | Edit, reject conflicts, allow, cancel and late replies | One shortcut. Native D-Bus tests check grants and cancellation |
