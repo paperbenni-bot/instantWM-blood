@@ -53,8 +53,8 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 
 | File | Owns | Notes |
 |---|---|---|
-| `core/types.blood` | `Point`, `Size`, `Rect`, `Insets`, tag masks/refinement types, `Direction`, `SnapPosition`, modifier masks, keysyms, `SizeHints`, `Rgba` | no model/runtime deps; `TagMask` bit 20 is scratchpad |
-| `core/geom.blood` | shared saturating numeric helpers | tiny; call sites may keep local copies |
+| `core/types.blood` | `Point`, `Size`, `Rect`, `Insets`, tag bitmask helpers, `Direction`, `SnapPosition`, modifier masks, keysyms, `SizeHints`, `Rgba` | no model/runtime deps; tag bit 20 is scratchpad |
+| `core/geom.blood` | shared numeric helpers (saturating add, min/max/clamp/abs/round/ceil, FNV hash step) | shared by all modules |
 | `core/model.blood` | `Client`, `Monitor`, `Model`, `ClientMode`/`Presentation`, scratchpad snapshots, `Effect` enum, `vec_without` | each `Monitor` owns its clients; `Effect` is the runtime->backend output vocabulary |
 | `core/core_state.blood` | `CoreState` (model + config + mode + focus memory + pending hides/tmp rules + status) | modes: Default/Overview/PlacementSession/Named |
 | `core/keyboard.blood` | binding scope selection, key resolution, numlock cleanup, mode reset, passive bindings | `handle_keysym` is called by runtime |
@@ -149,7 +149,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/monitor_policy.blood` | `[monitors]` patch resolution, mode matching, mirror fit ladder, output layout/compaction | pure data decisions |
 | `backend/xwayland.blood` | display parsing/paths, window classification, ICCCM WM_STATE, `_NET_WM_STATE` decode, `XwlHost` service | C peer: `wayland_xwayland.c` |
 | `backend/systray.blood` | XEmbed tray model/layout, atoms, C bridge (`@c_fn` callbacks + `XEmbedTrayCState`) | C peer: `x11_tray.c` |
-| `wayland_drm.blood` | `DrmHost`/`WaylandDrmBackend` layer | C peer: `wayland_drm.c`; hardware TODO(hw) |
+| `wayland_drm.blood` | DRM monitor-config policy (`drm_apply_monitor_config`) | C peer: `wayland_drm.c`; hardware TODO(hw) |
 | `backend/drm_layout.blood` | connector -> CRTC assignment, output layout/pointer hit regions, connector type/name tables | pure |
 | `backend/drm_policy.blood` | DRM seat name, mode/plane selection, VT session state machine, lid policy | pure |
 | `backend/drm_input.blood` | libinput device configuration mapping and touch mapping/config transport payloads | pure |
@@ -208,7 +208,7 @@ functions are the C ABI; keep Blood declarations and C definitions in sync.
 ```
 C host event pump (x11_core.c / wayland_core.c)
   -> extern service XcbHost / WlHost (backend/x11.blood / backend/wayland.blood)
-  -> backend layer (X11Backend / WaylandBackend / WaylandDrmBackend)
+  -> backend layer (X11Backend / WaylandBackend(.Nested|.Drm))
        translates wire events into BackendEvent
   -> Runtime.handle_event (runtime/runtime.blood)
        mutates CoreState via pure wm/* + layout/* functions
@@ -265,8 +265,8 @@ Secondary paths:
 
 - **Effect service** (`pub service Backend` / `TextMetrics` in
   `runtime/backend.blood`): swapped in tests with `provide { FakeBackendLive }`
-  or `TextMetrics.Approx`; production provides `X11Backend`, `WaylandBackend`,
-  `WaylandDrmBackend` and matching text metrics layers.
+  or `TextMetrics.Approx`; production provides `X11Backend`, `WaylandBackend`
+  (`.Nested` / `.Drm` mode) and matching text metrics layers.
 - **Extern services** wrap C shims: `XcbHost` (`backend/x11.blood`),
   `WlHost` (`backend/wayland.blood`), `XwlHost` (`backend/xwayland.blood`),
   `DrmHost` (`wayland_drm.blood`), `DbusHost` (`dbus.blood`). Host effects are

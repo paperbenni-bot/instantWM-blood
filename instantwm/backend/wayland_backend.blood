@@ -426,16 +426,6 @@ pub fn wayland_backend_outputs(handle: u64) -> Vec<BackendOutput> needs { WlHost
     out
 }
 
-/// Resolve one output's planned assignment by name (None if absent).
-fn wayland_assignment_for(
-    assignments: Vec<OutputAssignment>, name: str,
-) -> Option<OutputAssignment> {
-    for a in assignments.view_of() {
-        if a.name == name { return .Some(a.clone()) }
-    }
-    Option<OutputAssignment>.None
-}
-
 /// Apply the `[monitors]` policy to the single nested output through the host
 /// output-management state: resolution/refresh (custom mode), scale,
 /// transform, position and enable. Returns the resulting active outputs.
@@ -474,7 +464,7 @@ pub fn wayland_apply_monitor_config(
             .Some(p) => p,
             .None => MonitorCfgPatch.new(),
         }
-        let assignment = match wayland_assignment_for(assignments.clone(), o.name.clone()) {
+        let assignment = match output_assignment_by_name(assignments.clone(), o.name.clone()) {
             .Some(a) => a,
             .None => OutputAssignment {
                 name: o.name.clone(),
@@ -671,7 +661,14 @@ pub fn wayland_sync_workspaces(
     )
 }
 
-pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
+@derive(std.Copy)
+pub enum WaylandBackendMode { Nested, Drm }
+
+pub fn WaylandBackendMode.is_drm(mode: WaylandBackendMode) -> bool {
+    match mode { .Drm => true, .Nested => false }
+}
+
+pub layer WaylandBackend(handle: u64, mode: WaylandBackendMode): Backend needs { WlHost } {
     // Install the C-callable host hooks (C calls back into Blood for them).
     let hooks: u64 = host_hooks_install()
     let bars: std.cell.Cell<WlBarList> = std.cell.Cell.new(WlBarList.empty())
@@ -679,6 +676,10 @@ pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
     let colors: std.cell.Cell<BackendColors> = std.cell.Cell.new(BackendColors.default())
     let borders: std.cell.Cell<WlBorderState> = std.cell.Cell.new(WlBorderState.empty())
     let focused: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
+    let session: std.cell.Cell<DrmSessionState> = std.cell.Cell.new(DrmSessionState.new())
+    let input_rules: std.cell.Cell<DrmInputRules> = std.cell.Cell.new(drm_input_rules(Map.new()))
+    let lid_policy: std.cell.Cell<LidPolicyState> = std.cell.Cell.new(LidPolicyState.new())
+    let lid_last: std.cell.Cell<i32> = std.cell.Cell.new(LID_STATE_UNKNOWN)
     let ewmh_hash: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
     let ewmh_names_hash: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
     let workspace_state_hash_cell: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
@@ -687,22 +688,71 @@ pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
     let visibility_hash: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
 
     fn fd() -> i32 {
+        let is_drm = WaylandBackendMode.is_drm(mode)
         if hooks == 0u64 { return -1i32 }
-        WlHost.fd(handle)
+        if is_drm { WlHost.drm_fd(handle) } else { WlHost.fd(handle) }
     }
 
     fn next_event() -> Option<BackendEvent> {
+        let is_drm = WaylandBackendMode.is_drm(mode)
+        if is_drm {
+            // Notice libinput lid transitions without a hardware event queue:
+            // the host aggregates switch state; surface changes as RandrChanged.
+            let lid = WlHost.drm_lid_state(handle)
+            let prev_lid = std.cell.Cell.get(lid_last)
+            if lid >= 0i32 && lid != prev_lid {
+                std.cell.Cell.set(lid_last, lid)
+                if prev_lid >= 0i32 {
+                    return Option<BackendEvent>.Some(.RandrChanged)
+                }
+            }
+        }
         let ev: WmwlEvent = WmwlEvent.zero()
-        if WlHost.poll_event(handle, mut ev) != 1i32 {
-            return Option<BackendEvent>.None
+        if is_drm {
+            let result = WlHost.drm_poll_event(handle, mut ev)
+            while result == DRM_POLL_DEVICES || result == DRM_POLL_SESSION {
+                if result == DRM_POLL_DEVICES {
+                    drm_configure_devices(handle, std.cell.Cell.get(input_rules))
+                } else {
+                    // A reprobe queues RandrChanged. Drain before sleeping so
+                    // connector changes do not have to wait for another key.
+                    let st = std.cell.Cell.get(session)
+                    let kind = WlHost.drm_take_session_event(handle)
+                    while kind != DRM_SESSION_EVENT_NONE {
+                        DrmSessionState.step(mut st, kind)
+                        kind = WlHost.drm_take_session_event(handle)
+                    }
+                    let reprobe = DrmSessionState.take_reprobe(mut st)
+                    std.cell.Cell.set(session, st)
+                    if reprobe { let _ = WlHost.drm_reprobe(handle) }
+                }
+                result = WlHost.drm_poll_event(handle, mut ev)
+            }
+            if result != 1i32 { return Option<BackendEvent>.None }
+        } else {
+            if WlHost.poll_event(handle, mut ev) != 1i32 {
+                return Option<BackendEvent>.None
+            }
         }
         if ev.kind == WLEV_MOTION || ev.kind == WLEV_BUTTON_PRESS || ev.kind == WLEV_BUTTON_RELEASE {
             std.cell.Cell.set(pointer, WmwlPoint { x: ev.x, y: ev.y })
         }
+        if is_drm && ev.kind == WLEV_TABLET_PAD_PRESS {
+            let devices: [WmDrmInputDevice; 16] = [WmDrmInputDevice.zero(); 16]
+            let count = WlHost.drm_input_devices(handle, mut devices)
+            if ev.mode >= count || ev.mode >= 16u32 { return Option<BackendEvent>.None }
+            let device = devices[ev.mode.to_u64()]
+            return Option<BackendEvent>.Some(.TabletPadPress {
+                button: ev.button, device,
+            })
+        }
         wmwl_event_to_backend(ev, std.cell.Cell.get(bars))
     }
 
-    fn flush() { let _ = WlHost.flush(handle) }
+    fn flush() {
+        if WaylandBackendMode.is_drm(mode) { let _ = WlHost.drm_flush(handle) }
+        else { let _ = WlHost.flush(handle) }
+    }
 
     fn apply(effect: Effect) {
         match effect.clone() {
@@ -724,7 +774,12 @@ pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
     }
 
     fn apply_input_config(patches: Map<str, InputCfgPatch>) {
-        let _ = wayland_apply_input_config(handle, patches)
+        if WaylandBackendMode.is_drm(mode) {
+            let _ = wayland_apply_input_config(handle, patches.clone())
+            std.cell.Cell.set(input_rules, drm_apply_input_config(handle, patches))
+        } else {
+            let _ = wayland_apply_input_config(handle, patches)
+        }
     }
 
     fn apply_cursor_config(cfg: CursorCfg) {
@@ -758,19 +813,28 @@ pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
     }
 
     fn screen_rect() -> Rect {
+        let is_drm = WaylandBackendMode.is_drm(mode)
+        let fallback = Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }
         let scr: WmwlScreen = WmwlScreen { width: 0i32, height: 0i32 }
-        if WlHost.screen(handle, mut scr) != 1i32 {
-            return Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }
+        if is_drm {
+            if WlHost.drm_screen(handle, mut scr) != 1i32 { return fallback }
+        } else {
+            if WlHost.screen(handle, mut scr) != 1i32 { return fallback }
         }
         Rect { x: 0i32, y: 0i32, w: scr.width, h: scr.height }
     }
 
-    fn outputs() -> Vec<BackendOutput> { wayland_backend_outputs(handle) }
+    fn outputs() -> Vec<BackendOutput> {
+        if WaylandBackendMode.is_drm(mode) { drm_backend_outputs(handle) }
+        else { wayland_backend_outputs(handle) }
+    }
 
-    /// Monitor configuration policy for the nested host: project resolution,
-    /// refresh, scale, transform, position and enable onto the output state.
     fn apply_monitor_config(patches: Map<str, MonitorCfgPatch>) -> Vec<BackendOutput> {
-        wayland_apply_monitor_config(handle, patches)
+        if WaylandBackendMode.is_drm(mode) {
+            drm_apply_monitor_config(handle, patches, lid_policy)
+        } else {
+            wayland_apply_monitor_config(handle, patches)
+        }
     }
 
     fn read_props(win: u32) -> WindowProps {
@@ -794,35 +858,12 @@ pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
         wayland_paint_bar(handle, win, list)
     }
 
-    fn grab_bindings(binds: Vec<Keybind>, buttons: Vec<MouseBind>) {
-        // The compositor owns all input; the WM matches bindings itself as
-        // events arrive. Nothing to grab on the host.
-        let _ = binds.len()
-        let _ = buttons.len()
-    }
-
-    fn numlock_mask() -> u16 { 0u16 }
-
     fn pointer_location() -> Option<Point> {
         let p = std.cell.Cell.get(pointer)
         Option<Point>.Some(Point { x: p.x, y: p.y })
     }
 
     fn set_cursor(shape: u32) { let _ = WlHost.set_cursor(handle, shape) }
-
-    fn grab_server() {
-        // TODO: an active host pointer/keyboard grab would be needed to
-        // freeze the parent compositor's input; not implemented.
-    }
-
-    fn ungrab_server() {}
-
-    fn begin_interactive(win: u32, resize: bool) {
-        // TODO: implement via xdg_toplevel.move/resize with the last input
-        // serial once the host tracks it; the WM currently drives drags by
-        // applying Configure effects itself.
-        let _ = (win, resize)
-    }
 }
 
 /// Real bar text metrics from the Wayland host's FreeType font set.
@@ -838,7 +879,7 @@ pub fn wayland_paint_bar(handle: u64, win: u32, list: PaintList) needs { WlHost 
     for item in list.items.view_of() {
         match item {
             .Rect { x, y, w, h, color } => {
-                let _ = WlHost.draw_rect(handle, x, y, w, h, wl_paint_argb(color))
+                let _ = WlHost.draw_rect(handle, x, y, w, h, PaintColor.argb(color))
             }
             .Text { x, y, h, text, color, bg, role, clip_w } => {
                 let _ = bg
@@ -850,7 +891,7 @@ pub fn wayland_paint_bar(handle: u64, win: u32, list: PaintList) needs { WlHost 
                 // h <= 0: y is already a baseline.
                 let baseline = text_baseline(y, h, WlHost.font_height(handle, role_num),
                                              WlHost.font_ascent(handle, role_num))
-                let _ = WlHost.draw_text(handle, x, baseline, text, wl_paint_argb(color), role_num, clip_w)
+                let _ = WlHost.draw_text(handle, x, baseline, text, PaintColor.argb(color), role_num, clip_w)
             }
             .Blit { x, y, w, h, rgba } => {
                 let _ = WlHost.draw_image(handle, rgba.view_of(), x, y, w, h)
