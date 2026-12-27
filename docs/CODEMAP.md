@@ -35,9 +35,9 @@ instantwm/                 Blood WM package (entry: instantwm.main)
   portal_prompt_runtime.blood  instantMENU approval/edit/conflict prompt presentation
   wayland_drm.blood        DRM/KMS backend layer; drm_*.blood pure DRM policy/host helpers
   drm_routes.blood         local, PRIME and CPU copy routing, scanout identity
-  x11_*.c, wayland_*.c     C host shims (split from x11_host.c / wayland_host.c)
-  x11_host.h, wayland_host.h  shared private C interfaces + @repr(C) wire structs
-  dbus_host.c, host_text_util.c  libdbus-1 shim, shared text ABI adapters
+  backend/*_host.blood     Blood FFI host implementations (direct xcb/Xlib/Wayland/EGL/DRM/libdbus FFI)
+  x11_host.h, wayland_host.h  shared C ABI contracts + @repr(C) host wire structs
+  host_text_util.h, *_tests.c  inline C test helpers and independent native test clients
   *_tests.blood            tests beside the code; test_fixtures_tests.blood is the shared fixture library
   bench/                   microbenchmarks + round-trip tests (see bench/README.md)
   fuzz/                    property/fuzz-style stress tests (VM)
@@ -138,7 +138,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/x11_randr.blood` | RandR apply ordering, geometry, refresh and lid suppression | pure planning and native XCB calls |
 | `backend/wayland.blood` | `WlHost` extern service, Wayland wire structs/events, pure protocol policy (xdg positioner, layer reserves, idle, cursor, selection MIME, activation, text input, popup, capture, scale, buffer draw mode) | mirrors `wayland_host.h`; `wl_*` exports are called by backends/DRM |
 | `backend/wayland_backend.blood` | `WaylandBackend`/`WaylandTextMetrics` layers, `apply_wayland_effect`, `wayland_scroll_factor_x10000`/`wayland_apply_input_config`, bar creation | uses `WlHost`; shared border/effect helpers use `wayland_*`; live `[input.*]` scroll factor |
-| `backend/wayland_scene.blood` | pure hit-test mirror of `wayland_core.c` plus shared visibility, bar-pick and band-order decisions (`WmwlSceneItem`, layer constants) | native test cross-checks C; production hit walk consumes Blood band tokens |
+| `backend/wayland_scene.blood` | pure hit-test mirror of `core_host.blood` plus shared visibility, bar-pick and band-order decisions (`WmwlSceneItem`, layer constants) | native tests cross-check the Blood host scene walk; production hit walk consumes Blood band tokens |
 | `backend/wayland_input_policy.blood` | `WaylandInputPolicy`/`WlInputHost` service: deferred touch claim verdict + host touch bridge | Complete touch delivery host in `touch_host.blood` |
 | `backend/tablet_policy.blood` | libinput tablet/pad translation, integer reference helpers, bus-string mapping | pure helpers; live tablet devices in `drm_host_impl.blood` |
 | `backend/wayland_commit.blood` | toplevel lifecycle, FIFO and timer wait decisions, pure buffer model | `wayland_lifecycle_tests.blood` and native snapshots |
@@ -160,7 +160,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/window_policy.blood` | Wayland window props flags and map/unmap/presentation visibility transitions; complete flat window API Blood FFI host in `window_host.blood` | Legacy host/surface fields via generated accessors; C resource/layout helpers called through FFI |
 | `backend/text_input.blood` | Text-input pending/latched state, input-method handshake and popup placement; complete Blood FFI protocol host in `text_input_host.blood` | Resources, string bytes, keymap fds and pixels managed in Blood FFI host; native clients in `wayland_text_input_tests.c` |
 | `backend/data_device.blood` | Data-device/primary-selection/drag-and-drop policy: owner/broadcast delivery, clipboard read/write, offer lifecycle, drag focus/drop, data-control binding and source cleanup; complete Blood FFI protocol host in `data_host.blood` | Resources/MIME records/offers managed in Blood FFI host; fd transfer/bytes via direct FFI/existing C hooks |
-| `backend/fractional_scale.blood` | Pre-120ths fractional scale quantization | C peer: `wayland_extra.c`; output scale storage stays C |
+| `backend/fractional_scale.blood` | Pre-120ths fractional scale quantization | Complete host in `extra_host.blood`; output scale storage via generated host-field accessors |
 | `backend/xdg_shell.blood` | xdg-shell role/geometry/configure/positioner/popup policy transitions; complete xdg-shell Blood FFI host in `xdg_host.blood` | Models in `xdg_shell_tests.blood`, native tests in `xdg_shell_protocol_tests.blood` |
 | `backend/desktop_ext_lifecycle.blood` | xdg-toplevel-drag handshake, xdg-foreign export/import lifecycle, alpha/content/fifo/commit-timing surface transitions, tearing hint and presentation feedback policy; complete Blood FFI protocol host in `desktop_ext_host.blood` | Live resources/lists/strings, timers/buffers/GL and wire sends managed in Blood FFI host/C renderer |
 | `backend/surface_lifecycle.blood` | Surface role validation, pending/attach-hold/subsurface/layer/popup/teardown policy transitions and plans | Complete wl_surface/compositor/region/subcompositor/subsurface Blood FFI host in `surface_host.blood`; legacy host fields via generated accessors; native clients in `wayland_surface_tests.c` |
@@ -168,7 +168,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/dmabuf_policy.blood` | linux-dmabuf params/feedback, wl_drm probe/prime validation and linux-drm-syncobj surface transitions; complete DMA-BUF/wl_drm/syncobj Blood FFI host in `dmabuf_host.blood` | Models in `dmabuf_policy_tests.blood`, native tests in `dmabuf_policy_protocol_tests.blood` / `wayland_dmabuf_tests.c`; GL/EGL/libdrm calls via direct FFI |
 | `backend/dbus_policy.blood` | D-Bus host message gate/queue admission, bounded copy/drain/type/path/reply policy and client portal pending request/response classification; complete libdbus FFI host in `dbus_host.blood` | `dbus_runtime.blood` keeps portal pending state; models in `dbus_policy_tests.blood` |
 | `backend/tablet_state.blood` | tablet-v2 object lifecycle and seat binding, descriptors/capabilities, proximity/focus, cursor gating, pad source/axis state and version gates; complete tablet-v2 Blood FFI host in `tablet_host.blood` | Live resources/lists/coordinates and parent proxy forwarding managed in Blood FFI host; native clients in `wayland_tablet_tests.c` |
-| `backend/render_policy.blood` | Output transform/scale and mirror projection math, surface content size/UV crop, shm sampling/draw-mode policy, frame pacing/present bookkeeping, capture layout and alpha/visibility ordering | Complete shm/GLES2/capture renderer host in `render_host.blood`; remaining core peer `wayland_core.c`; models in `render_policy_tests.blood`, native hooks in `wayland_render_tests.c` |
+| `backend/render_policy.blood` | Output transform/scale and mirror projection math, surface content size/UV crop, shm sampling/draw-mode policy, frame pacing/present bookkeeping, capture layout and alpha/visibility ordering | Complete Blood hosts in `render_host.blood` and `core_host.blood`; models in `render_policy_tests.blood`, native hooks in `wayland_render_tests.c` |
 | `backend/bar_policy.blood` | Bar slot reuse/removal, draw sizing/mapping transitions, fill/image/glyph clipping and alpha plans, face selection order, bounded fallback cache and font metrics | Complete bar overlay host in `bar_host.blood` with direct FreeType/Fontconfig FFI; models in `bar_policy_tests.blood`, native clients in `wayland_misc_tests.c` |
 | `backend/ext_compat.blood` | Compatibility protocol version clamp, decoration/cursor-shape/fractional-scale policy; complete Blood FFI protocol host in `extra_host.blood` | Live resources/globals/wire sends managed in Blood FFI host; models in `ext_compat_tests.blood`, native clients in `wayland_misc_tests.c`/`wayland_extra_tests.c` |
 | `backend/x11_host_policy.blood` | X11 host policy/state hooks (`@c_fn`) for property filtering, configure/visibility clamping, mask suppression, input selection, draw/font fallback, RandR output/lid cache and XEmbed tray bridge | Complete Blood FFI hosts in `x11_core_host.blood`, `x11_window_host.blood`, `x11_input_host.blood`, `x11_draw_host.blood`, `x11_randr_host.blood`, `x11_tray_host.blood`; tests in `x11_host_policy_tests.blood`, native clients in `x11_host_tests.c` |
@@ -177,7 +177,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/input_host_policy.blood` | Seat/dispatch capabilities, WM-claimed border buttons, layer keyboard reconcile/user policy, cursor sizing/presentation/set plans, pointer axis batch/delivery plans, constraint activation/region latch, relative/warp/inhibit/virtual input, key routing/repeat/modifier helpers | Complete input host in `input_host.blood` and extension host in `input_ext_host.blood`; models in `input_host_policy_tests.blood`, native clients in `wayland_input_host_tests.c` |
 | `backend/hostwin_policy.blood` | Parent host window policy: output membership/scale, host configure/close, window protocol lookup, seat capability plan, key/shortcut/pointer routing and cursor config/cache/export eligibility | Complete parent host-window Blood FFI host in `hostwin_host.blood`; models in `hostwin_policy_tests.blood`, native regressions in `wayland_hostwin_tests.c` |
 | `backend/desktop_host_policy.blood` | Remaining desktop host policy/state: layer-shell request/configure/ack/placement, lock surface ack serial, idle inhibitor/timer policy, screencopy request/copy plans, foreign-toplevel announce/props/state/output policy, transient-seat capability/cookie policy | Complete Blood FFI protocol hosts in `desktop_host.blood`, `toplevel_ext_host.blood`, `transient_seat.blood` and layer configure hooks in `surface_host.blood`; native clients in `wayland_desktop_host_tests.c` |
-| `backend/wayland_core_policy.blood` | Event ring reserve/grow/drop/coalescing, activation token ring mint/prune/consume/launch metadata, output scale/transform/bind accessors and flush/pump gating | Remaining C peer: `wayland_core.c`; `wayland_extra.c` and `wayland_hostwin.c` are Blood-hosted; native regressions in test-only `wayland_core_tests.c`; models in `wayland_core_policy_tests.blood` |
+| `backend/wayland_core_policy.blood` | Event ring reserve/grow/drop/coalescing, activation token ring mint/prune/consume/launch metadata, output scale/transform/bind accessors and flush/pump gating | Complete Blood core host in `core_host.blood`; native regressions in test-only `wayland_core_tests.c`; models in `wayland_core_policy_tests.blood` |
 | `backend/touch_delivery.blood` | wl_touch contact slot/focus state, native vs pointer-emulation selection, WM pending ring/verdict/consume/capture transitions, pseudo release codes, cancellation and shape/orientation version checks; complete Blood FFI delivery host in `touch_host.blood` | State mirrored in `wayland_host.h`; native clients in `wayland_touch_tests.c` |
 | `backend/raster_text.blood` | Shared UTF-8 decode, icon role and bounded font miss cache | Called by both rasterizers |
 | `backend/selection.blood` | X11<->Wayland clipboard ownership and Wayland selection/DnD policy + packed C hook codes | Complete Wayland data-device host in `data_host.blood` and XWayland clipboard host in `xwayland_host.blood` |
@@ -191,7 +191,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/drm_host.blood` | DRM host wire records, C policy hooks and host-facing helpers | mirrors `drm_host_impl.blood` |
 | `dbus.blood` | flat Blood wrapper over `dbus_host.c` (`DbusHost` extern service, message/iterator helpers) | handles are opaque u64 |
 | `dbus_runtime.blood` | tray/portal/backend connections, polling, SNI fetch/discovery, portal apply/rebind, pending action queue | bounded per tick |
-| `sni.blood` | `StatusNotifierItem` model, icon resolution, layout cells, DBusMenu decode, item calls | C peer via `DbusHost` |
+| `sni.blood` | `StatusNotifierItem` model, icon resolution, layout cells, DBusMenu decode, item calls | libdbus host via `DbusHost`/`dbus_host.blood` |
 | `portal.blood` | GlobalShortcuts client state machine, shortcut ids/chords/actions, trigger parse/text/validation, reserved-chord config | |
 | `portal_backend.blood` | `org.freedesktop.impl.portal.desktop.instantwm` service: CreateSession/BindShortcuts/ListShortcuts/ConfigureShortcuts, Session/Request objects, ShortcutsChanged/Activated/Deactivated, key press/release matching, `portal_backend_triggers` for backend grabs/key hooks, config reserved sync | needs `DbusHost`; startup via `DbusRuntime.connect`/`portal_backend_start`; triggers synced by runtime `sync_portal_trigger_grabs` |
 | `portal_store.blood` | Rust-compatible `global-shortcuts.toml` store (XDG state path, 0600 atomic durable write, generation ordering) | pure encode/decode + `std.sys.Fs` save |
@@ -200,17 +200,17 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `systray/icon_theme.blood` | freedesktop icon theme index/search/cache/decode | pure helpers + Fs |
 | `ui/menu_ui.blood` | native tray menu model/key handling | |
 
-### C host modules
+### Host modules and shared ABI
 
-The C hosts are flat, handle-based shims; Blood never sees Xlib/xcb/Wayland/libdbus
-structs. Shared private interfaces live in `x11_host.h` / `wayland_host.h` (wire
-structs + prototypes), while implementations are split by subsystem:
+No handwritten production host C remains. Blood owns protocol state, dispatch,
+lifetimes and backend execution through direct FFI; `x11_host.h` /
+`wayland_host.h` remain the shared C ABI contracts (wire/host record layouts +
+prototypes for independent native test clients and generated field accessors),
+while implementations are split by Blood FFI host module:
 
-| Remaining C hosts | Role |
-|---|---|
-| `wayland_core.c` | display/socket setup, shared host_pump_events and host_flush, output bind, scene snapshot, hit test |
 | Blood FFI hosts | Role |
 |---|---|
+| `backend/core_host.blood` | display/socket setup, host_pump_events/host_flush, event/activation rings, output bind, scene snapshot and hit test |
 | `backend/hostwin_host.blood` | parent connection, host window/cursor/seat listeners, output membership and live nested scale |
 | `backend/drm_host_impl.blood` | DRM/KMS/GBM/EGL/libinput/seat session |
 | `backend/x11_core_host.blood` | X11 connection lifecycle, error counter, atom cache, event pump, session env |
@@ -248,7 +248,7 @@ functions are the C ABI; keep Blood declarations and C definitions in sync.
 ## 3. Core data flow
 
 ```
-C host event pump (x11_core.c / wayland_core.c)
+Blood host event pump (`x11_core_host.blood` / `core_host.blood`)
   -> extern service XcbHost / WlHost (backend/x11.blood / backend/wayland.blood)
   -> backend layer (X11Backend / WaylandBackend(.Nested|.Drm))
        translates wire events into BackendEvent
@@ -258,7 +258,7 @@ C host event pump (x11_core.c / wayland_core.c)
   -> Runtime.apply_effects
        Effect::Spawn/ShellSpawn -> std.sys.Process
        other Effect -> Backend.apply(effect)
-  -> backend layer -> C host op (wm_* / wmwl_*)
+  -> backend layer -> host ABI op (wm_* / wmwl_*)
 ```
 
 Secondary paths:
@@ -331,7 +331,7 @@ Secondary paths:
   including `wm_*`, `wmwl_*`, `wmdbus_*`, `host_*` and `wm_test_*`.
   Match `@repr(C)` fields and order to the corresponding host headers.
 - **Module boundaries.** Keep shared policy in Blood and native handles
-  and protocol state in the C hosts. A short module header can explain
+  and protocol state across the Blood hosts. A short module header can explain
   ownership and dependencies. Name unfamiliar flags and bitmasks or
   explain them where they are used.
 - **Naming:** full words in new code; `*_fixture_*` test helpers; shared
@@ -354,7 +354,7 @@ Secondary paths:
   `backend/protocol_tests.blood`, `wayland_drm_tests.blood`, `sni_tests.blood`,
   `dbus_runtime_tests.blood`, `portal_backend_tests.blood`, `runtime/input_apply_tests.blood`, `runtime/menu_process_tests.blood`,
   `bench/*_roundtrip_tests.blood`, etc. They create real X/headless Wayland
-  clients or compare C host snapshots with the pure Blood models.
+  clients or compare host snapshots with the pure Blood models.
 - **Fuzz/stress:** `fuzz/*_tests.blood` (VM tape/search based).
 - **Benchmarks:** `bench/README.md`; run `blood bench bench/layout_bench.blood`
   etc; full harness `scripts/bench-runtime.sh` updates `docs/RUNTIME-PERF.md`.
@@ -435,7 +435,7 @@ Secondary paths:
    `layout/verify_tests.blood`, `layout/verify_border_tests.blood`, and
    `bench/layout_bench.blood`.
 
-### Add a C host operation
+### Add a host ABI operation
 
 1. Declare in the extern service (`backend/x11.blood` `XcbHost`,
    `backend/wayland.blood` `WlHost`, `backend/xwayland.blood` `XwlHost`,
@@ -444,7 +444,7 @@ Secondary paths:
    naming convention (ABI).
 2. Add the prototype/comment to `x11_host.h` / `wayland_host.h` and implement
    in the owning Blood host (`backend/x11_*_host.blood`,
-   `backend/*_host.blood`, or the remaining Wayland C hosts while they exist).
+   `backend/*_host.blood`).
 3. If a `@repr(C)` record crosses the boundary, update both sides and the
    `_Static_assert` layout checks in the header.
 4. Add a native test (Xvfb for X11; headless Wayland host for Wayland) and a VM
