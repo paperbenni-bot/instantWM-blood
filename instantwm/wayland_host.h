@@ -2198,7 +2198,11 @@ int32_t wmwl_key_result(uint64_t handle, int32_t consumed);
 /* 0 unknown, 1 X11, 2 Wayland, 3 XWayland. */
 int32_t wmwl_window_protocol(uint64_t handle, uint32_t win);
 
-/* --- wayland_desktop.c: layer-shell, idle inhibit/notify, session lock, screencopy --- */
+/* --- backend/desktop_host.blood: layer-shell, idle inhibit/notify,
+ * session lock, screencopy --- */
+/* Register/teardown the Blood-owned protocol host state and dispatch tables. */
+void desktop_host_register(WmwlHost *h);
+void desktop_host_teardown(WmwlHost *h);
 /* Remaining desktop host policy transitions live in
  * backend/desktop_host_policy.blood. */
 extern void wmwl_layer_host_set_size(LayerHostState *state, uint32_t w, uint32_t h);

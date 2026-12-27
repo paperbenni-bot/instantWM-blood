@@ -6097,3 +6097,113 @@ void wmwl_field_set_WmwlEvent_data(WmwlEvent *p, uint64_t v) {
 uint64_t wmwl_field_addr_WmwlEvent_data(WmwlEvent *p) {
     return (uint64_t)(uintptr_t)&p->data;
 }
+uint64_t wmwl_field_get_WmwlDataSource_resource(const WmwlDataSource *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->resource, sizeof p->resource < 8u ? sizeof p->resource : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlDataSource_resource(WmwlDataSource *p, uint64_t v) {
+    memcpy(&p->resource, &v, sizeof p->resource < 8u ? sizeof p->resource : 8u);
+}
+uint64_t wmwl_field_addr_WmwlDataSource_resource(WmwlDataSource *p) {
+    return (uint64_t)(uintptr_t)&p->resource;
+}
+uint64_t wmwl_field_get_WmwlDataSource_link(const WmwlDataSource *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->link, sizeof p->link < 8u ? sizeof p->link : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlDataSource_link(WmwlDataSource *p, uint64_t v) {
+    memcpy(&p->link, &v, sizeof p->link < 8u ? sizeof p->link : 8u);
+}
+uint64_t wmwl_field_addr_WmwlDataSource_link(WmwlDataSource *p) {
+    return (uint64_t)(uintptr_t)&p->link;
+}
+uint64_t wmwl_field_get_WmwlDataSource_mimes(const WmwlDataSource *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->mimes, sizeof p->mimes < 8u ? sizeof p->mimes : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlDataSource_mimes(WmwlDataSource *p, uint64_t v) {
+    memcpy(&p->mimes, &v, sizeof p->mimes < 8u ? sizeof p->mimes : 8u);
+}
+uint64_t wmwl_field_addr_WmwlDataSource_mimes(WmwlDataSource *p) {
+    return (uint64_t)(uintptr_t)&p->mimes;
+}
+uint64_t wmwl_field_get_WmwlDataSource_mime_count(const WmwlDataSource *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->mime_count, sizeof p->mime_count < 8u ? sizeof p->mime_count : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlDataSource_mime_count(WmwlDataSource *p, uint64_t v) {
+    memcpy(&p->mime_count, &v, sizeof p->mime_count < 8u ? sizeof p->mime_count : 8u);
+}
+uint64_t wmwl_field_addr_WmwlDataSource_mime_count(WmwlDataSource *p) {
+    return (uint64_t)(uintptr_t)&p->mime_count;
+}
+uint64_t wmwl_field_get_WmwlDataSource_mime_cap(const WmwlDataSource *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->mime_cap, sizeof p->mime_cap < 8u ? sizeof p->mime_cap : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlDataSource_mime_cap(WmwlDataSource *p, uint64_t v) {
+    memcpy(&p->mime_cap, &v, sizeof p->mime_cap < 8u ? sizeof p->mime_cap : 8u);
+}
+uint64_t wmwl_field_addr_WmwlDataSource_mime_cap(WmwlDataSource *p) {
+    return (uint64_t)(uintptr_t)&p->mime_cap;
+}
+uint64_t wmwl_field_get_WmwlDataSource_actions(const WmwlDataSource *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->actions, sizeof p->actions < 8u ? sizeof p->actions : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlDataSource_actions(WmwlDataSource *p, uint64_t v) {
+    memcpy(&p->actions, &v, sizeof p->actions < 8u ? sizeof p->actions : 8u);
+}
+uint64_t wmwl_field_addr_WmwlDataSource_actions(WmwlDataSource *p) {
+    return (uint64_t)(uintptr_t)&p->actions;
+}
+uint64_t wmwl_field_get_WmwlDataSource_primary(const WmwlDataSource *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->primary, sizeof p->primary < 8u ? sizeof p->primary : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlDataSource_primary(WmwlDataSource *p, uint64_t v) {
+    memcpy(&p->primary, &v, sizeof p->primary < 8u ? sizeof p->primary : 8u);
+}
+uint64_t wmwl_field_addr_WmwlDataSource_primary(WmwlDataSource *p) {
+    return (uint64_t)(uintptr_t)&p->primary;
+}
+uint64_t wmwl_field_get_WmwlDataSource_kind(const WmwlDataSource *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->kind, sizeof p->kind < 8u ? sizeof p->kind : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlDataSource_kind(WmwlDataSource *p, uint64_t v) {
+    memcpy(&p->kind, &v, sizeof p->kind < 8u ? sizeof p->kind : 8u);
+}
+uint64_t wmwl_field_addr_WmwlDataSource_kind(WmwlDataSource *p) {
+    return (uint64_t)(uintptr_t)&p->kind;
+}
+uint64_t wmwl_field_get_WmwlDataSource_alive(const WmwlDataSource *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->alive, sizeof p->alive < 8u ? sizeof p->alive : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlDataSource_alive(WmwlDataSource *p, uint64_t v) {
+    memcpy(&p->alive, &v, sizeof p->alive < 8u ? sizeof p->alive : 8u);
+}
+uint64_t wmwl_field_addr_WmwlDataSource_alive(WmwlDataSource *p) {
+    return (uint64_t)(uintptr_t)&p->alive;
+}
+uint64_t wmwl_field_get_WmwlDataSource_drag_reserved(const WmwlDataSource *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->drag_reserved, sizeof p->drag_reserved < 8u ? sizeof p->drag_reserved : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlDataSource_drag_reserved(WmwlDataSource *p, uint64_t v) {
+    memcpy(&p->drag_reserved, &v, sizeof p->drag_reserved < 8u ? sizeof p->drag_reserved : 8u);
+}
+uint64_t wmwl_field_addr_WmwlDataSource_drag_reserved(WmwlDataSource *p) {
+    return (uint64_t)(uintptr_t)&p->drag_reserved;
+}

@@ -1986,6 +1986,7 @@ int32_t wmwl_window_protocol(uint64_t handle, uint32_t win) {
 
 WmwlBufferModeFn g_wmwl_buffer_mode = NULL;
 WmwlIdleDecideFn g_wmwl_idle_decide = NULL;
+WmwlLockFocusFn g_wmwl_lock_focus = NULL;
 WmwlFractionalScaleFn g_wmwl_fractional_scale = NULL;
 WmwlCursorShapeFn g_wmwl_cursor_shape = NULL;
 WmwlCursorKindFn g_wmwl_cursor_kind = NULL;

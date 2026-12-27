@@ -19,6 +19,7 @@ STRUCTS = [
     "WmwlHost", "WmwlSurface", "WmwlBuffer", "WmwlShmPool", "WmwlPtr", "WmwlBar",
     "WmwlOutputRes", "WmwlParentOutput", "WmwlLockSurface", "WmwlSessionLock",
     "WmwlTouch", "WmwlSeatRes", "WmwlPositioner", "WmwlEvent",
+    "WmwlDataSource",
 ]
 CLANG_ARGS = [
     "clang-19", "-std=c11", "-Iinstantwm", "-I/usr/include/freetype2",
