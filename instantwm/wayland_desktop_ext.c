@@ -28,6 +28,18 @@
 #include "xdg-foreign-unstable-v2-server-protocol.h"
 #include "xdg-toplevel-drag-v1-server-protocol.h"
 
+/* Viewport/timestamp validation policy is shared with backend/desktop_ext.blood. */
+#define VIEWPORT_BAD_SIZE 1u
+#define VIEWPORT_OUT_OF_BUFFER 2u
+#define COMMIT_TS_INVALID 1u
+#define COMMIT_TS_EXISTS 2u
+
+extern uint32_t wmwl_viewport_commit_check(uint32_t src_set, uint32_t dst_set,
+    double sx, double sy, double sw, double sh, uint32_t buffer_present,
+    int32_t bw, int32_t bh, uint32_t swaps, int32_t scale);
+extern uint32_t wmwl_commit_timestamp_error(uint32_t pending, uint32_t tv_nsec);
+extern uint64_t wmwl_commit_timestamp_ns(uint32_t sec_hi, uint32_t sec_lo, uint32_t tv_nsec);
+
 /* ------------------------------------------------------------------------- */
 /* Shared double-buffered surface state                                        */
 /* ------------------------------------------------------------------------- */
@@ -218,31 +230,32 @@ static int viewport_validate_commit(WmwlSurface *s) {
     if (!src_set) return 1;
     WmwlViewportRes *v = wl_resource_get_user_data(s->viewport_res);
     if (v == NULL || v->resource == NULL) return 1;
-    /* Fractional source width/height require an explicit destination size. */
-    if (!dst_set) {
-        int64_t iw = (int64_t)sw;
-        int64_t ih = (int64_t)sh;
-        if ((double)iw != sw || (double)ih != sh) {
+    /* Fractional source width/height require an explicit destination size;
+     * NULL wl_buffer has no content and never raises out_of_buffer. */
+    if (s->buffer == NULL) {
+        /* Still reject fractional source without a destination before
+         * returning for a null buffer, matching the previous validation. */
+        uint32_t err = wmwl_viewport_commit_check(
+            1u, dst_set ? 1u : 0u, sx, sy, sw, sh, 0u, 0, 0, 0u, 1);
+        if (err == VIEWPORT_BAD_SIZE) {
             wl_resource_post_error(v->resource, WP_VIEWPORT_ERROR_BAD_SIZE,
                                    "fractional source size requires destination size");
             return 0;
         }
+        return 1;
     }
-    /* NULL wl_buffer has no content and never raises out_of_buffer. Source
-     * coordinates are in surface-local space after buffer transform + scale. */
-    if (s->buffer == NULL) return 1;
     int32_t bw = s->bw > 0 ? s->bw : 0;
     int32_t bh = s->bh > 0 ? s->bh : 0;
-    int32_t swaps = s->buffer_transform == 1 || s->buffer_transform == 3
-                 || s->buffer_transform == 5 || s->buffer_transform == 7;
-    int32_t tw = swaps ? bh : bw;
-    int32_t th = swaps ? bw : bh;
-    int32_t sc = surface_scale(s);
-    int32_t extent_w = tw / sc;
-    int32_t extent_h = th / sc;
-    if (extent_w < 1) extent_w = 1;
-    if (extent_h < 1) extent_h = 1;
-    if (sx + sw > (double)extent_w + 1e-9 || sy + sh > (double)extent_h + 1e-9) {
+    uint32_t swaps = (s->buffer_transform == 1 || s->buffer_transform == 3
+                   || s->buffer_transform == 5 || s->buffer_transform == 7) ? 1u : 0u;
+    uint32_t err = wmwl_viewport_commit_check(
+        1u, dst_set ? 1u : 0u, sx, sy, sw, sh, 1u, bw, bh, swaps, surface_scale(s));
+    if (err == VIEWPORT_BAD_SIZE) {
+        wl_resource_post_error(v->resource, WP_VIEWPORT_ERROR_BAD_SIZE,
+                               "fractional source size requires destination size");
+        return 0;
+    }
+    if (err == VIEWPORT_OUT_OF_BUFFER) {
         wl_resource_post_error(v->resource, WP_VIEWPORT_ERROR_OUT_OF_BUFFER,
                                "source rectangle outside buffer");
         return 0;
@@ -741,24 +754,19 @@ static void commit_timer_set_timestamp(struct wl_client *client, struct wl_resou
         return;
     }
     WmwlSurface *s = t->surface;
-    if (tv_nsec > 999999999u) {
+    uint32_t ts_err = wmwl_commit_timestamp_error(
+        s->timestamp_pending ? 1u : 0u, tv_nsec);
+    if (ts_err == COMMIT_TS_INVALID) {
         wl_resource_post_error(res, WP_COMMIT_TIMER_V1_ERROR_INVALID_TIMESTAMP,
                                "tv_nsec out of range");
         return;
     }
-    if (s->timestamp_pending) {
+    if (ts_err == COMMIT_TS_EXISTS) {
         wl_resource_post_error(res, WP_COMMIT_TIMER_V1_ERROR_TIMESTAMP_EXISTS,
                                "timestamp already exists on the surface");
         return;
     }
-    uint64_t sec = ((uint64_t)tv_sec_hi << 32) | (uint64_t)tv_sec_lo;
-    uint64_t ns;
-    if (sec > (UINT64_MAX - (uint64_t)tv_nsec) / 1000000000ull) {
-        ns = UINT64_MAX;
-    } else {
-        ns = sec * 1000000000ull + (uint64_t)tv_nsec;
-    }
-    s->pending_deadline = ns;
+    s->pending_deadline = wmwl_commit_timestamp_ns(tv_sec_hi, tv_sec_lo, tv_nsec);
     s->timestamp_pending = 1;
 }
 

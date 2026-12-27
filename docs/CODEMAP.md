@@ -154,6 +154,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/workspace_protocol.blood` | ext-workspace queue/commit/sync and fallback state | C peer: `wayland_workspace.c`; resources and wire sends stay C |
 | `backend/region.blood` | wl_region coordinate clamp and rectangle subtraction pieces | C peer: `wayland_surface.c`; growable list allocation stays C |
 | `backend/image_capture.blood` | Image-capture session/frame/cursor validation and completion state | C peer: `wayland_image_capture.c`; GL/dmabuf/pixels and resources stay C |
+| `backend/desktop_ext.blood` | Viewport commit validation and commit-timing timestamp policy | C peer: `wayland_desktop_ext.c`; resources/buffers/timers stay C |
 | `backend/raster_text.blood` | Shared UTF-8 decode, icon role and bounded font miss cache | Called by both rasterizers |
 | `backend/selection.blood` | X11<->Wayland clipboard ownership and Wayland selection/DnD policy + packed C hook codes | C peers: `wayland_data.c`, `wayland_xwayland.c` |
 | `backend/monitor_policy.blood` | `[monitors]` patch resolution, mode matching, mirror fit ladder, output layout/compaction | pure data decisions |
