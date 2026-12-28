@@ -1,6 +1,10 @@
 #!/bin/sh
-# INSTANTWM_LOG controls instantWM's built-in stderr logger (see instantwm/logging.blood).
+# Debug DRM session: set the debug logger/autostart flags and reuse the normal
+# Wayland session entry so systemd/portal lifecycle stays identical.
 export INSTANTWM_LOG=debug
 export INSTANTWM_AUTOSTART=0
-# The DRM backend takes over the TTY, so stderr must go to a file to be readable.
-exec instantwm --backend drm 2>>"$HOME/.instantwm.log"
+SESSION_ENTRY="$(dirname "$0")/startinstantwm"
+if [ -x "$SESSION_ENTRY" ]; then
+    exec "$SESSION_ENTRY" --debug
+fi
+exec startinstantwm --debug

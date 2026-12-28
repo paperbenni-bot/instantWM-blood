@@ -34,7 +34,9 @@ scripts/bench-iteration.sh                  # edit/test iteration benchmark
 scripts/bench-runtime.sh                    # runtime benchmark + optional regression gate
 scripts/agent_worktree.sh                   # per-agent git worktrees
 scripts/instantwm-debug.sh                  # debug DRM session launcher (logs to ~/.instantwm.log)
+scripts/instantwm-session                   # systemd session target + activation environment helper
 scripts/startinstantos                      # restart-supervising X11 session entry
+scripts/startinstantwm                      # Wayland/DRM session entry
 scripts/with_test_bus.sh                    # private D-Bus wrapper for display harnesses
 scripts/with_test_x11.sh                    # private Xvfb/RandR wrapper for display harnesses
 scripts/test-bus.conf                       # private D-Bus configuration

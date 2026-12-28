@@ -1,0 +1,84 @@
+#!/bin/sh
+# Wayland/DRM instantWM session entry. Sets the session identity, runs the
+# compositor, then starts the systemd graphical-session target (and refreshes
+# xdg-desktop-portal) once instantWM's IPC socket is ready.
+
+set -u
+
+debug=false
+if [ "${1:-}" = "--debug" ]; then
+    debug=true
+fi
+
+export XDG_CURRENT_DESKTOP=instantwm
+export XDG_SESSION_TYPE=wayland
+export XDG_SESSION_DESKTOP="${XDG_SESSION_DESKTOP:-instantwm}"
+export DESKTOP_SESSION="${DESKTOP_SESSION:-instantwm}"
+
+if [ "$debug" = true ]; then
+    export INSTANTWM_LOG=debug
+    export INSTANTWM_AUTOSTART=0
+fi
+
+HELPER="$(dirname "$0")/instantwm-session"
+if [ ! -x "$HELPER" ]; then
+    HELPER=""
+    if command -v instantwm-session >/dev/null 2>&1; then
+        HELPER=instantwm-session
+    fi
+fi
+
+child=""
+session_active=false
+
+leave_session() {
+    if [ "$session_active" = true ] && [ -n "$HELPER" ]; then
+        session_active=false
+        "$HELPER" stop >/dev/null 2>&1 || true
+    fi
+}
+
+cleanup() {
+    if [ -n "$child" ]; then
+        kill -TERM "$child" 2>/dev/null || true
+        wait "$child" 2>/dev/null || true
+        child=""
+    fi
+    leave_session
+}
+trap cleanup EXIT
+trap 'cleanup; exit 0' HUP INT TERM
+
+if [ "$debug" = true ]; then
+    instantwm --backend drm 2>>"$HOME/.instantwm.log" &
+else
+    instantwm --backend drm &
+fi
+child=$!
+
+# Wait briefly for the compositor's control socket before activating the
+# graphical-session target so session services see a live compositor.
+ipc_socket() {
+    if [ -n "${INSTANTWM_SOCKET_BIND:-}" ]; then
+        printf '%s\n' "$INSTANTWM_SOCKET_BIND"
+    else
+        printf '/tmp/instantwm-%s.sock\n' "$(id -u)"
+    fi
+}
+waited=0
+while [ "$waited" -lt 50 ] && kill -0 "$child" 2>/dev/null; do
+    [ -S "$(ipc_socket)" ] && break
+    sleep 0.1
+    waited=$((waited + 1))
+done
+
+if kill -0 "$child" 2>/dev/null && [ -n "$HELPER" ]; then
+    "$HELPER" start wayland >/dev/null 2>&1 || true
+    session_active=true
+fi
+
+wait "$child"
+status=$?
+child=""
+leave_session
+exit "$status"

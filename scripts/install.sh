@@ -86,11 +86,15 @@ $SUPERTOOL install -d "${DESTDIR}/usr/lib/systemd/user"
 $SUPERTOOL install -m 755 "$INSTANTWM_BIN" "${DESTDIR}${PREFIX}/bin/instantwm"
 $SUPERTOOL install -m 755 "$CTL_BIN" "${DESTDIR}${PREFIX}/bin/instantwmctl"
 
+# Session environment / systemd graphical-session lifecycle helper.
+$SUPERTOOL install -m 755 "$SCRIPT_DIR/instantwm-session" "${DESTDIR}${PREFIX}/bin/instantwm-session"
+
 # X11 display manager session
 $SUPERTOOL install -m 755 "$SCRIPT_DIR/startinstantos" "${DESTDIR}${PREFIX}/bin/startinstantos"
 $SUPERTOOL install -m 644 "$DESKTOP_DIR/instantwm-x11.desktop" "${DESTDIR}/usr/share/xsessions/instantwm.desktop"
 
 # Wayland display manager session
+$SUPERTOOL install -m 755 "$SCRIPT_DIR/startinstantwm" "${DESTDIR}${PREFIX}/bin/startinstantwm"
 $SUPERTOOL install -m 644 "$DESKTOP_DIR/instantwm-wayland.desktop" "${DESTDIR}/usr/share/wayland-sessions/instantwm-wayland.desktop"
 
 # Wayland debug session (logs to ~/.instantwm.log)
@@ -111,14 +115,20 @@ $SUPERTOOL rm -f "${DESTDIR}${PREFIX}/bin/instantwm-wayland" "${DESTDIR}/usr/bin
 $SUPERTOOL install -m 644 "$RESOURCE_DIR/instantwm-portals.conf" "${DESTDIR}/usr/share/xdg-desktop-portal/instantwm-portals.conf"
 $SUPERTOOL install -Dm644 "$RESOURCE_DIR/instantwm.portal" "${DESTDIR}/usr/share/xdg-desktop-portal/portals/instantwm.portal"
 
-# Graphical-session lifecycle anchor for Wayland user services
+# Graphical-session lifecycle anchor for user services
 $SUPERTOOL install -m 644 "$RESOURCE_DIR/instantwm-session.target" "${DESTDIR}/usr/lib/systemd/user/instantwm-session.target"
 if [[ -z "$DESTDIR" ]]; then
     systemctl --user daemon-reload
+    if command -v systemctl >/dev/null 2>&1 &&
+        systemctl --user is-active --quiet xdg-desktop-portal.service 2>/dev/null; then
+        echo "Restarting xdg-desktop-portal to load updated portal configuration..."
+        systemctl --user try-restart xdg-desktop-portal.service >/dev/null 2>&1 || true
+    fi
 fi
 
 echo "Done. instantWM installed to ${DESTDIR}${PREFIX}/bin/instantwm"
 echo "instantwmctl:     ${DESTDIR}${PREFIX}/bin/instantwmctl"
+echo "Session helper:   ${DESTDIR}${PREFIX}/bin/instantwm-session"
 echo "X11 session:      ${DESTDIR}/usr/share/xsessions/instantwm.desktop"
 echo "Wayland session:  ${DESTDIR}/usr/share/wayland-sessions/instantwm-wayland.desktop"
 echo "Wayland debug:    ${DESTDIR}/usr/share/wayland-sessions/instantwm-debug.desktop"

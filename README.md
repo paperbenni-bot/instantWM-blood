@@ -100,8 +100,8 @@ just install-debug        # debug build
 
 It installs:
 
-- `instantwm`, `instantwmctl`, `startinstantos`, `instantwm-debug` into
-  `${PREFIX:-/usr/local}/bin`
+- `instantwm`, `instantwmctl`, `instantwm-session`, `startinstantos`,
+  `startinstantwm`, `instantwm-debug` into `${PREFIX:-/usr/local}/bin`
 - X11 and Wayland session entries under `/usr/share/xsessions` and
   `/usr/share/wayland-sessions`
 - portal routing (`instantwm-portals.conf`, `instantwm.portal`) and
