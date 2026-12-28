@@ -1774,6 +1774,8 @@ struct WmwlHost {
     /* Test counter: a leave that would have marshalled a NULL surface was
      * suppressed (see wmwl_test_leave_once). */
     int32_t leave_null_attempts;
+    /* Inactive decoded cursor images, owned by hostwin_cursor.blood. */
+    void *cursor_history;
 };
 
 #define NESTED_DEBUG(...) do { \

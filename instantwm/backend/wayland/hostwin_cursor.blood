@@ -105,6 +105,71 @@ fn hw_hook_slot_value(global_addr: u64) -> u64 needs { std.Unsafe } {
     hw_read_u64(global_addr)
 }
 
+// The active cursor lives on the host. Keep a few previous shapes so
+// crossing a resize border does not reopen and decode the same files.
+// Four inactive 256x256 RGBA images cost at most 1 MiB per host.
+const HW_CURSOR_HISTORY: u64 = 4
+
+@repr(C) @derive(std.Copy)
+struct SavedCursor {
+    rgba: u64,
+    kind: u32,
+    shape: u32,
+    w: i32,
+    ht: i32,
+    hx: i32,
+    hy: i32,
+    from_theme: i32,
+}
+
+fn hw_cursor_history_clear(h: u64) needs { WlHeap, HostFieldAccessors, std.Unsafe } {
+    let raw = hostfield_get_WmwlHost_cursor_history(h)
+    if raw == 0 { return }
+    let entries = std.ffi.Ptr.from_raw<SavedCursor>(raw)
+    for i in 0u64..HW_CURSOR_HISTORY { hw_free(entries.read_at(i).rgba) }
+    hw_free(raw)
+    hostfield_set_WmwlHost_cursor_history(h, 0)
+}
+
+// Transfer the active image into the front of the zero-initialized array.
+// Stop on a hit (ownership returns to the host) or free the evicted tail.
+fn hw_cursor_history_switch(h: u64, kind: u32, shape: u32) -> bool needs {
+    WlHeap, HostFieldAccessors, std.Unsafe,
+} {
+    let raw = hostfield_get_WmwlHost_cursor_history(h)
+    if raw == 0 {
+        raw = hw_alloc(std.mem.size_of<SavedCursor>() * HW_CURSOR_HISTORY)
+        if raw == 0 { return false }
+        hostfield_set_WmwlHost_cursor_history(h, raw)
+    }
+    let entries = std.ffi.MutPtr.from_raw<SavedCursor>(raw)
+    let previous = SavedCursor {
+        rgba: hostfield_get_WmwlHost_cursor_img_rgba(h),
+        kind: hostfield_get_WmwlHost_cursor_img_kind(h).to_u32(),
+        shape: hostfield_get_WmwlHost_cursor_img_shape(h).to_u32(),
+        w: hw_u64_to_i32(hostfield_get_WmwlHost_cursor_img_w(h)),
+        ht: hw_u64_to_i32(hostfield_get_WmwlHost_cursor_img_h(h)),
+        hx: hw_u64_to_i32(hostfield_get_WmwlHost_cursor_img_hot_x(h)),
+        hy: hw_u64_to_i32(hostfield_get_WmwlHost_cursor_img_hot_y(h)),
+        from_theme: hw_u64_to_i32(hostfield_get_WmwlHost_cursor_img_from_theme(h)),
+    }
+    hostfield_set_WmwlHost_cursor_img_rgba(h, 0)
+    for i in 0u64..HW_CURSOR_HISTORY {
+        let saved = entries.read_at(i)
+        entries.write_at(i, previous)
+        if saved.rgba == 0 { return false }
+        if saved.kind == kind && saved.shape == shape {
+            hw_cursor_cache_store(h, saved.w, saved.ht, saved.hx, saved.hy, saved.rgba, saved.from_theme)
+            hostfield_set_WmwlHost_cursor_img_kind(h, kind.to_u64())
+            hostfield_set_WmwlHost_cursor_img_shape(h, shape.to_u64())
+            return true
+        }
+        previous = saved
+    }
+    hw_free(previous.rgba)
+    false
+}
+
 fn hw_cursor_cache_store(
     h: u64, w: i32, ht: i32, hx: i32, hy: i32, rgba: u64, from_theme: i32,
 ) needs { WlHeap, HostFieldAccessors, std.Unsafe } {
@@ -174,6 +239,11 @@ fn hw_cursor_cache_refresh(h: u64) needs {
     if hostwin_cursor_cache_matches(
         valid, img_kind, kind, img_shape, shape, img_size, size, theme_same,
     ) {
+        return
+    }
+    if !valid || !theme_same || img_size != size {
+        hw_cursor_history_clear(h)
+    } else if hw_cursor_history_switch(h, kind, shape) {
         return
     }
     let rgba: u64 = 0u64

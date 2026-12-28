@@ -3686,6 +3686,20 @@ uint64_t wmwl_field_addr_WmwlHost_leave_null_attempts(WmwlHost *p) {
 uint64_t wmwl_field_offset_WmwlHost_leave_null_attempts(void) {
     return (uint64_t)offsetof(WmwlHost, leave_null_attempts);
 }
+uint64_t wmwl_field_get_WmwlHost_cursor_history(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->cursor_history, sizeof p->cursor_history < 8u ? sizeof p->cursor_history : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_cursor_history(WmwlHost *p, uint64_t v) {
+    memcpy(&p->cursor_history, &v, sizeof p->cursor_history < 8u ? sizeof p->cursor_history : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_cursor_history(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->cursor_history;
+}
+uint64_t wmwl_field_offset_WmwlHost_cursor_history(void) {
+    return (uint64_t)offsetof(WmwlHost, cursor_history);
+}
 uint64_t wmwl_field_size_WmwlHost(void) {
     return (uint64_t)sizeof(WmwlHost);
 }

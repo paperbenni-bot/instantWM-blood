@@ -1124,6 +1124,20 @@ int32_t wmwl_test_image_capture_cursor(uint64_t handle) {
         fprintf(stderr, "instantwm[test]: cursor lookup made %ld reads\n", after - before);
         goto out;
     }
+    /* Alternate resize edges and the default cursor. Once warmed up,
+     * none should reopen the theme or read the cursor image. */
+    const uint32_t shapes[] = {9u, 10u, 0u};
+    for (int pass = 0; pass < 3; ++pass) {
+        before = mt_read_count();
+        for (size_t i = 0; i < 3; ++i) {
+            wmwl_set_cursor(handle, shapes[i]);
+            if (!host_cursor_rgba(h, NULL, 0, &w, &height, &hx, &hy)) goto out;
+        }
+        after = mt_read_count();
+        if (w != 8 || height != 8 || hx != 2 || hy != 3) goto out;
+        /* One read for the counter itself. */
+        if (pass && before >= 0 && after - before > 1) goto out;
+    }
     host_pointer_motion(h, 100.0, 80.0);
     if (!mt_open(h, handle, &c)) goto out;
     mgr = mt_bind(&c, "ext_image_copy_capture_manager_v1",
