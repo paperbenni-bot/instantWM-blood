@@ -4090,6 +4090,96 @@ uint64_t wmwl_field_offset_WmwlHost_frame_damage_rects(void) {
     WM_FFI_FIELD_TALLY(3u);
     return (uint64_t)offsetof(WmwlHost, frame_damage_rects);
 }
+uint64_t wmwl_field_get_WmwlHost_copy_damage_full(const WmwlHost *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->copy_damage_full, sizeof p->copy_damage_full < 8u ? sizeof p->copy_damage_full : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_copy_damage_full(WmwlHost *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->copy_damage_full, &v, sizeof p->copy_damage_full < 8u ? sizeof p->copy_damage_full : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_copy_damage_full(WmwlHost *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->copy_damage_full;
+}
+uint64_t wmwl_field_offset_WmwlHost_copy_damage_full(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlHost, copy_damage_full);
+}
+uint64_t wmwl_field_get_WmwlHost_copy_damage_count(const WmwlHost *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->copy_damage_count, sizeof p->copy_damage_count < 8u ? sizeof p->copy_damage_count : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_copy_damage_count(WmwlHost *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->copy_damage_count, &v, sizeof p->copy_damage_count < 8u ? sizeof p->copy_damage_count : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_copy_damage_count(WmwlHost *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->copy_damage_count;
+}
+uint64_t wmwl_field_offset_WmwlHost_copy_damage_count(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlHost, copy_damage_count);
+}
+uint64_t wmwl_field_get_WmwlHost_copy_damage_have_frame(const WmwlHost *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->copy_damage_have_frame, sizeof p->copy_damage_have_frame < 8u ? sizeof p->copy_damage_have_frame : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_copy_damage_have_frame(WmwlHost *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->copy_damage_have_frame, &v, sizeof p->copy_damage_have_frame < 8u ? sizeof p->copy_damage_have_frame : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_copy_damage_have_frame(WmwlHost *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->copy_damage_have_frame;
+}
+uint64_t wmwl_field_offset_WmwlHost_copy_damage_have_frame(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlHost, copy_damage_have_frame);
+}
+uint64_t wmwl_field_get_WmwlHost_copy_damage_pad(const WmwlHost *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->copy_damage_pad, sizeof p->copy_damage_pad < 8u ? sizeof p->copy_damage_pad : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_copy_damage_pad(WmwlHost *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->copy_damage_pad, &v, sizeof p->copy_damage_pad < 8u ? sizeof p->copy_damage_pad : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_copy_damage_pad(WmwlHost *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->copy_damage_pad;
+}
+uint64_t wmwl_field_offset_WmwlHost_copy_damage_pad(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlHost, copy_damage_pad);
+}
+uint64_t wmwl_field_get_WmwlHost_copy_damage_rects(const WmwlHost *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->copy_damage_rects, sizeof p->copy_damage_rects < 8u ? sizeof p->copy_damage_rects : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_copy_damage_rects(WmwlHost *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->copy_damage_rects, &v, sizeof p->copy_damage_rects < 8u ? sizeof p->copy_damage_rects : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_copy_damage_rects(WmwlHost *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->copy_damage_rects;
+}
+uint64_t wmwl_field_offset_WmwlHost_copy_damage_rects(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlHost, copy_damage_rects);
+}
 uint64_t wmwl_field_get_WmwlHost_sync_blocked(const WmwlHost *p) {
     WM_FFI_FIELD_TALLY(0u);
     uint64_t v = 0u;

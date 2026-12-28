@@ -17,11 +17,18 @@ pub fn host_damage_mark_keep(h: u64) needs { HostFieldAccessors } {
 }
 
 // Schedule a frame and force a full scene redraw.
-pub fn host_damage_mark_full(h: u64) needs { HostFieldAccessors } {
+pub fn host_damage_mark_full(h: u64) needs {
+    HostFieldAccessors, WlServerDirect, BloodGlobals, std.Unsafe,
+} {
     if h == 0u64 { return }
     hostfield_set_WmwlHost_dirty(h, 1u64)
     hostfield_set_WmwlHost_frame_damage_full(h, 1u64)
     hostfield_set_WmwlHost_frame_damage_count(h, 0u64)
+    // Screencopy keeps its own damage log: present completion clears the
+    // frame list but must not lose damage a waiting copy_with_damage needs.
+    hostfield_set_WmwlHost_copy_damage_full(h, 1u64)
+    hostfield_set_WmwlHost_copy_damage_count(h, 0u64)
+    desktop_screencopy_poll(h)
 }
 
 // Clear accumulated frame damage after a successful present.
@@ -53,6 +60,62 @@ pub fn host_damage_add_rect(
     if h == 0u64 { return }
     if w <= 0i32 || hh <= 0i32 { return }
     hostfield_set_WmwlHost_dirty(h, 1u64)
+    // Accumulate for screencopy frames independently of the present list,
+    // which is cleared by frame_presented.
+    if hostfield_get_WmwlHost_copy_damage_full(h).to_u32() == 0u32 {
+        let cbase = hostfield_addr_WmwlHost_copy_damage_rects(h)
+        if cbase != 0u64 {
+            let cx0 = hd_i64_clamp(x.to_i64())
+            let cy0 = hd_i64_clamp(y.to_i64())
+            let cx1 = hd_i64_clamp(x.to_i64() + w.to_i64())
+            let cy1 = hd_i64_clamp(y.to_i64() + hh.to_i64())
+            if cx1 > cx0 && cy1 > cy0 {
+                let mut_cnew = WmwlRect {
+                    x: cx0, y: cy0, w: cx1 - cx0, h: cy1 - cy0,
+                }
+                let mut_cc = hostfield_get_WmwlHost_copy_damage_count(h)
+                    .to_u32().to_i32()
+                if mut_cc < 0i32 { mut_cc = 0i32 }
+                let mut_ci = 0i32
+                let mut_cchanged = true
+                while mut_cchanged {
+                    mut_cchanged = false
+                    mut_ci = 0i32
+                    while mut_ci < mut_cc {
+                        let addr = cbase + mut_ci.to_u64() * 16u64
+                        let old = hd_rect_read(addr)
+                        match render_damage_rect_merge(old, mut_cnew) {
+                            .Some(m) => {
+                                mut_cnew = m
+                                let mut_cj = mut_ci
+                                while mut_cj + 1i32 < mut_cc {
+                                    let src = cbase +
+                                        (mut_cj + 1i32).to_u64() * 16u64
+                                    let dst = cbase +
+                                        mut_cj.to_u64() * 16u64
+                                    hd_rect_write(dst, hd_rect_read(src))
+                                    mut_cj += 1i32
+                                }
+                                mut_cc -= 1i32
+                                mut_cchanged = true
+                                break
+                            },
+                            .None => mut_ci += 1i32,
+                        }
+                    }
+                }
+                if mut_cc >= HOST_FRAME_DAMAGE_MAX {
+                    hostfield_set_WmwlHost_copy_damage_full(h, 1u64)
+                    hostfield_set_WmwlHost_copy_damage_count(h, 0u64)
+                } else {
+                    hd_rect_write(cbase + mut_cc.to_u64() * 16u64, mut_cnew)
+                    hostfield_set_WmwlHost_copy_damage_count(
+                        h, (mut_cc + 1i32).to_u64(),
+                    )
+                }
+            }
+        }
+    }
     if hostfield_get_WmwlHost_frame_damage_full(h).to_u32() != 0u32 {
         return
     }
@@ -103,6 +166,8 @@ pub fn host_damage_add_rect(
     if mut_count >= HOST_FRAME_DAMAGE_MAX {
         hostfield_set_WmwlHost_frame_damage_full(h, 1u64)
         hostfield_set_WmwlHost_frame_damage_count(h, 0u64)
+        hostfield_set_WmwlHost_copy_damage_full(h, 1u64)
+        hostfield_set_WmwlHost_copy_damage_count(h, 0u64)
         return
     }
     hd_rect_write(base + mut_count.to_u64() * 16u64, mut_new)
