@@ -58,9 +58,16 @@ blood test --release --engine native --show-output -k roundtrip bench/wayland_ro
   the number. `plan_64` plans a fixed two-target prefix of the enumerated list
   because one full list is far too slow to repeat (documented in
   `docs/RUNTIME-PERF.md`).
-- The event-loop tests report `ns_per_event` and `allocs_per_1000` on stderr.
-  Allocation counts come from `std.perf.heap_allocs()` deltas around each
-  `handle_event` call; `blood test --show-output` prints them even on success.
+- The event-loop tests report `ns_per_event`, `allocs_per_1000` and
+  `cost_per_1000` on stderr. Allocation counts come from
+  `std.perf.heap_allocs()` deltas around each `handle_event` call; backend
+  work units come from the `EbCostBackend` probe layer (one unit per emitted
+  Effect, heavier fixed weights for snapshot publishing, pointer queries,
+  property reads, bar paints and pointer grabs). Work-unit budgets are
+  deterministic and enforced on every run (including zero backend work for the
+  steady-state fullscreen game workload); timing and allocation budgets remain
+  opt-in under `INSTANTWM_STRICT_PERF=1`. `blood test --show-output` prints
+  these lines even on success.
 - Round-trip counters are process-global and reset by the test:
   `XcbHost.round_trips()` / `XcbHost.reset_round_trips()` and the `WlHost`
   equivalents. The X11 counter ticks once per awaited xcb reply (every

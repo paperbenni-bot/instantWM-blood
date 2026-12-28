@@ -28,6 +28,86 @@ const EB_BUDGET_MAP_DESTROY_NS: u64 = 90000u64
 const EB_BUDGET_ALLOCS_MIXED_K: u64 = 450000u64
 const EB_BUDGET_ALLOCS_MOTION_K: u64 = 200000u64
 const EB_BUDGET_ALLOCS_MAP_DESTROY_K: u64 = 800000u64
+const EB_BUDGET_COST_MIXED_K: u64 = 40000u64
+const EB_BUDGET_COST_MOTION_K: u64 = 20000u64
+const EB_BUDGET_COST_MAP_DESTROY_K: u64 = 160000u64
+
+// Coarse backend-work budget for FakeBackend workloads. FakeBackendLive's
+// host operations are no-ops, so CPU/allocation profiles do not see expensive
+// compositor calls. Every emitted Effect will become one Backend.apply call
+// when the loop dispatches it; direct host-service calls made by event
+// handlers are charged by the probe layer with rough relative weights
+// (snapshot publishing, pointer queries, property reads and bar paints are
+// heavier than one window request). Budgets use work units per 1000 events.
+const EB_COST_EFFECT: u64 = 1u64
+const EB_COST_SYNC_EWMH: u64 = 4u64
+const EB_COST_SYNC_WORKSPACES: u64 = 2u64
+const EB_COST_VISIBILITY: u64 = 4u64
+const EB_COST_PAINT_BAR: u64 = 8u64
+const EB_COST_POINTER_LOCATION: u64 = 4u64
+const EB_COST_READ_PROPS: u64 = 8u64
+const EB_COST_GRAB_BINDINGS: u64 = 4u64
+const EB_COST_GRAB_POINTER: u64 = 4u64
+const EB_COST_SET_CURSOR: u64 = 1u64
+const EB_COST_FLUSH: u64 = 1u64
+
+@derive(std.Copy)
+pub struct EbBackendCost { pub units: u64 }
+
+fn eb_cost_empty() -> EbBackendCost { EbBackendCost { units: 0u64 } }
+
+fn eb_charge(cost: view std.cell.Cell<EbBackendCost>, units: u64) {
+    let cur = std.cell.Cell.get(cost)
+    std.cell.Cell.set(cost, EbBackendCost { units: cur.units + units })
+}
+
+priv layer EbCostBackend(cost: view std.cell.Cell<EbBackendCost>): Backend needs { Backend } {
+    fn apply(effect: Effect) {
+        let _ = effect
+        eb_charge(cost, EB_COST_EFFECT)
+    }
+    fn flush() { eb_charge(cost, EB_COST_FLUSH) }
+    fn sync_ewmh(snapshot: EwmhSnapshot) {
+        let _ = snapshot
+        eb_charge(cost, EB_COST_SYNC_EWMH)
+    }
+    fn sync_workspaces(snapshot: WorkspaceSnapshot) {
+        let _ = snapshot
+        eb_charge(cost, EB_COST_SYNC_WORKSPACES)
+    }
+    fn apply_visibility(entries: Vec<VisibilityEntry>) {
+        let _ = entries
+        eb_charge(cost, EB_COST_VISIBILITY)
+    }
+    fn paint_bar(win: u32, list: PaintList) {
+        let _ = win
+        let _ = list
+        eb_charge(cost, EB_COST_PAINT_BAR)
+    }
+    fn pointer_location() -> Option<Point> {
+        eb_charge(cost, EB_COST_POINTER_LOCATION)
+        Option<Point>.None
+    }
+    fn read_props(win: u32) -> WindowProps {
+        eb_charge(cost, EB_COST_READ_PROPS)
+        WindowProps.new(win)
+    }
+    fn grab_bindings(binds: Vec<Keybind>, buttons: Vec<MouseBind>) {
+        let _ = binds
+        let _ = buttons
+        eb_charge(cost, EB_COST_GRAB_BINDINGS)
+    }
+    fn set_cursor(shape: u32) {
+        let _ = shape
+        eb_charge(cost, EB_COST_SET_CURSOR)
+    }
+    fn grab_drag_pointer(shape: u32) {
+        let _ = shape
+        eb_charge(cost, EB_COST_GRAB_POINTER)
+    }
+    fn ungrab_drag_pointer() { eb_charge(cost, EB_COST_GRAB_POINTER) }
+    ..
+}
 
 fn eb_state() -> CoreState {
     let s = fixture_state(8u32, Rect { x: 0i32, y: 0i32, w: 1600i32, h: 900i32 })
@@ -75,43 +155,93 @@ fn eb_map_destroy_events() -> Vec<BackendEvent> {
     [.MapRequest { win: 100u32 }, .Destroy { win: 100u32 }]
 }
 
+fn eb_game_state() -> CoreState {
+    let m = Model.new()
+    let tags: Vec<Tag> = [Tag { name: "1", icon: "" }]
+    m.monitors.push(Monitor.new(1u64, 0i32, "DP-1", Rect { x: 0, y: 0, w: 1600, h: 900 }, tags))
+    m.selected_mon = 1u64
+    m.next_mon_id = 2u64
+    let c = Client.new(1u32)
+    c.tags = tag_single(1)
+    c.mode = ClientMode {
+        placement: .Tiling,
+        presentation: .RealFullscreen { restore: .Normal },
+    }
+    c.geo = Rect { x: 0, y: 0, w: 1600, h: 900 }
+    c.title = "game"
+    let _ = Model.add_client(mut m, 1u64, move c)
+    let _ = focus_commit(mut m, 1u64, Option<u32>.Some(1u32))
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    cfg.tags.count = 1u32
+    CoreState.new(move m, move cfg)
+}
+
+fn eb_game_events() -> Vec<BackendEvent> {
+    [
+        .Motion { x: 780, y: 440 },
+        .Motion { x: 810, y: 452 },
+        .Motion { x: 820, y: 460 },
+        .Motion { x: 790, y: 445 },
+        .KeyPress { keysym: 0x61u32, mods: 0u16, code: 38u8 },
+        .KeyRelease { code: 38u8 },
+        .ButtonPress { target: .Client(1u32), button: 1u8, x: 800, y: 450, mods: 0u16 },
+        .ButtonRelease { target: .Client(1u32), button: 1u8, x: 800, y: 450 },
+    ]
+}
+
 /// Warm up, then measure `EB_MEASURED` events. Prints one machine-readable
-/// line and returns (ns/event, allocs per 1000 events).
-fn eb_run(evs: Vec<BackendEvent>, label: str) -> (u64, u64) needs { Backend, std.sys.Process, std.sys.Net, std.sys.Fs, DbusHost, std.sys.Stdio } {
-    let result: (u64, u64) = (0u64, 0u64)
+/// line and returns (ns/event, allocs per 1000 events, work units per 1000).
+fn eb_run_state(
+    move state: CoreState, evs: Vec<BackendEvent>, label: str,
+    cost: view std.cell.Cell<EbBackendCost>,
+) -> (u64, u64, u64) needs { Backend, std.sys.Process, std.sys.Net, std.sys.Fs, DbusHost, std.sys.Stdio } {
+    let result: (u64, u64, u64) = (0u64, 0u64, 0u64)
     let n = evs.len()
     // No poller: the fake backend registers fd -1 and events are fed directly.
     assert Backend.fd() == -1i32
-    let rt = Runtime.new(eb_state(), StatusSource.new(), IpcServer.empty())
+    let rt = Runtime.new(state, StatusSource.new(), IpcServer.empty())
     let i: u64 = 0
     while i < EB_WARMUP {
         let ev = evs.get_cloned(i % n) ?? .Motion { x: 0, y: 0 }
-        let _ = handle_event(mut rt, ev)
+        let fx = handle_event(mut rt, ev)
+        eb_charge(cost, fx.len() * EB_COST_EFFECT)
         i += 1
     }
+    std.cell.Cell.set(cost, eb_cost_empty())
     let a0 = std.perf.heap_allocs()
     let t0 = std.perf.now_ns()
     while i < EB_WARMUP + EB_MEASURED {
         let ev = evs.get_cloned(i % n) ?? .Motion { x: 0, y: 0 }
-        let _ = handle_event(mut rt, ev)
+        let fx = handle_event(mut rt, ev)
+        eb_charge(cost, fx.len() * EB_COST_EFFECT)
         i += 1
     }
     let t1 = std.perf.now_ns()
     let a1 = std.perf.heap_allocs()
+    let units = std.cell.Cell.get(cost).units
     let ns_per = (t1 - t0) / EB_MEASURED
     let allocs_per_k = (a1 - a0) * 1000u64 / EB_MEASURED
+    let cost_per_k = units * 1000u64 / EB_MEASURED
     let _ = std.sys.Stdio.eprintln(
-        "# bench events_${label}: ns_per_event=${ns_per} allocs_per_1000=${allocs_per_k}",
+        "# bench events_${label}: ns_per_event=${ns_per} allocs_per_1000=${allocs_per_k} cost_per_1000=${cost_per_k}",
     )
-    result = (ns_per, allocs_per_k)
+    result = (ns_per, allocs_per_k, cost_per_k)
     Runtime.close(move rt)
     result
 }
 
+fn eb_run(
+    evs: Vec<BackendEvent>, label: str, cost: view std.cell.Cell<EbBackendCost>,
+) -> (u64, u64, u64) needs { Backend, std.sys.Process, std.sys.Net, std.sys.Fs, DbusHost, std.sys.Stdio } {
+    eb_run_state(move eb_state(), evs, label, cost)
+}
+
 @tag("integration")
 test "events mixed throughput" {
-    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
-        let (ns_per, allocs_per_k) = eb_run(eb_events(), "mixed")
+    let cost = std.cell.Cell.new(eb_cost_empty())
+    provide { EbCostBackend(cost), FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let (ns_per, allocs_per_k, cost_per_k) = eb_run(eb_events(), "mixed", cost)
+        assert cost_per_k <= EB_BUDGET_COST_MIXED_K
         if fixture_strict_perf() {
             assert ns_per <= EB_BUDGET_MIXED_NS
             assert allocs_per_k <= EB_BUDGET_ALLOCS_MIXED_K
@@ -121,8 +251,10 @@ test "events mixed throughput" {
 
 @tag("integration")
 test "events motion throughput" {
-    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
-        let (ns_per, allocs_per_k) = eb_run(eb_motion_events(), "motion")
+    let cost = std.cell.Cell.new(eb_cost_empty())
+    provide { EbCostBackend(cost), FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let (ns_per, allocs_per_k, cost_per_k) = eb_run(eb_motion_events(), "motion", cost)
+        assert cost_per_k <= EB_BUDGET_COST_MOTION_K
         if fixture_strict_perf() {
             assert ns_per <= EB_BUDGET_MOTION_NS
             assert allocs_per_k <= EB_BUDGET_ALLOCS_MOTION_K
@@ -132,11 +264,25 @@ test "events motion throughput" {
 
 @tag("integration")
 test "events map destroy throughput" {
-    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
-        let (ns_per, allocs_per_k) = eb_run(eb_map_destroy_events(), "map_destroy")
+    let cost = std.cell.Cell.new(eb_cost_empty())
+    provide { EbCostBackend(cost), FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let (ns_per, allocs_per_k, cost_per_k) = eb_run(eb_map_destroy_events(), "map_destroy", cost)
+        assert cost_per_k <= EB_BUDGET_COST_MAP_DESTROY_K
         if fixture_strict_perf() {
             assert ns_per <= EB_BUDGET_MAP_DESTROY_NS
             assert allocs_per_k <= EB_BUDGET_ALLOCS_MAP_DESTROY_K
         }
+    }
+}
+
+@tag("integration")
+test "events game steady state stays backend-call free" {
+    let cost = std.cell.Cell.new(eb_cost_empty())
+    provide { EbCostBackend(cost), FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let (ns_per, allocs_per_k, cost_per_k) = eb_run_state(
+            move eb_game_state(), eb_game_events(), "game", cost,
+        )
+        assert cost_per_k == 0u64
+        let _ = (ns_per, allocs_per_k)
     }
 }
