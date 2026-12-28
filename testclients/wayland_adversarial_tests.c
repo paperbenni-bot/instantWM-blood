@@ -982,6 +982,63 @@ int32_t wmwl_test_adv_subsurface(uint64_t handle) {
         adv_kill(c);
         if (!alive) return 0;
     }
+
+    /* d) Destroying wl_subsurface while keeping its wl_surface alive must
+     * allow assigning the same subsurface role again. The live role object
+     * was cleared, so this is not a bad_surface conflict; only a different
+     * role or an existing wl_subsurface object is rejected. */
+    {
+        AdvClient *c = adv_open(h, handle);
+        if (c == NULL) return 0;
+        if (c->subcompositor == NULL) { adv_close(c); return 0; }
+        struct wl_surface *parent = wl_compositor_create_surface(c->compositor);
+        struct wl_surface *child = wl_compositor_create_surface(c->compositor);
+        struct wl_subsurface *sub = wl_subcompositor_get_subsurface(
+            c->subcompositor, child, parent);
+        int ok = sub != NULL && adv_pump(c, 4) &&
+                 c->alive && wl_display_get_error(c->display) == 0;
+        WmwlSurface *child_h = NULL;
+        WmwlSurface *it;
+        wl_list_for_each(it, &h->surfaces, link) {
+            if (it->role == WM_ROLE_SUBSURFACE && it->subsurface_res != NULL) {
+                child_h = it;
+                break;
+            }
+        }
+        ok = ok && child_h != NULL;
+        if (sub != NULL) wl_subsurface_destroy(sub);
+        ok = ok && adv_pump(c, 4) && c->alive &&
+             wl_display_get_error(c->display) == 0 &&
+             child_h->role == WM_ROLE_SUBSURFACE &&
+             child_h->subsurface_res == NULL && child_h->parent == NULL;
+        struct wl_subsurface *sub2 = NULL;
+        if (ok) {
+            sub2 = wl_subcompositor_get_subsurface(
+                c->subcompositor, child, parent);
+            ok = sub2 != NULL && adv_pump(c, 4) && c->alive &&
+                 wl_display_get_error(c->display) == 0 &&
+                 child_h->role == WM_ROLE_SUBSURFACE &&
+                 child_h->subsurface_res != NULL && child_h->parent != NULL;
+        }
+        if (ok) {
+            wl_subsurface_set_position(sub2, 11, 22);
+            wl_surface_commit(parent);
+            ok = adv_pump(c, 4) && c->alive &&
+                 wl_display_get_error(c->display) == 0 &&
+                 child_h->sub_x == 11 && child_h->sub_y == 22;
+        }
+        if (ok) {
+            wl_subsurface_destroy(sub2);
+            ok = adv_pump(c, 4) && c->alive &&
+                 wl_display_get_error(c->display) == 0;
+        }
+        adv_kill(c);
+        if (!ok) {
+            fprintf(stderr,
+                    "instantwm[adv]: recreating wl_subsurface for the same wl_surface was rejected\n");
+            return 0;
+        }
+    }
     return 1;
 }
 
