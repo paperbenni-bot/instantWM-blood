@@ -453,14 +453,14 @@ pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<E
     } else {
         [.MapWin(win), .RaiseWin(win)]
     }
+    let selected_before = CoreState.selected_window(s)
     // arrange the owning monitor
     let plan = arrange_monitor_with_policy(
         mut s.model, monitor.id, s.config.layout.gaps(), s.config.window.border_width,
         s.config.window.resize_hints, s.config.layout.new_window_placement,
     )
     for (w, b) in plan.borders.view_of() {
-        effects.push(.SetBorder { win: w, width: b })
-        effects.push(Model.border_color_effect(s.model, w))
+        push_client_border_effects(mut s, w, b, mut effects)
     }
     for mv in plan.moves.view_of() { effects.push(.Configure { win: mv.win, rect: mv.rect }) }
     for mv in plan.fullscreen_moves.view_of() { effects.push(.Configure { win: mv.win, rect: mv.rect }) }
@@ -484,7 +484,7 @@ pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<E
     }
     // Advertise the managed window's presentation now that its configure ran
     // (Rust manage -> sync_client_maximized_signal).
-    for e in monitor_presentation_effects(s.model.clone(), monitor.id).view_of() { effects.push(e.clone()) }
+    for e in monitor_presentation_effects(mut s.model, monitor.id).view_of() { effects.push(e.clone()) }
     // focus the new window unless iconic/never-focus
     let focusable = !props.wm_state_iconic && !props.never_focus
     if focusable {
@@ -493,6 +493,17 @@ pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<E
         for e in focus_resolve_commit(mut s, monitor.id, Option<u32>.Some(win)).view_of() {
             effects.push(e.clone())
         }
+    }
+    // Re-assert the projected stacking order after adopting the new window.
+    // map_client's raw map/raise cannot know the floating/fullscreen layers
+    // or keep a bar above the new client, and focus_commit skips its own
+    // z-order sync when the projection is focus-independent.
+    let selected_after = CoreState.selected_window(s)
+    let focus_emitted_z_order = focusable
+        && selected_after != selected_before
+        && focus_changes_stacking(s.model, monitor.id, selected_before, selected_after)
+    if !focus_emitted_z_order {
+        for e in z_order_sync_effects(s.model).view_of() { effects.push(e.clone()) }
     }
     effects
 }
@@ -538,8 +549,7 @@ pub fn unmanage_client(mut s: CoreState, win: u32) -> Vec<Effect> {
                 s.config.window.resize_hints, s.config.layout.new_window_placement,
             )
             for (w, b) in plan.borders.view_of() {
-                effects.push(.SetBorder { win: w, width: b })
-                effects.push(Model.border_color_effect(s.model, w))
+                push_client_border_effects(mut s, w, b, mut effects)
             }
             for mv in plan.moves.view_of() { effects.push(.Configure { win: mv.win, rect: mv.rect }) }
         }
@@ -596,6 +606,60 @@ pub fn hide_client_with_focus(
         }
     }
     effects
+}
+
+/// Emit border/colour effects for one client only when its desired backend
+/// border state actually changed. Fresh clients always receive both effects
+/// so the backend asserts a known width and theme colour; repeated layouts of
+/// unchanged windows stay effect-free.
+pub fn push_client_border_effects(mut s: CoreState, win: u32, width: i32, mut effects: Vec<Effect>) {
+    let (mi, ci) = match Model.client_location(s.model, win) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let (focused, floating) = match s.model.monitors.get_view(mi) {
+        .Some(monitor) => {
+            let focused_now = monitor.selected == Option<u32>.Some(win)
+            let c = match monitor.clients.get_view(ci) { .Some(c) => c, .None => return }
+            let selected_tags = Monitor.visible_tags(monitor)
+            let lens_floating = match monitor.per_tag.get_view(selected_tags) {
+                .Some(pt) => pt.presentation != .Tiled,
+                .None => false,
+            }
+            (
+                focused_now,
+                ClientMode.is_normal_floating(c.mode)
+                    || ClientMode.is_maximized(c.mode)
+                    || lens_floating,
+            )
+        },
+        .None => return,
+    }
+    let (known, old_width, old_focused, old_floating) = match s.model.monitors.get_view(mi) {
+        .Some(monitor) => match monitor.clients.get_view(ci) {
+            .Some(c) => (
+                c.border_known, c.border_applied_width,
+                c.border_applied_focused, c.border_applied_floating,
+            ),
+            .None => return,
+        },
+        .None => return,
+    }
+    let width_changed = !known || old_width != width
+    let color_changed = !known || old_focused != focused || old_floating != floating
+    if !width_changed && !color_changed { return }
+    if width_changed {
+        effects.push(.SetBorder { win, width })
+    }
+    if color_changed {
+        effects.push(.SetBorderColor { win, focused, floating })
+    }
+    let mons = std.Vec.slice_mut(mut s.model.monitors, mi, mi + 1u64)
+    let clients = std.Vec.slice_mut(mut mons[0].clients, ci, ci + 1u64)
+    clients[0].border_known = true
+    clients[0].border_applied_width = width
+    clients[0].border_applied_focused = focused
+    clients[0].border_applied_floating = floating
 }
 
 /// Show a logically hidden client without moving focus (Rust show_window).
@@ -710,19 +774,46 @@ pub fn projected_visibility_plan(model: Model, frame: bool, active_borders: Map<
 /// `protocol_maximized`/`protocol_tiled` projection on manage and layout
 /// changes). Backends dedupe unchanged values, so this can run every layout
 /// pass; without it a tiled window is never advertised as maximized/tiled.
-pub fn monitor_presentation_effects(m: Model, mon_id: u64) -> Vec<Effect> {
+pub fn monitor_presentation_effects(mut m: Model, mon_id: u64) -> Vec<Effect> {
     let out: Vec<Effect> = []
-    let mi = match Model.monitor_index(m.clone(), mon_id) { .Some(i) => i, .None => return out }
-    let monitor = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return out }
-    let selected_tags = Monitor.selected_tags(monitor.clone())
-    let presentation_is_floating = match monitor.per_tag.lookup(selected_tags) {
-        .Some(pt) => pt.presentation == .Floating,
-        .None => false,
+    let mi = match Model.monitor_index(m, mon_id) { .Some(i) => i, .None => return out }
+    let presentation_is_floating = match m.monitors.get_view(mi) {
+        .Some(monitor) => {
+            let selected_tags = Monitor.selected_tags(monitor)
+            match monitor.per_tag.get_view(selected_tags) {
+                .Some(pt) => pt.presentation == .Floating,
+                .None => false,
+            }
+        },
+        .None => return out,
     }
-    for c in monitor.clients.view_of() {
-        let vert = ClientMode.protocol_maximized(c.mode, presentation_is_floating)
-        out.push(.SetMaximizedAtom { win: c.win, vert, horz: vert })
-        out.push(.SetTiled { win: c.win, tiled: ClientMode.protocol_tiled(c.mode, presentation_is_floating) })
+    let count = match m.monitors.get_view(mi) {
+        .Some(monitor) => monitor.clients.len(),
+        .None => 0u64,
+    }
+    let ci: u64 = 0
+    while ci < count {
+        let (win, vert, tiled, known, old_max, old_tiled) = match m.monitors.get_view(mi) {
+            .Some(monitor) => match monitor.clients.get_view(ci) {
+                .Some(c) => {
+                    let v = ClientMode.protocol_maximized(c.mode, presentation_is_floating)
+                    let t = ClientMode.protocol_tiled(c.mode, presentation_is_floating)
+                    (c.win, v, t, c.protocol_known, c.protocol_maximized, c.protocol_tiled)
+                },
+                .None => { ci += 1; continue },
+            },
+            .None => break,
+        }
+        if !known || old_max != vert || old_tiled != tiled {
+            out.push(.SetMaximizedAtom { win, vert, horz: vert })
+            out.push(.SetTiled { win, tiled })
+            let mons = std.Vec.slice_mut(mut m.monitors, mi, mi + 1u64)
+            let clients = std.Vec.slice_mut(mut mons[0].clients, ci, ci + 1u64)
+            clients[0].protocol_known = true
+            clients[0].protocol_maximized = vert
+            clients[0].protocol_tiled = tiled
+        }
+        ci += 1u64
     }
     out
 }
@@ -746,12 +837,11 @@ pub fn layout_all(mut s: CoreState) -> Vec<Effect> {
         // the model's width already matches), and X11Backend.SetBorder skips
         // the X round trips when width and colour are unchanged.
         for (w, b) in plan.borders.view_of() {
-            effects.push(.SetBorder { win: w, width: b })
-            effects.push(Model.border_color_effect(s.model, w))
+            push_client_border_effects(mut s, w, b, mut effects)
         }
         for mv in plan.moves.view_of() { effects.push(.Configure { win: mv.win, rect: mv.rect }) }
         for mv in plan.fullscreen_moves.view_of() { effects.push(.Configure { win: mv.win, rect: mv.rect }) }
-        for e in monitor_presentation_effects(s.model.clone(), id).view_of() { effects.push(e.clone()) }
+        for e in monitor_presentation_effects(mut s.model, id).view_of() { effects.push(e.clone()) }
     }
     for e in apply_visibility(mut s).view_of() { effects.push(e.clone()) }
     // Re-assert the projected stacking order after every layout pass: floating
