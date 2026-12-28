@@ -288,10 +288,10 @@ fn dbus_tray_announce(mut d: DbusRuntime) needs { DbusHost } {
 fn dbus_start_with_backend(
     mut d: DbusRuntime, cfg: EffectiveConfig, backend_conn: u64,
 ) needs { DbusHost } {
-    d.requested = portal_shortcuts_from_config(cfg.clone())
+    d.requested = portal_shortcuts_from_config(cfg)
     dbus_tray_start(mut d)
     if backend_conn != 0u64 {
-        let reserved = portal_reserved_config(cfg.clone())
+        let reserved = portal_reserved_config(cfg)
         if !portal_backend_start(mut d.backend, backend_conn, reserved) {
             DbusHost.close(backend_conn)
         }
@@ -381,7 +381,7 @@ pub fn dbus_poll(mut d: DbusRuntime) -> DbusChanges needs { DbusHost, std.sys.Fs
 /// DbusChanges shortcut_activations path remains for direct callers/tests.
 pub fn portal_queue_pending_activations(mut d: DbusRuntime) {
     let activations = std.mem.take(mut d.pending_activations)
-    for a in activations.view_of() { d.pending_shortcut_actions.push(a.clone()) }
+    for a in move activations { d.pending_shortcut_actions.push(move a) }
 }
 
 /// The connection fds to register in the poller, in tray/portal order.
@@ -408,9 +408,9 @@ pub fn DbusRuntime.close(move d: DbusRuntime) needs { DbusHost } {
         DbusHost.close(d.tray_conn)
     }
     if d.portal_conn != 0u64 {
-        match d.portal.clone() {
-            .Bound(handle, _) => { let _ = portal_close_session(d.portal_conn, handle) },
-            _ => {},
+        let handle = portal_bound_handle(d.portal)
+        if !handle.is_empty() {
+            let _ = portal_close_session(d.portal_conn, handle)
         }
         DbusHost.close(d.portal_conn)
     }
@@ -434,13 +434,13 @@ fn dbus_first_text(msg: u64) -> Option<str> needs { DbusHost } {
 
 /// Track one registered watcher id and start fetching its properties.
 fn dbus_item_registered(mut d: DbusRuntime, id: str) needs { DbusHost } {
-    let (ids, is_new) = tray_ids_add(std.mem.take(mut d.known_ids), id.clone())
+    let (ids, is_new) = tray_ids_add(std.mem.take(mut d.known_ids), id)
     d.known_ids = move ids
     if !is_new { return }
     match parse_sni_id(id) {
         .Some((service, path)) => {
             if d.fetches.len() >= DBUS_MAX_FETCHES { return }
-            let pending = dbus_request_item(d.tray_conn, service.clone(), path.clone())
+            let pending = dbus_request_item(d.tray_conn, service, path)
             if pending != 0u64 {
                 d.fetches.push(TrayFetch { pending, service, path })
             }
@@ -458,11 +458,11 @@ pub fn tray_ids_add(move ids: Vec<str>, id: str) -> (Vec<str>, bool) {
 }
 
 /// Remove one canonical id, reporting whether it was known.
-pub fn tray_ids_remove(ids: Vec<str>, id: str) -> (Vec<str>, bool) {
+pub fn tray_ids_remove(move ids: Vec<str>, id: str) -> (Vec<str>, bool) {
     let out: Vec<str> = []
     let found = false
-    for known in ids.view_of() {
-        if known.clone() == id { found = true } else { out.push(known.clone()) }
+    for known in move ids {
+        if known == id { found = true } else { out.push(move known) }
     }
     (out, found)
 }
@@ -470,7 +470,7 @@ pub fn tray_ids_remove(ids: Vec<str>, id: str) -> (Vec<str>, bool) {
 /// Forget one watcher id (unregistered or its bus name died), dropping its
 /// in-flight property fetch so a late reply cannot resurrect it.
 fn dbus_item_unregistered(mut d: DbusRuntime, id: str, mut changes: DbusChanges) needs { DbusHost } {
-    let (ids, known) = tray_ids_remove(std.mem.take(mut d.known_ids), id.clone())
+    let (ids, known) = tray_ids_remove(std.mem.take(mut d.known_ids), id)
     d.known_ids = move ids
     if !known { return }
     match parse_sni_id(id) {
@@ -478,11 +478,12 @@ fn dbus_item_unregistered(mut d: DbusRuntime, id: str, mut changes: DbusChanges)
             changes.tray_removed.push(service.clone())
             changes.bar_dirty = true
             let kept: Vec<TrayFetch> = []
-            for f in d.fetches.view_of() {
+            let fetches = std.mem.take(mut d.fetches)
+            for f in move fetches {
                 if f.service == service && f.path == path {
                     DbusHost.pending_unref(f.pending)
                 } else {
-                    kept.push(f.clone())
+                    kept.push(move f)
                 }
             }
             d.fetches = move kept
@@ -495,40 +496,46 @@ fn dbus_item_unregistered(mut d: DbusRuntime, id: str, mut changes: DbusChanges)
 fn dbus_name_lost(mut d: DbusRuntime, name: str, mut changes: DbusChanges) needs { DbusHost } {
     let kept: Vec<str> = []
     let removed_service = false
-    for id in d.known_ids.view_of() {
-        if sni_id_matches_service(id.clone(), name.clone()) {
+    let known_ids = std.mem.take(mut d.known_ids)
+    for id in move known_ids {
+        if sni_id_matches_service(id, name) {
             if !removed_service {
                 changes.tray_removed.push(name.clone())
                 changes.bar_dirty = true
                 removed_service = true
             }
         } else {
-            kept.push(id.clone())
+            kept.push(move id)
         }
     }
     d.known_ids = move kept
     let kept_fetches: Vec<TrayFetch> = []
-    for f in d.fetches.view_of() {
+    let fetches = std.mem.take(mut d.fetches)
+    for f in move fetches {
         if f.service == name {
             DbusHost.pending_unref(f.pending)
         } else {
-            kept_fetches.push(f.clone())
+            kept_fetches.push(move f)
         }
     }
     d.fetches = move kept_fetches
     if d.watcher_embedded {
         // Prune dead services from the embedded watcher's advertised list
         // and tell clients (Rust discovery.rs handle_name_lost).
-        let snapshot = d.watcher_items.clone()
         let alive: Vec<str> = []
-        for id in snapshot.view_of() {
-            if sni_id_matches_service(id.clone(), name.clone()) {
-                dbus_emit_watcher_signal(mut d, "StatusNotifierItemUnregistered", [.Str(id.clone())])
+        let removed: Vec<str> = []
+        let watcher_items = std.mem.take(mut d.watcher_items)
+        for id in move watcher_items {
+            if sni_id_matches_service(id, name) {
+                removed.push(move id)
             } else {
-                alive.push(id.clone())
+                alive.push(move id)
             }
         }
         d.watcher_items = move alive
+        for id in removed.view_of() {
+            dbus_emit_watcher_signal(mut d, "StatusNotifierItemUnregistered", [.Str(id.clone())])
+        }
     }
 }
 
@@ -540,7 +547,7 @@ fn dbus_name_lost(mut d: DbusRuntime, name: str, mut changes: DbusChanges) needs
 /// alias interface when we own that alias, so either listener sees it).
 fn dbus_emit_watcher_signal(mut d: DbusRuntime, member: str, args: Vec<DbusValue>) needs { DbusHost } {
     if d.tray_conn == 0u64 || !d.watcher_embedded { return }
-    let msg = build_signal(WATCHER_PATH, WATCHER_IFACE, member.clone(), args.clone())
+    let msg = build_signal(WATCHER_PATH, WATCHER_IFACE, member, args)
     if msg != 0u64 { let _ = DbusHost.send_no_reply(d.tray_conn, msg) }
     if d.watcher_fdo_owned {
         let alias = build_signal(WATCHER_PATH, WATCHER_FDO_IFACE, member, args)
@@ -616,7 +623,7 @@ fn dbus_watcher_reply_get(mut d: DbusRuntime, msg: u64, prop: str) needs { DbusH
     let root = DbusHost.append_new(reply)
     if root != 0u64 {
         if prop == "RegisteredStatusNotifierItems" {
-            let _ = dbus_append_variant_string_array(root, d.watcher_items.clone())
+            let _ = dbus_append_variant_string_array(root, d.watcher_items)
         } else if prop == "IsStatusNotifierHostRegistered" {
             let _ = dbus_append_variant_bool(root, d.watcher_has_host)
         } else {
@@ -634,7 +641,7 @@ fn dbus_watcher_reply_get_all(mut d: DbusRuntime, msg: u64) needs { DbusHost } {
     if root != 0u64 {
         let dict = DbusHost.append_container(root, DBUS_TYPE_ARRAY, "{sv}")
         if dict != 0u64 {
-            let _ = dbus_append_dict_sv_string_array(dict, "RegisteredStatusNotifierItems", d.watcher_items.clone())
+            let _ = dbus_append_dict_sv_string_array(dict, "RegisteredStatusNotifierItems", d.watcher_items)
             let _ = append_dict_sv(dict, "IsStatusNotifierHostRegistered", .Bool(d.watcher_has_host))
             let _ = append_dict_sv(dict, "ProtocolVersion", .I32(0i32))
             let _ = DbusHost.append_close(root, dict)
@@ -668,72 +675,80 @@ fn dbus_watcher_canonical_id(service: str, sender: str) -> Option<str> {
     Option<str>.Some("${service}/StatusNotifierItem")
 }
 
+fn dbus_handle_watcher_method(mut d: DbusRuntime, msg: u64, member: str) needs { DbusHost } {
+    if member == "RegisterStatusNotifierItem" {
+        let args = read_values(msg, 1u64)
+        let service = match args.get_cloned(0u64) {
+            .Some(v) => v.text(),
+            .None => "",
+        }
+        if service.is_empty() {
+            dbus_reply_error(d.tray_conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "missing service")
+            return
+        }
+        dbus_reply_empty(d.tray_conn, msg)
+        let sender = message_text_field(msg, DBUS_FIELD_SENDER)
+        match dbus_watcher_canonical_id(service, sender) {
+            .Some(id) => {
+                if !d.watcher_items.contains(id.clone()) {
+                    d.watcher_items.push(id.clone())
+                    dbus_emit_watcher_signal(mut d, "StatusNotifierItemRegistered", [.Str(id.clone())])
+                    dbus_item_registered(mut d, id)
+                }
+            }
+            .None => {}
+        }
+    } else if member == "RegisterStatusNotifierHost" {
+        dbus_reply_empty(d.tray_conn, msg)
+        d.watcher_has_host = true
+        dbus_emit_watcher_signal(mut d, "StatusNotifierHostRegistered", [])
+    } else {
+        dbus_reply_error(d.tray_conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown watcher method")
+    }
+}
+
+fn dbus_handle_watcher_properties(mut d: DbusRuntime, msg: u64, member: str) needs { DbusHost } {
+    if member == "Get" {
+        let args = read_values(msg, 2u64)
+        let requested_iface = match args.get_cloned(0u64) {
+            .Some(v) => v.text(),
+            .None => "",
+        }
+        let prop = match args.get_cloned(1u64) {
+            .Some(v) => v.text(),
+            .None => "",
+        }
+        if requested_iface != WATCHER_IFACE && requested_iface != WATCHER_FDO_IFACE {
+            dbus_reply_error(d.tray_conn, msg, "org.freedesktop.DBus.Error.UnknownInterface", "unknown interface")
+            return
+        }
+        dbus_watcher_reply_get(mut d, msg, prop)
+    } else if member == "GetAll" {
+        let args = read_values(msg, 1u64)
+        let requested_iface = match args.get_cloned(0u64) {
+            .Some(v) => v.text(),
+            .None => "",
+        }
+        if requested_iface != WATCHER_IFACE && requested_iface != WATCHER_FDO_IFACE {
+            dbus_reply_error(d.tray_conn, msg, "org.freedesktop.DBus.Error.UnknownInterface", "unknown interface")
+            return
+        }
+        dbus_watcher_reply_get_all(mut d, msg)
+    } else if member == "Set" {
+        dbus_reply_error(d.tray_conn, msg, "org.freedesktop.DBus.Error.PropertyReadOnly", "watcher properties are read-only")
+    } else {
+        dbus_reply_error(d.tray_conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown properties method")
+    }
+}
+
 fn dbus_handle_watcher_call(mut d: DbusRuntime, msg: u64) needs { DbusHost } {
     if !d.watcher_embedded { return }
     let iface = message_text_field(msg, DBUS_FIELD_INTERFACE)
     let member = message_text_field(msg, DBUS_FIELD_MEMBER)
     if iface == WATCHER_IFACE || iface == WATCHER_FDO_IFACE || iface.is_empty() {
-        if member == "RegisterStatusNotifierItem" {
-            let args = read_values(msg, 1u64)
-            let service = match args.get_cloned(0u64) {
-                .Some(v) => v.text(),
-                .None => "",
-            }
-            if service.is_empty() {
-                dbus_reply_error(d.tray_conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "missing service")
-                return
-            }
-            dbus_reply_empty(d.tray_conn, msg)
-            let sender = message_text_field(msg, DBUS_FIELD_SENDER)
-            match dbus_watcher_canonical_id(service, sender) {
-                .Some(id) => {
-                    if !d.watcher_items.contains(id.clone()) {
-                        d.watcher_items.push(id.clone())
-                        dbus_emit_watcher_signal(mut d, "StatusNotifierItemRegistered", [.Str(id.clone())])
-                        dbus_item_registered(mut d, id)
-                    }
-                }
-                .None => {}
-            }
-        } else if member == "RegisterStatusNotifierHost" {
-            dbus_reply_empty(d.tray_conn, msg)
-            d.watcher_has_host = true
-            dbus_emit_watcher_signal(mut d, "StatusNotifierHostRegistered", [])
-        } else {
-            dbus_reply_error(d.tray_conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown watcher method")
-        }
+        dbus_handle_watcher_method(mut d, msg, member)
     } else if iface == PROPERTIES_IFACE {
-        if member == "Get" {
-            let args = read_values(msg, 2u64)
-            let requested_iface = match args.get_cloned(0u64) {
-                .Some(v) => v.text(),
-                .None => "",
-            }
-            let prop = match args.get_cloned(1u64) {
-                .Some(v) => v.text(),
-                .None => "",
-            }
-            if requested_iface != WATCHER_IFACE && requested_iface != WATCHER_FDO_IFACE {
-                dbus_reply_error(d.tray_conn, msg, "org.freedesktop.DBus.Error.UnknownInterface", "unknown interface")
-                return
-            }
-            dbus_watcher_reply_get(mut d, msg, prop)
-        } else if member == "GetAll" {
-            let args = read_values(msg, 1u64)
-            let requested_iface = match args.get_cloned(0u64) {
-                .Some(v) => v.text(),
-                .None => "",
-            }
-            if requested_iface != WATCHER_IFACE && requested_iface != WATCHER_FDO_IFACE {
-                dbus_reply_error(d.tray_conn, msg, "org.freedesktop.DBus.Error.UnknownInterface", "unknown interface")
-                return
-            }
-            dbus_watcher_reply_get_all(mut d, msg)
-        } else if member == "Set" {
-            dbus_reply_error(d.tray_conn, msg, "org.freedesktop.DBus.Error.PropertyReadOnly", "watcher properties are read-only")
-        } else {
-            dbus_reply_error(d.tray_conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown properties method")
-        }
+        dbus_handle_watcher_properties(mut d, msg, member)
     } else if iface == INTROSPECTABLE_IFACE {
         if member == "Introspect" {
             dbus_watcher_reply_introspect(mut d, msg)
@@ -788,8 +803,8 @@ fn dbus_handle_tray(mut d: DbusRuntime, msg: u64, mut changes: DbusChanges) need
                     // (or takes over the watcher if it disappeared).
                     d.tray_registered = false
                 }
-                if NameOwnerChanged.is_name_lost(ev.clone()) {
-                    dbus_name_lost(mut d, ev.name.clone(), mut changes)
+                if NameOwnerChanged.is_name_lost(ev) {
+                    dbus_name_lost(mut d, ev.name, mut changes)
                 }
             }
             .None => {}
@@ -815,14 +830,14 @@ fn dbus_handle_tray(mut d: DbusRuntime, msg: u64, mut changes: DbusChanges) need
 fn dbus_refetch_path(mut d: DbusRuntime, sender: str, path: str) needs { DbusHost } {
     if path.is_empty() { return }
     for id in d.known_ids.view_of() {
-        match parse_sni_id(id.clone()) {
+        match parse_sni_id(id) {
             .Some((service, item_path)) => {
                 if item_path != path { continue }
-                if !dbus_service_matches_sender(d.tray_conn, service.clone(), sender.clone()) { continue }
+                if !dbus_service_matches_sender(d.tray_conn, service, sender) { continue }
                 let busy = false
                 for f in d.fetches.view_of() { if f.path == item_path { busy = true } }
                 if busy || d.fetches.len() >= DBUS_MAX_FETCHES { continue }
-                let pending = dbus_request_item(d.tray_conn, service.clone(), item_path.clone())
+                let pending = dbus_request_item(d.tray_conn, service, item_path)
                 if pending != 0u64 {
                     d.fetches.push(TrayFetch { pending, service, path: item_path })
                 }
@@ -854,12 +869,12 @@ fn dbus_item_from_reply(msg: u64, service: str, path: str) -> Option<StatusNotif
 fn dbus_pop_fetches(mut d: DbusRuntime, mut changes: DbusChanges) needs { DbusHost } {
     let keep: Vec<TrayFetch> = []
     let inflight = std.mem.take(mut d.fetches)
-    for f in inflight.view_of() {
+    for f in move inflight {
         let reply = DbusHost.pending_pop(f.pending)
         if reply == 0u64 {
-            keep.push(f.clone())
+            keep.push(move f)
         } else {
-            match dbus_item_from_reply(reply, f.service.clone(), f.path.clone()) {
+            match dbus_item_from_reply(reply, f.service, f.path) {
                 .Some(item) => {
                     changes.tray_added.push(item)
                     changes.bar_dirty = true
@@ -900,7 +915,14 @@ fn dbus_pop_watcher_query(mut d: DbusRuntime) needs { DbusHost } {
     d.watcher_query = 0u64
     let ids = dbus_string_array_from_reply(reply)
     DbusHost.message_unref(reply)
-    for id in ids.view_of() { dbus_item_registered(mut d, id.clone()) }
+    for id in ids.view_of() { dbus_item_registered(mut d, id) }
+}
+
+fn portal_bound_handle(state: PortalState) -> str {
+    match state {
+        .Bound(handle, _) => handle.clone(),
+        _ => "",
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -914,7 +936,7 @@ fn dbus_pop_watcher_query(mut d: DbusRuntime) needs { DbusHost } {
 pub fn portal_shortcuts_from_config(cfg: EffectiveConfig) -> Vec<PortalShortcut> {
     let requested: Vec<PortalShortcut> = []
     for (id, description, chord) in portal_actions_config(cfg).view_of() {
-        requested.push(PortalShortcut.new(id.clone(), description.clone(), chord.clone()))
+        requested.push(PortalShortcut.new(id, description, chord))
     }
     let reserved: Vec<(u16, u32)> = []
     portal_available(requested, reserved)
@@ -936,7 +958,7 @@ pub fn shortcut_table_from_config(cfg: EffectiveConfig) -> Map<str, KeyAction> {
 /// are returned for portal_execute (the caller decides whether to perform
 /// them); Activate/Deactivate only update `pending_activations`.
 pub fn portal_apply(mut d: DbusRuntime, ev: PortalEvent) -> Vec<PortalIntent> {
-    let (next, intents) = portal_step(d.portal.clone(), ev)
+    let (next, intents) = portal_step(d.portal, ev)
     d.portal = move next
     for intent in intents.view_of() {
         match intent.clone() {
@@ -949,17 +971,17 @@ pub fn portal_apply(mut d: DbusRuntime, ev: PortalEvent) -> Vec<PortalIntent> {
 
 /// Perform the D-Bus side of portal intents. Bounded: no call is made when the
 /// portal is absent, and each step makes at most one request.
-fn portal_execute(mut d: DbusRuntime, intents: Vec<PortalIntent>) needs { DbusHost } {
+fn portal_execute(mut d: DbusRuntime, move intents: Vec<PortalIntent>) needs { DbusHost } {
     if d.portal_conn == 0u64 || !d.portal_available { return }
-    for intent in intents.view_of() {
-        match intent.clone() {
+    for intent in move intents {
+        match intent {
             .CreateSession(token) => {
                 let (next_kind, _) = dbus_portal_request_transition(
                     d.portal_pending, DbusPortalRequestEvent.Begin(DBUS_PORTAL_PENDING_CREATE),
                 )
                 d.portal_pending = next_kind
                 d.portal_pending_token = token.clone()
-                match portal_create_session(d.portal_conn, token.clone()) {
+                match portal_create_session(d.portal_conn, token) {
                     .Some(reply) => DbusHost.message_unref(reply),
                     .None => {
                         let (cleared, _) = dbus_portal_request_transition(
@@ -978,20 +1000,20 @@ fn portal_execute(mut d: DbusRuntime, intents: Vec<PortalIntent>) needs { DbusHo
                 )
                 d.portal_pending = next_kind
                 d.portal_pending_token = token.clone()
-                match portal_bind_shortcuts(d.portal_conn, session, d.requested.clone(), token) {
+                match portal_bind_shortcuts(d.portal_conn, session, d.requested, token) {
                     .Some(reply) => DbusHost.message_unref(reply),
                     .None => {
                         let (cleared, _) = dbus_portal_request_transition(
                             d.portal_pending, DbusPortalRequestEvent.Failed,
                         )
                         d.portal_pending = cleared
-                        let handle = match d.portal.clone() { .Bound(h, _) => h, _ => "" }
+                        let handle = portal_bound_handle(d.portal)
                         let _ = portal_apply(mut d, .BindFailed(handle))
                     }
                 }
             }
             .Rebind(session) => {
-                let _ = portal_rebind(d.portal_conn, session, d.requested.clone())
+                let _ = portal_rebind(d.portal_conn, session, d.requested)
             }
             .ListShortcuts(session) => {
                 let _ = portal_list_shortcuts(d.portal_conn, session)
@@ -1004,7 +1026,7 @@ fn portal_execute(mut d: DbusRuntime, intents: Vec<PortalIntent>) needs { DbusHo
 /// The WM's binding table changed: offer the new list, rebind the client
 /// session and withdraw backend grants whose trigger is now WM-reserved.
 pub fn dbus_rebind(mut d: DbusRuntime, cfg: EffectiveConfig) needs { DbusHost } {
-    d.requested = portal_shortcuts_from_config(cfg.clone())
+    d.requested = portal_shortcuts_from_config(cfg)
     let _ = portal_backend_sync(mut d.backend, portal_reserved_config(cfg), 0u64)
     let intents = portal_apply(mut d, .ConfigChanged)
     portal_execute(mut d, intents)
@@ -1108,7 +1130,7 @@ fn dbus_portal_response(mut d: DbusRuntime, msg: u64) needs { DbusHost } {
     // A late Response for an older request is ignored (services/portal.blood's
     // Creating(token) contract): the request path ends with the handle token.
     let path = message_text_field(msg, DBUS_FIELD_PATH)
-    if !dbus_portal_token_matches(d.portal_pending_token.clone(), path) {
+    if !dbus_portal_token_matches(d.portal_pending_token, path) {
         return
     }
     let it = DbusHost.iter_new(msg)
@@ -1142,7 +1164,7 @@ fn dbus_portal_response(mut d: DbusRuntime, msg: u64) needs { DbusHost } {
             Option<PortalEvent>.None
         }
     } else if kind == DBUS_PORTAL_PENDING_BIND {
-        let handle = match d.portal.clone() { .Bound(h, _) => h, _ => "" }
+        let handle = portal_bound_handle(d.portal)
         if result == DBUS_PORTAL_EVENT_BIND_FAILED {
             Option<PortalEvent>.Some(.BindFailed(handle))
         } else {
