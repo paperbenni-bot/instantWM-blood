@@ -30,6 +30,7 @@ actual layers around each `run_session` call in `session.blood`.
 | grab_server | impl | noop: no X11 server freeze | noop: no X11 server freeze |
 | key_policy | noop: X server delivers keys directly and the runtime consumes bindings | impl | impl |
 | next_event | impl | impl | impl |
+| pointer_button_policy | noop: X server delivers pointer buttons directly and the runtime consumes bindings | impl | impl |
 | numlock_mask | impl | noop: Wayland/DRM hosts have no X11 modifier mask | noop: Wayland/DRM hosts have no X11 modifier mask |
 | outputs | impl | impl | impl |
 | paint_bar | impl | impl | impl |

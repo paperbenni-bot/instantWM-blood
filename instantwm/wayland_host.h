@@ -660,6 +660,16 @@ struct WmwlSurface {
     int input_pending_set;
     int input_pending_count;
     WmwlRegionRect *input_pending_rects;
+    /* wl_surface.set_opaque_region: double-buffered in surface-local
+     * coordinates. A surface whose committed opaque region fully covers its
+     * rendered content is composited as opaque (alpha channel ignored). */
+    int opaque_region_set;
+    int opaque_count;
+    WmwlRegionRect *opaque_rects;
+    int opaque_pending;
+    int opaque_pending_set;
+    int opaque_pending_count;
+    WmwlRegionRect *opaque_pending_rects;
 
     int32_t sx, sy, sw, sh;    /* WM geometry (logical pixels) */
     int layout_assigned; /* WM has supplied a toplevel size this mapping */
@@ -782,6 +792,10 @@ struct WmwlSurface {
     int sub_cached_input_set;
     int sub_cached_input_count;
     WmwlRegionRect *sub_cached_input_rects;
+    int sub_cached_opaque_valid;
+    int sub_cached_opaque_set;
+    int sub_cached_opaque_count;
+    WmwlRegionRect *sub_cached_opaque_rects;
     int sub_cached_transform_valid;
     int32_t sub_cached_transform;
     int sub_cached_scale_valid;

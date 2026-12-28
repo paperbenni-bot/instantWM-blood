@@ -1420,6 +1420,29 @@ fn rl_buffer_draw_mode(b: u64) -> i32 needs { HostFieldAccessors } {
     wl_buffer_draw_mode(kind, format, solid).to_i32()
 }
 
+fn rl_surface_opaque_region_covers(s: u64, w: i32, h: i32) -> bool needs {
+    HostFieldAccessors,
+} {
+    if s == 0u64 || w <= 0i32 || h <= 0i32 { return false }
+    if hostfield_get_WmwlSurface_opaque_region_set(s).to_u32() == 0u32 {
+        return false
+    }
+    let count = rl_u64_i32(hostfield_get_WmwlSurface_opaque_count(s))
+    let rects = hostfield_get_WmwlSurface_opaque_rects(s)
+    if count <= 0i32 || rects == 0u64 { return false }
+    let i: i32 = 0i32
+    while i < count {
+        let rect = rects + i.to_u64() * 16u64
+        let rx = rl_u64_i32(hostfield_get_WmwlRegionRect_x(rect))
+        let ry = rl_u64_i32(hostfield_get_WmwlRegionRect_y(rect))
+        let rw = rl_u64_i32(hostfield_get_WmwlRegionRect_w(rect))
+        let rh = rl_u64_i32(hostfield_get_WmwlRegionRect_h(rect))
+        if render_opaque_rect_covers(rx, ry, rw, rh, w, h) { return true }
+        i += 1i32
+    }
+    false
+}
+
 fn rl_surface_content_size(s: u64) -> (i32, i32) needs {
     HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
     RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
@@ -1925,10 +1948,17 @@ fn rl_draw_surface_quad_at(
     let tex = rl_buffer_texture(buffer)
     if tex == 0u32 { return }
     let (w, ht) = rl_surface_render_size(s)
-    let mode = rl_buffer_draw_mode(buffer)
-    let alpha = render_alpha_modifier(
-        hostfield_get_WmwlSurface_alpha_modifier(s).to_u32(),
-    ).to_f32()
+    let mut_mode = rl_buffer_draw_mode(buffer).to_u32()
+    let alpha_fixed = hostfield_get_WmwlSurface_alpha_modifier(s).to_u32()
+    if alpha_fixed >= 0x10000u32 && rl_surface_opaque_region_covers(s, w, ht) {
+        mut_mode = render_draw_mode_opaque(mut_mode)
+    }
+    let mode = mut_mode.to_i32()
+    // An opaque draw mode with a fully opaque alpha modifier needs no
+    // destination reads: disable blending for the quad like Smithay does for
+    // client opaque regions, and restore the scene blend state afterwards.
+    let no_blend = alpha_fixed >= 0x10000u32 && render_draw_mode_is_opaque(mut_mode)
+    let alpha = render_alpha_modifier(alpha_fixed).to_f32()
     let (utl, vtl) = rl_surface_uv_at(s, 0.0f64, 0.0f64)
     let (utr, vtr) = rl_surface_uv_at(s, 1.0f64, 0.0f64)
     let (ubr, vbr) = rl_surface_uv_at(s, 1.0f64, 1.0f64)
@@ -1943,6 +1973,7 @@ fn rl_draw_surface_quad_at(
         cw = w
         ch = ht
     }
+    if no_blend { RenderGl.disable(RL_GL_BLEND) }
     rl_scene_quad_uv_corners(
         h, p, ox.to_f64(), oy.to_f64(), w.to_f64(), ht.to_f64(),
         tex, mode, 1.0f32, 1.0f32, 1.0f32, alpha,
@@ -1950,6 +1981,7 @@ fn rl_draw_surface_quad_at(
         ubr.to_f32(), vbr.to_f32(), ubl.to_f32(), vbl.to_f32(),
         1i32, scx.to_f64(), scy.to_f64(), cw.to_f64(), ch.to_f64(),
     )
+    if no_blend { RenderGl.enable(RL_GL_BLEND) }
 }
 
 fn rl_draw_surface_quad(
@@ -2725,6 +2757,10 @@ pub fn rl_render_export(h: u64) -> i32 {
             hostfield_set_WmwlHost_host_frame_pending(h, 0u64)
             return 0i32
         }
+        // Presentation completes (frame callbacks + wl_buffer.release) right
+        // after this submit, so the GPU must have finished sampling every
+        // client buffer first.
+        RenderGl.finish()
         hostfield_set_WmwlHost_last_present_ns(h, now)
         1i32
     }

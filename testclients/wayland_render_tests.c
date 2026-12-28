@@ -50,6 +50,9 @@ extern uint32_t wmwl_render_buffer_mode(uint32_t kind, uint32_t format, uint32_t
 extern int32_t wmwl_render_shm_buffer_fits(int64_t pool_size, int32_t offset,
                                            int32_t stride, int32_t height);
 extern double wmwl_render_alpha_modifier(uint32_t alpha);
+extern int32_t wmwl_render_opaque_rect_covers(int32_t rx, int32_t ry, int32_t rw,
+                                             int32_t rh, int32_t w, int32_t h);
+extern uint32_t wmwl_render_draw_mode_opaque(uint32_t mode);
 extern int32_t wmwl_render_tree_below(int32_t pending_below, int32_t count);
 extern int32_t wmwl_render_surface_draw_visible(uint32_t wm_mapped, uint32_t layer_mapped,
                                                 uint32_t role);
@@ -679,6 +682,12 @@ int32_t wmwl_test_render_policy_surface(uint64_t handle) {
 
     /* Blend alpha, tree split, draw visibility and cursor origin. */
     if (wmwl_render_alpha_modifier(32768u) != 0.5) return 0;
+    if (!wmwl_render_opaque_rect_covers(0, 0, 100, 50, 100, 50)) return 0;
+    if (wmwl_render_opaque_rect_covers(1, 0, 100, 50, 100, 50)) return 0;
+    if (wmwl_render_opaque_rect_covers(0, 0, 99, 50, 100, 50)) return 0;
+    if (wmwl_render_draw_mode_opaque(WM_DRAW_RGBA) != WM_DRAW_RGBA_OPAQUE) return 0;
+    if (wmwl_render_draw_mode_opaque(WM_DRAW_SWAP) != WM_DRAW_SWAP_OPAQUE) return 0;
+    if (wmwl_render_draw_mode_opaque(WM_DRAW_SOLID) != WM_DRAW_SOLID) return 0;
     if (wmwl_render_tree_below(-2, 2) != 0) return 0;
     if (wmwl_render_tree_below(5, 2) != 2) return 0;
     if (!wmwl_render_surface_draw_visible(0, 0, WM_ROLE_POPUP)) return 0;

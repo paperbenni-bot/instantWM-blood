@@ -242,6 +242,7 @@ static const char *test_drm_connector_type_name_ref(uint32_t type) {
     case DRM_MODE_CONNECTOR_HDMIA: return "HDMI-A";
     case DRM_MODE_CONNECTOR_HDMIB: return "HDMI-B";
     case DRM_MODE_CONNECTOR_eDP: return "eDP";
+    case DRM_MODE_CONNECTOR_VIRTUAL: return "Virtual";
     case DRM_MODE_CONNECTOR_DSI: return "DSI";
     case DRM_MODE_CONNECTOR_DPI: return "DPI";
     default: return "Unknown";

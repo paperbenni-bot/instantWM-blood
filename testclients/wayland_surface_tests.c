@@ -313,9 +313,12 @@ int32_t wmwl_test_surface_protocol(uint64_t handle) {
         int ok = ds != NULL;
         if (ok) {
             struct wl_region *region = wl_compositor_create_region(c->compositor);
+            struct wl_region *opaque = wl_compositor_create_region(c->compositor);
             wl_region_add(region, 2, 3, 10, 20);
+            wl_region_add(opaque, 0, 0, 60, 50);
             xdg_surface_set_window_geometry(xs, 4, 5, 60, 50);
             wl_surface_set_input_region(surf, region);
+            wl_surface_set_opaque_region(surf, opaque);
             wl_surface_set_buffer_transform(surf, 3);
             wl_surface_set_buffer_scale(surf, 0);
             sl_test_pump(c, 3);
@@ -324,6 +327,8 @@ int32_t wmwl_test_surface_protocol(uint64_t handle) {
                  ds->geo_pending_w == 60 && ds->geo_pending_h == 50 &&
                  ds->input_region_set == 0 && ds->input_pending == 1 &&
                  ds->input_pending_set == 1 && ds->input_pending_count == 1 &&
+                 ds->opaque_region_set == 0 && ds->opaque_pending == 1 &&
+                 ds->opaque_pending_set == 1 && ds->opaque_pending_count == 1 &&
                  ds->buffer_transform == 3 && ds->buffer_scale == 1;
             wl_surface_commit(surf);
             sl_test_pump(c, 3);
@@ -331,13 +336,21 @@ int32_t wmwl_test_surface_protocol(uint64_t handle) {
                  ds->geo_w == 60 && ds->geo_h == 50 && ds->geo_pending_valid == 0 &&
                  ds->input_region_set == 1 && ds->input_count == 1 &&
                  ds->input_pending == 0 &&
+                 ds->opaque_region_set == 1 && ds->opaque_count == 1 &&
+                 ds->opaque_pending == 0 &&
                  surface_accepts_input_local(ds, 5, 6) == 1 &&
                  surface_accepts_input_local(ds, 0, 0) == 0 &&
                  ds->buffer_transform == 3 && ds->buffer_scale == 1;
+            wl_surface_set_opaque_region(surf, NULL);
+            wl_surface_commit(surf);
+            sl_test_pump(c, 3);
+            ok = ok && ds->opaque_region_set == 0 && ds->opaque_count == 0 &&
+                 ds->opaque_pending == 0;
             wl_surface_set_buffer_transform(surf, 99);
             wl_surface_set_buffer_scale(surf, 70000);
             sl_test_pump(c, 2);
             ok = ok && ds->buffer_transform == 3 && ds->buffer_scale == 65536;
+            wl_region_destroy(opaque);
             wl_region_destroy(region);
         }
         sl_test_close(c);
@@ -378,6 +391,10 @@ int32_t wmwl_test_surface_protocol(uint64_t handle) {
             region = wl_compositor_create_region(c->compositor);
             wl_region_add(region, 2, 3, 10, 20);
             wl_surface_set_input_region(child, region);
+            struct wl_region *opaque = wl_compositor_create_region(c->compositor);
+            wl_region_add(opaque, 0, 0, 8, 9);
+            wl_surface_set_opaque_region(child, opaque);
+            wl_region_destroy(opaque);
             wl_surface_commit(child);
             sl_test_pump(c, 4);
             WmwlSurface *root = NULL;
@@ -399,7 +416,10 @@ int32_t wmwl_test_surface_protocol(uint64_t handle) {
                      cs->sub_cached_transform == 1 &&
                      cs->sub_cached_scale_valid == 1 && cs->sub_cached_scale == 2 &&
                      cs->sub_cached_input_valid == 1 &&
-                     cs->sub_cached_input_count == 1;
+                     cs->sub_cached_input_count == 1 &&
+                     cs->sub_cached_opaque_valid == 1 &&
+                     cs->sub_cached_opaque_count == 1 &&
+                     cs->opaque_region_set == 0;
                 wl_subsurface_set_position(sub, 30, 40);
                 wl_surface_commit(parent);
                 sl_test_pump(c, 4);
@@ -407,6 +427,7 @@ int32_t wmwl_test_surface_protocol(uint64_t handle) {
                 ok = ok && cs->sub_x == 30 && cs->sub_y == 40 &&
                      cs->buffer_transform == 1 && cs->buffer_scale == 2 &&
                      cs->input_region_set == 1 && cs->input_count == 1 &&
+                     cs->opaque_region_set == 1 && cs->opaque_count == 1 &&
                      cs->sub_cached_valid == 0 &&
                      surface_accepts_input_local(cs, 3, 4) == 1 &&
                      surface_accepts_input_local(cs, 0, 0) == 0;
