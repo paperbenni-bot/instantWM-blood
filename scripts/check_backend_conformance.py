@@ -95,44 +95,34 @@ def parse_stacks() -> dict[str, dict[str, str]]:
     return result
 
 # Necessary call edges at the host boundary. Native tests exercise outcomes.
+# Callers are looked up across production backend modules so mechanical host
+# splits do not invalidate the matrix.
 HOST_CALLS = {
-    "backend/core_host.blood": {
-        "core_open_nested_impl": ["host_connect", "dmabuf_register_for_card"],
-        "core_wmwl_poll_event_impl": ["core_host_pump_events_impl"],
-        "core_host_pump_events_impl": ["event_loop_dispatch", "layer_focus_reconcile"],
-        "core_wmwl_flush": ["core_host_flush_impl"],
-        "core_host_flush_impl": ["sync_pump", "frame_presented", "display_flush_clients"],
-    },
-    "backend/drm_host_impl.blood": {
-        "drm_open_impl": ["wmwl_open_headless_deferred", "drm_find_and_open_card", "dmabuf_register_for_card"],
-        "drm_find_and_open_card": ["drm_prepare_card", "drm_secondary_heads", "drm_discard_card"],
-        "drm_submit_head": ["drm_fb_for_bo", "drm_submit_copy"],
-        "drm_handle_input": ["drm_keyboard_event", "drm_queue_pad_binding"],
-        "drm_keyboard_event": ["host_key"],
-        "drm_seat_disable_impl": ["drm_release_keys", "libseat_disable_seat"],
-        "drm_reprobe_impl": ["drm_discover", "drm_prepare_outputs", "drm_retire_outputs", "drm_close_unshared"],
-        "drm_prepare_outputs": ["drm_borrow_scanout", "drm_allocate_scanout"],
-        "drm_input_config_impl": ["libinput_device_config_tap_set_drag_enabled"],
-    },
-    "backend/dmabuf_host.blood": {
-        "dmabuf_register_for_card_host": ["dmabuf_probe_impl", "dmabuf_open_renderer", "wayland_dmabuf_plan", "dmabuf_publish_globals"],
-    },
-    "backend/drm_lease_host.blood": {
-        "lease_device_send_hardware_connectors": ["discovery_fd", "lease_send_word", "connector_count"],
-    },
-    "backend/input_host.blood": {
-        "input_key_result_impl": ["shortcut_repeat_plan", "event_source_timer_update"],
-    },
-    "backend/render_host.blood": {
-        "rl_frame_presented_export": ["surface_send_frame_done", "sync_surface_presented",
-                                      "surface_ext_presented", "presentation_present",
-                                      "rl_buffer_send_release_impl"],
-    },
-    "backend/x11_window_host.blood": {"x11w_select_input": ["select_randr_input"]},
+    "core_open_nested_impl": ["host_connect", "dmabuf_register_for_card"],
+    "core_wmwl_poll_event_impl": ["core_host_pump_events_impl"],
+    "core_host_pump_events_impl": ["event_loop_dispatch", "layer_focus_reconcile"],
+    "core_wmwl_flush": ["core_host_flush_impl"],
+    "core_host_flush_impl": ["sync_pump", "frame_presented", "display_flush_clients"],
+    "drm_open_impl": ["wmwl_open_headless_deferred", "drm_find_and_open_card", "dmabuf_register_for_card"],
+    "drm_find_and_open_card": ["drm_prepare_card", "drm_secondary_heads", "drm_discard_card"],
+    "drm_submit_head": ["drm_fb_for_bo", "drm_submit_copy"],
+    "drm_handle_input": ["drm_keyboard_event", "drm_queue_pad_binding"],
+    "drm_keyboard_event": ["host_key"],
+    "drm_seat_disable_impl": ["drm_release_keys", "libseat_disable_seat"],
+    "drm_reprobe_impl": ["drm_discover", "drm_prepare_outputs", "drm_retire_outputs", "drm_close_unshared"],
+    "drm_prepare_outputs": ["drm_borrow_scanout", "drm_allocate_scanout"],
+    "drm_input_config_impl": ["libinput_device_config_tap_set_drag_enabled"],
+    "dmabuf_register_for_card_host": ["dmabuf_probe_impl", "dmabuf_open_renderer", "wayland_dmabuf_plan", "dmabuf_publish_globals"],
+    "lease_device_send_hardware_connectors": ["discovery_fd", "lease_send_word", "connector_count"],
+    "input_key_result_impl": ["shortcut_repeat_plan", "event_source_timer_update"],
+    "rl_frame_presented_export": ["surface_send_frame_done", "sync_surface_presented",
+                                  "surface_ext_presented", "presentation_present",
+                                  "rl_buffer_send_release_impl"],
+    "x11w_select_input": ["select_randr_input"],
 }
 
 def function_body(source: str, caller: str) -> str:
-    match = re.search(r"^\s*(?:pub\s+)?(?:\w[\w\s*]*\s+)?" + re.escape(caller) + r"\s*\(", source, re.M)
+    match = re.search(r"^\s*(?:pub\s+)?fn\s+" + re.escape(caller) + r"\s*\(", source, re.M)
     if not match:
         return ""
     # Find the matching close parenthesis for the parameter list.
@@ -169,11 +159,22 @@ def function_body(source: str, caller: str) -> str:
     return block(source, pos)
 
 
-def host_errors(filename: str, source: str) -> list[str]:
-    source = re.sub(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"', '', source, flags=re.S)
+def host_errors(sources: dict[str, str]) -> list[str]:
+    cleaned = {
+        name: re.sub(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"', '', source, flags=re.S)
+        for name, source in sources.items()
+    }
     errors = []
-    for caller, callees in HOST_CALLS[filename].items():
-        body = function_body(source, caller)
+    for caller, callees in HOST_CALLS.items():
+        matches = [
+            (name, function_body(source, caller))
+            for name, source in cleaned.items()
+        ]
+        bodies = [(name, body) for name, body in matches if body]
+        if len(bodies) != 1:
+            errors.append(f"{caller}: expected one production definition, found {[n for n, _ in bodies]}")
+            continue
+        filename, body = bodies[0]
         positions = []
         for callee in callees:
             call = re.search(r"\b" + callee + r"\s*\(", body)
@@ -264,8 +265,12 @@ def main() -> int:
                              ("paint_bar", "wayland_paint_bar"), ("next_event", "wmwl_event_to_backend")]:
             if not re.search(r"(?<![a-zA-Z0-9_])" + call + r"\(", by_stack[stack].get(method, "")):
                 errors.append(f"{method}/{stack} missing {call}")
-    for filename in HOST_CALLS:
-        errors.extend(host_errors(filename, (ROOT / "instantwm" / filename).read_text()))
+    sources = {
+        path.relative_to(ROOT / "instantwm").as_posix(): path.read_text()
+        for path in (ROOT / "instantwm/backend").glob("*.blood")
+        if not path.name.endswith(("_tests.blood", "_test_hooks.blood"))
+    }
+    errors.extend(host_errors(sources))
     if errors:
         for err in errors:
             print(f"FAIL {err}", file=sys.stderr)

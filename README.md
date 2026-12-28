@@ -30,7 +30,7 @@ instantWM-blood/
 │   ├── DX-AUDIT.md        # current maintainability/DX audit
 │   └── READABILITY-AUDIT.md
 ├── instantwm/             # the WM package (entry: instantwm.main)
-│   ├── package.blood      # manifest (deps: toml/image/svg; test: verify; FFI/C test clients)
+│   ├── package.blood      # manifest (deps: toml/image/svg; test: verify + testclients)
 │   ├── main.blood, session.blood, config_load.blood
 │   ├── core/              # types, model, core_state, keyboard, startup
 │   ├── layout/            # split tree, presets, insertion targets, arrange
@@ -43,10 +43,11 @@ instantWM-blood/
 │   ├── ipc/               # JSON IPC protocol, server, instantwmctl client
 │   ├── systray/           # icon theme lookup
 │   ├── dbus*.blood, portal.blood, sni.blood, wayland_drm.blood
-│   ├── backend/*_host.blood # Blood FFI hosts; x11_host.h/wayland_host.h C ABI contracts
-│   ├── *_tests.c, *-protocol.c/.h  # native test clients and generated protocol bindings
+│   ├── backend/*.blood    # split Blood FFI hosts/hooks; x11_host.h/wayland_host.h C ABI contracts
+│   ├── *-protocol.c/.h    # generated protocol bindings
 │   ├── bench/, fuzz/      # benchmarks and stress tests
 │   └── *_tests.blood      # tests (shared fixtures: test_fixtures_tests.blood)
+├── testclients/           # test-only native C clients (test_deps of instantwm)
 ├── ctl/                   # standalone instantwmctl package
 └── scripts/               # worktree helper, screenshot harness, benchmarks
 ```

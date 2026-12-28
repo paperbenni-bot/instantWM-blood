@@ -1,0 +1,457 @@
+namespace instantwm
+
+// Ownership: DRM property, connector, CRTC and plane discovery.
+
+// ---------------------------------------------------------------------------
+// DRM property, connector, CRTC and plane discovery
+// ---------------------------------------------------------------------------
+
+fn drm_read<T: std.Copy>(addr: u64) -> T needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<T>(addr).read()
+}
+
+fn drm_fixed_matches_str(fixed: [u8], text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    let i: u64 = 0u64
+    while i < fixed.len() && i < bytes.len() {
+        if fixed[i] != bytes[i] { return false }
+        i += 1u64
+    }
+    if i < bytes.len() { return false }
+    if i < fixed.len() { return fixed[i] == 0u8 }
+    true
+}
+
+fn drm_prop_id(fd: i32, obj: u32, obj_type: u32, name: str, value_ptr: u64) -> u32 needs {
+    DrmNative, std.Unsafe,
+} {
+    let props_ptr = DrmNative.drm_mode_object_get_properties(fd, obj, obj_type)
+    if props_ptr == 0u64 { return 0u32 }
+    let props = drm_read<DrmModeObjPropsMirror>(props_ptr)
+    let found: u32 = 0u32
+    let i: u32 = 0u32
+    while i < props.count_props && found == 0u32 {
+        let pid = if props.props != 0u64 {
+            std.ffi.Ptr.from_raw<u32>(props.props).read_at(i.to_u64())
+        } else { 0u32 }
+        let pptr = DrmNative.drm_mode_get_property(fd, pid)
+        if pptr != 0u64 {
+            let prop = drm_read<DrmModePropMirror>(pptr)
+            if drm_fixed_matches_str(prop.name, name) {
+                found = prop.prop_id
+                if value_ptr != 0u64 && props.prop_values != 0u64 {
+                    let val = std.ffi.Ptr.from_raw<u64>(props.prop_values).read_at(i.to_u64())
+                    std.ffi.MutPtr.from_raw<u64>(value_ptr).write_at(0u64, val)
+                }
+            }
+            DrmNative.drm_mode_free_property(pptr)
+        }
+        i += 1u32
+    }
+    DrmNative.drm_mode_free_object_properties(props_ptr)
+    found
+}
+
+fn drm_previous_controller(old: u64, next: u64, connector: u32) -> i32 needs { std.Unsafe } {
+    if old == 0u64 { return -1i32 }
+    let old_count = drm_wget_i32(old, ST_OUT_COUNT)
+    let next_fd = drm_wget_i32(next, ST_DRM_FD)
+    let next_crtc_count = drm_wget_i32(next, ST_CRTC_COUNT)
+    let i: i32 = 0i32
+    while i < old_count {
+        let output = drm_out_get(old, i.to_u64())
+        if output.conn_index >= 0i32 && output.crtc_index >= 0i32 {
+            let prior = drm_conn_get(old, output.conn_index.to_u64())
+            if drm_same_head(next_fd, output.fd, connector, prior.id) {
+                let source = drm_crtc_get(old, output.crtc_index.to_u64())
+                let k: i32 = 0i32
+                while k < next_crtc_count {
+                    let cr = drm_crtc_get(next, k.to_u64())
+                    if cr.id == source.id { return k }
+                    k += 1i32
+                }
+            }
+        }
+        i += 1i32
+    }
+    -1i32
+}
+
+fn drm_best_mode_index(d: u64, conn_idx: u64) -> i32 needs { DrmNative, std.Unsafe } {
+    let c = drm_conn_get(d, conn_idx)
+    let mut_count = c.mode_count
+    if mut_count < 0i32 { mut_count = 0i32 }
+    if mut_count.to_u64() > DRM_MAX_MODES { mut_count = DRM_MAX_MODES.to_i32() }
+    let modes: [WmDrmModeInfo; 32] = [WmDrmModeInfo.zero(); 32]
+    let i: i32 = 0i32
+    while i < mut_count {
+        let m = c.modes[i.to_u64()]
+        modes[i.to_u64()] = WmDrmModeInfo {
+            width: m.hdisplay.to_u32(),
+            height: m.vdisplay.to_u32(),
+            refresh_mhz: m.vrefresh * 1000u32,
+            preferred: if (m.type_ & DRM_MODE_TYPE_PREFERRED) != 0u32 { 1u32 } else { 0u32 },
+            index: i.to_u32(),
+            pad: 0u32,
+        }
+        i += 1i32
+    }
+    if mut_count <= 0i32 { return -1i32 }
+    let idx = DrmNative.wmwl_drm_pick_mode(
+        modes[0..mut_count.to_u64()], 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+    )
+    if idx >= 0i32 && idx < mut_count { idx } else { -1i32 }
+}
+
+fn drm_discover_planes(d: u64) -> i32 needs {
+    DrmNative, DrmPolicyHooks, DrmIndirect, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let fd = drm_wget_i32(d, ST_DRM_FD)
+    let pres_ptr = DrmNative.drm_mode_get_plane_resources(fd)
+    if pres_ptr == 0u64 { return 0i32 }
+    let pres = drm_read<DrmModePlaneResMirror>(pres_ptr)
+    let ids: [u32; 8] = [0u32; 8]
+    let masks: [u32; 8] = [0u32; 8]
+    let preferred: [i32; 8] = [-1i32; 8]
+    let assigned: [i32; 8] = [-1i32; 8]
+    let mut_count: u32 = 0u32
+    let crtc_count = drm_wget_i32(d, ST_CRTC_COUNT)
+    let i: u32 = 0u32
+    while i < pres.count_planes {
+        let plane_id = std.ffi.Ptr.from_raw<u32>(pres.planes).read_at(i.to_u64())
+        let plane_ptr = DrmNative.drm_mode_get_plane(fd, plane_id)
+        if plane_ptr == 0u64 {
+            DrmNative.drm_mode_free_plane_resources(pres_ptr)
+            return 0i32
+        }
+        let plane = drm_read<DrmModePlaneMirror>(plane_ptr)
+        drm_scratch_set_u64(d, 0u64, 0u64)
+        let property = drm_prop_id(
+            fd, plane.plane_id, DRM_MODE_OBJECT_PLANE, "type", drm_scratch_addr(d),
+        )
+        let ptype = drm_scratch_u64(d, 0u64)
+        if property != 0u32 && ptype == DRM_PLANE_TYPE_PRIMARY {
+            if mut_count.to_u64() < DRM_MAX_OUTPUTS && mut_count.to_u64() < 8u64 {
+                let idx = mut_count.to_u64()
+                ids[idx] = plane.plane_id
+                masks[idx] = plane.possible_crtcs
+                preferred[idx] = -1i32
+                let k: i32 = 0i32
+                while k < crtc_count {
+                    let cr = drm_crtc_get(d, k.to_u64())
+                    if cr.id == plane.crtc_id { preferred[idx] = k }
+                    k += 1i32
+                }
+                mut_count += 1u32
+            }
+        } else if property != 0u32 {
+            let p_crtc = drm_prop_id(
+                fd, plane.plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_ID", 0u64,
+            )
+            let p_fb = drm_prop_id(
+                fd, plane.plane_id, DRM_MODE_OBJECT_PLANE, "FB_ID", 0u64,
+            )
+            if p_crtc != 0u32 && p_fb != 0u32 {
+                let k: i32 = 0i32
+                while k < crtc_count {
+                    let mut_c = drm_crtc_get(d, k.to_u64())
+                    if drm_extra_plane_applies(plane.possible_crtcs, mut_c.index) &&
+                        mut_c.extra_plane_count.to_u64() < DRM_MAX_EXTRA_PLANES {
+                        mut_c.extra_planes[mut_c.extra_plane_count.to_u64()] =
+                            DrmPlaneReset { id: plane.plane_id, fb_prop: p_fb, crtc_prop: p_crtc }
+                        mut_c.extra_plane_count += 1u32
+                        drm_crtc_set(d, k.to_u64(), mut_c)
+                    }
+                    k += 1i32
+                }
+            }
+        }
+        DrmNative.drm_mode_free_plane(plane_ptr)
+        i += 1u32
+    }
+    DrmNative.drm_mode_free_plane_resources(pres_ptr)
+    let _ = drm_match_crtcs_apply(
+        crtc_count.to_u32(), mut_count, masks, preferred, mut assigned,
+    )
+    let ci: u32 = 0u32
+    while ci < mut_count {
+        if assigned[ci.to_u64()] >= 0i32 {
+            let k = assigned[ci.to_u64()].to_u64()
+            let mut_c = drm_crtc_get(d, k)
+            let pid = ids[ci.to_u64()]
+            mut_c.plane_id = pid
+            mut_c.p_fb = drm_prop_id(fd, pid, DRM_MODE_OBJECT_PLANE, "FB_ID", 0u64)
+            mut_c.p_crtc = drm_prop_id(fd, pid, DRM_MODE_OBJECT_PLANE, "CRTC_ID", 0u64)
+            mut_c.p_src_x = drm_prop_id(fd, pid, DRM_MODE_OBJECT_PLANE, "SRC_X", 0u64)
+            mut_c.p_src_y = drm_prop_id(fd, pid, DRM_MODE_OBJECT_PLANE, "SRC_Y", 0u64)
+            mut_c.p_src_w = drm_prop_id(fd, pid, DRM_MODE_OBJECT_PLANE, "SRC_W", 0u64)
+            mut_c.p_src_h = drm_prop_id(fd, pid, DRM_MODE_OBJECT_PLANE, "SRC_H", 0u64)
+            mut_c.p_crtc_x = drm_prop_id(fd, pid, DRM_MODE_OBJECT_PLANE, "CRTC_X", 0u64)
+            mut_c.p_crtc_y = drm_prop_id(fd, pid, DRM_MODE_OBJECT_PLANE, "CRTC_Y", 0u64)
+            mut_c.p_crtc_w = drm_prop_id(fd, pid, DRM_MODE_OBJECT_PLANE, "CRTC_W", 0u64)
+            mut_c.p_crtc_h = drm_prop_id(fd, pid, DRM_MODE_OBJECT_PLANE, "CRTC_H", 0u64)
+            drm_crtc_set(d, k, mut_c)
+        }
+        ci += 1u32
+    }
+    1i32
+}
+
+fn drm_match_crtcs(d: u64) needs {
+    DrmIndirect, DrmPolicyHooks, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let cand_masks: [u32; 8] = [0u32; 8]
+    let preferred: [i32; 8] = [-1i32; 8]
+    let out: [i32; 8] = [-1i32; 8]
+    let conn_count = drm_wget_i32(d, ST_CONN_COUNT)
+    let crtc_count = drm_wget_i32(d, ST_CRTC_COUNT)
+    let legacy = drm_wget_i32(d, ST_LEGACY) != 0i32
+    let i: i32 = 0i32
+    while i < conn_count {
+        let c = drm_conn_get(d, i.to_u64())
+        let mask: u32 = 0u32
+        let k: i32 = 0i32
+        while k < crtc_count {
+            let cr = drm_crtc_get(d, k.to_u64())
+            if (legacy || cr.plane_id != 0u32) &&
+                (c.possible_crtcs & drm_crtc_bit(cr.index)) != 0u32 {
+                mask |= 1u32 << k.to_u32()
+            }
+            k += 1i32
+        }
+        cand_masks[i.to_u64()] = mask
+        preferred[i.to_u64()] = c.crtc_index
+        i += 1i32
+    }
+    let _ = drm_match_crtcs_apply(
+        crtc_count.to_u32(), conn_count.to_u32(),
+        cand_masks, preferred, mut out,
+    )
+    i = 0i32
+    while i < conn_count {
+        let c = drm_conn_get(d, i.to_u64())
+        c.crtc_index = out[i.to_u64()]
+        drm_conn_set(d, i.to_u64(), c)
+        i += 1i32
+    }
+}
+
+fn drm_discover(d: u64, old: u64) -> i32 needs {
+    DrmNative, DrmPolicyHooks, DrmIndirect, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let fd = drm_wget_i32(d, ST_DRM_FD)
+    let res_ptr = DrmNative.drm_mode_get_resources(fd)
+    if res_ptr == 0u64 { return 0i32 }
+    let res = drm_read<DrmModeResMirror>(res_ptr)
+    let legacy = drm_wget_i32(d, ST_LEGACY) != 0i32
+
+    let mut_crtc_count: i32 = 0i32
+    let ci: i32 = 0i32
+    while ci < res.count_crtcs && mut_crtc_count.to_u64() < DRM_MAX_CRTCS {
+        let idx = mut_crtc_count.to_u64()
+        let cid = if res.crtcs != 0u64 {
+            std.ffi.Ptr.from_raw<u32>(res.crtcs).read_at(idx)
+        } else { 0u32 }
+        let cr = DrmHostCrtc.zero()
+        cr.id = cid
+        cr.index = ci.to_u32()
+        cr.mode_prop = drm_prop_id(fd, cid, DRM_MODE_OBJECT_CRTC, "MODE_ID", 0u64)
+        cr.active_prop = drm_prop_id(fd, cid, DRM_MODE_OBJECT_CRTC, "ACTIVE", 0u64)
+        drm_crtc_set(d, idx, cr)
+        mut_crtc_count += 1i32
+        ci += 1i32
+    }
+    drm_wset_i32(d, ST_CRTC_COUNT, mut_crtc_count)
+
+    let mut_conn_count: i32 = 0i32
+    let i: i32 = 0i32
+    while i < res.count_connectors && mut_conn_count.to_u64() < DRM_MAX_OUTPUTS {
+        let conn_id = if res.connectors != 0u64 {
+            std.ffi.Ptr.from_raw<u32>(res.connectors).read_at(i.to_u64())
+        } else { 0u32 }
+        let conn_ptr = DrmNative.drm_mode_get_connector(fd, conn_id)
+        if conn_ptr == 0u64 {
+            DrmNative.drm_mode_free_resources(res_ptr)
+            return 0i32
+        }
+        let conn = drm_read<DrmModeConnectorMirror>(conn_ptr)
+        let connected = conn.connection == DRM_MODE_CONNECTED
+        if !drm_connector_usable(connected, conn.count_modes.to_u32()) {
+            DrmNative.drm_mode_free_connector(conn_ptr)
+            i += 1i32
+            continue
+        }
+        let c = DrmHostConn.empty()
+        c.fd = fd
+        c.legacy = if legacy { 1i32 } else { 0i32 }
+        c.id = conn.connector_id
+        drm_scratch_set_u64(d, 0u64, 0u64)
+        let _ = drm_prop_id(
+            fd, c.id, DRM_MODE_OBJECT_CONNECTOR, "non-desktop", drm_scratch_addr(d),
+        )
+        let non_desktop = drm_scratch_u64(d, 0u64)
+        c.non_desktop = if non_desktop != 0u64 { 1i32 } else { 0i32 }
+        c.internal = drm_connector_internal_check(conn.connector_type).to_i32()
+        let mut_modes = conn.count_modes
+        if mut_modes < 0i32 { mut_modes = 0i32 }
+        if mut_modes.to_u64() > DRM_MAX_MODES { mut_modes = DRM_MAX_MODES.to_i32() }
+        c.mode_count = mut_modes
+        if conn.modes != 0u64 {
+            let m: i32 = 0i32
+            while m < mut_modes {
+                c.modes[m.to_u64()] = drm_rec_get<DrmModeMirror>(conn.modes, m.to_u64())
+                m += 1i32
+            }
+        }
+        c.mode_index = -1i32
+        c.crtc_index = -1i32
+        drm_conn_set(d, mut_conn_count.to_u64(), c)
+        let best = drm_best_mode_index(d, mut_conn_count.to_u64())
+        c.mode_index = best
+        let e: i32 = 0i32
+        while e < conn.count_encoders {
+            let enc_id = if conn.encoders != 0u64 {
+                std.ffi.Ptr.from_raw<u32>(conn.encoders).read_at(e.to_u64())
+            } else { 0u32 }
+            let enc_ptr = DrmNative.drm_mode_get_encoder(fd, enc_id)
+            if enc_ptr == 0u64 {
+                DrmNative.drm_mode_free_connector(conn_ptr)
+                DrmNative.drm_mode_free_resources(res_ptr)
+                return 0i32
+            }
+            let enc = drm_read<DrmModeEncoderMirror>(enc_ptr)
+            c.possible_crtcs |= enc.possible_crtcs
+            DrmNative.drm_mode_free_encoder(enc_ptr)
+            e += 1i32
+        }
+        c.crtc_prop = drm_prop_id(
+            fd, c.id, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID", 0u64,
+        )
+        let name_buf: [u8; 32] = [0u8; 32]
+        let _ = drm_connector_name_write(
+            conn.connector_type, conn.connector_type_id, mut name_buf,
+        )
+        c.name = name_buf
+        if c.non_desktop == 0i32 { c.crtc_index = drm_previous_controller(old, d, c.id) }
+        drm_conn_set(d, mut_conn_count.to_u64(), c)
+        mut_conn_count += 1i32
+        DrmNative.drm_mode_free_connector(conn_ptr)
+        i += 1i32
+    }
+    drm_wset_i32(d, ST_CONN_COUNT, mut_conn_count)
+
+    // Keep desktop heads first when there are fewer CRTCs than connectors.
+    let flags: [u32; 8] = [0u32; 8]
+    let order: [u32; 8] = [0u32; 8]
+    let ci2: i32 = 0i32
+    while ci2 < mut_conn_count {
+        let c = drm_conn_get(d, ci2.to_u64())
+        flags[ci2.to_u64()] = if c.non_desktop != 0i32 { 1u32 } else { 0u32 }
+        ci2 += 1i32
+    }
+    let sorted = drm_desktop_first_order(
+        flags[0..mut_conn_count.to_u64()], mut order[0..mut_conn_count.to_u64()],
+    )
+    if sorted == mut_conn_count.to_u32() {
+        let copy: [DrmHostConn; 8] = [DrmHostConn.empty(); 8]
+        let k: i32 = 0i32
+        while k < mut_conn_count {
+            copy[k.to_u64()] = drm_conn_get(d, order[k.to_u64()].to_u64())
+            k += 1i32
+        }
+        k = 0i32
+        while k < mut_conn_count {
+            drm_conn_set(d, k.to_u64(), copy[k.to_u64()])
+            k += 1i32
+        }
+    }
+    DrmNative.drm_mode_free_resources(res_ptr)
+    if !legacy && drm_discover_planes(d) == 0i32 { return 0i32 }
+    drm_match_crtcs(d)
+    1i32
+}
+
+fn drm_reset_state(d: u64) -> i32 needs { DrmNative, std.Unsafe } {
+    let fd = drm_wget_i32(d, ST_DRM_FD)
+    if drm_wget_i32(d, ST_LEGACY) != 0i32 {
+        let res_ptr = DrmNative.drm_mode_get_resources(fd)
+        if res_ptr == 0u64 { return 0i32 }
+        let res = drm_read<DrmModeResMirror>(res_ptr)
+        let mut_ok = true
+        let i: i32 = 0i32
+        while i < res.count_crtcs {
+            let cid = std.ffi.Ptr.from_raw<u32>(res.crtcs).read_at(i.to_u64())
+            let _ = DrmNative.drm_mode_set_cursor(fd, cid, 0u32, 0u32, 0u32)
+            if DrmNative.drm_mode_set_crtc(fd, cid, 0u32, 0u32, 0u32, 0u64, 0i32, 0u64) != 0i32 {
+                mut_ok = false
+            }
+            i += 1i32
+        }
+        DrmNative.drm_mode_free_resources(res_ptr)
+        return if mut_ok { 1i32 } else { 0i32 }
+    }
+    let res_ptr = DrmNative.drm_mode_get_resources(fd)
+    if res_ptr == 0u64 { return 0i32 }
+    let pres_ptr = DrmNative.drm_mode_get_plane_resources(fd)
+    if pres_ptr == 0u64 {
+        DrmNative.drm_mode_free_resources(res_ptr)
+        return 0i32
+    }
+    let req = DrmNative.drm_mode_atomic_alloc()
+    if req == 0u64 {
+        DrmNative.drm_mode_free_plane_resources(pres_ptr)
+        DrmNative.drm_mode_free_resources(res_ptr)
+        return 0i32
+    }
+    let res = drm_read<DrmModeResMirror>(res_ptr)
+    let pres = drm_read<DrmModePlaneResMirror>(pres_ptr)
+    let mut_ok = true
+    let i: i32 = 0i32
+    while i < res.count_connectors {
+        let id = std.ffi.Ptr.from_raw<u32>(res.connectors).read_at(i.to_u64())
+        let prop = drm_prop_id(fd, id, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID", 0u64)
+        if prop != 0u32 {
+            if DrmNative.drm_mode_atomic_add_property(req, id, prop, 0u64) < 0i32 {
+                mut_ok = false
+            }
+        }
+        i += 1i32
+    }
+    let pi: u32 = 0u32
+    while pi < pres.count_planes {
+        let plane = std.ffi.Ptr.from_raw<u32>(pres.planes).read_at(pi.to_u64())
+        let crtc_prop = drm_prop_id(fd, plane, DRM_MODE_OBJECT_PLANE, "CRTC_ID", 0u64)
+        let fb_prop = drm_prop_id(fd, plane, DRM_MODE_OBJECT_PLANE, "FB_ID", 0u64)
+        if crtc_prop != 0u32 &&
+            DrmNative.drm_mode_atomic_add_property(req, plane, crtc_prop, 0u64) < 0i32 {
+            mut_ok = false
+        }
+        if fb_prop != 0u32 &&
+            DrmNative.drm_mode_atomic_add_property(req, plane, fb_prop, 0u64) < 0i32 {
+            mut_ok = false
+        }
+        pi += 1u32
+    }
+    i = 0i32
+    while i < res.count_crtcs {
+        let id = std.ffi.Ptr.from_raw<u32>(res.crtcs).read_at(i.to_u64())
+        let mode_prop = drm_prop_id(fd, id, DRM_MODE_OBJECT_CRTC, "MODE_ID", 0u64)
+        let active_prop = drm_prop_id(fd, id, DRM_MODE_OBJECT_CRTC, "ACTIVE", 0u64)
+        if active_prop != 0u32 &&
+            DrmNative.drm_mode_atomic_add_property(req, id, active_prop, 0u64) < 0i32 {
+            mut_ok = false
+        }
+        if mode_prop != 0u32 &&
+            DrmNative.drm_mode_atomic_add_property(req, id, mode_prop, 0u64) < 0i32 {
+            mut_ok = false
+        }
+        i += 1i32
+    }
+    let ret = if mut_ok {
+        DrmNative.drm_mode_atomic_commit(fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, 0u64)
+    } else { -1i32 }
+    DrmNative.drm_mode_atomic_free(req)
+    DrmNative.drm_mode_free_plane_resources(pres_ptr)
+    DrmNative.drm_mode_free_resources(res_ptr)
+    if ret == 0i32 { 1i32 } else { 0i32 }
+}

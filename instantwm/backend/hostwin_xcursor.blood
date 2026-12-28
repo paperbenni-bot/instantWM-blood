@@ -1,0 +1,551 @@
+namespace instantwm
+
+// Owns xcursor file parsing, theme inheritance/root lookup, and cursor
+// image lookup by shape or name.
+
+// ---------------------------------------------------------------------------
+// xcursor file parsing and theme lookup
+// ---------------------------------------------------------------------------
+
+fn hw_slice_cstr_len(buf: [u8]) -> u64 {
+    let i: u64 = 0u64
+    while i < buf.len() && buf[i] != 0u8 {
+        i += 1u64
+    }
+    i
+}
+
+fn hw_slice_append_cstr(
+    mut dst: [u8], base: u64, cap: u64, pos_in: u64, src: u64,
+) -> u64 needs { std.Unsafe } {
+    let pos = pos_in
+    let i: u64 = 0u64
+    while src != 0u64 {
+        let b = hw_read_u8(src, i)
+        if b == 0u8 { break }
+        if pos + 1u64 < cap {
+            dst[base + pos] = b
+            pos += 1u64
+        }
+        i += 1u64
+    }
+    if cap > 0u64 && pos < cap { dst[base + pos] = 0u8 }
+    pos
+}
+
+fn hw_slice_append_text(
+    mut dst: [u8], base: u64, cap: u64, pos_in: u64, text: str,
+) -> u64 {
+    let pos = pos_in
+    let i: u64 = 0u64
+    while i < text.len() {
+        if pos + 1u64 < cap {
+            dst[base + pos] = text.byte(i)
+            pos += 1u64
+        }
+        i += 1u64
+    }
+    if cap > 0u64 && pos < cap { dst[base + pos] = 0u8 }
+    pos
+}
+
+fn hw_slice_append_slice(
+    mut dst: [u8], base: u64, cap: u64, pos_in: u64,
+    src: [u8], src_start: u64, src_len: u64,
+) -> u64 {
+    let pos = pos_in
+    let i: u64 = 0u64
+    while i < src_len {
+        if pos + 1u64 < cap {
+            dst[base + pos] = src[src_start + i]
+            pos += 1u64
+        }
+        i += 1u64
+    }
+    if cap > 0u64 && pos < cap { dst[base + pos] = 0u8 }
+    pos
+}
+
+fn hw_slice_append_raw(
+    mut dst: [u8], base: u64, cap: u64, pos_in: u64,
+    src: u64, src_len: u64,
+) -> u64 needs { std.Unsafe } {
+    let pos = pos_in
+    let i: u64 = 0u64
+    while i < src_len {
+        if pos + 1u64 < cap {
+            dst[base + pos] = hw_read_u8(src, i)
+            pos += 1u64
+        }
+        i += 1u64
+    }
+    if cap > 0u64 && pos < cap { dst[base + pos] = 0u8 }
+    pos
+}
+
+fn hw_slice_append_cstr_buf(
+    mut dst: [u8], base: u64, cap: u64, pos_in: u64,
+    src: [u8], src_base: u64, src_cap: u64,
+) -> u64 {
+    let pos = pos_in
+    let i: u64 = 0u64
+    while i < src_cap && src_base + i < src.len() {
+        let b = src[src_base + i]
+        if b == 0u8 { break }
+        if pos + 1u64 < cap {
+            dst[base + pos] = b
+            pos += 1u64
+        }
+        i += 1u64
+    }
+    if cap > 0u64 && pos < cap { dst[base + pos] = 0u8 }
+    pos
+}
+
+fn hw_xcursor_parse_file(
+    path: [u8], want_size: i32,
+    match_w: i32, match_h: i32, match_hx: i32, match_hy: i32,
+) -> HostwinXcursorResult needs { WlHeap, HostwinLibc, std.Unsafe } {
+    let empty = HostwinXcursorResult.empty()
+    let fd = HostwinLibc.open_buf(path, HW_O_RDONLY | HW_O_CLOEXEC)
+    if fd < 0i32 { return empty }
+    let st = std.sys.zero_stat()
+    if HostwinLibc.fstat(fd, mut st) != 0i32 {
+        let _ = HostwinLibc.close(fd)
+        return empty
+    }
+    let size_i = std.sys.stat_size(st)
+    if size_i < 16i64 || size_i.to_u64() > HW_XCUR_MAX_FILE {
+        let _ = HostwinLibc.close(fd)
+        return empty
+    }
+    let size = size_i.to_u64()
+    let data = hw_alloc(size)
+    if data == 0u64 {
+        let _ = HostwinLibc.close(fd)
+        return empty
+    }
+    let got: u64 = 0u64
+    while got < size {
+        let n = HostwinLibc.read_raw(fd, data + got, size - got)
+        if n <= 0i64 { break }
+        got += n.to_u64()
+    }
+    let _ = HostwinLibc.close(fd)
+    if got != size {
+        hw_free(data)
+        return empty
+    }
+    if hw_read_u32_le(data, 0u64) != HW_XCUR_MAGIC {
+        hw_free(data)
+        return empty
+    }
+    let header_len = hw_read_u32_le(data, 4u64)
+    let ntoc = hw_read_u32_le(data, 12u64)
+    if header_len < 16u32 || header_len.to_u64() > size || ntoc > 4096u32 ||
+        header_len.to_u64() + ntoc.to_u64() * 12u64 > size {
+        hw_free(data)
+        return empty
+    }
+    let best_ge: u32 = 0u32
+    let largest: u32 = 0u32
+    let want_u = host_i32_bits(want_size).to_u32()
+    let i: u32 = 0u32
+    while i < ntoc {
+        let e = data + header_len.to_u64() + i.to_u64() * 12u64
+        if hw_read_u32_le(e, 0u64) == HW_XCUR_IMAGE_TYPE {
+            let sub = hw_read_u32_le(e, 4u64)
+            if sub != 0u32 {
+                if sub >= want_u {
+                    if best_ge == 0u32 || sub < best_ge { best_ge = sub }
+                }
+                if sub > largest { largest = sub }
+            }
+        }
+        i += 1u32
+    }
+    let target_subtype = if best_ge != 0u32 { best_ge } else { largest }
+    let chosen: i32 = -1i32
+    let chosen_w: u32 = 0u32
+    let chosen_h: u32 = 0u32
+    let chosen_hx: u32 = 0u32
+    let chosen_hy: u32 = 0u32
+    let chosen_data: u64 = 0u64
+    let exact = false
+    i = 0u32
+    while i < ntoc {
+        let e = data + header_len.to_u64() + i.to_u64() * 12u64
+        if hw_read_u32_le(e, 0u64) != HW_XCUR_IMAGE_TYPE {
+            i += 1u32
+            continue
+        }
+        let sub = hw_read_u32_le(e, 4u64)
+        let pos = hw_read_u32_le(e, 8u64)
+        if pos.to_u64() > size || size - pos.to_u64() < 36u64 {
+            i += 1u32
+            continue
+        }
+        let chunk_hdr = hw_read_u32_le(data, pos.to_u64())
+        let ctype = hw_read_u32_le(data, pos.to_u64() + 4u64)
+        let csub = hw_read_u32_le(data, pos.to_u64() + 8u64)
+        if ctype != HW_XCUR_IMAGE_TYPE || chunk_hdr < 36u32 ||
+            pos.to_u64() + chunk_hdr.to_u64() > size {
+            i += 1u32
+            continue
+        }
+        let w = hw_read_u32_le(data, pos.to_u64() + 16u64)
+        let h = hw_read_u32_le(data, pos.to_u64() + 20u64)
+        let hx = hw_read_u32_le(data, pos.to_u64() + 24u64)
+        let hy = hw_read_u32_le(data, pos.to_u64() + 28u64)
+        if w == 0u32 || h == 0u32 || w > HW_XCUR_MAX_DIM ||
+            h > HW_XCUR_MAX_DIM {
+            i += 1u32
+            continue
+        }
+        let hxc = if hx >= w { w - 1u32 } else { hx }
+        let hyc = if hy >= h { h - 1u32 } else { hy }
+        let data_off = pos.to_u64() + chunk_hdr.to_u64()
+        let need = w.to_u64() * h.to_u64() * 4u64
+        if data_off > size || need > size - data_off {
+            i += 1u32
+            continue
+        }
+        let is_exact = match_w > 0i32 &&
+            w.to_i32() == match_w && h.to_i32() == match_h &&
+            hxc.to_i32() == match_hx && hyc.to_i32() == match_hy
+        let sub_ok = target_subtype == 0u32 || sub == target_subtype ||
+            csub == target_subtype
+        if match_w > 0i32 && is_exact {
+            chosen = i.to_i32()
+            chosen_w = w; chosen_h = h; chosen_hx = hxc; chosen_hy = hyc
+            chosen_data = data_off
+            exact = true
+        } else if sub_ok && chosen < 0i32 {
+            chosen = i.to_i32()
+            chosen_w = w; chosen_h = h; chosen_hx = hxc; chosen_hy = hyc
+            chosen_data = data_off
+        }
+        if match_w > 0i32 && exact {
+            break
+        }
+        i += 1u32
+    }
+    if chosen < 0i32 || (match_w > 0i32 && !exact) {
+        hw_free(data)
+        return empty
+    }
+    let len = chosen_w.to_u64() * chosen_h.to_u64() * 4u64
+    let rgba = hw_alloc(len)
+    if rgba == 0u64 {
+        hw_free(data)
+        return empty
+    }
+    let pixels = chosen_w.to_u64() * chosen_h.to_u64()
+    let j: u64 = 0u64
+    while j < pixels {
+        let src = data + chosen_data + j * 4u64
+        let dst = rgba + j * 4u64
+        hw_write_u8(dst, 0u64, hw_read_u8(src, 2u64))
+        hw_write_u8(dst, 1u64, hw_read_u8(src, 1u64))
+        hw_write_u8(dst, 2u64, hw_read_u8(src, 0u64))
+        hw_write_u8(dst, 3u64, hw_read_u8(src, 3u64))
+        j += 1u64
+    }
+    hw_free(data)
+    HostwinXcursorResult {
+        found: true,
+        rgba: rgba,
+        width: chosen_w.to_i32(),
+        height: chosen_h.to_i32(),
+        hot_x: chosen_hx.to_i32(),
+        hot_y: chosen_hy.to_i32(),
+    }
+}
+
+fn hw_xcursor_root_list(mut roots: [u8], max: i32) -> i32 needs {
+    HostwinLibc, std.Unsafe,
+} {
+    let n: i32 = 0i32
+    let env = HostwinLibc.getenv_raw(std.ffi.CStr.as_ptr(c"XCURSOR_PATH"))
+    if env != 0u64 && hw_read_u8(env, 0u64) != 0u8 {
+        let p = env
+        while hw_read_u8(p, 0u64) != 0u8 && n < max {
+            let len: u64 = 0u64
+            while hw_read_u8(p, len) != 0u8 && hw_read_u8(p, len) != 58u8 {
+                len += 1u64
+            }
+            let end = hw_read_u8(p, len)
+            if len > 0u64 && len < 255u64 {
+                let base = n.to_u64() * HW_XCUR_ROOT_CAP
+                let _ = hw_slice_append_raw(
+                    mut roots, base, HW_XCUR_ROOT_CAP, 0u64, p, len,
+                )
+                n += 1i32
+            }
+            if end != 58u8 { break }
+            p = p + len + 1u64
+        }
+        if n > 0i32 { return n }
+    }
+    let home = HostwinLibc.getenv_raw(std.ffi.CStr.as_ptr(c"HOME"))
+    let xdg = HostwinLibc.getenv_raw(std.ffi.CStr.as_ptr(c"XDG_DATA_HOME"))
+    if xdg != 0u64 && hw_read_u8(xdg, 0u64) != 0u8 && n < max {
+        let base = n.to_u64() * HW_XCUR_ROOT_CAP
+        let pos = hw_slice_append_cstr(mut roots, base, HW_XCUR_ROOT_CAP, 0u64, xdg)
+        let _ = hw_slice_append_text(mut roots, base, HW_XCUR_ROOT_CAP, pos, "/icons")
+        n += 1i32
+    }
+    if home != 0u64 && hw_read_u8(home, 0u64) != 0u8 {
+        if n < max {
+            let base = n.to_u64() * HW_XCUR_ROOT_CAP
+            let pos = hw_slice_append_cstr(mut roots, base, HW_XCUR_ROOT_CAP, 0u64, home)
+            let _ = hw_slice_append_text(mut roots, base, HW_XCUR_ROOT_CAP, pos, "/.icons")
+            n += 1i32
+        }
+        if n < max {
+            let base = n.to_u64() * HW_XCUR_ROOT_CAP
+            let pos = hw_slice_append_cstr(mut roots, base, HW_XCUR_ROOT_CAP, 0u64, home)
+            let _ = hw_slice_append_text(
+                mut roots, base, HW_XCUR_ROOT_CAP, pos, "/.local/share/icons",
+            )
+            n += 1i32
+        }
+    }
+    if n < max {
+        let base = n.to_u64() * HW_XCUR_ROOT_CAP
+        let _ = hw_slice_append_text(
+            mut roots, base, HW_XCUR_ROOT_CAP, 0u64, "/usr/local/share/icons",
+        )
+        n += 1i32
+    }
+    if n < max {
+        let base = n.to_u64() * HW_XCUR_ROOT_CAP
+        let _ = hw_slice_append_text(
+            mut roots, base, HW_XCUR_ROOT_CAP, 0u64, "/usr/share/icons",
+        )
+        n += 1i32
+    }
+    if n < max {
+        let base = n.to_u64() * HW_XCUR_ROOT_CAP
+        let _ = hw_slice_append_text(
+            mut roots, base, HW_XCUR_ROOT_CAP, 0u64, "/usr/share/pixmaps",
+        )
+        n += 1i32
+    }
+    n
+}
+
+fn hw_xcursor_add_theme(
+    mut themes: [u8], count_in: i32, max: i32,
+    src: [u8], src_start: u64, src_len: u64,
+) -> i32 {
+    let count = count_in
+    if src_len == 0u64 || count >= max { return count }
+    let i: i32 = 0i32
+    while i < count {
+        let off = i.to_u64() * HW_XCUR_THEME_CAP
+        let n = hw_slice_cstr_len(themes[off..off + HW_XCUR_THEME_CAP])
+        if n == src_len {
+            let same = true
+            let j: u64 = 0u64
+            while j < src_len {
+                if themes[off + j] != src[src_start + j] {
+                    same = false
+                    break
+                }
+                j += 1u64
+            }
+            if same { return count }
+        }
+        i += 1i32
+    }
+    let off = count.to_u64() * HW_XCUR_THEME_CAP
+    let n = if src_len < 63u64 { src_len } else { 63u64 }
+    let j: u64 = 0u64
+    while j < n {
+        themes[off + j] = src[src_start + j]
+        j += 1u64
+    }
+    themes[off + n] = 0u8
+    count + 1i32
+}
+
+fn hw_xcursor_add_theme_buf(
+    mut themes: [u8], count_in: i32, max: i32, src: [u8], src_start: u64, src_cap: u64,
+) -> i32 {
+    let mut_count = count_in
+    let len: u64 = 0u64
+    while len < src_cap && src_start + len < src.len() && src[src_start + len] != 0u8 {
+        len += 1u64
+    }
+    if len == 0u64 || mut_count >= max { return mut_count }
+    let name: [u8; 64] = [0u8; 64]
+    let n = if len < 63u64 { len } else { 63u64 }
+    let j: u64 = 0u64
+    while j < n {
+        name[j] = src[src_start + j]
+        j += 1u64
+    }
+    name[n] = 0u8
+    mut_count = hw_xcursor_add_theme(mut themes, mut_count, max, name, 0u64, n)
+    mut_count
+}
+
+fn hw_xcursor_add_theme_text(
+    mut themes: [u8], count_in: i32, max: i32, text: str,
+) -> i32 {
+    let name: [u8; 64] = [0u8; 64]
+    let n = if text.len() < 63u64 { text.len() } else { 63u64 }
+    let i: u64 = 0u64
+    while i < n {
+        name[i] = text.byte(i)
+        i += 1u64
+    }
+    name[n] = 0u8
+    hw_xcursor_add_theme(mut themes, count_in, max, name, 0u64, n)
+}
+
+fn hw_xcursor_add_inherits(
+    mut themes: [u8], count_in: i32, max: i32,
+    roots: [u8], root_index: i32, theme_index: i32,
+) -> i32 needs { HostwinLibc, std.Unsafe } {
+    let count = count_in
+    if count >= max || root_index < 0i32 || theme_index < 0i32 { return count }
+    let path: [u8; 512] = [0u8; 512]
+    let root_off = root_index.to_u64() * HW_XCUR_ROOT_CAP
+    let theme_off = theme_index.to_u64() * HW_XCUR_THEME_CAP
+    let mutpos = hw_slice_append_cstr_buf(
+        mut path, 0u64, 512u64, 0u64, roots, root_off, HW_XCUR_ROOT_CAP,
+    )
+    mutpos = hw_slice_append_text(mut path, 0u64, 512u64, mutpos, "/")
+    mutpos = hw_slice_append_cstr_buf(
+        mut path, 0u64, 512u64, mutpos, themes, theme_off, HW_XCUR_THEME_CAP,
+    )
+    let _ = hw_slice_append_text(mut path, 0u64, 512u64, mutpos, "/index.theme")
+    let fd = HostwinLibc.open_buf(path, HW_O_RDONLY | HW_O_CLOEXEC)
+    if fd < 0i32 { return count }
+    let running = true
+    while running {
+        let line: [u8; 512] = [0u8; 512]
+        let line_len: u64 = 0u64
+        while line_len < 511u64 {
+            let one: [u8; 1] = [0u8; 1]
+            let n = HostwinLibc.read_buf(fd, one, 1u64)
+            if n <= 0i64 { break }
+            let b = one[0]
+            line[line_len] = b
+            line_len += 1u64
+            if b == 10u8 { break }
+        }
+        if line_len == 0u64 {
+            running = false
+        } else {
+            let is_inh = line_len >= 9u64 &&
+                line[0] == 73u8 && line[1] == 110u8 && line[2] == 104u8 &&
+                line[3] == 101u8 && line[4] == 114u8 && line[5] == 105u8 &&
+                line[6] == 116u8 && line[7] == 115u8 && line[8] == 61u8
+            if is_inh {
+                let end = line_len
+                let idx: u64 = 9u64
+                while idx < line_len {
+                    let b = line[idx]
+                    if b == 13u8 || b == 10u8 {
+                        if idx < end { end = idx }
+                    }
+                    idx += 1u64
+                }
+                let pos: u64 = 9u64
+                while pos < end {
+                    let mutpos2 = pos
+                    while mutpos2 < end &&
+                        (line[mutpos2] == 32u8 || line[mutpos2] == 9u8) {
+                        mutpos2 += 1u64
+                    }
+                    let start = mutpos2
+                    while mutpos2 < end && line[mutpos2] != 44u8 {
+                        mutpos2 += 1u64
+                    }
+                    let tok_len = mutpos2 - start
+                    if tok_len > 0u64 {
+                        count = hw_xcursor_add_theme(
+                            mut themes, count, max, line, start, tok_len,
+                        )
+                    }
+                    pos = if mutpos2 < end && line[mutpos2] == 44u8 {
+                        mutpos2 + 1u64
+                    } else {
+                        mutpos2
+                    }
+                }
+                running = false
+            }
+        }
+    }
+    let _ = HostwinLibc.close(fd)
+    count
+}
+
+fn hw_xcursor_build_themes(
+    mut themes: [u8], max: i32, wanted: [u8],
+) -> i32 needs { HostwinLibc, std.Unsafe } {
+    let wanted_len = hw_slice_cstr_len(wanted)
+    let count = hw_xcursor_add_theme(mut themes, 0i32, max, wanted, 0u64, wanted_len)
+    let pass: i32 = 0i32
+    while pass < 2i32 {
+        let roots: [u8; 4096] = [0u8; 4096]
+        let nr = hw_xcursor_root_list(mut roots, HW_XCUR_ROOT_MAX)
+        let existing = count
+        let t: i32 = 0i32
+        while t < existing && count < max {
+            let r: i32 = 0i32
+            while r < nr {
+                count = hw_xcursor_add_inherits(
+                    mut themes, count, max, roots, r, t,
+                )
+                r += 1i32
+            }
+            t += 1i32
+        }
+        if pass == 0i32 {
+            count = hw_xcursor_add_theme_text(mut themes, count, max, "default")
+        }
+        pass += 1i32
+    }
+    count
+}
+
+fn hw_xcursor_lookup(
+    wanted: [u8], size: i32, alias: [u8],
+) -> HostwinXcursorResult needs { HostwinLibc, WlHeap, std.Unsafe } {
+    let empty = HostwinXcursorResult.empty()
+    let roots: [u8; 4096] = [0u8; 4096]
+    let nr = hw_xcursor_root_list(mut roots, HW_XCUR_ROOT_MAX)
+    let themes: [u8; 512] = [0u8; 512]
+    let nt = hw_xcursor_build_themes(mut themes, HW_XCUR_THEME_MAX, wanted)
+    let alias_len = hw_slice_cstr_len(alias)
+    let t: i32 = 0i32
+    while t < nt {
+        let r: i32 = 0i32
+        while r < nr {
+            let path: [u8; 768] = [0u8; 768]
+            let root_off = r.to_u64() * HW_XCUR_ROOT_CAP
+            let theme_off = t.to_u64() * HW_XCUR_THEME_CAP
+            let pos = hw_slice_append_cstr_buf(
+                mut path, 0u64, 768u64, 0u64, roots, root_off, HW_XCUR_ROOT_CAP,
+            )
+            pos = hw_slice_append_text(mut path, 0u64, 768u64, pos, "/")
+            pos = hw_slice_append_cstr_buf(
+                mut path, 0u64, 768u64, pos, themes, theme_off, HW_XCUR_THEME_CAP,
+            )
+            pos = hw_slice_append_text(mut path, 0u64, 768u64, pos, "/cursors/")
+            let _ = hw_slice_append_slice(
+                mut path, 0u64, 768u64, pos, alias, 0u64, alias_len,
+            )
+            let res = hw_xcursor_parse_file(path, size, 0i32, 0i32, 0i32, 0i32)
+            if res.found { return res }
+            r += 1i32
+        }
+        t += 1i32
+    }
+    empty
+}

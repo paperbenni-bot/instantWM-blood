@@ -1,0 +1,477 @@
+namespace instantwm
+
+// Owns host key and shortcut-repeat handling plus pointer motion/button
+// routing into the input host.
+
+// ---------------------------------------------------------------------------
+// Host key, shortcut repeat, pointer motion and button routing
+// ---------------------------------------------------------------------------
+
+fn hw_shortcut_event_read(h: u64) -> WmwlEvent needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    let addr = hostfield_addr_WmwlHost_shortcut(h)
+    std.ffi.MutPtr.from_raw<WmwlEvent>(addr).read()
+}
+
+fn hw_shortcut_event_write(h: u64, ev: WmwlEvent) needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    let addr = hostfield_addr_WmwlHost_shortcut(h)
+    std.ffi.MutPtr.from_raw<WmwlEvent>(addr).write(move ev)
+}
+
+fn hw_shortcut_cancel_impl(h: u64) needs {
+    HostFieldAccessors, WlServerDirect, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let ev = hw_shortcut_event_read(h)
+    let timer = hostfield_get_WmwlHost_shortcut_timer(h)
+    if timer != 0u64 && ev.code != 0u32 {
+        let _ = WlServerDirect.event_source_timer_update(timer, 0i32)
+    }
+    hostfield_set_WmwlEvent_code(
+        hostfield_addr_WmwlHost_shortcut(h), 0u64,
+    )
+}
+
+@c_fn("shortcut_cancel")
+pub fn shortcut_cancel_entry(h: u64) {
+    provide { HostFieldAccessors, WlServerDirect, std.Unsafe } {
+        hw_shortcut_cancel_impl(h)
+    }
+}
+
+fn hw_shortcut_repeat_impl(data: u64) -> i32 needs {
+    HostwinCHost, HostFieldAccessors, WlServerDirect, std.Unsafe,
+} {
+    let h = data
+    if h == 0u64 { return 0i32 }
+    let ev = hw_shortcut_event_read(h)
+    let flags: u32 = 0u32
+    if ev.code != 0u32 { flags |= HOSTWIN_REPEAT_IN_CODE }
+    let key_policy = hostfield_get_WmwlHost_key_policy(h).to_u32() != 0u32
+    if key_policy { flags |= HOSTWIN_REPEAT_IN_KEY_POLICY }
+    let xkb = hostfield_get_WmwlHost_xkb_state(h)
+    if xkb != 0u64 { flags |= HOSTWIN_REPEAT_IN_HAS_XKB }
+    if hw_u64_to_i32(hostfield_get_WmwlHost_repeat_rate(h)) > 0i32 {
+        flags |= HOSTWIN_REPEAT_IN_REPEAT_RATE
+    }
+    if hostfield_get_WmwlHost_session_lock(h) != 0u64 {
+        flags |= HOSTWIN_REPEAT_IN_SESSION_LOCK
+    }
+    if hostfield_get_WmwlHost_popup_grab(h) != 0u64 {
+        flags |= HOSTWIN_REPEAT_IN_POPUP_GRAB
+    }
+    if HostwinCHost.im_keyboard_grab_active(h) != 0i32 {
+        flags |= HOSTWIN_REPEAT_IN_IM_GRAB
+    }
+    if HostwinCHost.layer_exclusive_focused(h) != 0i32 {
+        flags |= HOSTWIN_REPEAT_IN_LAYER_EXCLUSIVE
+    }
+    let focused = hostfield_get_WmwlHost_focused(h)
+    if focused != 0u64 &&
+        hostfield_get_WmwlSurface_shortcuts_inhibited(focused).to_u32() > 0u32 {
+        flags |= HOSTWIN_REPEAT_IN_SHORTCUTS_INHIBITED
+    }
+    let mods = HostwinCHost.x11_mods_of(xkb).to_u32()
+    if mods == ev.mods { flags |= HOSTWIN_REPEAT_IN_MODS_MATCH }
+    if HostwinCHost.xkb_raw_keysym(h, ev.code.wrapping_add(8u32)) == ev.keysym {
+        flags |= HOSTWIN_REPEAT_IN_KEYSYM_MATCH
+    }
+    let ready = hostwin_shortcut_repeat_ready(flags)
+    let reserve_ok = false
+    if ready {
+        reserve_ok = HostwinCHost.reserve_event(h, 1i32) != 0i32
+    }
+    let action = hostwin_shortcut_repeat_action(ready, reserve_ok)
+    if (action & HOSTWIN_REPEAT_ACT_REQUEUE) != 0u32 {
+        let code = ev.code
+        let display = hostfield_get_WmwlHost_display(h)
+        ev.serial = WlServerDirect.display_next_serial(display).to_u64()
+        HostwinCHost.wmwl_push_event_activation(h, move ev)
+        if (action & HOSTWIN_REPEAT_ACT_DEFER) != 0u32 {
+            let _ = HostwinCHost.key_policy_defer(h, code, 1i32)
+        }
+        return 0i32
+    }
+    if (action & HOSTWIN_REPEAT_ACT_CANCEL) != 0u32 {
+        hw_shortcut_cancel_impl(h)
+    }
+    0i32
+}
+
+@c_fn("shortcut_repeat")
+pub fn shortcut_repeat_entry(data: u64) -> i32 {
+    provide {
+        HostwinCHost, HostFieldAccessors, WlServerDirect, std.Unsafe,
+    } {
+        hw_shortcut_repeat_impl(data)
+    }
+}
+
+fn hw_host_key_impl(h: u64, evdev: u32, pressed: i32) needs {
+    HostwinCHost, HostwinCompatGlobals, HostwinHookIndirect,
+    HostFieldAccessors, WlServerDirect, WlProxyDirect, HostwinLibc,
+    HostwinXkb, WlHeap, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    hw_shortcut_cancel_impl(h)
+    let xkb = hostfield_get_WmwlHost_xkb_state(h)
+    if xkb == 0u64 {
+        let _ = hostwin_key_pre_route(0u32)
+        return
+    }
+    let kc = evdev.wrapping_add(8u32)
+    let direction = if pressed != 0i32 {
+        HW_WL_XKB_KEY_DOWN
+    } else {
+        HW_WL_XKB_KEY_UP
+    }
+    let _ = HostwinXkb.state_update_key(xkb, kc, direction)
+    let mods = HostwinCHost.x11_mods_of(xkb).to_u32()
+    HostwinCHost.idle_activity(h)
+    let mutflags: u32 = HOSTWIN_KEY_IN_HAS_XKB
+    if pressed != 0i32 { mutflags |= HOSTWIN_KEY_IN_PRESSED }
+    let popup = hostfield_get_WmwlHost_popup_grab(h) != 0u64
+    if popup && pressed != 0i32 {
+        let sym = HostwinXkb.state_key_get_one_sym(xkb, kc)
+        if sym == HW_XKB_KEY_ESCAPE { mutflags |= HOSTWIN_KEY_IN_ESCAPE }
+    }
+    if HostwinCHost.im_keyboard_grab_active(h) != 0i32 {
+        mutflags |= HOSTWIN_KEY_IN_IM_GRAB
+    }
+    if hostfield_get_WmwlHost_session_lock(h) != 0u64 {
+        mutflags |= HOSTWIN_KEY_IN_SESSION_LOCK
+    }
+    if popup { mutflags |= HOSTWIN_KEY_IN_POPUP_GRAB }
+    let focused = hostfield_get_WmwlHost_focused(h)
+    if focused != 0u64 &&
+        hostfield_get_WmwlSurface_shortcuts_inhibited(focused).to_u32() > 0u32 {
+        mutflags |= HOSTWIN_KEY_IN_SHORTCUTS_INHIBITED
+    }
+    if HostwinCHost.layer_exclusive_focused(h) != 0i32 {
+        mutflags |= HOSTWIN_KEY_IN_LAYER_EXCLUSIVE
+    }
+    let route = hostwin_key_pre_route(mutflags)
+    if (route & HOSTWIN_KEY_PRE_IM_GRAB) != 0u32 {
+        HostwinCHost.im_keyboard_grab_key(
+            h, evdev, pressed, HostwinCHost.now_ms(),
+        )
+        return
+    }
+    if (route & HOSTWIN_KEY_PRE_SEND_FOCUS) != 0u32 {
+        HostwinCHost.key_send_to_focus(h, evdev, pressed)
+        return
+    }
+    if (route & HOSTWIN_KEY_PRE_POPUP_DISMISS) != 0u32 {
+        HostwinCHost.popup_grab_end(h, 1i32)
+        return
+    }
+    if (route & HOSTWIN_KEY_PRE_RESERVE) == 0u32 { return }
+    let key_policy = hostfield_get_WmwlHost_key_policy(h).to_u32() != 0u32
+    let reserved = HostwinCHost.reserve_event(
+        h, if key_policy { 1i32 } else { 0i32 },
+    ) != 0i32
+    let post = hostwin_key_post_route(key_policy, reserved)
+    if (post & HOSTWIN_KEY_POST_DROP) != 0u32 {
+        let dropped = hostfield_get_WmwlHost_dropped_events(h)
+        hostfield_set_WmwlHost_dropped_events(h, dropped + 1u64)
+        if (post & HOSTWIN_KEY_POST_FORWARD) != 0u32 {
+            HostwinCHost.key_send_to_focus(h, evdev, pressed)
+        }
+        return
+    }
+    if (post & HOSTWIN_KEY_POST_PUBLISH) != 0u32 {
+        if pressed != 0i32 {
+            let sym = HostwinCHost.xkb_raw_keysym(h, kc)
+            let ev = HostwinCHost.event_new(HW_WM_EVENT_KEY_PRESS, 0u32)
+            ev.keysym = sym
+            ev.mods = mods
+            ev.code = evdev
+            let display = hostfield_get_WmwlHost_display(h)
+            ev.serial = WlServerDirect.display_next_serial(display).to_u64()
+            let timer = hostfield_get_WmwlHost_shortcut_timer(h)
+            if timer != 0u64 && key_policy && evdev < HW_WM_KEY_STATE_CAP {
+                hw_shortcut_event_write(h, ev)
+            }
+            HostwinCHost.wmwl_push_event_activation(h, move ev)
+        } else {
+            let ev = HostwinCHost.event_new(HW_WM_EVENT_KEY_RELEASE, 0u32)
+            ev.mods = mods
+            ev.code = evdev
+            HostwinCHost.wmwl_push_event_activation(h, move ev)
+        }
+    }
+    if (post & HOSTWIN_KEY_POST_DEFER) != 0u32 {
+        if HostwinCHost.key_policy_defer(h, evdev, pressed) != 0i32 {
+            return
+        }
+    }
+    if (post & HOSTWIN_KEY_POST_FORWARD) != 0u32 {
+        HostwinCHost.key_send_to_focus(h, evdev, pressed)
+    }
+}
+
+@c_fn("host_key")
+pub fn host_key_entry(h: u64, evdev: u32, pressed: i32) {
+    provide { std.Unsafe } {
+      provide {
+        HostwinCHost, HostwinCompatGlobals, HostwinHookIndirect,
+        HostFieldAccessors, WlServerDirect, WlProxyDirect, HostwinLibc,
+        HostwinXkb, WlHeap,
+      } {
+        hw_host_key_impl(h, evdev, pressed)
+      }
+    }
+}
+
+fn hw_host_pointer_parent_motion_impl(h: u64, sx: f64, sy: f64) needs {
+    HostwinCHost, HostFieldAccessors, WlProxyDirect, WlServerDirect,
+    WlHeap, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let lx = HostwinF64Box { value: sx }
+    let ly = HostwinF64Box { value: sy }
+    HostwinCHost.output_raw_to_logical(h, sx, sy, mut lx, mut ly)
+    hw_host_pointer_motion_impl(h, lx.value, ly.value)
+}
+
+fn hw_host_pointer_motion_full_impl(
+    h: u64, x_in: f64, y_in: f64, rel_dx: f64, rel_dy: f64,
+    rel_dx_unaccel: f64, rel_dy_unaccel: f64, time: u32,
+) needs {
+    HostwinCHost, HostFieldAccessors, WlProxyDirect, WlServerDirect,
+    WlHeap, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    if hostfield_get_WmwlHost_touch_cursor_hidden(h).to_u32() != 0u32 {
+        hostfield_set_WmwlHost_touch_cursor_hidden(h, 0u64)
+        HostwinCHost.mark_dirty(h)
+    }
+    let x_box = HostwinF64Box { value: x_in }
+    let y_box = HostwinF64Box { value: y_in }
+    let lock_box = HostI32Box { value: 0i32 }
+    HostwinCHost.pointer_constraints_filter(
+        h, mut x_box, mut y_box, mut lock_box,
+    )
+    let x = x_box.value
+    let y = y_box.value
+    let locked = lock_box.value != 0i32
+    let flags: u32 = 0u32
+    if locked { flags |= HOSTWIN_MOTION_IN_LOCKED }
+    let session_lock = hostfield_get_WmwlHost_session_lock(h) != 0u64
+    if session_lock { flags |= HOSTWIN_MOTION_IN_SESSION_LOCK }
+    let ev_head = hostfield_get_WmwlHost_ev_head(h).to_u32()
+    let ev_tail = hostfield_get_WmwlHost_ev_tail(h).to_u32()
+    let capacity = hostfield_get_WmwlHost_event_capacity(h).to_u32()
+    if ev_head == ev_tail {
+        flags |= HOSTWIN_MOTION_IN_QUEUE_EMPTY
+    } else {
+        let last = event_queue_last_index(ev_head, capacity)
+        let events = hostfield_get_WmwlHost_events(h)
+        let addr = events + last.to_u64() * std.mem.size_of<WmwlEvent>()
+        let kind = hostfield_get_WmwlEvent_kind(addr).to_u32()
+        if kind == HW_WM_EVENT_MOTION { flags |= HOSTWIN_MOTION_IN_LAST_MOTION }
+    }
+    let cursor_presented = HostwinCHost.client_cursor_presentation(h) != 0i32
+    if cursor_presented { flags |= HOSTWIN_MOTION_IN_CURSOR_PRESENTED }
+    let drag_active = hostfield_get_WmwlHost_drag_active(h) != 0u64
+    if drag_active { flags |= HOSTWIN_MOTION_IN_DRAG_ACTIVE }
+    let win: u32 = 0u32
+    if !locked && !session_lock {
+        let ring = HostwinCHost.wmwl_border_ring_surface_at(
+            h, x.to_i32(), y.to_i32(),
+        )
+        if ring != 0u64 {
+            win = hostfield_get_WmwlSurface_id(ring).to_u32()
+        } else {
+            win = HostwinCHost.window_at(h, x.to_i32(), y.to_i32())
+        }
+        if win != hostfield_get_WmwlHost_hover_win(h).to_u32() {
+            flags |= HOSTWIN_MOTION_IN_WIN_CHANGED
+        }
+    }
+    let hover = hostfield_get_WmwlHost_hover_win(h).to_u32()
+    if hover != 0u32 { flags |= HOSTWIN_MOTION_IN_HOVER_NONZERO }
+    if win != 0u32 { flags |= HOSTWIN_MOTION_IN_WIN_NONZERO }
+    let route = hostwin_pointer_motion_route(flags)
+    if (route & HOSTWIN_MOTION_ACT_UPDATE_POINTER) != 0u32 {
+        hostfield_set_WmwlHost_pointer_x(h, std.f64.to_bits(x))
+        hostfield_set_WmwlHost_pointer_y(h, std.f64.to_bits(y))
+    }
+    if (route & HOSTWIN_MOTION_ACT_IMAGE) != 0u32 {
+        HostwinCHost.image_capture_pointer_motion(h)
+    }
+    if (route & HOSTWIN_MOTION_ACT_IDLE) != 0u32 {
+        HostwinCHost.idle_activity(h)
+    }
+    if (route & (HOSTWIN_MOTION_ACT_PUSH_MOTION |
+        HOSTWIN_MOTION_ACT_COALESCE_MOTION)) != 0u32 {
+        let ev = HostwinCHost.event_new(HW_WM_EVENT_MOTION, 0u32)
+        ev.x = x.to_i32()
+        ev.y = y.to_i32()
+        if (route & HOSTWIN_MOTION_ACT_COALESCE_MOTION) != 0u32 {
+            let last = event_queue_last_index(ev_head, capacity)
+            let events = hostfield_get_WmwlHost_events(h)
+            let addr = events + last.to_u64() * std.mem.size_of<WmwlEvent>()
+            std.ffi.MutPtr.from_raw<WmwlEvent>(addr).write(move ev)
+        } else {
+            HostwinCHost.wmwl_push_event_activation(h, move ev)
+        }
+    }
+    if (route & HOSTWIN_MOTION_ACT_LEAVE) != 0u32 {
+        let ev = HostwinCHost.event_new(HW_WM_EVENT_LEAVE, hover)
+        HostwinCHost.wmwl_push_event_activation(h, move ev)
+    }
+    if (route & HOSTWIN_MOTION_ACT_ENTER) != 0u32 && win != 0u32 {
+        let ev = HostwinCHost.event_new(HW_WM_EVENT_ENTER, win)
+        HostwinCHost.wmwl_push_event_activation(h, move ev)
+    }
+    if (route & HOSTWIN_MOTION_ACT_UPDATE_HOVER) != 0u32 {
+        hostfield_set_WmwlHost_hover_win(h, win.to_u64())
+    }
+    HostwinCHost.pointer_focus_update(
+        h, if (route & HOSTWIN_MOTION_ACT_FOCUS_MOVE) != 0u32 { 1i32 } else { 0i32 },
+    )
+    if (route & HOSTWIN_MOTION_ACT_MARK_DIRTY) != 0u32 {
+        HostwinCHost.mark_dirty(h)
+    }
+    if (route & HOSTWIN_MOTION_ACT_RELATIVE) != 0u32 {
+        HostwinCHost.relative_motion_send_full(
+            h, rel_dx, rel_dy, rel_dx_unaccel, rel_dy_unaccel, time,
+        )
+    }
+    if (route & HOSTWIN_MOTION_ACT_DRAG) != 0u32 {
+        HostwinCHost.drag_motion(h)
+    }
+}
+
+fn hw_host_pointer_motion_impl(h: u64, x_in: f64, y_in: f64) needs {
+    HostwinCHost, HostFieldAccessors, WlProxyDirect, WlServerDirect,
+    WlHeap, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let ox = std.f64.from_bits(hostfield_get_WmwlHost_pointer_x(h))
+    let oy = std.f64.from_bits(hostfield_get_WmwlHost_pointer_y(h))
+    let dx = x_in - ox
+    let dy = y_in - oy
+    hw_host_pointer_motion_full_impl(
+        h, x_in, y_in, dx, dy, dx, dy, 0u32,
+    )
+}
+
+@c_fn("host_pointer_motion")
+pub fn host_pointer_motion_entry(h: u64, x: f64, y: f64) {
+    provide {
+        HostwinCHost, HostFieldAccessors, WlProxyDirect, WlServerDirect,
+        WlHeap, std.Unsafe,
+    } {
+        hw_host_pointer_motion_impl(h, x, y)
+    }
+}
+
+@c_fn("host_pointer_motion_full")
+pub fn host_pointer_motion_full_entry(
+    h: u64, x: f64, y: f64, dx: f64, dy: f64,
+    dx_unaccel: f64, dy_unaccel: f64, time: u32,
+) {
+    provide {
+        HostwinCHost, HostFieldAccessors, WlProxyDirect, WlServerDirect,
+        WlHeap, std.Unsafe,
+    } {
+        hw_host_pointer_motion_full_impl(
+            h, x, y, dx, dy, dx_unaccel, dy_unaccel, time,
+        )
+    }
+}
+
+@c_fn("host_pointer_parent_motion")
+pub fn host_pointer_parent_motion_entry(h: u64, sx: f64, sy: f64) {
+    provide {
+        HostwinCHost, HostFieldAccessors, WlProxyDirect, WlServerDirect,
+        WlHeap, std.Unsafe,
+    } {
+        hw_host_pointer_parent_motion_impl(h, sx, sy)
+    }
+}
+
+fn hw_host_pointer_button_impl(h: u64, button: u32, pressed: i32) needs {
+    HostwinCHost, HostFieldAccessors, WlServerDirect, WlProxyDirect,
+    WlHeap, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    if hostfield_get_WmwlHost_touch_cursor_hidden(h).to_u32() != 0u32 {
+        hostfield_set_WmwlHost_touch_cursor_hidden(h, 0u64)
+        HostwinCHost.mark_dirty(h)
+    }
+    let px_f = std.f64.from_bits(hostfield_get_WmwlHost_pointer_x(h))
+    let py_f = std.f64.from_bits(hostfield_get_WmwlHost_pointer_y(h))
+    let px = px_f.to_i32()
+    let py = py_f.to_i32()
+    let mutflags: u32 = 0u32
+    if pressed != 0i32 { mutflags |= HOSTWIN_BUTTON_IN_PRESSED }
+    if hostfield_get_WmwlHost_drag_active(h) != 0u64 {
+        mutflags |= HOSTWIN_BUTTON_IN_DRAG_ACTIVE
+    }
+    let popup = hostfield_get_WmwlHost_popup_grab(h) != 0u64
+    if popup {
+        mutflags |= HOSTWIN_BUTTON_IN_POPUP_GRAB
+        if pressed != 0i32 {
+            let under = HostwinCHost.surface_at(h, px, py)
+            if HostwinCHost.popup_within_grab(h, under) != 0i32 {
+                mutflags |= HOSTWIN_BUTTON_IN_WITHIN_GRAB
+            }
+        }
+    }
+    if hostfield_get_WmwlHost_session_lock(h) != 0u64 {
+        mutflags |= HOSTWIN_BUTTON_IN_SESSION_LOCK
+    }
+    let route = hostwin_pointer_button_route(mutflags)
+    if (route & HOSTWIN_BUTTON_ACT_IDLE) != 0u32 {
+        HostwinCHost.idle_activity(h)
+    }
+    if (route & HOSTWIN_BUTTON_ACT_DRAG_DROP) != 0u32 {
+        HostwinCHost.drag_drop(h)
+        return
+    }
+    if (route & HOSTWIN_BUTTON_ACT_POPUP_DISMISS) != 0u32 {
+        HostwinCHost.popup_grab_end(h, 1i32)
+        return
+    }
+    if (route & HOSTWIN_BUTTON_ACT_WM_EVENT) != 0u32 {
+        let ring = HostwinCHost.wmwl_border_ring_surface_at(h, px, py)
+        let win = if ring != 0u64 {
+            hostfield_get_WmwlSurface_id(ring).to_u32()
+        } else {
+            HostwinCHost.window_at(h, px, py)
+        }
+        let kind = if pressed != 0i32 {
+            HW_WM_EVENT_BUTTON_PRESS
+        } else {
+            HW_WM_EVENT_BUTTON_RELEASE
+        }
+        let ev = HostwinCHost.event_new(kind, win)
+        ev.x = px
+        ev.y = py
+        ev.code = button
+        let xkb = hostfield_get_WmwlHost_xkb_state(h)
+        ev.mods = HostwinCHost.x11_mods_of(xkb).to_u32()
+        let display = hostfield_get_WmwlHost_display(h)
+        ev.serial = WlServerDirect.display_next_serial(display).to_u64()
+        HostwinCHost.wmwl_push_event_activation(h, move ev)
+    }
+    if (route & HOSTWIN_BUTTON_ACT_POINTER_SEND) != 0u32 {
+        HostwinCHost.pointer_button_send(h, button, pressed)
+    }
+}
+
+@c_fn("host_pointer_button")
+pub fn host_pointer_button_entry(h: u64, button: u32, pressed: i32) {
+    provide {
+        HostwinCHost, HostFieldAccessors, WlServerDirect, WlProxyDirect,
+        WlHeap, std.Unsafe,
+    } {
+        hw_host_pointer_button_impl(h, button, pressed)
+    }
+}

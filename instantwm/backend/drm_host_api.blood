@@ -1,0 +1,814 @@
+namespace instantwm
+
+// Ownership: public DRM host entry points (C ABI).
+
+// ---------------------------------------------------------------------------
+// Public DRM host entry points (C ABI)
+// ---------------------------------------------------------------------------
+
+fn drm_input_config_impl(
+    d: u64, index: u32, tap: i32, natural: i32, profile: i32,
+    speed_x1000: i32, speed_set: i32, left_handed: i32,
+) -> i32 needs { DrmNative, std.Unsafe } {
+    if (index & 0x80000000u32) != 0u32 {
+        return DrmNative.drm_touch_cfg_command(
+            drm_wget(d, ST_TOUCH_CFG), index, tap, natural, profile,
+            speed_x1000, speed_set, left_handed,
+        )
+    }
+    if drm_wget_i32(d, ST_INPUT_DEV_COUNT).to_u32() <= index { return 0i32 }
+    let dev = drm_input_dev_get(d, index.to_u64())
+    if tap >= 0i32 && DrmNative.libinput_device_config_tap_get_finger_count(dev) > 0i32 {
+        DrmNative.libinput_device_config_tap_set_enabled(
+            dev, if tap != 0i32 { LIBINPUT_CONFIG_TAP_ENABLED } else { LIBINPUT_CONFIG_TAP_DISABLED },
+        )
+        DrmNative.libinput_device_config_tap_set_drag_enabled(
+            dev, if tap != 0i32 { LIBINPUT_CONFIG_DRAG_ENABLED } else { LIBINPUT_CONFIG_DRAG_DISABLED },
+        )
+    }
+    if natural >= 0i32 &&
+        DrmNative.libinput_device_config_scroll_has_natural_scroll(dev) != 0i32 {
+        let _ = DrmNative.libinput_device_config_scroll_set_natural_scroll_enabled(dev, natural)
+    }
+    if profile >= 0i32 &&
+        DrmNative.libinput_device_config_accel_is_available(dev) != 0i32 {
+        let _ = DrmNative.libinput_device_config_accel_set_profile(
+            dev, if profile == 0i32 {
+                LIBINPUT_CONFIG_ACCEL_PROFILE_FLAT
+            } else {
+                LIBINPUT_CONFIG_ACCEL_PROFILE_ADAPTIVE
+            },
+        )
+    }
+    if speed_set != 0i32 &&
+        DrmNative.libinput_device_config_accel_is_available(dev) != 0i32 {
+        let _ = DrmNative.libinput_device_config_accel_set_speed(
+            dev, speed_x1000.to_f64() / 1000.0,
+        )
+    }
+    if left_handed >= 0i32 &&
+        DrmNative.libinput_device_config_left_handed_is_available(dev) != 0i32 {
+        let _ = DrmNative.libinput_device_config_left_handed_set(dev, left_handed)
+    }
+    1i32
+}
+
+fn drm_outputs_impl(d: u64, mut out: [WmDrmOutput]) -> u32 needs { std.Unsafe } {
+    let count = drm_wget_i32(d, ST_OUT_COUNT)
+    let i: i32 = 0i32
+    while i < count && i.to_u64() < out.len() {
+        let o = drm_out_get(d, i.to_u64())
+        let c = drm_conn_get(d, o.conn_index.to_u64())
+        let cr = drm_crtc_get(d, o.crtc_index.to_u64())
+        let rec = WmDrmOutput.zero()
+        rec.name = c.name
+        rec.connector = c.id
+        rec.crtc = cr.id
+        rec.x = o.x
+        rec.y = o.y
+        rec.width = o.width.to_i32()
+        rec.height = o.height.to_i32()
+        rec.refresh_mhz = if c.mode_index >= 0i32 && c.mode_index < 32i32 {
+            c.modes[c.mode_index.to_u64()].vrefresh * 1000u32
+        } else { 0u32 }
+        rec.enabled = if o.enabled != 0i32 { 1u32 } else { 0u32 }
+        rec.internal = if c.internal != 0i32 { 1u32 } else { 0u32 }
+        rec.mirrored = if o.mirror.enabled != 0i32 { 1u32 } else { 0u32 }
+        rec.mode_count = c.mode_count.to_u32()
+        rec.transform = if o.transform >= 0i32 && o.transform <= 7i32 {
+            o.transform.to_u32()
+        } else { 0u32 }
+        rec.scale_milli = if o.scale_milli > 0i32 { o.scale_milli.to_u32() } else { 1000u32 }
+        out[i.to_u64()] = rec
+        i += 1i32
+    }
+    count.to_u32()
+}
+
+fn drm_modes_impl(d: u64, index: u32, mut out: [WmDrmModeInfo]) -> u32 needs { std.Unsafe } {
+    if d == 0u64 || index >= drm_wget_i32(d, ST_OUT_COUNT).to_u32() || out.len() == 0u64 {
+        return 0u32
+    }
+    let o = drm_out_get(d, index.to_u64())
+    let c = drm_conn_get(d, o.conn_index.to_u64())
+    let mut_count = c.mode_count
+    if mut_count < 0i32 { mut_count = 0i32 }
+    let mut_n = mut_count.to_u64()
+    if mut_n > out.len() { mut_n = out.len() }
+    let i: u64 = 0u64
+    while i < mut_n {
+        let m = c.modes[i]
+        out[i] = WmDrmModeInfo {
+            width: m.hdisplay.to_u32(),
+            height: m.vdisplay.to_u32(),
+            refresh_mhz: m.vrefresh * 1000u32,
+            preferred: if (m.type_ & DRM_MODE_TYPE_PREFERRED) != 0u32 { 1u32 } else { 0u32 },
+            index: i.to_u32(),
+            pad: 0u32,
+        }
+        i += 1u64
+    }
+    mut_n.to_u32()
+}
+
+fn drm_set_mode_impl(d: u64, index: u32, mode_index: u32) -> i32 needs {
+    DrmNative, DrmCallbacks, WlHeap, HostFieldAccessors, BloodGlobals,
+    DrmPolicyHooks, DrmIndirect, std.Unsafe,
+} {
+    if d == 0u64 || index >= drm_wget_i32(d, ST_OUT_COUNT).to_u32() { return 0i32 }
+    let mut_o = drm_out_get(d, index.to_u64())
+    let mut_conn = drm_conn_get(d, mut_o.conn_index.to_u64())
+    let precheck = drm_modeset_precheck(
+        mode_index, mut_conn.mode_count.to_u32(), mut_conn.mode_index,
+        drm_runtime_active(d), mut_o.enabled != 0i32,
+    )
+    if precheck == WMDRM_MODESET_NOOP { return 1i32 }
+    if precheck != WMDRM_MODESET_APPLY { return 0i32 }
+    if mut_o.flip_cookie != 0u64 {
+        let fd = drm_wget_i32(d, ST_DRM_FD)
+        let pfd = DrmPollFd { fd: fd, events: POLLIN, revents: 0i16 }
+        if DrmNative.poll_one(mut pfd, 1u64, 100i32) <= 0i32 ||
+            (pfd.revents & POLLIN) == 0i16 {
+            return 0i32
+        }
+        drm_fd_dispatch_impl(fd)
+        let reload = drm_out_get(d, index.to_u64())
+        if reload.flip_cookie != 0u64 { return 0i32 }
+        mut_o = reload
+        mut_conn = drm_conn_get(d, mut_o.conn_index.to_u64())
+    }
+    let mut_next = DrmHostOut.zero()
+    mut_next.in_use = 1i32
+    mut_next.enabled = 1i32
+    mut_next.dirty = 1i32
+    mut_next.conn_index = mut_o.conn_index
+    mut_next.crtc_index = mut_o.crtc_index
+    mut_next.x = mut_o.x
+    mut_next.y = mut_o.y
+    mut_next.transform = mut_o.transform
+    mut_next.scale_milli = mut_o.scale_milli
+    mut_next.mirror = mut_o.mirror
+    let mode = mut_conn.modes[mode_index.to_u64()]
+    let (ok, allocated) = drm_allocate_scanout(d, mut mut_next, mode)
+    mut_next = allocated
+    if ok == 0i32 { return 0i32 }
+    let dpy = drm_wget(d, ST_EGL_DISPLAY)
+    let ctx = drm_wget(d, ST_EGL_CONTEXT)
+    let host = DrmNative.host_handle()
+    let previous_surface = hostfield_get_WmwlHost_egl_surface(host)
+    if DrmNative.egl_make_current(dpy, mut_next.egl, mut_next.egl, ctx) == 0i32 {
+        drm_release_scanout_local(d, mut mut_next)
+        return 0i32
+    }
+    hostfield_set_WmwlHost_egl_surface(host, mut_next.egl)
+    let previous_mode = mut_conn.mode_index
+    mut_conn.mode_index = mode_index.to_i32()
+    drm_conn_set(d, mut_next.conn_index.to_u64(), mut_conn)
+    let (ok2, submitted) = drm_submit_head(d, host, mut mut_next)
+    mut_next = submitted
+    if ok2 == 0i32 {
+        mut_conn.mode_index = previous_mode
+        drm_conn_set(d, mut_o.conn_index.to_u64(), mut_conn)
+        let _ = DrmNative.egl_make_current(
+            dpy, previous_surface, previous_surface, ctx,
+        )
+        hostfield_set_WmwlHost_egl_surface(host, previous_surface)
+        drm_release_scanout_local(d, mut mut_next)
+        return 0i32
+    }
+    drm_release_scanout_local(d, mut mut_o)
+    drm_out_set(d, index.to_u64(), mut_next)
+    drm_sync_host_output_identity(d)
+    drm_mark_all(d)
+    1i32
+}
+
+fn drm_set_projection_impl(
+    d: u64, index: u32, x: i32, y: i32, transform: i32, scale_milli: u32,
+    source_w: i32, source_h: i32, cover: i32,
+) -> i32 needs {
+    DrmNative, HostFieldAccessors, std.Unsafe,
+} {
+    if d == 0u64 || index >= drm_wget_i32(d, ST_OUT_COUNT).to_u32() ||
+        transform < 0i32 || transform > 7i32 || scale_milli == 0u32 ||
+        scale_milli > 2147483647u32 {
+        return 0i32
+    }
+    let mut_o = drm_out_get(d, index.to_u64())
+    mut_o.mirror = DrmMirror {
+        enabled: if source_w > 0i32 && source_h > 0i32 { 1i32 } else { 0i32 },
+        content_w: source_w, content_h: source_h, fit: cover,
+    }
+    mut_o.x = x
+    mut_o.y = y
+    mut_o.transform = transform
+    mut_o.scale_milli = scale_milli.to_i32()
+    drm_out_set(d, index.to_u64(), mut_o)
+    let heads: [WmDrmProjectionHead; 8] = [WmDrmProjectionHead { enabled: 0u32, mirrored: 0u32, x: 0i32, y: 0i32, width: 0u32, height: 0u32, transform: 0i32, scale_milli: 0i32 }; 8]
+    let count = drm_wget_i32(d, ST_OUT_COUNT)
+    let n: i64 = 0i64
+    let i: i32 = 0i32
+    while i < count && n < 8i64 {
+        let head = drm_out_get(d, i.to_u64())
+        heads[n.to_u64()] = WmDrmProjectionHead {
+            enabled: if head.enabled != 0i32 { 1u32 } else { 0u32 },
+            mirrored: if head.mirror.enabled != 0i32 { 1u32 } else { 0u32 },
+            x: head.x, y: head.y, width: head.width, height: head.height,
+            transform: head.transform, scale_milli: head.scale_milli,
+        }
+        n += 1i64
+        i += 1i32
+    }
+    let (min_x, min_y, width, height) = drm_projection_bounds(heads[0..n.to_u64()])
+    drm_wset_i32(d, ST_MIN_X, min_x)
+    drm_wset_i32(d, ST_MIN_Y, min_y)
+    drm_wset_i32(d, ST_WIDTH, width)
+    drm_wset_i32(d, ST_HEIGHT, height)
+    drm_hostfield_set_size(DrmNative.host_handle(), width, height)
+    drm_sync_host_output_identity(d)
+    drm_mark_all(d)
+    1i32
+}
+
+fn drm_set_output_enabled_impl(d: u64, index: u32, enabled: i32) -> i32 needs {
+    DrmNative, WlHeap, HostFieldAccessors, BloodGlobals, DrmPolicyHooks,
+    DrmIndirect, std.Unsafe,
+} {
+    if d == 0u64 || index.to_u64() >= drm_wget_i32(d, ST_OUT_COUNT).to_u64() {
+        return 0i32
+    }
+    let mut_o = drm_out_get(d, index.to_u64())
+    let step = drm_output_enable_step(
+        mut_o.enabled != 0i32, enabled != 0i32,
+    )
+    if step == WMDRM_OUTPUT_STEP_NOOP { return 1i32 }
+    if step == WMDRM_OUTPUT_STEP_ENABLE {
+        mut_o.enabled = 1i32
+        mut_o.dirty = 1i32
+        drm_out_set(d, index.to_u64(), mut_o)
+        drm_relayout(d)
+        drm_mark_all(d)
+        return 1i32
+    }
+    if step != WMDRM_OUTPUT_STEP_DISABLE { return 0i32 }
+    mut_o.enabled = 0i32
+    mut_o.needs_modeset = 1i32
+    mut_o.dirty = 0i32
+    if drm_runtime_active(d) && mut_o.crtc_index >= 0i32 {
+        let cr = drm_crtc_get(d, mut_o.crtc_index.to_u64())
+        if DrmNative.drm_mode_set_crtc(
+            mut_o.fd, cr.id, 0u32, 0u32, 0u32, 0u64, 0i32, 0u64,
+        ) == 0i32 {
+            drm_retire_flip_record(mut mut_o)
+        }
+    }
+    drm_out_set(d, index.to_u64(), mut_o)
+    drm_relayout(d)
+    drm_mark_all(d)
+    1i32
+}
+
+fn drm_lease_connector_info_impl(
+    d: u64, index: i32, id_ptr: u64, name_ptr: u64, name_cap: u64,
+    desc_ptr: u64, desc_cap: u64,
+) -> i32 needs { DrmNative, HostFieldAccessors, std.Unsafe } {
+    if d == 0u64 || drm_wget_i32(d, ST_OPEN) == 0i32 ||
+        !drm_runtime_active(d) || index < 0i32 ||
+        index >= drm_wget_i32(d, ST_CONN_COUNT) {
+        return 0i32
+    }
+    let c = drm_conn_get(d, index.to_u64())
+    if c.fd != drm_wget_i32(d, ST_DRM_FD) || c.non_desktop == 0i32 ||
+        c.lessee != 0u32 || c.crtc_index < 0i32 {
+        return 0i32
+    }
+    let cr = drm_crtc_get(d, c.crtc_index.to_u64())
+    if cr.plane_id == 0u32 { return 0i32 }
+    if id_ptr != 0u64 {
+        std.ffi.MutPtr.from_raw<u32>(id_ptr).write_at(0u64, c.id)
+    }
+    if name_ptr != 0u64 && name_cap > 0u64 {
+        if c.name[0] != 0u8 {
+            drm_write_fixed_cstr(name_ptr, name_cap, c.name)
+        } else {
+            drm_write_prefix_u32(name_ptr, name_cap, b"DRM-", c.id)
+        }
+    }
+    if desc_ptr != 0u64 && desc_cap > 0u64 {
+        drm_write_prefix_u32(desc_ptr, desc_cap, b"DRM connector ", c.id)
+    }
+    1i32
+}
+
+fn drm_write_fixed_cstr(dst: u64, cap: u64, fixed: [u8]) needs { std.Unsafe } {
+    if dst == 0u64 || cap == 0u64 { return }
+    let out = std.ffi.MutPtr.from_raw<u8>(dst)
+    let i: u64 = 0u64
+    while i + 1u64 < cap && i < fixed.len() {
+        let b = fixed[i]
+        if b == 0u8 { break }
+        out.write_at(i, b)
+        i += 1u64
+    }
+    out.write_at(i, 0u8)
+}
+
+fn drm_write_prefix_u32(dst: u64, cap: u64, prefix: [u8], value: u32) needs { std.Unsafe } {
+    if dst == 0u64 || cap == 0u64 { return }
+    let out = std.ffi.MutPtr.from_raw<u8>(dst)
+    let mut_pos: u64 = 0u64
+    while mut_pos + 1u64 < cap && mut_pos < prefix.len() && prefix[mut_pos] != 0u8 {
+        out.write_at(mut_pos, prefix[mut_pos])
+        mut_pos += 1u64
+    }
+    let _ = drm_write_decimal(dst, value, mut_pos, cap)
+}
+
+fn drm_lease_create_impl(
+    d: u64, connector_ids_ptr: u64, count: u32, lessee_id_ptr: u64,
+) -> i32 needs {
+    DrmNative, HostFieldAccessors, std.Unsafe,
+} {
+    if lessee_id_ptr != 0u64 {
+        std.ffi.MutPtr.from_raw<u32>(lessee_id_ptr).write_at(0u64, 0u32)
+    }
+    if d == 0u64 || drm_wget_i32(d, ST_OPEN) == 0i32 ||
+        drm_wget_i32(d, ST_DRM_FD) < 0i32 || connector_ids_ptr == 0u64 ||
+        count == 0u32 {
+        return -1i32
+    }
+    let host = DrmNative.host_handle()
+    if !drm_runtime_active(d) || count.to_u64() > DRM_MAX_OUTPUTS ||
+        drm_session_locked(host) != 0u32 {
+        return -1i32
+    }
+    let objects = drm_scratch_addr(d) + 160u64
+    let selected: [i32; 8] = [-1i32; 8]
+    let mut_n: u32 = 0u32
+    let i: u32 = 0u32
+    while i < count {
+        let mut_cid = std.ffi.Ptr.from_raw<u32>(connector_ids_ptr).read_at(i.to_u64())
+        let mut_k: i32 = 0i32
+        let conn_count = drm_wget_i32(d, ST_CONN_COUNT)
+        while mut_k < conn_count {
+            let c = drm_conn_get(d, mut_k.to_u64())
+            if c.id == mut_cid { break }
+            mut_k += 1i32
+        }
+        if drm_lease_connector_info_impl(d, mut_k, 0u64, 0u64, 0u64, 0u64, 0u64) == 0i32 {
+            return -1i32
+        }
+        selected[i.to_u64()] = mut_k
+        let c = drm_conn_get(d, mut_k.to_u64())
+        let cr = drm_crtc_get(d, c.crtc_index.to_u64())
+        drm_scratch_set_u32_abs(objects + mut_n.to_u64() * 4u64, c.id)
+        mut_n += 1u32
+        drm_scratch_set_u32_abs(objects + mut_n.to_u64() * 4u64, cr.id)
+        mut_n += 1u32
+        drm_scratch_set_u32_abs(objects + mut_n.to_u64() * 4u64, cr.plane_id)
+        mut_n += 1u32
+        i += 1u32
+    }
+    let lid_ptr = drm_scratch_addr(d) + 280u64
+    drm_scratch_set_u32_abs(lid_ptr, 0u32)
+    let fd = DrmNative.drm_mode_create_lease(
+        drm_wget_i32(d, ST_DRM_FD), objects, mut_n.to_i32(), O_CLOEXEC, lid_ptr,
+    )
+    if fd < 0i32 { return -1i32 }
+    let lid = drm_scratch_u32_abs(lid_ptr)
+    i = 0u32
+    while i < count {
+        let k = selected[i.to_u64()].to_u64()
+        let c = drm_conn_get(d, k)
+        c.lessee = lid
+        drm_conn_set(d, k, c)
+        i += 1u32
+    }
+    if lessee_id_ptr != 0u64 {
+        std.ffi.MutPtr.from_raw<u32>(lessee_id_ptr).write_at(0u64, lid)
+    }
+    fd
+}
+
+fn drm_lease_revoke_impl(d: u64, lessee_id: u32) needs {
+    DrmNative, std.Unsafe,
+} {
+    if d == 0u64 || drm_wget_i32(d, ST_OPEN) == 0i32 ||
+        drm_wget_i32(d, ST_DRM_FD) < 0i32 || lessee_id == 0u32 {
+        return
+    }
+    let ret = DrmNative.drm_mode_revoke_lease(drm_wget_i32(d, ST_DRM_FD), lessee_id)
+    if ret != 0i32 {
+        let err_ptr = DrmNative.errno_location()
+        let err = std.ffi.Ptr.from_raw<i32>(err_ptr).read_at(0u64)
+        if err != ENOENT { return }
+    }
+    let count = drm_wget_i32(d, ST_CONN_COUNT)
+    let i: i32 = 0i32
+    while i < count {
+        let c = drm_conn_get(d, i.to_u64())
+        if c.lessee == lessee_id {
+            c.lessee = 0u32
+            drm_conn_set(d, i.to_u64(), c)
+        }
+        i += 1i32
+    }
+}
+
+@c_fn("wmwl_drm_open")
+pub fn drm_open_host(seat_name: [u8]) -> u64 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        drm_open_impl(seat_name)
+    }
+    }
+}
+
+@c_fn("wmwl_drm_close")
+pub fn drm_close_host(handle: u64) {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        let d = drm_state_for_handle(handle)
+        if d != 0u64 { drm_teardown_and_free(d) }
+    }
+    }
+}
+
+@c_fn("wmwl_drm_fd")
+pub fn drm_fd_host(handle: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        if drm_state_for_handle(handle) == 0u64 { return -1i32 }
+        let host = DrmNative.host_of(handle)
+        if host != 0u64 {
+            DrmNative.wl_event_loop_get_fd(hostfield_get_WmwlHost_loop(host))
+        } else {
+            DrmNative.wl_event_loop_get_fd(hostfield_get_WmwlHost_loop(DrmNative.host_handle()))
+        }
+    }
+    }
+}
+
+@c_fn("wmwl_drm_flush")
+pub fn drm_flush_host(handle: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        drm_flush_impl(handle)
+    }
+    }
+}
+
+@c_fn("wmwl_drm_poll_event")
+pub fn drm_poll_event_host(handle: u64, mut ev: WmwlEvent) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        let tmp = WmwlEvent.zero()
+        let got = drm_poll_event_impl(handle, mut tmp)
+        if got == 1i32 { ev = tmp }
+        got
+    }
+    }
+}
+
+@c_fn("wmwl_drm_screen")
+pub fn drm_screen_host(handle: u64, mut out: WmwlScreen) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        let d = drm_state_for_handle(handle)
+        if d == 0u64 { return 0i32 }
+        out.width = drm_wget_i32(d, ST_WIDTH)
+        out.height = drm_wget_i32(d, ST_HEIGHT)
+        1i32
+    }
+    }
+}
+
+@c_fn("wmwl_drm_outputs")
+pub fn drm_outputs_host(handle: u64, mut out: [WmDrmOutput]) -> u32 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        let d = drm_state_for_handle(handle)
+        if d == 0u64 { return 0u32 }
+        drm_outputs_impl(d, mut out)
+    }
+    }
+}
+
+@c_fn("wmwl_drm_take_session_event")
+pub fn drm_take_session_event_host(handle: u64) -> u32 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        let d = drm_state_for_handle(handle)
+        if d == 0u64 { return 0u32 }
+        DrmNative.drm_state_take_event(drm_runtime_ptr(d))
+    }
+    }
+}
+
+@c_fn("wmwl_drm_session_state")
+pub fn drm_session_state_host(handle: u64) -> u32 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        let d = drm_state_for_handle(handle)
+        if d == 0u64 { return 0u32 }
+        if drm_runtime_active(d) { 1u32 } else { 0u32 }
+    }
+    }
+}
+
+@c_fn("wmwl_drm_repaint")
+pub fn drm_repaint_host(handle: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        let d = drm_state_for_handle(handle)
+        if d == 0u64 { return 0i32 }
+        drm_mark_all(d)
+        1i32
+    }
+    }
+}
+
+@c_fn("wmwl_drm_reprobe")
+pub fn drm_reprobe_host(handle: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        drm_reprobe_impl(handle)
+    }
+    }
+}
+
+@c_fn("wmwl_drm_input_devices")
+pub fn drm_input_devices_host(handle: u64, mut out: [WmDrmInputDevice]) -> u32 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        let d = drm_state_for_handle(handle)
+        if d == 0u64 { return 0u32 }
+        let count = drm_wget_i32(d, ST_INPUT_DEV_COUNT)
+        let i: i32 = 0i32
+        while i < count && i.to_u64() < out.len() {
+            let dev = drm_input_dev_get(d, i.to_u64())
+            let rec = WmDrmInputDevice.zero()
+            let sysname: [u8; 32] = [0u8; 32]
+            let name: [u8; 64] = [0u8; 64]
+            drm_fill_fixed_from_cstr(DrmNative.libinput_device_get_sysname(dev), mut sysname)
+            drm_fill_fixed_from_cstr(DrmNative.libinput_device_get_name(dev), mut name)
+            rec.sysname = sysname
+            rec.name = name
+            rec.caps = drm_caps_of(dev)
+            out[i.to_u64()] = rec
+            i += 1i32
+        }
+        count.to_u32()
+    }
+    }
+}
+
+@c_fn("wmwl_drm_input_config")
+pub fn drm_input_config_host(
+    handle: u64, index: u32, tap: i32, natural: i32, profile: i32,
+    speed_x1000: i32, speed_set: i32, left_handed: i32,
+) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        let d = drm_state_for_handle(handle)
+        if d == 0u64 { return 0i32 }
+        drm_input_config_impl(
+            d, index, tap, natural, profile, speed_x1000, speed_set, left_handed,
+        )
+    }
+    }
+}
+
+@c_fn("wmwl_drm_lid_state")
+pub fn drm_lid_state_host(handle: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        let d = drm_state_for_handle(handle)
+        if d == 0u64 { return -1i32 }
+        drm_wget_i32(d, ST_LID)
+    }
+    }
+}
+
+@c_fn("wmwl_drm_modes")
+pub fn drm_modes_host(handle: u64, index: u32, mut out: [WmDrmModeInfo]) -> u32 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        let d = drm_state_for_handle(handle)
+        drm_modes_impl(d, index, mut out)
+    }
+    }
+}
+
+@c_fn("wmwl_drm_set_mode")
+pub fn drm_set_mode_host(handle: u64, index: u32, mode: u32) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        let d = drm_state_for_handle(handle)
+        if d == 0u64 { return 0i32 }
+        drm_set_mode_impl(d, index, mode)
+    }
+    }
+}
+
+@c_fn("wmwl_drm_set_projection")
+pub fn drm_set_projection_host(
+    handle: u64, index: u32, x: i32, y: i32, transform: i32,
+    scale_milli: u32, source_w: i32, source_h: i32, cover: i32,
+) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        let d = drm_state_for_handle(handle)
+        if d == 0u64 { return 0i32 }
+        drm_set_projection_impl(
+            d, index, x, y, transform, scale_milli, source_w, source_h, cover,
+        )
+    }
+    }
+}
+
+@c_fn("wmwl_drm_set_output_enabled")
+pub fn drm_set_output_enabled_host(handle: u64, index: u32, enabled: i32) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        let d = drm_state_for_handle(handle)
+        if d == 0u64 { return 0i32 }
+        drm_set_output_enabled_impl(d, index, enabled)
+    }
+    }
+}
+
+@c_fn("wmwl_drm_lease_has_card")
+pub fn drm_lease_has_card_host() -> i32 {
+    provide { DrmNative, BloodGlobals, WlHeap, std.Unsafe } {
+        let d = drm_root_prod()
+        if d == 0u64 { return 0i32 }
+        if drm_wget_i32(d, ST_OPEN) != 0i32 && drm_wget_i32(d, ST_DRM_FD) >= 0i32 {
+            1i32
+        } else { 0i32 }
+    }
+}
+
+@c_fn("wmwl_drm_lease_discovery_fd")
+pub fn drm_lease_discovery_fd_host() -> i32 {
+    provide { DrmNative, BloodGlobals, WlHeap, std.Unsafe } {
+        let d = drm_root_prod()
+        if d == 0u64 { return -1i32 }
+        let fd = drm_wget_i32(d, ST_DRM_FD)
+        if drm_wget_i32(d, ST_OPEN) == 0i32 || !drm_runtime_active(d) ||
+            fd < 0i32 || DrmNative.drm_is_master(fd) == 0i32 {
+            return -1i32
+        }
+        let path = drm_wget(d, ST_DRM_PATH)
+        let new_fd = DrmNative.open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW)
+        if new_fd < 0i32 { return -1i32 }
+        let card = std.sys.zero_stat()
+        let opened = std.sys.zero_stat()
+        if DrmNative.fstat(fd, mut card) != 0i32 ||
+            DrmNative.fstat(new_fd, mut opened) != 0i32 ||
+            std.sys.stat_rdev(card) != std.sys.stat_rdev(opened) ||
+            DrmNative.drm_is_master(new_fd) != 0i32 {
+            let _ = DrmNative.close(new_fd)
+            return -1i32
+        }
+        new_fd
+    }
+}
+
+@c_fn("wmwl_drm_lease_connector_count")
+pub fn drm_lease_connector_count_host() -> i32 {
+    provide { DrmNative, BloodGlobals, WlHeap, HostFieldAccessors, std.Unsafe } {
+        let d = drm_root_prod()
+        if d == 0u64 || drm_wget_i32(d, ST_OPEN) == 0i32 ||
+            drm_wget_i32(d, ST_DRM_FD) < 0i32 {
+            return 0i32
+        }
+        drm_wget_i32(d, ST_CONN_COUNT)
+    }
+}
+
+@c_fn("wmwl_drm_lease_connector_info")
+pub fn drm_lease_connector_info_host(
+    index: i32, id_ptr: u64, name_ptr: u64, name_cap: u64,
+    desc_ptr: u64, desc_cap: u64,
+) -> i32 {
+    provide { DrmNative, BloodGlobals, WlHeap, HostFieldAccessors, std.Unsafe } {
+        let d = drm_root_prod()
+        drm_lease_connector_info_impl(
+            d, index, id_ptr, name_ptr, name_cap, desc_ptr, desc_cap,
+        )
+    }
+}
+
+@c_fn("wmwl_drm_lease_create")
+pub fn drm_lease_create_host(
+    connector_ids: u64, count: u32, lessee_id: u64,
+) -> i32 {
+    provide { DrmNative, BloodGlobals, WlHeap, HostFieldAccessors, std.Unsafe } {
+        let d = drm_root_prod()
+        drm_lease_create_impl(d, connector_ids, count, lessee_id)
+    }
+}
+
+@c_fn("wmwl_drm_lease_revoke")
+pub fn drm_lease_revoke_host(lessee_id: u32) {
+    provide { DrmNative, BloodGlobals, WlHeap, HostFieldAccessors, std.Unsafe } {
+        let d = drm_root_prod()
+        drm_lease_revoke_impl(d, lessee_id)
+    }
+}
+
+@c_fn("wmwl_set_drm_hooks")
+pub fn drm_set_hooks_host(
+    assign_crtcs: std.ffi.CFn<fn(u32, [u32], [i32], mut [i32]) -> u32>,
+    best_mode: std.ffi.CFn<fn([WmDrmModeInfo]) -> i32>,
+    relayout: std.ffi.CFn<fn([WmDrmRelayoutInput], mut [i32]) -> u64>,
+    lid_aggregate: std.ffi.CFn<fn(u32, u32) -> i32>,
+    connector_name: std.ffi.CFn<fn(u32, u32, mut [u8]) -> i32>,
+    connector_internal: std.ffi.CFn<fn(u32) -> u32>,
+    card_name: std.ffi.CFn<fn([u8]) -> u32>,
+    sort_paths: std.ffi.CFn<fn(mut [u8], u32, u32) -> u32>,
+) {
+    provide { DrmPolicyHooks, WlHeap, BloodGlobals, std.Unsafe } {
+        let hooks = drm_hooks_table()
+        if hooks == 0u64 { return }
+        drm_wset(hooks, HOOK_ASSIGN_CRTCS, if assign_crtcs.is_null() {
+            DrmPolicyHooks.assign_crtcs_ref().raw()
+        } else { assign_crtcs.raw() })
+        drm_wset(hooks, HOOK_BEST_MODE, if best_mode.is_null() {
+            DrmPolicyHooks.best_mode_ref().raw()
+        } else { best_mode.raw() })
+        drm_wset(hooks, HOOK_RELAYOUT, if relayout.is_null() {
+            DrmPolicyHooks.relayout_ref().raw()
+        } else { relayout.raw() })
+        drm_wset(hooks, HOOK_LID_AGGREGATE, if lid_aggregate.is_null() {
+            DrmPolicyHooks.lid_aggregate_ref().raw()
+        } else { lid_aggregate.raw() })
+        drm_wset(hooks, HOOK_CONNECTOR_NAME, if connector_name.is_null() {
+            DrmPolicyHooks.connector_name_ref().raw()
+        } else { connector_name.raw() })
+        drm_wset(hooks, HOOK_CONNECTOR_INTERNAL, if connector_internal.is_null() {
+            DrmPolicyHooks.connector_internal_ref().raw()
+        } else { connector_internal.raw() })
+        drm_wset(hooks, HOOK_CARD_NAME, if card_name.is_null() {
+            DrmPolicyHooks.card_name_ref().raw()
+        } else { card_name.raw() })
+        drm_wset(hooks, HOOK_SORT_PATHS, if sort_paths.is_null() {
+            DrmPolicyHooks.sort_paths_ref().raw()
+        } else { sort_paths.raw() })
+    }
+}

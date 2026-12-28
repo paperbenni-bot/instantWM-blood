@@ -1,0 +1,759 @@
+namespace instantwm
+
+// Ownership: display reservation and Xwayland process lifecycle.
+
+// ---------------------------------------------------------------------------
+// Display reservation, Xwayland process lifecycle
+// ---------------------------------------------------------------------------
+
+fn xwh_close_ret(fd: i32) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if fd >= 0i32 { let _ = XwlLibc.close(fd) }
+    -1i32
+}
+
+fn xwh_cstr_from_bytes_bytes(buf: [u8; 64]) -> u64 {
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if buf[i] == 0u8 { return i }
+        i += 1u64
+    }
+    64u64
+}
+
+fn xwh_parse_long(buf: [u8; 64]) -> i64 {
+    let i: u64 = 0u64
+    while i < 64u64 &&
+        (buf[i] == 32u8 || buf[i] == 9u8 || buf[i] == 10u8 ||
+         buf[i] == 11u8 || buf[i] == 12u8 || buf[i] == 13u8) {
+        i += 1u64
+    }
+    let neg = false
+    if i < 64u64 && (buf[i] == 45u8 || buf[i] == 43u8) {
+        if buf[i] == 45u8 { neg = true }
+        i += 1u64
+    }
+    let value: i64 = 0i64
+    let seen = false
+    while i < 64u64 {
+        let c = buf[i]
+        if c < 48u8 || c > 57u8 { break }
+        seen = true
+        let d = (c - 48u8).to_i64()
+        if value > (9223372036854775807i64 - d) / 10i64 { break }
+        value = value * 10i64 + d
+        i += 1u64
+    }
+    if !seen { return 0i64 }
+    if neg { 0i64 - value } else { value }
+}
+
+fn xwh_release_display(h: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let count = xwh_listen_count(xwl)
+    let i: i32 = 0i32
+    while i < count {
+        let fd = xwh_listen_fd_get(xwl, i)
+        if fd >= 0i32 { let _ = XwlLibc.close(fd) }
+        xwh_listen_fd_set(xwl, i, -1i32)
+        i += 1i32
+    }
+    xwh_listen_count_set(xwl, 0i32)
+    let disp_num = xwh_u64_to_i32(hostfield_get_Xwl_display_number(xwl))
+    if disp_num >= 0i32 {
+        let sock: [u8; 64] = [0u8; 64]
+        if xwh_copy_str_to_buf(display_socket_path(disp_num.to_u32()), mut sock) != 0u32 {
+            let _ = XwlLibc.unlink(sock)
+        }
+    }
+    let lock_fd = xwh_u64_to_i32(hostfield_get_Xwl_lock_fd(xwl))
+    if lock_fd >= 0i32 { let _ = XwlLibc.close(lock_fd) }
+    hostfield_set_Xwl_lock_fd(xwl, host_i32_bits(-1i32))
+    let lock_path = hostfield_addr_Xwl_lock_path(xwl)
+    if xwh_read_u8(lock_path) != 0u8 {
+        let _ = XwlLibc.unlink_raw(lock_path)
+    }
+    xwh_write_u8(lock_path, 0u8)
+    hostfield_set_Xwl_display_number(xwl, host_i32_bits(-1i32))
+    hostfield_set_Xwl_available(xwl, 0u64)
+}
+
+fn xwh_handle_stale_lock(lock: [u8; 64]) -> bool needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let rfd = try {
+        XwlLibc.open(lock, XWH_O_RDONLY | XWH_O_CLOEXEC, 0i32)?
+    } catch {
+        std.os.Errno { .. } => -1i32,
+    }
+    let buf: [u8; 64] = [0u8; 64]
+    if rfd >= 0i32 {
+        let _ = try {
+            XwlLibc.read(rfd, mut buf[0..63u64])?
+        } catch {
+            std.os.Errno { .. } => -1i64,
+        }
+        let _ = XwlLibc.close(rfd)
+    }
+    let pid = xwh_parse_long(buf)
+    let alive = false
+    if pid > 0i64 {
+        let kill_ok = try {
+            let _ = XwlLibc.kill(pid.to_i32(), 0i32)?
+            true
+        } catch {
+            std.os.Errno { code } => code == XWH_EPERM,
+        }
+        alive = kill_ok
+    }
+    xwl_stale_lock_keep(pid, alive)
+}
+
+fn xwh_reserve_display(h: u64) -> bool needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let _ = XwlLibc.mkdir(c"/tmp/.X11-unix", XWH_MODE_0777)
+    let limit = XWL_DISPLAY_RESERVE_LIMIT
+    let n: u32 = 0u32
+    while n < limit {
+        let lock: [u8; 64] = [0u8; 64]
+        if xwh_copy_str_to_buf(display_lock_path(n), mut lock) == 0u32 {
+            n += 1u32
+            continue
+        }
+        let flags = XWH_O_RDWR | XWH_O_CREAT | XWH_O_EXCL | XWH_O_CLOEXEC
+        let raw = try {
+            XwlLibc.open(lock, flags, XWH_MODE_0644)?
+        } catch {
+            std.os.Errno { code } => 0i32 - code,
+        }
+        let fd = raw
+        if raw < 0i32 {
+            let err = 0i32 - raw
+            if err != XWH_EEXIST {
+                n += 1u32
+                continue
+            }
+            if xwh_handle_stale_lock(lock) {
+                n += 1u32
+                continue
+            }
+            let _ = XwlLibc.unlink(lock)
+            let retry = try {
+                XwlLibc.open(lock, flags, XWH_MODE_0644)?
+            } catch {
+                std.os.Errno { .. } => -1i32,
+            }
+            if retry < 0i32 {
+                n += 1u32
+                continue
+            }
+            fd = retry
+        }
+        let pidbuf = xwh_alloc_bytes(32u64)
+        if pidbuf == 0u64 {
+            let _ = XwlLibc.close(fd)
+            let _ = XwlLibc.unlink(lock)
+            n += 1u32
+            continue
+        }
+        let pn = xwh_format_pid_line(pidbuf, XwlLibc.getpid().to_i64())
+        let wrote = try {
+            XwlLibc.write_raw(fd, pidbuf, pn)?
+        } catch {
+            std.os.Errno { .. } => -1i64,
+        }
+        xwh_free(pidbuf)
+        if wrote != pn.to_i64() {
+            let _ = XwlLibc.close(fd)
+            let _ = XwlLibc.unlink(lock)
+            n += 1u32
+            continue
+        }
+        let sock: [u8; 64] = [0u8; 64]
+        if xwh_copy_str_to_buf(display_socket_path(n), mut sock) == 0u32 {
+            let _ = XwlLibc.close(fd)
+            let _ = XwlLibc.unlink(lock)
+            n += 1u32
+            continue
+        }
+        let lfd = XwlLibc.socket(
+            XWH_AF_UNIX, XWH_SOCK_STREAM | XWH_SOCK_CLOEXEC, 0i32,
+        )
+        if lfd < 0i32 {
+            let _ = XwlLibc.close(fd)
+            let _ = XwlLibc.unlink(lock)
+            n += 1u32
+            continue
+        }
+        let slen = xwh_cstr_from_bytes_bytes(sock)
+        let addr = XwhUnixAddress.empty()
+        addr.family = 1u16
+        let si: u64 = 0u64
+        while si < slen && si < 108u64 {
+            addr.path[si] = sock[si]
+            si += 1u64
+        }
+        let _ = XwlLibc.unlink(sock)
+        let bound = XwlLibc.bind(lfd, addr, 110u32)
+        if bound != 0i32 || XwlLibc.listen(lfd, 16i32) != 0i32 {
+            let _ = XwlLibc.close(lfd)
+            let _ = XwlLibc.unlink(sock)
+            let _ = XwlLibc.close(fd)
+            let _ = XwlLibc.unlink(lock)
+            n += 1u32
+            continue
+        }
+        xwh_listen_fd_set(xwl, 0, lfd)
+        xwh_listen_count_set(xwl, 1i32)
+        let afd = XwlLibc.socket(
+            XWH_AF_UNIX, XWH_SOCK_STREAM | XWH_SOCK_CLOEXEC, 0i32,
+        )
+        if afd >= 0i32 {
+            let aaddr = XwhUnixAddress.empty()
+            aaddr.family = 1u16
+            aaddr.path[0] = 0u8
+            let ai: u64 = 0u64
+            while ai < slen && ai + 1u64 < 108u64 {
+                aaddr.path[ai + 1u64] = sock[ai]
+                ai += 1u64
+            }
+            let alen = (3u64 + slen).to_u32()
+            if XwlLibc.bind(afd, aaddr, alen) == 0i32 &&
+                XwlLibc.listen(afd, 16i32) == 0i32 {
+                let lc = xwh_listen_count(xwl)
+                if lc < 2i32 {
+                    xwh_listen_fd_set(xwl, lc, afd)
+                    xwh_listen_count_set(xwl, lc + 1i32)
+                } else {
+                    let _ = XwlLibc.close(afd)
+                }
+            } else {
+                let _ = XwlLibc.close(afd)
+            }
+        }
+        hostfield_set_Xwl_lock_fd(xwl, host_i32_bits(fd))
+        hostfield_set_Xwl_display_number(xwl, host_i32_bits(n.to_i32()))
+        let lock_dst = hostfield_addr_Xwl_lock_path(xwl)
+        let llen = xwh_cstr_from_bytes_bytes(lock)
+        let li: u64 = 0u64
+        while li < llen && li < 63u64 {
+            xwh_write_u8(lock_dst + li, lock[li])
+            li += 1u64
+        }
+        xwh_write_u8(lock_dst + llen, 0u8)
+        hostfield_set_Xwl_available(xwl, 1u64)
+        return true
+    }
+    false
+}
+
+fn xwh_stop_impl(h: u64, failed: bool) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let xcb_src = hostfield_get_Xwl_xcb_src(xwl)
+    if xcb_src != 0u64 {
+        let _ = WlServerDirect.event_source_remove(xcb_src)
+        hostfield_set_Xwl_xcb_src(xwl, 0u64)
+    }
+    let displayfd_src = hostfield_get_Xwl_displayfd_src(xwl)
+    if displayfd_src != 0u64 {
+        let _ = WlServerDirect.event_source_remove(displayfd_src)
+        hostfield_set_Xwl_displayfd_src(xwl, 0u64)
+    }
+    let wm_src = hostfield_get_Xwl_wm_src(xwl)
+    if wm_src != 0u64 {
+        let _ = WlServerDirect.event_source_remove(wm_src)
+        hostfield_set_Xwl_wm_src(xwl, 0u64)
+    }
+    let sel_timer = hostfield_get_Xwl_sel_timer(xwl)
+    if sel_timer != 0u64 {
+        let _ = WlServerDirect.event_source_remove(sel_timer)
+        hostfield_set_Xwl_sel_timer(xwl, 0u64)
+    }
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if conn != 0u64 {
+        XcbDirect.disconnect(conn)
+        hostfield_set_Xwl_conn(xwl, 0u64)
+    }
+    let wm_fd = xwh_u64_to_i32(hostfield_get_Xwl_wm_fd(xwl))
+    if wm_fd >= 0i32 { let _ = XwlLibc.close(wm_fd) }
+    hostfield_set_Xwl_wm_fd(xwl, host_i32_bits(-1i32))
+    let df0 = xwh_displayfd_get(xwl, 0)
+    if df0 >= 0i32 { let _ = XwlLibc.close(df0) }
+    xwh_displayfd_set(xwl, 0, -1i32)
+    let df1 = xwh_displayfd_get(xwl, 1)
+    if df1 >= 0i32 { let _ = XwlLibc.close(df1) }
+    xwh_displayfd_set(xwl, 1, -1i32)
+    let started = hostfield_get_Xwl_started(xwl).to_u32() != 0u32
+    if started {
+        let pid = xwh_u64_to_i32(hostfield_get_Xwl_pid(xwl))
+        if pid > 0i32 {
+            let _ = try { XwlLibc.kill(pid, XWH_SIGTERM)? } catch {
+                std.os.Errno { .. } => 0i32,
+            }
+            let i: i32 = 0i32
+            while i < 100i32 {
+                let r = XwlLibc.waitpid(pid, 0u64, XWH_WNOHANG)
+                if r == pid || r < 0i32 { break }
+                let _ = XwlLibc.usleep(10000u32)
+                i += 1i32
+            }
+            if XwlLibc.waitpid(pid, 0u64, XWH_WNOHANG) == 0i32 {
+                let _ = try { XwlLibc.kill(pid, XWH_SIGKILL)? } catch {
+                    std.os.Errno { .. } => 0i32,
+                }
+                let _ = XwlLibc.waitpid(pid, 0u64, 0i32)
+            }
+        }
+        hostfield_set_Xwl_pid(xwl, host_i32_bits(-1i32))
+    }
+    hostfield_set_Xwl_started(xwl, 0u64)
+    hostfield_set_Xwl_ready(xwl, 0u64)
+    // A restarted XWayland must not reuse the previous display's EWMH
+    // snapshot; the backend's published-hash cache only re-syncs on change.
+    hostfield_set_Xwl_ewmh_valid(xwl, 0u64)
+    hostfield_set_Xwl_ewmh_desktop_count(xwl, 0u64)
+    hostfield_set_Xwl_ewmh_current_desktop(xwl, 0u64)
+    hostfield_set_Xwl_ewmh_desktop_w(xwl, 0u64)
+    hostfield_set_Xwl_ewmh_desktop_h(xwl, 0u64)
+    hostfield_set_Xwl_ewmh_active_window(xwl, 0u64)
+    hostfield_set_Xwl_ewmh_names_len(xwl, 0u64)
+    hostfield_set_Xwl_ewmh_workarea_count(xwl, 0u64)
+    hostfield_set_Xwl_ewmh_client_count(xwl, 0u64)
+    xwh_displayfd_store(xwl, XwlDisplayFdState.empty())
+    if failed {
+        let cur = xwh_u64_to_i32(hostfield_get_Xwl_failures(xwl))
+        hostfield_set_Xwl_failures(xwl, host_i32_bits(cur + 1i32))
+    }
+    hostfield_set_Xwl_focused_xid(xwl, 0u64)
+    hostfield_set_Xwl_wm_check_window(xwl, 0u64)
+    xwh_sel_data_clear(h)
+    let i: i32 = 0i32
+    while i < xwh_win_count(xwl) {
+        let w = xwh_win_at(xwl, i.to_u32())
+        let (next, acts) = xwl_stop_window_transition(xwh_policy_load(w))
+        xwh_policy_store(w, next)
+        xwh_apply_window_actions(h, w, acts)
+        i += 1i32
+    }
+    xwh_win_count_set(xwl, 0i32)
+    let lc = xwh_listen_count(xwl)
+    let j: i32 = 0i32
+    while j < lc {
+        let src = xwh_listen_src_get(xwl, j)
+        if src != 0u64 {
+            let _ = WlServerDirect.event_source_fd_update(
+                src, XWH_WL_EVENT_READABLE,
+            )
+        }
+        j += 1i32
+    }
+}
+
+fn xwh_displayfd_complete(h: u64) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let st = xwh_displayfd_load(xwl)
+    let len = if st.len > 0u32 { st.len.to_u64() } else { 0u64 }
+    let num = match parse_display_number(st.buf[0..len]) {
+        .Some(n) => if n > 0x7FFFFFFFu32 { -1i32 } else { n.to_i32() },
+        .None => -1i32,
+    }
+    let disp_num = xwh_u64_to_i32(hostfield_get_Xwl_display_number(xwl))
+    if num < 0i32 || num != disp_num {
+        xwh_stop_impl(h, true)
+        return 0i32
+    }
+    let displayfd_src = hostfield_get_Xwl_displayfd_src(xwl)
+    if displayfd_src != 0u64 {
+        let _ = WlServerDirect.event_source_remove(displayfd_src)
+        hostfield_set_Xwl_displayfd_src(xwl, 0u64)
+    }
+    let df0 = xwh_displayfd_get(xwl, 0)
+    if df0 >= 0i32 { let _ = XwlLibc.close(df0) }
+    xwh_displayfd_set(xwl, 0, -1i32)
+    let df1 = xwh_displayfd_get(xwl, 1)
+    if df1 >= 0i32 { let _ = XwlLibc.close(df1) }
+    xwh_displayfd_set(xwl, 1, -1i32)
+    xwh_displayfd_store(xwl, XwlDisplayFdState.empty())
+    let wm_src = hostfield_get_Xwl_wm_src(xwl)
+    if wm_src != 0u64 {
+        let _ = WlServerDirect.event_source_remove(wm_src)
+        hostfield_set_Xwl_wm_src(xwl, 0u64)
+    }
+    let wm_fd = xwh_u64_to_i32(hostfield_get_Xwl_wm_fd(xwl))
+    let conn = XcbDirect.connect_to_fd(wm_fd, 0u64)
+    hostfield_set_Xwl_wm_fd(xwl, host_i32_bits(-1i32))
+    hostfield_set_Xwl_conn(xwl, conn)
+    if conn == 0u64 || XcbDirect.connection_has_error(conn) != 0i32 {
+        xwh_stop_impl(h, true)
+        return 0i32
+    }
+    if !xwh_setup_conn_impl(h) {
+        xwh_stop_impl(h, true)
+        return 0i32
+    }
+    let evloop = hostfield_get_WmwlHost_loop(h)
+    let xcb_fd = XcbDirect.get_file_descriptor(conn)
+    let xcb_src = WlServerDirect.event_loop_add_fd(
+        evloop, xcb_fd, XWH_WL_EVENT_READABLE, XwlSymbols.xcb_cb().raw(), h,
+    )
+    hostfield_set_Xwl_xcb_src(xwl, xcb_src)
+    hostfield_set_Xwl_ready(xwl, 1u64)
+    hostfield_set_Xwl_failures(xwl, 0u64)
+    let clip = xwh_clip_load(xwl)
+    let sel_window = hostfield_get_Xwl_sel_window(xwl).to_u32()
+    xwh_clip_store(xwl, xwl_clipboard_ready_transition(clip, sel_window))
+    if hostfield_get_Xwl_sel_timer(xwl) == 0u64 {
+        let timer = WlServerDirect.event_loop_add_timer(
+            evloop, XwlSymbols.sel_timer_cb().raw(), h,
+        )
+        hostfield_set_Xwl_sel_timer(xwl, timer)
+        let _ = WlServerDirect.event_source_timer_update(timer, 250i32)
+    }
+    0i32
+}
+
+fn xwh_displayfd_cb_impl(fd: i32, _mask: u32, data: u64) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if data == 0u64 { return 0i32 }
+    let h = data
+    let xwl = xwh_xwl_of(h)
+    let chunk: [u8; 32] = [0u8; 32]
+    let n = try {
+        XwlLibc.read(fd, mut chunk[0..32u64])?
+    } catch {
+        std.os.Errno { code } => 0i64 - code.to_i64(),
+    }
+    if n < 0i64 {
+        let code = (0i64 - n).to_i32()
+        if code == XWH_EINTR || code == XWH_EAGAIN { return 0i32 }
+        xwh_stop_impl(h, true)
+        return 0i32
+    }
+    if n == 0i64 {
+        let st = xwh_displayfd_load(xwl)
+        if st.len == 0u32 {
+            xwh_stop_impl(h, true)
+            return 0i32
+        }
+        return xwh_displayfd_complete(h)
+    }
+    let st = xwh_displayfd_load(xwl)
+    let (next, status) = xwl_displayfd_accumulate_transition(
+        st, chunk[0..n.to_u64()],
+    )
+    xwh_displayfd_store(xwl, next)
+    if status < 0i32 {
+        xwh_stop_impl(h, true)
+        return 0i32
+    }
+    if status == 0i32 { return 0i32 }
+    xwh_displayfd_complete(h)
+}
+
+fn xwh_start_cleanup(
+    h: u64, wl0: i32, wl1: i32, wm0: i32, wm1: i32, d0: i32, d1: i32,
+    arena: u64,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if wl0 >= 0i32 { let _ = XwlLibc.close(wl0) }
+    if wl1 >= 0i32 { let _ = XwlLibc.close(wl1) }
+    if wm0 >= 0i32 { let _ = XwlLibc.close(wm0) }
+    if wm1 >= 0i32 { let _ = XwlLibc.close(wm1) }
+    if d0 >= 0i32 { let _ = XwlLibc.close(d0) }
+    if d1 >= 0i32 { let _ = XwlLibc.close(d1) }
+    if arena != 0u64 { xwh_free(arena) }
+    let xwl = xwh_xwl_of(h)
+    let lc = xwh_listen_count(xwl)
+    let i: i32 = 0i32
+    while i < lc {
+        let src = xwh_listen_src_get(xwl, i)
+        if src != 0u64 {
+            let _ = WlServerDirect.event_source_fd_update(
+                src, XWH_WL_EVENT_READABLE,
+            )
+        }
+        i += 1i32
+    }
+}
+
+fn xwh_format_u64_nul(buf: u64, value: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let n = xwh_format_u64(buf, value)
+    xwh_write_u8(buf + n, 0u8)
+    n
+}
+
+fn xwh_start_impl(h: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let available = hostfield_get_Xwl_available(xwl).to_u32() != 0u32
+    let started = hostfield_get_Xwl_started(xwl).to_u32() != 0u32
+    if !available || started { return }
+    xwh_displayfd_store(xwl, XwlDisplayFdState.empty())
+    let wlbuf = xwh_alloc_bytes(8u64)
+    if wlbuf == 0u64 { return }
+    if XwlLibc.socketpair(
+        XWH_AF_UNIX, XWH_SOCK_STREAM | XWH_SOCK_CLOEXEC, 0i32, wlbuf,
+    ) != 0i32 {
+        xwh_free(wlbuf)
+        return
+    }
+    let wl0 = xwh_read_i32(wlbuf)
+    let wl1 = xwh_read_i32(wlbuf + 4u64)
+    xwh_free(wlbuf)
+    let wmbuf = xwh_alloc_bytes(8u64)
+    if wmbuf == 0u64 {
+        xwh_start_cleanup(h, wl0, wl1, -1i32, -1i32, -1i32, -1i32, 0u64)
+        return
+    }
+    if XwlLibc.socketpair(
+        XWH_AF_UNIX, XWH_SOCK_STREAM | XWH_SOCK_CLOEXEC, 0i32, wmbuf,
+    ) != 0i32 {
+        xwh_free(wmbuf)
+        xwh_start_cleanup(h, wl0, wl1, -1i32, -1i32, -1i32, -1i32, 0u64)
+        return
+    }
+    let wm0 = xwh_read_i32(wmbuf)
+    let wm1 = xwh_read_i32(wmbuf + 4u64)
+    xwh_free(wmbuf)
+    let dfbuf = xwh_alloc_bytes(8u64)
+    if dfbuf == 0u64 {
+        xwh_start_cleanup(h, wl0, wl1, wm0, wm1, -1i32, -1i32, 0u64)
+        return
+    }
+    if XwlLibc.pipe2(dfbuf, XWH_O_CLOEXEC) != 0i32 {
+        xwh_free(dfbuf)
+        xwh_start_cleanup(h, wl0, wl1, wm0, wm1, -1i32, -1i32, 0u64)
+        return
+    }
+    let d0 = xwh_read_i32(dfbuf)
+    let d1 = xwh_read_i32(dfbuf + 4u64)
+    xwh_free(dfbuf)
+    let flags = XwlLibc.fcntl(d0, XWH_F_GETFL, 0i32)
+    if flags >= 0i32 {
+        let _ = XwlLibc.fcntl(d0, XWH_F_SETFL, flags | XWH_O_NONBLOCK)
+    }
+    let display = hostfield_get_WmwlHost_display(h)
+    let client = WlServerDirect.client_create(display, wl0)
+    if client == 0u64 {
+        xwh_start_cleanup(
+            h, wl0, wl1, wm0, wm1, d0, d1, 0u64,
+        )
+        return
+    }
+    wl0 = -1i32
+    let lc = xwh_listen_count(xwl)
+    let li: i32 = 0i32
+    while li < lc {
+        let src = xwh_listen_src_get(xwl, li)
+        if src != 0u64 {
+            let _ = WlServerDirect.event_source_fd_update(src, 0u32)
+        }
+        li += 1i32
+    }
+    // 512-byte C heap arena: nbuf 0, wmbuf 32, dfbuf 64, wlsock 96,
+    // lfargs 128 (2*32), argv 192 (24*8).
+    let arena = xwh_alloc_bytes(512u64)
+    if arena == 0u64 {
+        xwh_start_cleanup(h, wl0, wl1, wm0, wm1, d0, d1, 0u64)
+        return
+    }
+    let nbuf = arena
+    let wmbufp = arena + 32u64
+    let dfbufp = arena + 64u64
+    let wlsockp = arena + 96u64
+    let lfargs = arena + 128u64
+    let argv = arena + 192u64
+    let disp_num = xwh_u64_to_i32(hostfield_get_Xwl_display_number(xwl))
+    let env_tmp: [u8; 32] = [0u8; 32]
+    if disp_num < 0i32 ||
+        xwh_copy_str_to_buf(display_env(disp_num.to_u32()), mut env_tmp) == 0u32 {
+        xwh_write_u8(nbuf, 0u8)
+    } else {
+        let ei: u64 = 0u64
+        while ei < 31u64 && env_tmp[ei] != 0u8 {
+            xwh_write_u8(nbuf + ei, env_tmp[ei])
+            ei += 1u64
+        }
+        xwh_write_u8(nbuf + ei, 0u8)
+    }
+    let _ = xwh_format_u64_nul(wmbufp, wm0.to_u32().to_u64())
+    let _ = xwh_format_u64_nul(dfbufp, d1.to_u32().to_u64())
+    let _ = xwh_format_u64_nul(wlsockp, wl1.to_u32().to_u64())
+    let slot: u64 = 0u64
+    xwh_write_u64(argv + slot * 8u64, std.ffi.CStr.as_ptr(c"Xwayland"))
+    slot += 1u64
+    xwh_write_u64(argv + slot * 8u64, nbuf)
+    slot += 1u64
+    xwh_write_u64(argv + slot * 8u64, std.ffi.CStr.as_ptr(c"-wm"))
+    slot += 1u64
+    xwh_write_u64(argv + slot * 8u64, wmbufp)
+    slot += 1u64
+    xwh_write_u64(argv + slot * 8u64, std.ffi.CStr.as_ptr(c"-displayfd"))
+    slot += 1u64
+    xwh_write_u64(argv + slot * 8u64, dfbufp)
+    slot += 1u64
+    let lfi: i32 = 0i32
+    while lfi < lc && slot + 2u64 < 20u64 && lfi < 2i32 {
+        let lfd = xwh_listen_fd_get(xwl, lfi)
+        let lfbuf = lfargs + lfi.to_u64() * 32u64
+        let _ = xwh_format_u64_nul(lfbuf, lfd.to_u32().to_u64())
+        xwh_write_u64(
+            argv + slot * 8u64, std.ffi.CStr.as_ptr(c"-listenfd"),
+        )
+        slot += 1u64
+        xwh_write_u64(argv + slot * 8u64, lfbuf)
+        slot += 1u64
+        lfi += 1i32
+    }
+    xwh_write_u64(argv + slot * 8u64, std.ffi.CStr.as_ptr(c"-rootless"))
+    slot += 1u64
+    // Let Xwayland try GLAMOR/DMA-BUF acceleration and its built-in
+    // software fallback. If a launch fails before becoming ready, retry
+    // with -shm explicitly on the next start.
+    if hostfield_get_Xwl_failures(xwl).to_u32() > 0u32 {
+        xwh_write_u64(argv + slot * 8u64, std.ffi.CStr.as_ptr(c"-shm"))
+        slot += 1u64
+    }
+    xwh_write_u64(argv + slot * 8u64, std.ffi.CStr.as_ptr(c"-ac"))
+    slot += 1u64
+    xwh_write_u64(argv + slot * 8u64, std.ffi.CStr.as_ptr(c"-nolock"))
+    slot += 1u64
+    xwh_write_u64(argv + slot * 8u64, std.ffi.CStr.as_ptr(c"-terminate"))
+    slot += 1u64
+    xwh_write_u64(argv + slot * 8u64, std.ffi.CStr.as_ptr(c"10"))
+    slot += 1u64
+    xwh_write_u64(argv + slot * 8u64, 0u64)
+    let pid = XwlLibc.fork()
+    if pid < 0i32 {
+        xwh_start_cleanup(h, wl0, wl1, wm0, wm1, d0, d1, arena)
+        return
+    }
+    if pid == 0i32 {
+        let _ = XwlLibc.fcntl(wl1, XWH_F_SETFD, 0i32)
+        let _ = XwlLibc.fcntl(wm0, XWH_F_SETFD, 0i32)
+        let _ = XwlLibc.fcntl(d1, XWH_F_SETFD, 0i32)
+        let _ = XwlLibc.setenv(
+            std.ffi.CStr.as_ptr(c"WAYLAND_SOCKET"), wlsockp, 1i32,
+        )
+        let ci: i32 = 0i32
+        while ci < lc {
+            let lfd = xwh_listen_fd_get(xwl, ci)
+            let _ = XwlLibc.fcntl(lfd, XWH_F_SETFD, 0i32)
+            ci += 1i32
+        }
+        let _ = XwlLibc.execvp(
+            std.ffi.CStr.as_ptr(c"Xwayland"), argv,
+        )
+        XwlLibc.exit_process(127i32)
+        return
+    }
+    let _ = XwlLibc.close(wl1)
+    let _ = XwlLibc.close(wm0)
+    let _ = XwlLibc.close(d1)
+    wl1 = -1i32
+    wm0 = -1i32
+    d1 = -1i32
+    xwh_free(arena)
+    hostfield_set_Xwl_pid(xwl, host_i32_bits(pid))
+    hostfield_set_Xwl_started(xwl, 1u64)
+    hostfield_set_Xwl_wm_fd(xwl, host_i32_bits(wm1))
+    xwh_displayfd_set(xwl, 0, d0)
+    xwh_displayfd_set(xwl, 1, -1i32)
+    let evloop = hostfield_get_WmwlHost_loop(h)
+    let src = WlServerDirect.event_loop_add_fd(
+        evloop, d0, XWH_WL_EVENT_READABLE, XwlSymbols.displayfd_cb().raw(), h,
+    )
+    hostfield_set_Xwl_displayfd_src(xwl, src)
+    if src == 0u64 {
+        xwh_stop_impl(h, true)
+        return
+    }
+}
+
+fn xwh_listen_cb_impl(_fd: i32, _mask: u32, data: u64) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if data == 0u64 { return 0i32 }
+    let h = data
+    let xwl = xwh_xwl_of(h)
+    if hostfield_get_Xwl_started(xwl).to_u32() == 0u32 {
+        xwh_start_impl(h)
+    }
+    0i32
+}
+
+fn xwh_xcb_cb_impl(_fd: i32, _mask: u32, data: u64) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if data != 0u64 { xwh_xcb_dispatch(data) }
+    0i32
+}
+
+fn xwh_init_impl(h: u64) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if h == 0u64 { return 0i32 }
+    let xwl = xwh_xwl_of(h)
+    if hostfield_get_Xwl_inited(xwl).to_u32() != 0u32 { return 1i32 }
+    hostfield_set_Xwl_inited(xwl, 1u64)
+    let _ = xwh_state_ensure()
+    xwh_clip_store(xwl, XwlClipboardState.empty())
+    if !xwh_reserve_display(h) { return 0i32 }
+    let lc = xwh_listen_count(xwl)
+    let evloop = hostfield_get_WmwlHost_loop(h)
+    let i: i32 = 0i32
+    while i < lc {
+        let fd = xwh_listen_fd_get(xwl, i)
+        let src = WlServerDirect.event_loop_add_fd(
+            evloop, fd, XWH_WL_EVENT_READABLE, XwlSymbols.listen_cb().raw(), h,
+        )
+        xwh_listen_src_set(xwl, i, src)
+        i += 1i32
+    }
+    1i32
+}
+
+fn xwh_shutdown_impl(h: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if h == 0u64 {
+        xwh_state_free()
+        return
+    }
+    let xwl = xwh_xwl_of(h)
+    if hostfield_get_Xwl_inited(xwl).to_u32() == 0u32 {
+        xwh_state_free()
+        return
+    }
+    if hostfield_get_Xwl_started(xwl).to_u32() != 0u32 {
+        xwh_stop_impl(h, false)
+    }
+    let lc = xwh_listen_count(xwl)
+    let i: i32 = 0i32
+    while i < lc {
+        let src = xwh_listen_src_get(xwl, i)
+        if src != 0u64 {
+            let _ = WlServerDirect.event_source_remove(src)
+            xwh_listen_src_set(xwl, i, 0u64)
+        }
+        i += 1i32
+    }
+    xwh_release_display(h)
+    xwh_sel_data_clear(h)
+    hostfield_set_Xwl_inited(xwl, 0u64)
+    xwh_state_free()
+}

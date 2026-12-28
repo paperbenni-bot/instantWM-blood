@@ -50,9 +50,12 @@ Raw `blood test` bypasses the wrapper.
 Run `scripts/check_test_isolation.sh` to probe both environments with
 a stand-in compiler. Run `python3 scripts/test_boundaries_test.py` to check
 the source guard against valid and invalid test fixtures. `just check`
-runs `python3 scripts/check_static.py` (boundary inventory, backend
-conformance, generated ABI/event/keysym checks, Wayland protocol-wire checks
-and X11 offset checks) before compiling both packages.
+runs `python3 scripts/check_static.py` (boundary inventory, package layout,
+backend conformance, generated ABI/event/keysym/mirror checks, Wayland
+protocol-wire checks and X11 offset checks) before compiling both packages.
+Native C clients live in the workspace `testclients/` test-only package; test
+hooks live in `instantwm/**/*_test_hooks.blood` and are excluded from
+production builds by the `test_hooks` batch.
 
 The two main selections overlap. Run both for complete coverage. On Blood
 0.0.25 the VM refuses tests with host effects even with in-memory

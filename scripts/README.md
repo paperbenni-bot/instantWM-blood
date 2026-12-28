@@ -9,11 +9,13 @@ scripts/test.sh vm|native|integration|nested # isolated Blood suites, accepts -k
 scripts/check_static.py                     # one-shot static drift/conformance/generated checks
 scripts/check_test_boundaries.py            # integration tags and model coverage
 scripts/test_boundaries_test.py             # self-tests for the boundary guard
+scripts/check_package_layout.py             # test clients/test hooks stay out of production
+scripts/package_layout_test.py              # self-tests for the package layout guard
 scripts/check_backend_conformance.py        # machine-checked Backend service matrix
 scripts/check_wayland_protocols.py          # protocol descriptors + Blood global versions
 scripts/check_x11_offsets.py                # WmHost raw offsets vs x11_host.h asserts
 scripts/check_test_isolation.sh             # sandbox probe for the test runner
-scripts/generate_host_fields.py [--check]   # generated Wayland host ABI accessors
+scripts/generate_host_fields.py [--check]   # generated Wayland host accessors/offsets and host mirrors
 scripts/generate_wmwl_state.py [--check]    # generated host state slots
 scripts/generate_wayland_events.py [--check]# generated v1 event senders
 scripts/generate_keysym_lookup.py [--check] # derived keysym lookup

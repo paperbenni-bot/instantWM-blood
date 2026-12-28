@@ -1,0 +1,532 @@
+namespace instantwm
+
+// Ownership: subsurface tree/lifetime helpers and synchronized commit cache
+// transitions for surface_host.blood; shared records live in surface_host.blood.
+
+// ---------------------------------------------------------------------------
+// Subsurface tree and synchronized commit cache
+
+fn sf_surface_effectively_sync(s: u64) -> bool needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        SurfaceCHost, SurfaceSymbols, std.Unsafe,
+} {
+    let mut_effective = 0u32
+    let cur = s
+    while cur != 0u64 &&
+        hostfield_get_WmwlSurface_role(cur).to_u32() == SF_WM_ROLE_SUBSURFACE {
+        let self_sync = hostfield_get_WmwlSurface_sub_sync_mode(cur).to_u32() != 0u32
+        mut_effective = if subsurface_effective_sync(
+            SF_WM_ROLE_SUBSURFACE, self_sync, mut_effective != 0u32,
+        ) { 1u32 } else { 0u32 }
+        cur = hostfield_get_WmwlSurface_parent(cur)
+    }
+    mut_effective != 0u32
+}
+
+fn sf_sync_origins(host: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        SurfaceCHost, SurfaceSymbols, std.Unsafe,
+} {
+    if host == 0u64 { return }
+    let head = hostfield_addr_WmwlHost_surfaces(host)
+    let link_off = hostfield_addr_WmwlSurface_link(0u64)
+    let link = sf_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = sf_list_read(link, 1u64)
+        let s = link - link_off
+        if hostfield_get_WmwlSurface_role(s).to_u32() == SF_WM_ROLE_SUBSURFACE &&
+            hostfield_get_WmwlSurface_parent(s) != 0u64 {
+            let (ox, oy) = sf_surface_origin_values(s)
+            hostfield_set_WmwlSurface_sx(s, host_i32_bits(ox))
+            hostfield_set_WmwlSurface_sy(s, host_i32_bits(oy))
+        }
+        link = next
+    }
+}
+
+fn sf_surface_has_cached_state(s: u64) -> bool needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        SurfaceCHost, SurfaceSymbols, std.Unsafe,
+} {
+    if s == 0u64 { return false }
+    if hostfield_get_WmwlSurface_sub_cached_valid(s).to_u32() != 0u32 { return true }
+    if hostfield_get_WmwlSurface_sub_cached_buffer_set(s).to_u32() != 0u32 {
+        return true
+    }
+    if hostfield_get_WmwlSurface_sub_cached_buffer(s) != 0u64 { return true }
+    if hostfield_get_WmwlSurface_sub_cached_input_rects(s) != 0u64 { return true }
+    if hostfield_get_WmwlSurface_sub_cached_input_valid(s).to_u32() != 0u32 {
+        return true
+    }
+    if hostfield_get_WmwlSurface_sub_cached_input_set(s).to_u32() != 0u32 {
+        return true
+    }
+    if hostfield_get_WmwlSurface_sub_cached_input_count(s).to_u32() != 0u32 {
+        return true
+    }
+    if hostfield_get_WmwlSurface_sub_cached_geometry_valid(s).to_u32() != 0u32 {
+        return true
+    }
+    if hostfield_get_WmwlSurface_sub_cached_transform_valid(s).to_u32() != 0u32 {
+        return true
+    }
+    if hostfield_get_WmwlSurface_sub_cached_scale_valid(s).to_u32() != 0u32 {
+        return true
+    }
+    if hostfield_get_WmwlSurface_sub_cached_offset_valid(s).to_u32() != 0u32 {
+        return true
+    }
+    if hostfield_get_WmwlSurface_sub_cached_vp_reset(s).to_u32() != 0u32 {
+        return true
+    }
+    if hostfield_get_WmwlSurface_sub_cached_vp_src(s).to_u32() != 0u32 {
+        return true
+    }
+    if hostfield_get_WmwlSurface_sub_cached_vp_dst(s).to_u32() != 0u32 {
+        return true
+    }
+    if hostfield_get_WmwlSurface_sub_cached_vp_psrc_valid(s).to_u32() != 0u32 {
+        return true
+    }
+    if hostfield_get_WmwlSurface_sub_cached_vp_pdst_valid(s).to_u32() != 0u32 {
+        return true
+    }
+    if hostfield_get_WmwlSurface_sub_cached_alpha_pending(s).to_u32() != 0u32 {
+        return true
+    }
+    if hostfield_get_WmwlSurface_sub_cached_content_pending(s).to_u32() != 0u32 {
+        return true
+    }
+    if hostfield_get_WmwlSurface_sub_cached_fifo_set(s).to_u32() != 0u32 {
+        return true
+    }
+    if hostfield_get_WmwlSurface_sub_cached_deadline(s) != 0u64 { return true }
+    false
+}
+
+fn sf_surface_has_staged_attach(s: u64) -> bool needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        SurfaceCHost, SurfaceSymbols, std.Unsafe,
+} {
+    if s == 0u64 { return false }
+    hostfield_get_WmwlSurface_sub_pending_attach_valid(s).to_u32() != 0u32 ||
+        hostfield_get_WmwlSurface_sub_pending_attach_buffer(s) != 0u64
+}
+
+fn sf_surface_has_buffers(s: u64) -> bool needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        SurfaceCHost, SurfaceSymbols, std.Unsafe,
+} {
+    if s == 0u64 { return false }
+    hostfield_get_WmwlSurface_buffer(s) != 0u64 ||
+        hostfield_get_WmwlSurface_held_prev(s) != 0u64 ||
+        hostfield_get_WmwlSurface_pending_buffer(s) != 0u64 ||
+        hostfield_get_WmwlSurface_drawable(s).to_u32() != 0u32
+}
+
+fn sf_surface_has_children(host: u64, parent: u64) -> bool needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        SurfaceCHost, SurfaceSymbols, std.Unsafe,
+} {
+    if host == 0u64 || parent == 0u64 { return false }
+    let head = hostfield_addr_WmwlHost_surfaces(host)
+    let link_off = hostfield_addr_WmwlSurface_link(0u64)
+    let link = sf_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = sf_list_read(link, 1u64)
+        let it = link - link_off
+        if it != parent && hostfield_get_WmwlSurface_parent(it) == parent {
+            return true
+        }
+        link = next
+    }
+    false
+}
+
+fn sf_surface_has_lock_ref(host: u64, s: u64) -> bool needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        SurfaceCHost, SurfaceSymbols, std.Unsafe,
+} {
+    if host == 0u64 || s == 0u64 { return false }
+    let lock = hostfield_get_WmwlHost_session_lock(host)
+    if lock == 0u64 { return false }
+    let head = hostfield_addr_WmwlSessionLock_surfaces(lock)
+    let link_off = hostfield_addr_WmwlLockSurface_link(0u64)
+    let link = sf_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = sf_list_read(link, 1u64)
+        let ls = link - link_off
+        if hostfield_get_WmwlLockSurface_surface(ls) == s { return true }
+        link = next
+    }
+    false
+}
+
+fn sf_unlink_from_parent(s: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        SurfaceCHost, SurfaceSymbols, std.Unsafe,
+} {
+    if s == 0u64 { return }
+    let parent = hostfield_get_WmwlSurface_parent(s)
+    if parent == 0u64 { return }
+    if hostfield_get_WmwlSurface_sub_committed_listed(s).to_u32() != 0u32 {
+        let head = hostfield_addr_WmwlSurface_subsurfaces(parent)
+        let link_off = hostfield_addr_WmwlSurface_link_sub(0u64)
+        let below = sf_u64_i32(hostfield_get_WmwlSurface_sub_parent_below(parent))
+        let idx = 0i32
+        let mut_was_below = false
+        let link = sf_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let it = link - link_off
+            if it == s {
+                mut_was_below = idx < below
+                break
+            }
+            idx += 1i32
+            link = sf_list_read(link, 1u64)
+        }
+        let own_link = hostfield_addr_WmwlSurface_link_sub(s)
+        sf_list_remove(own_link)
+        sf_list_init(own_link)
+        hostfield_set_WmwlSurface_sub_committed_listed(s, 0u64)
+        if mut_was_below && below > 0i32 {
+            hostfield_set_WmwlSurface_sub_parent_below(
+                parent, host_i32_bits(below - 1i32),
+            )
+        }
+    }
+    if hostfield_get_WmwlSurface_sub_pending_listed(s).to_u32() != 0u32 {
+        let head = hostfield_addr_WmwlSurface_sub_pending_children(parent)
+        let link_off = hostfield_addr_WmwlSurface_link_sub_pending(0u64)
+        let below = sf_u64_i32(hostfield_get_WmwlSurface_sub_pending_below(parent))
+        let idx = 0i32
+        let mut_was_below = false
+        let link = sf_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let it = link - link_off
+            if it == s {
+                mut_was_below = idx < below
+                break
+            }
+            idx += 1i32
+            link = sf_list_read(link, 1u64)
+        }
+        let own_link = hostfield_addr_WmwlSurface_link_sub_pending(s)
+        sf_list_remove(own_link)
+        sf_list_init(own_link)
+        hostfield_set_WmwlSurface_sub_pending_listed(s, 0u64)
+        if mut_was_below && below > 0i32 {
+            hostfield_set_WmwlSurface_sub_pending_below(
+                parent, host_i32_bits(below - 1i32),
+            )
+        }
+    }
+    hostfield_set_WmwlSurface_parent(s, 0u64)
+}
+
+fn sf_release_uncommitted_buffer(s: u64, buffer: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        SurfaceCHost, SurfaceSymbols, std.Unsafe,
+} {
+    if buffer == 0u64 { return }
+    if buffer == hostfield_get_WmwlSurface_buffer(s) ||
+        buffer == hostfield_get_WmwlSurface_held_prev(s) ||
+        buffer == hostfield_get_WmwlSurface_pending_buffer(s) ||
+        buffer == hostfield_get_WmwlSurface_sub_pending_attach_buffer(s) ||
+        buffer == hostfield_get_WmwlSurface_sub_cached_buffer(s) {
+        return
+    }
+    if hostfield_get_WmwlBuffer_resource(buffer) == 0u64 {
+        SurfaceCHost.buffer_maybe_free_orphan(buffer)
+        return
+    }
+    SurfaceCHost.buffer_drop_surface_ref(buffer, s)
+}
+
+fn sf_clear_cached(s: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        SurfaceCHost, SurfaceSymbols, std.Unsafe,
+} {
+    if s == 0u64 { return }
+    let cb = hostfield_get_WmwlSurface_sub_cached_buffer(s)
+    hostfield_set_WmwlSurface_sub_cached_buffer(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_buffer_set(s, 0u64)
+    let rects = hostfield_get_WmwlSurface_sub_cached_input_rects(s)
+    if rects != 0u64 {
+        sf_free(rects)
+        hostfield_set_WmwlSurface_sub_cached_input_rects(s, 0u64)
+    }
+    hostfield_set_WmwlSurface_sub_cached_input_valid(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_input_set(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_input_count(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_offset_valid(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_offset_x(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_offset_y(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_geometry_valid(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_transform_valid(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_scale_valid(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_vp_reset(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_vp_src(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_vp_dst(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_alpha_pending(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_content_pending(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_fifo_set(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_deadline(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_valid(s, 0u64)
+    sf_release_uncommitted_buffer(s, cb)
+}
+
+fn sf_clear_staged_attach(s: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        SurfaceCHost, SurfaceSymbols, std.Unsafe,
+} {
+    if s == 0u64 { return }
+    let pb = hostfield_get_WmwlSurface_sub_pending_attach_buffer(s)
+    hostfield_set_WmwlSurface_sub_pending_attach_buffer(s, 0u64)
+    hostfield_set_WmwlSurface_sub_pending_attach_valid(s, 0u64)
+    sf_release_uncommitted_buffer(s, pb)
+}
+
+fn sf_unparent_children(host: u64, parent: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        SurfaceCHost, SurfaceSymbols, std.Unsafe,
+} {
+    if host == 0u64 || parent == 0u64 { return }
+    let head = hostfield_addr_WmwlHost_surfaces(host)
+    let link_off = hostfield_addr_WmwlSurface_link(0u64)
+    let link = sf_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = sf_list_read(link, 1u64)
+        let it = link - link_off
+        if it != parent && hostfield_get_WmwlSurface_parent(it) == parent {
+            let plan = subsurface_unparent_plan(
+                true,
+                sf_surface_has_cached_state(it),
+                sf_surface_has_staged_attach(it),
+            )
+            if (plan & SURFACE_UNPARENT_ACT_UNLINK) != 0u32 {
+                sf_unlink_from_parent(it)
+            }
+            if (plan & SURFACE_UNPARENT_ACT_CLEAR_CACHE) != 0u32 {
+                sf_clear_cached(it)
+            }
+            if (plan & SURFACE_UNPARENT_ACT_CLEAR_STAGED) != 0u32 {
+                sf_clear_staged_attach(it)
+            }
+        }
+        link = next
+    }
+}
+
+fn sf_detach_buffer(s: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        SurfaceCHost, SurfaceSymbols, std.Unsafe,
+} {
+    if s == 0u64 { return }
+    let buffer = hostfield_get_WmwlSurface_buffer(s)
+    if buffer != 0u64 {
+        hostfield_set_WmwlSurface_buffer(s, 0u64)
+        SurfaceCHost.buffer_drop_surface_ref(buffer, s)
+    }
+    let held = hostfield_get_WmwlSurface_held_prev(s)
+    if held != 0u64 {
+        hostfield_set_WmwlSurface_held_prev(s, 0u64)
+        SurfaceCHost.buffer_drop_surface_ref(held, s)
+    }
+    let pending = hostfield_get_WmwlSurface_pending_buffer(s)
+    if pending != 0u64 {
+        hostfield_set_WmwlSurface_pending_buffer(s, 0u64)
+        SurfaceCHost.buffer_drop_surface_ref(pending, s)
+    }
+    hostfield_set_WmwlSurface_drawable(s, 0u64)
+}
+
+fn sf_orphan_ext_resources(s: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        SurfaceCHost, SurfaceSymbols, std.Unsafe,
+} {
+    if s == 0u64 { return }
+    SurfaceCHost.surface_ext_surface_gone(s)
+    let content = hostfield_get_WmwlSurface_content_type_res(s)
+    if content != 0u64 {
+        WlServerDirect.resource_set_user_data(wire_resource_of(content), 0u64)
+    }
+    let tearing = hostfield_get_WmwlSurface_tearing_res(s)
+    if tearing != 0u64 {
+        WlServerDirect.resource_set_user_data(wire_resource_of(tearing), 0u64)
+    }
+    hostfield_set_WmwlSurface_content_type_res(s, 0u64)
+    hostfield_set_WmwlSurface_tearing_res(s, 0u64)
+}
+
+fn sf_surface_free(s: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        SurfaceCHost, SurfaceSymbols, std.Unsafe,
+} {
+    if s == 0u64 { return }
+    let host = hostfield_get_WmwlSurface_host(s)
+    let teardown_plan = surface_teardown_plan(
+        sf_surface_has_cached_state(s),
+        sf_surface_has_staged_attach(s),
+        sf_surface_has_buffers(s),
+        !sf_list_empty(hostfield_addr_WmwlSurface_frame_callbacks(s)),
+        sf_surface_has_children(host, s),
+        hostfield_get_WmwlSurface_parent(s) != 0u64,
+        sf_surface_has_lock_ref(host, s),
+    )
+    SurfaceCHost.xwl_surface_gone(host, s)
+    SurfaceCHost.sync_surface_reset(s)
+    SurfaceCHost.surface_ext_free(s)
+    SurfaceCHost.toplevel_ext_unmap(s)
+    sf_stack_remove(s)
+    sf_layer_remove(s)
+    sf_popup_remove(s)
+    let sub_res = hostfield_get_WmwlSurface_subsurface_res(s)
+    if sub_res != 0u64 {
+        WlServerDirect.resource_set_user_data(wire_resource_of(sub_res), 0u64)
+        hostfield_set_WmwlSurface_subsurface_res(s, 0u64)
+    }
+    if host != 0u64 &&
+        hostfield_get_WmwlHost_open(host).to_u32() != 0u32 &&
+        hostfield_get_WmwlHost_display(host) != 0u64 {
+        SurfaceCHost.popup_dismiss_tree(host, s)
+    }
+    sf_focus_clear_if(host, s)
+    if host != 0u64 && hostfield_get_WmwlHost_lock_focus(host) == s {
+        hostfield_set_WmwlHost_lock_focus(host, 0u64)
+    }
+    if host != 0u64 && hostfield_get_WmwlHost_drag_focus(host) == s {
+        let _ = SurfaceCHost.drag_offer_end(host, 0i32)
+        hostfield_set_WmwlHost_drag_focus(host, 0u64)
+    }
+    sf_input_region_free_surface(s, false)
+    sf_input_region_free_surface(s, true)
+    hostfield_set_WmwlSurface_input_pending(s, 0u64)
+    if host != 0u64 &&
+        hostfield_get_WmwlHost_hover_win(host).to_u32() == sf_surface_id(s) {
+        hostfield_set_WmwlHost_hover_win(host, 0u64)
+    }
+    if host != 0u64 {
+        let ptr_head = hostfield_addr_WmwlHost_pointer_resources(host)
+        let ptr_off = hostfield_addr_WmwlPtr_link(0u64)
+        let ptr_link = sf_list_read(ptr_head, 1u64)
+        while ptr_link != 0u64 && ptr_link != ptr_head {
+            let next = sf_list_read(ptr_link, 1u64)
+            let p = ptr_link - ptr_off
+            if hostfield_get_WmwlPtr_focused(p) == s {
+                hostfield_set_WmwlPtr_focused(p, 0u64)
+            }
+            ptr_link = next
+        }
+        let kbd_head = hostfield_addr_WmwlHost_keyboard_resources(host)
+        let kbd_off = hostfield_addr_WmwlKbd_link(0u64)
+        let kbd_link = sf_list_read(kbd_head, 1u64)
+        while kbd_link != 0u64 && kbd_link != kbd_head {
+            let next = sf_list_read(kbd_link, 1u64)
+            let k = kbd_link - kbd_off
+            if hostfield_get_WmwlKbd_focused(k) == s {
+                hostfield_set_WmwlKbd_focused(k, 0u64)
+            }
+            kbd_link = next
+        }
+    }
+    let root = sf_surface_root(s)
+    if root != 0u64 &&
+        hostfield_get_WmwlSurface_role(root).to_u32() == SF_WM_ROLE_CURSOR {
+        sf_mark_dirty(host)
+        SurfaceCHost.image_capture_cursor_changed(host)
+    }
+    if (teardown_plan & SURFACE_TEARDOWN_ACT_CLEAR_CACHE) != 0u32 {
+        sf_clear_cached(s)
+    }
+    if (teardown_plan & SURFACE_TEARDOWN_ACT_CLEAR_STAGED) != 0u32 {
+        sf_clear_staged_attach(s)
+    }
+    if (teardown_plan & SURFACE_TEARDOWN_ACT_DETACH_BUFFERS) != 0u32 {
+        sf_detach_buffer(s)
+    }
+    if (teardown_plan & SURFACE_TEARDOWN_ACT_SEND_FRAMES) != 0u32 {
+        sf_send_frame_done(s, SurfaceCHost.now_ms())
+    }
+    if (teardown_plan & SURFACE_TEARDOWN_ACT_UNPARENT_CHILDREN) != 0u32 {
+        sf_unparent_children(host, s)
+    }
+    if (teardown_plan & SURFACE_TEARDOWN_ACT_UNLINK_PARENT) != 0u32 {
+        sf_unlink_from_parent(s)
+    }
+    if (teardown_plan & SURFACE_TEARDOWN_ACT_CLEAR_LOCK_REF) != 0u32 &&
+        host != 0u64 {
+        let lock = hostfield_get_WmwlHost_session_lock(host)
+        if lock != 0u64 {
+            let head = hostfield_addr_WmwlSessionLock_surfaces(lock)
+            let link_off = hostfield_addr_WmwlLockSurface_link(0u64)
+            let link = sf_list_read(head, 1u64)
+            while link != 0u64 && link != head {
+                let next = sf_list_read(link, 1u64)
+                let ls = link - link_off
+                if hostfield_get_WmwlLockSurface_surface(ls) == s {
+                    hostfield_set_WmwlLockSurface_surface(ls, 0u64)
+                }
+                link = next
+            }
+        }
+    }
+    let xwl_res = hostfield_get_WmwlSurface_xwl_surface_res(s)
+    if xwl_res != 0u64 {
+        hostfield_set_WmwlSurface_xwl_surface_res(s, 0u64)
+        WlServerDirect.resource_set_user_data(wire_resource_of(xwl_res), 0u64)
+        WlServerDirect.resource_destroy(wire_resource_of(xwl_res))
+    }
+    let deco_res = hostfield_get_WmwlSurface_decoration_res(s)
+    if deco_res != 0u64 {
+        hostfield_set_WmwlSurface_decoration_res(s, 0u64)
+        WlServerDirect.resource_destroy(wire_resource_of(deco_res))
+    }
+    let frac_res = hostfield_get_WmwlSurface_fractional_scale_res(s)
+    if frac_res != 0u64 {
+        hostfield_set_WmwlSurface_fractional_scale_res(s, 0u64)
+        WlServerDirect.resource_destroy(wire_resource_of(frac_res))
+    }
+    SurfaceCHost.pointer_constraint_surface_gone(s)
+    sf_orphan_ext_resources(s)
+    sf_free(hostfield_get_WmwlSurface_configure_serials(s))
+    sf_free(hostfield_get_WmwlSurface_title(s))
+    sf_free(hostfield_get_WmwlSurface_app_id(s))
+    let link = hostfield_addr_WmwlSurface_link(s)
+    sf_list_remove(link)
+    sf_free(s)
+}
+
+fn sf_surface_resource_destroy(res: WireResource) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        SurfaceCHost, SurfaceSymbols, std.Unsafe,
+} {
+    let s = WlServerDirect.resource_get_user_data(res)
+    if s == 0u64 { return }
+    let host = hostfield_get_WmwlSurface_host(s)
+    SurfaceCHost.surface_focus_leave(host, s)
+    hostfield_set_WmwlSurface_resource(s, 0u64)
+    SurfaceCHost.idle_surface_gone(wire_resource_identity(res))
+    sf_emit_destroy(s)
+    let toplevel = hostfield_get_WmwlSurface_xdg_toplevel(s)
+    if toplevel != 0u64 {
+        hostfield_set_WmwlSurface_xdg_toplevel(s, 0u64)
+        WlServerDirect.resource_destroy(wire_resource_of(toplevel))
+    }
+    let popup = hostfield_get_WmwlSurface_xdg_popup(s)
+    if popup != 0u64 {
+        hostfield_set_WmwlSurface_xdg_popup(s, 0u64)
+        WlServerDirect.resource_destroy(wire_resource_of(popup))
+    }
+    let layer = hostfield_get_WmwlSurface_layer_surface(s)
+    if layer != 0u64 {
+        hostfield_set_WmwlSurface_layer_surface(s, 0u64)
+        WlServerDirect.resource_destroy(wire_resource_of(layer))
+    }
+    let xdg = hostfield_get_WmwlSurface_xdg_surface(s)
+    if xdg != 0u64 {
+        hostfield_set_WmwlSurface_xdg_surface(s, 0u64)
+        WlServerDirect.resource_destroy(wire_resource_of(xdg))
+    }
+    sf_surface_free(s)
+}

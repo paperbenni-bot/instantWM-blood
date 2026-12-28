@@ -1,0 +1,728 @@
+namespace instantwm
+
+// Ownership: EGL/GBM setup, primary card probing and secondary-card discovery.
+
+// ---------------------------------------------------------------------------
+// EGL setup, card probing and secondary-card discovery
+// ---------------------------------------------------------------------------
+
+fn drm_egl_init(d: u64) -> i32 needs { DrmNative, WlHeap, std.Unsafe } {
+    let gbm = drm_wget(d, ST_GBM)
+    let mut_dpy = DrmNative.egl_get_platform_display(EGL_PLATFORM_GBM_KHR, gbm, 0u64)
+    if mut_dpy == 0u64 { mut_dpy = DrmNative.egl_get_display(gbm) }
+    if mut_dpy == 0u64 { return 0i32 }
+    drm_wset(d, ST_EGL_DISPLAY, mut_dpy)
+    let scr = drm_scratch_addr(d)
+    drm_scratch_set_i32(d, 0u64, 0i32)
+    drm_scratch_set_i32(d, 4u64, 0i32)
+    if DrmNative.egl_initialize(mut_dpy, scr, scr + 4u64) == 0i32 {
+        drm_log(b"instantwm: DRM eglInitialize failed\n")
+        drm_wset(d, ST_EGL_DISPLAY, 0u64)
+        return 0i32
+    }
+    if DrmNative.egl_bind_api(EGL_OPENGL_ES_API) == 0i32 { return 0i32 }
+    let cfg_off: u64 = 256u64
+    drm_scratch_set_i32(d, cfg_off + 0u64, EGL_SURFACE_TYPE)
+    drm_scratch_set_i32(d, cfg_off + 4u64, EGL_WINDOW_BIT)
+    drm_scratch_set_i32(d, cfg_off + 8u64, EGL_RENDERABLE_TYPE)
+    drm_scratch_set_i32(d, cfg_off + 12u64, EGL_OPENGL_ES2_BIT)
+    drm_scratch_set_i32(d, cfg_off + 16u64, EGL_RED_SIZE)
+    drm_scratch_set_i32(d, cfg_off + 20u64, 8i32)
+    drm_scratch_set_i32(d, cfg_off + 24u64, EGL_GREEN_SIZE)
+    drm_scratch_set_i32(d, cfg_off + 28u64, 8i32)
+    drm_scratch_set_i32(d, cfg_off + 32u64, EGL_BLUE_SIZE)
+    drm_scratch_set_i32(d, cfg_off + 36u64, 8i32)
+    drm_scratch_set_i32(d, cfg_off + 40u64, EGL_ALPHA_SIZE)
+    drm_scratch_set_i32(d, cfg_off + 44u64, 0i32)
+    drm_scratch_set_i32(d, cfg_off + 48u64, EGL_NONE)
+    drm_scratch_set_u32(d, cfg_off + 64u64, 0u32)
+    let cfg_ptr = scr + cfg_off
+    if DrmNative.egl_choose_config(mut_dpy, cfg_ptr, 0u64, 0i32, cfg_ptr + 64u64) == 0i32 ||
+        drm_scratch_u32(d, cfg_off + 64u64) == 0u32 {
+        return 0i32
+    }
+    let ncfg = drm_scratch_u32(d, cfg_off + 64u64)
+    let configs = drm_calloc(ncfg.to_u64() * 8u64)
+    if configs == 0u64 { return 0i32 }
+    drm_scratch_set_u32(d, cfg_off + 64u64, 0u32)
+    if DrmNative.egl_choose_config(
+        mut_dpy, cfg_ptr, configs, ncfg.to_i32(), cfg_ptr + 64u64,
+    ) == 0i32 || drm_scratch_u32(d, cfg_off + 64u64) > ncfg {
+        drm_free(configs)
+        return 0i32
+    }
+    let mut_config: u64 = 0u64
+    let i: u32 = 0u32
+    while i < ncfg {
+        let config = std.ffi.Ptr.from_raw<u64>(configs).read_at(i.to_u64())
+        drm_scratch_set_u32(d, cfg_off + 68u64, 0u32)
+        if DrmNative.egl_get_config_attrib(
+            mut_dpy, config, EGL_NATIVE_VISUAL_ID, cfg_ptr + 68u64,
+        ) != 0i32 && drm_scratch_u32(d, cfg_off + 68u64) == GBM_FORMAT_XRGB8888 {
+            mut_config = config
+            break
+        }
+        i += 1u32
+    }
+    drm_free(configs)
+    if mut_config == 0u64 { return 0i32 }
+    drm_wset(d, ST_EGL_CONFIG, mut_config)
+    drm_scratch_set_i32(d, cfg_off + 80u64, EGL_CONTEXT_CLIENT_VERSION)
+    drm_scratch_set_i32(d, cfg_off + 84u64, 2i32)
+    drm_scratch_set_i32(d, cfg_off + 88u64, EGL_NONE)
+    let ctx = DrmNative.egl_create_context(
+        mut_dpy, mut_config, 0u64, cfg_ptr + 80u64,
+    )
+    if ctx == 0u64 { return 0i32 }
+    drm_wset(d, ST_EGL_CONTEXT, ctx)
+    1i32
+}
+
+fn drm_prepare_card(d: u64, allow_headless: i32) -> i32 needs {
+    DrmNative, DrmPolicyHooks, DrmIndirect, WlHeap, BloodGlobals,
+    HostFieldAccessors, std.Unsafe,
+} {
+    let fd = drm_wget_i32(d, ST_DRM_FD)
+    let _ = DrmNative.drm_set_master(fd)
+    if DrmNative.drm_set_client_cap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1u64) != 0i32 ||
+        DrmNative.drm_set_client_cap(fd, DRM_CLIENT_CAP_ATOMIC, 1u64) != 0i32 ||
+        drm_discover(d, 0u64) == 0i32 {
+        return 0i32
+    }
+    let mut_desktop = false
+    let conn_count = drm_wget_i32(d, ST_CONN_COUNT)
+    let i: i32 = 0i32
+    while i < conn_count {
+        let c = drm_conn_get(d, i.to_u64())
+        if c.non_desktop == 0i32 && c.crtc_index >= 0i32 { mut_desktop = true }
+        i += 1i32
+    }
+    if (!mut_desktop && allow_headless == 0i32) || DrmNative.drm_is_master(fd) == 0i32 {
+        return 0i32
+    }
+    if drm_reset_state(d) == 0i32 {
+        drm_log(b"instantwm: failed to reset DRM state\n")
+    }
+    let gbm = DrmNative.gbm_create_device(fd)
+    drm_wset(d, ST_GBM, gbm)
+    if gbm == 0u64 || drm_egl_init(d) == 0i32 { return 0i32 }
+    1i32
+}
+
+fn drm_discard_card(d: u64) needs {
+    DrmNative, WlHeap, HostFieldAccessors, std.Unsafe,
+} {
+    let count = drm_wget_i32(d, ST_OUT_COUNT)
+    let i: i32 = 0i32
+    while i < count {
+        let mut_o = drm_out_get(d, i.to_u64())
+        drm_release_scanout_local(d, mut mut_o)
+        drm_out_set(d, i.to_u64(), mut_o)
+        i += 1i32
+    }
+    drm_wset_i32(d, ST_OUT_COUNT, 0i32)
+    drm_wset_i32(d, ST_CRTC_COUNT, 0i32)
+    drm_wset_i32(d, ST_CONN_COUNT, 0i32)
+    let ctx = drm_wget(d, ST_EGL_CONTEXT)
+    let dpy = drm_wget(d, ST_EGL_DISPLAY)
+    if ctx != 0u64 && dpy != 0u64 { let _ = DrmNative.egl_destroy_context(dpy, ctx) }
+    if dpy != 0u64 { let _ = DrmNative.egl_terminate(dpy) }
+    drm_wset(d, ST_EGL_CONTEXT, 0u64)
+    drm_wset(d, ST_EGL_DISPLAY, 0u64)
+    drm_wset(d, ST_EGL_CONFIG, 0u64)
+    let gbm = drm_wget(d, ST_GBM)
+    if gbm != 0u64 { DrmNative.gbm_device_destroy(gbm) }
+    drm_wset(d, ST_GBM, 0u64)
+    let fd = drm_wget_i32(d, ST_DRM_FD)
+    if fd >= 0i32 { drm_close_node(d, fd) }
+    drm_wset_i32(d, ST_DRM_FD, -1i32)
+}
+
+fn drm_card_paths(d: u64, paths_buf: u64) -> i32 needs {
+    DrmNative, DrmPolicyHooks, DrmIndirect, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let udev = drm_wget(d, ST_UDEV)
+    if udev == 0u64 { return -1i32 }
+    let en = DrmNative.udev_enumerate_new(udev)
+    if en == 0u64 { return -1i32 }
+    if DrmNative.udev_enumerate_add_match_subsystem(
+        en, std.ffi.CStr.as_ptr(c"drm"),
+    ) < 0i32 || DrmNative.udev_enumerate_scan_devices(en) < 0i32 {
+        let _ = DrmNative.udev_enumerate_unref(en)
+        return -1i32
+    }
+    let mut_n: i32 = 0i32
+    let mut_entry = DrmNative.udev_enumerate_get_list_entry(en)
+    while mut_entry != 0u64 {
+        if mut_n.to_u64() >= DRM_MAX_DEVICES { break }
+        let syspath = DrmNative.udev_list_entry_get_name(mut_entry)
+        let dev = DrmNative.udev_device_new_from_syspath(udev, syspath)
+        if dev != 0u64 {
+            let sysname = DrmNative.udev_device_get_sysname(dev)
+            let node = DrmNative.udev_device_get_devnode(dev)
+            let seat = DrmNative.udev_device_get_property_value(
+                dev, std.ffi.CStr.as_ptr(c"ID_SEAT"),
+            )
+            if sysname != 0u64 && node != 0u64 {
+                let seat_present = if seat != 0u64 { 1u32 } else { 0u32 }
+                let mut_seat_bytes = drm_ptr_bytes(seat, drm_cstr_len(seat))
+                let session_ptr = drm_wget(d, ST_SEAT_NAME)
+                let session_bytes = drm_ptr_bytes(session_ptr, drm_cstr_len(session_ptr))
+                if drm_card_seat_match(
+                    seat_present != 0u32, mut_seat_bytes.view_of(), session_bytes.view_of(),
+                ) && drm_card_name_apply(sysname, drm_cstr_len(sysname)) != 0u32 {
+                    let dst = paths_buf + mut_n.to_u64() * DRM_PATH_MAX
+                    drm_cstr_copy(node, dst, DRM_PATH_MAX)
+                    mut_n += 1i32
+                }
+            }
+            let _ = DrmNative.udev_device_unref(dev)
+        }
+        mut_entry = DrmNative.udev_list_entry_get_next(mut_entry)
+    }
+    let _ = DrmNative.udev_enumerate_unref(en)
+    let _ = drm_sort_paths_apply(
+        paths_buf, mut_n.to_u64() * DRM_PATH_MAX, DRM_PATH_MAX.to_u32(),
+        mut_n.to_u32(),
+    )
+    mut_n
+}
+
+fn drm_displaylink(fd: i32) -> i32 needs { DrmNative, std.Unsafe } {
+    let version = DrmNative.drm_get_version(fd)
+    if version == 0u64 { return 0i32 }
+    let v = drm_read<DrmVersionMirror>(version)
+    let mut_match = false
+    if v.name != 0u64 {
+        let bytes = drm_ptr_bytes(v.name, drm_cstr_len(v.name))
+        if drm_displaylink_driver(bytes.view_of()) { mut_match = true }
+    }
+    DrmNative.drm_free_version(version)
+    if mut_match { 1i32 } else { 0i32 }
+}
+
+fn drm_append_heads(
+    layout: u64, card: u64, path_ptr: u64, importable: i32, displaylink: i32,
+) needs { std.Unsafe } {
+    let base_ptr = drm_cstr_basename(path_ptr)
+    let base_bytes = drm_ptr_bytes(base_ptr, drm_cstr_len(base_ptr))
+    let card_conn_count = drm_wget_i32(card, ST_CONN_COUNT)
+    let i: i32 = 0i32
+    while i < card_conn_count && drm_wget_i32(layout, ST_CONN_COUNT).to_u64() < DRM_MAX_OUTPUTS {
+        let source = drm_conn_get(card, i.to_u64())
+        if source.crtc_index < 0i32 || source.non_desktop != 0i32 {
+            i += 1i32
+            continue
+        }
+        let lconn_idx = drm_wget_i32(layout, ST_CONN_COUNT)
+        let conn = source
+        conn.importable = importable
+        conn.displaylink = displaylink
+        let name_buf: [u8; 32] = [0u8; 32]
+        let _ = drm_multi_head_name(
+            base_bytes.view_of(), source.name, mut name_buf,
+        )
+        conn.name = name_buf
+        let lcrtc_idx = drm_wget_i32(layout, ST_CRTC_COUNT)
+        conn.crtc_index = lcrtc_idx
+        drm_conn_set(layout, lconn_idx.to_u64(), conn)
+        drm_wset_i32(layout, ST_CONN_COUNT, lconn_idx + 1i32)
+        if source.crtc_index >= 0i32 {
+            let cr = drm_crtc_get(card, source.crtc_index.to_u64())
+            drm_crtc_set(layout, lcrtc_idx.to_u64(), cr)
+            drm_wset_i32(layout, ST_CRTC_COUNT, lcrtc_idx + 1i32)
+        }
+        i += 1i32
+    }
+}
+
+fn drm_close_unshared(seat: u64, from: u64, keep: u64) needs {
+    DrmNative, std.Unsafe,
+} {
+    let from_count = drm_wget_i32(from, ST_CARD_COUNT)
+    let i: i32 = 0i32
+    while i < from_count {
+        let fd = drm_card_get(from, i.to_u64()).fd
+        let mut_shared = false
+        if keep != 0u64 {
+            let keep_count = drm_wget_i32(keep, ST_CARD_COUNT)
+            let j: i32 = 0i32
+            while j < keep_count {
+                if fd == drm_card_get(keep, j.to_u64()).fd { mut_shared = true }
+                j += 1i32
+            }
+        }
+        if !mut_shared { drm_close_node(seat, fd) }
+        i += 1i32
+    }
+}
+
+fn drm_secondary_heads(
+    seat: u64, layout: u64, old: u64, paths_buf: u64, count: i32,
+) -> i32 needs {
+    DrmNative, DrmPolicyHooks, DrmIndirect, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let card = drm_state_new()
+    if card == 0u64 { return 0i32 }
+    let mut_i: i32 = 0i32
+    while mut_i < count && drm_wget_i32(layout, ST_CARD_COUNT).to_u64() < DRM_MAX_OUTPUTS {
+        let path = paths_buf + mut_i.to_u64() * DRM_PATH_MAX
+        let mut_skip = false
+        let seat_path = drm_wget(seat, ST_DRM_PATH)
+        if drm_cstr_equal(path, seat_path) { mut_skip = true }
+        if mut_skip {
+            mut_i += 1i32
+            continue
+        }
+        let mut_fd: i32 = -1i32
+        if old != 0u64 {
+            let old_cards = drm_wget_i32(old, ST_CARD_COUNT)
+            let j: i32 = 0i32
+            while j < old_cards {
+                let old_card = drm_card_get(old, j.to_u64())
+                if old_card.removed == 0i32 &&
+                    drm_cstr_equal(path, drm_card_path_ptr(old, j.to_u64())) {
+                    mut_fd = old_card.fd
+                }
+                j += 1i32
+            }
+        }
+        let borrowed = mut_fd >= 0i32
+        if !borrowed { mut_fd = drm_open_node(seat, path) }
+        if mut_fd < 0i32 {
+            mut_i += 1i32
+            continue
+        }
+        drm_wset_i32(card, ST_DRM_FD, mut_fd)
+        drm_wset_i32(card, ST_LEGACY, 0i32)
+        drm_wset_i32(card, ST_CRTC_COUNT, 0i32)
+        drm_wset_i32(card, ST_CONN_COUNT, 0i32)
+        drm_wset_i32(card, ST_OUT_COUNT, 0i32)
+        let _ = DrmNative.drm_set_master(mut_fd)
+        let legacy = DrmNative.drm_set_client_cap(
+            mut_fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1u64,
+        ) != 0i32 || DrmNative.drm_set_client_cap(
+            mut_fd, DRM_CLIENT_CAP_ATOMIC, 1u64,
+        ) != 0i32
+        drm_wset_i32(card, ST_LEGACY, if legacy { 1i32 } else { 0i32 })
+        let previous = drm_wget_i32(layout, ST_CONN_COUNT)
+        if DrmNative.drm_is_master(mut_fd) != 0i32 && drm_discover(card, old) != 0i32 {
+            if !borrowed && drm_reset_state(card) == 0i32 {
+                drm_log(b"instantwm: failed to reset DRM state\n")
+            }
+            drm_scratch_set_u64(card, 0u64, 0u64)
+            let _ = DrmNative.drm_get_cap(mut_fd, DRM_CAP_PRIME, drm_scratch_addr(card))
+            let prime = drm_scratch_u64(card, 0u64)
+            drm_append_heads(
+                layout, card, path,
+                if (prime & DRM_PRIME_CAP_IMPORT) != 0u64 { 1i32 } else { 0i32 },
+                drm_displaylink(mut_fd),
+            )
+        }
+        if drm_wget_i32(layout, ST_CONN_COUNT) == previous {
+            if !borrowed { drm_close_node(seat, mut_fd) }
+            mut_i += 1i32
+            continue
+        }
+        let card_idx = drm_wget_i32(layout, ST_CARD_COUNT)
+        let card_rec = DrmHostCard { fd: mut_fd, removed: 0i32 }
+        drm_card_set(layout, card_idx.to_u64(), card_rec)
+        drm_cstr_copy(path, drm_card_path_ptr(layout, card_idx.to_u64()), DRM_PATH_MAX)
+        drm_wset_i32(layout, ST_CARD_COUNT, card_idx + 1i32)
+        mut_i += 1i32
+    }
+    drm_state_free(card)
+    1i32
+}
+
+fn drm_find_and_open_card(d: u64) -> i32 needs {
+    DrmNative, DrmPolicyHooks, DrmIndirect, WlHeap, BloodGlobals,
+    HostFieldAccessors, std.Unsafe,
+} {
+    let paths_buf = drm_wget(d, ST_ENUM_PATHS)
+    let n = drm_card_paths(d, paths_buf)
+    let pass: i32 = 0i32
+    while pass < 2i32 {
+        let i: i32 = 0i32
+        while i < n {
+            let path = paths_buf + i.to_u64() * DRM_PATH_MAX
+            let fd = drm_open_node(d, path)
+            if fd < 0i32 {
+                i += 1i32
+                continue
+            }
+            drm_wset_i32(d, ST_DRM_FD, fd)
+            drm_cstr_copy(path, drm_wget(d, ST_DRM_PATH), DRM_PATH_MAX)
+            if drm_displaylink(fd) == 0i32 && drm_prepare_card(d, pass) != 0i32 &&
+                drm_secondary_heads(d, d, 0u64, paths_buf, n) != 0i32 {
+                let (ok, keep) = drm_prepare_outputs(d, 0u64, 0u64)
+                let _ = ok
+                let _ = keep
+                if drm_wget_i32(d, ST_OUT_COUNT) > 0i32 {
+                    let o = drm_out_get(d, 0u64)
+                    if DrmNative.egl_make_current(
+                        drm_wget(d, ST_EGL_DISPLAY), o.egl, o.egl,
+                        drm_wget(d, ST_EGL_CONTEXT),
+                    ) != 0i32 {
+                        return 1i32
+                    }
+                }
+            }
+            drm_discard_card(d)
+            drm_close_unshared(d, d, 0u64)
+            drm_wset_i32(d, ST_CARD_COUNT, 0i32)
+            i += 1i32
+        }
+        pass += 1i32
+    }
+    0i32
+}
+
+fn drm_mark_all(d: u64) needs { DrmNative, std.Unsafe } {
+    let count = drm_wget_i32(d, ST_OUT_COUNT)
+    let i: i32 = 0i32
+    while i < count {
+        let o = drm_out_get(d, i.to_u64())
+        o.dirty = 1i32
+        drm_out_set(d, i.to_u64(), o)
+        i += 1i32
+    }
+    DrmNative.mark_dirty(DrmNative.host_handle())
+}
+
+fn drm_teardown_impl(d: u64) needs {
+    DrmNative, WlHeap, HostFieldAccessors, BloodGlobals, std.Unsafe,
+} {
+    let host = DrmNative.host_handle()
+    let timer = hostfield_get_WmwlHost_shortcut_timer(host)
+    if timer != 0u64 {
+        let _ = DrmNative.wl_event_source_remove(timer)
+        hostfield_set_WmwlHost_shortcut_timer(host, 0u64)
+    }
+    let mon_src = drm_wget(d, ST_MONITOR_SOURCE)
+    if mon_src != 0u64 {
+        let _ = DrmNative.wl_event_source_remove(mon_src)
+        drm_wset(d, ST_MONITOR_SOURCE, 0u64)
+    }
+    let mon = drm_wget(d, ST_MONITOR)
+    if mon != 0u64 {
+        let _ = DrmNative.udev_monitor_unref(mon)
+        drm_wset(d, ST_MONITOR, 0u64)
+    }
+    let drm_src = drm_wget(d, ST_DRM_SOURCE)
+    if drm_src != 0u64 {
+        let _ = DrmNative.wl_event_source_remove(drm_src)
+        drm_wset(d, ST_DRM_SOURCE, 0u64)
+    }
+    let li_src = drm_wget(d, ST_LI_SOURCE)
+    if li_src != 0u64 {
+        let _ = DrmNative.wl_event_source_remove(li_src)
+        drm_wset(d, ST_LI_SOURCE, 0u64)
+    }
+    let seat_src = drm_wget(d, ST_SEAT_SOURCE)
+    if seat_src != 0u64 {
+        let _ = DrmNative.wl_event_source_remove(seat_src)
+        drm_wset(d, ST_SEAT_SOURCE, 0u64)
+    }
+    DrmNative.drm_lease_finish_all()
+    drm_teardown_outputs(d)
+    drm_close_unshared(d, d, 0u64)
+    drm_wset_i32(d, ST_CARD_COUNT, 0i32)
+    let li = drm_wget(d, ST_LI)
+    if li != 0u64 {
+        let _ = DrmNative.libinput_unref(li)
+        drm_wset(d, ST_LI, 0u64)
+    }
+    if hostfield_get_WmwlHost_open(host) != 0u64 {
+        hostfield_set_WmwlHost_egl_surface(host, 0u64)
+        DrmNative.wmwl_close(host)
+    }
+    let gbm = drm_wget(d, ST_GBM)
+    if gbm != 0u64 {
+        DrmNative.gbm_device_destroy(gbm)
+        drm_wset(d, ST_GBM, 0u64)
+    }
+    let fd = drm_wget_i32(d, ST_DRM_FD)
+    if fd >= 0i32 {
+        drm_close_node(d, fd)
+        drm_wset_i32(d, ST_DRM_FD, -1i32)
+    }
+    let seat = drm_wget(d, ST_SEAT)
+    if seat != 0u64 {
+        let _ = DrmNative.libseat_close_seat(seat)
+        drm_wset(d, ST_SEAT, 0u64)
+    }
+    let udev = drm_wget(d, ST_UDEV)
+    if udev != 0u64 {
+        let _ = DrmNative.udev_unref(udev)
+        drm_wset(d, ST_UDEV, 0u64)
+    }
+    drm_wset_i32(d, ST_OPEN, 0i32)
+}
+
+fn drm_teardown_and_free(d: u64) needs {
+    DrmNative, WlHeap, BloodGlobals, HostFieldAccessors, std.Unsafe,
+} {
+    if d == 0u64 { return }
+    drm_teardown_impl(d)
+    let root = drm_root_ptr()
+    if root != 0u64 {
+        if drm_wget(root, ROOT_PROD) == d { drm_wset(root, ROOT_PROD, 0u64) }
+        if drm_wget(root, ROOT_TEST) == d { drm_wset(root, ROOT_TEST, 0u64) }
+    }
+    drm_state_free(d)
+    drm_root_release_if_idle()
+}
+
+fn drm_open_impl(seat_name: [u8]) -> u64 needs {
+    DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect, WlHeap,
+    BloodGlobals, HostFieldAccessors, std.Unsafe,
+} {
+    let mut_root = drm_root_ensure()
+    if mut_root == 0u64 { return 0u64 }
+    let old_prod = drm_wget(mut_root, ROOT_PROD)
+    if old_prod != 0u64 && drm_wget_i32(old_prod, ST_OPEN) != 0i32 {
+        drm_teardown_and_free(old_prod)
+        mut_root = drm_root_ensure()
+        if mut_root == 0u64 { return 0u64 }
+    }
+    let root = mut_root
+    let d = drm_state_new()
+    if d == 0u64 { return 0u64 }
+    drm_wset(root, ROOT_PROD, d)
+    drm_wset_i32(d, ST_OPEN, 1i32)
+    drm_wset(d, ST_SUBMIT, DrmCallbacks.render().raw())
+    drm_wset_i32(d, ST_DRM_FD, -1i32)
+    drm_wset(d, ST_EGL_DISPLAY, 0u64)
+    drm_wset(d, ST_EGL_CONTEXT, 0u64)
+    drm_wset_i32(d, ST_LID, -1i32)
+    // cstr_arg + snprintf(..., "%s") trimming of the seat name.
+    let seat_ptr = drm_wget(d, ST_SEAT_NAME)
+    drm_buf_clear(seat_ptr, 64u64)
+    let mut_has_seat = false
+    if seat_name.len() > 0u64 {
+        let mut_n = seat_name.len()
+        if mut_n > 255u64 { mut_n = 255u64 }
+        let i: u64 = 0u64
+        let out = std.ffi.MutPtr.from_raw<u8>(seat_ptr)
+        while i < mut_n && i + 1u64 < 64u64 {
+            let b = seat_name[i]
+            if b == 0u8 { break }
+            out.write_at(i, b)
+            i += 1u64
+        }
+        if i > 0u64 { mut_has_seat = true }
+    }
+    if !mut_has_seat {
+        drm_cstr_copy(std.ffi.CStr.as_ptr(c"seat0"), seat_ptr, 64u64)
+    }
+    if DrmNative.wmwl_open_headless_deferred(0u64, 0u64, 1280i32, 720i32) == 0u64 {
+        drm_teardown_and_free(d)
+        return 0u64
+    }
+    let host = DrmNative.host_handle()
+    hostfield_set_WmwlHost_egl_display(host, 0u64)
+    hostfield_set_WmwlHost_egl_context(host, 0u64)
+    hostfield_set_WmwlHost_egl_surface(host, 0u64)
+    let udev = DrmNative.udev_new()
+    drm_wset(d, ST_UDEV, udev)
+    if udev == 0u64 { drm_teardown_and_free(d); return 0u64 }
+    let listener = drm_wget(d, ST_SEAT_LISTENER)
+    drm_scratch_set_u64_abs(listener, DrmCallbacks.seat_enable().raw())
+    drm_scratch_set_u64_abs(listener + 8u64, DrmCallbacks.seat_disable().raw())
+    let seat = DrmNative.libseat_open_seat(listener, d)
+    drm_wset(d, ST_SEAT, seat)
+    if seat == 0u64 { drm_teardown_and_free(d); return 0u64 }
+    let seat_fd = DrmNative.libseat_get_fd(seat)
+    drm_wset_i32(d, ST_SEAT_FD, seat_fd)
+    if seat_fd < 0i32 { drm_teardown_and_free(d); return 0u64 }
+    let evloop = hostfield_get_WmwlHost_loop(host)
+    let seat_src = DrmNative.wl_event_loop_add_fd(
+        evloop, seat_fd, WL_EVENT_READABLE,
+        DrmCallbacks.seat_dispatch().raw(), d,
+    )
+    drm_wset(d, ST_SEAT_SOURCE, seat_src)
+    if seat_src == 0u64 { drm_teardown_and_free(d); return 0u64 }
+    drm_watch_connectors(d)
+    if drm_find_and_open_card(d) == 0i32 { drm_teardown_and_free(d); return 0u64 }
+    drm_relayout(d)
+    hostfield_set_WmwlHost_egl_display(host, drm_wget(d, ST_EGL_DISPLAY))
+    hostfield_set_WmwlHost_egl_context(host, drm_wget(d, ST_EGL_CONTEXT))
+    hostfield_set_WmwlHost_egl_config(host, drm_wget(d, ST_EGL_CONFIG))
+    let first_egl = if drm_wget_i32(d, ST_OUT_COUNT) > 0i32 {
+        drm_out_get(d, 0u64).egl
+    } else { 0u64 }
+    hostfield_set_WmwlHost_egl_surface(host, first_egl)
+    if DrmNative.gl_init(host) == 0i32 { drm_teardown_and_free(d); return 0u64 }
+    DrmNative.dmabuf_register_for_card(
+        host, drm_wget_i32(d, ST_DRM_FD), drm_wget(d, ST_DRM_PATH),
+    )
+    let drm_src = DrmNative.wl_event_loop_add_fd(
+        evloop, drm_wget_i32(d, ST_DRM_FD), WL_EVENT_READABLE,
+        DrmCallbacks.fd_dispatch().raw(), d,
+    )
+    drm_wset(d, ST_DRM_SOURCE, drm_src)
+    if drm_src == 0u64 { drm_teardown_and_free(d); return 0u64 }
+    let iface = drm_wget(d, ST_LI_IFACE)
+    drm_scratch_set_u64_abs(iface, DrmCallbacks.li_open().raw())
+    drm_scratch_set_u64_abs(iface + 8u64, DrmCallbacks.li_close().raw())
+    let li = DrmNative.libinput_udev_create_context(iface, d, udev)
+    drm_wset(d, ST_LI, li)
+    if li == 0u64 { drm_teardown_and_free(d); return 0u64 }
+    if DrmNative.libinput_udev_assign_seat(li, drm_wget(d, ST_SEAT_NAME)) != 0i32 {
+        drm_teardown_and_free(d)
+        return 0u64
+    }
+    let li_src = DrmNative.wl_event_loop_add_fd(
+        evloop, DrmNative.libinput_get_fd(li), WL_EVENT_READABLE,
+        DrmCallbacks.li_dispatch().raw(), d,
+    )
+    drm_wset(d, ST_LI_SOURCE, li_src)
+    if li_src == 0u64 { drm_teardown_and_free(d); return 0u64 }
+    let timer = DrmNative.wl_event_loop_add_timer(
+        evloop, DrmCallbacks.shortcut_repeat().raw(), host,
+    )
+    hostfield_set_WmwlHost_shortcut_timer(host, timer)
+    if timer == 0u64 { drm_teardown_and_free(d); return 0u64 }
+    let _ = drm_li_dispatch_impl(-1i32, 0u32, d)
+    drm_relayout(d)
+    drm_mark_all(d)
+    DrmNative.child_env_apply(host)
+    host
+}
+
+fn drm_flush_impl(handle: u64) -> i32 needs {
+    DrmNative, HostFieldAccessors, BloodGlobals, std.Unsafe,
+} {
+    let d = drm_state_for_handle(handle)
+    if d == 0u64 { return 0i32 }
+    let h = DrmNative.host_of(handle)
+    if h == 0u64 { return 0i32 }
+    if !drm_runtime_active(d) {
+        DrmNative.wl_display_flush_clients(hostfield_get_WmwlHost_display(h))
+        return 1i32
+    }
+    if DrmNative.host_flush(h, drm_wget(d, ST_SUBMIT)) != 0i32 { 1i32 } else { 0i32 }
+}
+
+fn drm_poll_event_impl(handle: u64, mut ev: WmwlEvent) -> i32 needs {
+    DrmNative, HostFieldAccessors, BloodGlobals, std.Unsafe,
+} {
+    let d = drm_state_for_handle(handle)
+    if d == 0u64 { return 0i32 }
+    let host = DrmNative.host_handle()
+    DrmNative.host_pump_events(host)
+    let gate = DrmNative.drm_state_poll_gate(drm_runtime_ptr(d))
+    if gate != 0i32 { return gate }
+    while true {
+        let tmp = WmwlEvent.zero()
+        if DrmNative.pop_event(host, mut tmp) == 0i32 { break }
+        if tmp.kind == WM_EVENT_TABLET_PAD_PRESS_KIND &&
+            DrmNative.drm_state_pad_keep(
+                drm_runtime_ptr(d), tmp.serial, drm_session_locked(host),
+            ) == 0u32 {
+            continue
+        }
+        ev = tmp
+        return 1i32
+    }
+    0i32
+}
+
+fn drm_reprobe_impl(handle: u64) -> i32 needs {
+    DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect, WlHeap,
+    BloodGlobals, HostFieldAccessors, std.Unsafe,
+} {
+    let d = drm_state_for_handle(handle)
+    if d == 0u64 { return 0i32 }
+    if DrmNative.drm_state_reprobe_allowed(drm_runtime_ptr(d)) == 0u32 { return 0i32 }
+    let next = drm_state_new()
+    if next == 0u64 { return 0i32 }
+    drm_wset_i32(next, ST_DRM_FD, drm_wget_i32(d, ST_DRM_FD))
+    drm_wset(next, ST_GBM, drm_wget(d, ST_GBM))
+    drm_wset(next, ST_EGL_DISPLAY, drm_wget(d, ST_EGL_DISPLAY))
+    drm_wset(next, ST_EGL_CONTEXT, drm_wget(d, ST_EGL_CONTEXT))
+    drm_wset(next, ST_EGL_CONFIG, drm_wget(d, ST_EGL_CONFIG))
+    DrmNative.drm_lease_finish_all()
+    let paths_buf = drm_wget(d, ST_ENUM_PATHS)
+    let count = drm_card_paths(d, paths_buf)
+    let mut_valid = count >= 0i32 && drm_discover(next, d) != 0i32 &&
+        drm_secondary_heads(d, next, d, paths_buf, count) != 0i32
+    let mut_keep: u64 = 0u64
+    if mut_valid {
+        let (ok, keep) = drm_prepare_outputs(next, d, 0u64)
+        mut_keep = keep
+        if ok == 0i32 { mut_valid = false }
+    }
+    if !mut_valid {
+        drm_close_unshared(d, next, d)
+        drm_state_free(next)
+        DrmNative.drm_lease_refresh()
+        return 0i32
+    }
+    let old_count = drm_wget_i32(d, ST_OUT_COUNT).to_u32()
+    let new_count = drm_wget_i32(next, ST_OUT_COUNT).to_u32()
+    let changed = drm_reprobe_changed(mut_keep.to_u32(), old_count, new_count)
+    let dpy = drm_wget(d, ST_EGL_DISPLAY)
+    let ctx = drm_wget(d, ST_EGL_CONTEXT)
+    if changed { let _ = DrmNative.egl_make_current(dpy, 0u64, 0u64, 0u64) }
+    drm_retire_outputs(d, mut_keep.to_u32())
+    drm_close_unshared(d, d, next)
+    let card_count = drm_wget_i32(next, ST_CARD_COUNT)
+    drm_wset_i32(d, ST_CARD_COUNT, card_count)
+    let ci: i32 = 0i32
+    while ci < card_count {
+        drm_card_set(d, ci.to_u64(), drm_card_get(next, ci.to_u64()))
+        drm_cstr_copy(
+            drm_card_path_ptr(next, ci.to_u64()),
+            drm_card_path_ptr(d, ci.to_u64()), DRM_PATH_MAX,
+        )
+        ci += 1i32
+    }
+    let conn_count = drm_wget_i32(next, ST_CONN_COUNT)
+    let crtc_count = drm_wget_i32(next, ST_CRTC_COUNT)
+    let out_count = drm_wget_i32(next, ST_OUT_COUNT)
+    drm_wset_i32(d, ST_CONN_COUNT, conn_count)
+    drm_wset_i32(d, ST_CRTC_COUNT, crtc_count)
+    drm_wset_i32(d, ST_OUT_COUNT, out_count)
+    ci = 0i32
+    while ci < conn_count {
+        drm_conn_set(d, ci.to_u64(), drm_conn_get(next, ci.to_u64()))
+        ci += 1i32
+    }
+    ci = 0i32
+    while ci < crtc_count {
+        drm_crtc_set(d, ci.to_u64(), drm_crtc_get(next, ci.to_u64()))
+        ci += 1i32
+    }
+    ci = 0i32
+    while ci < out_count {
+        drm_out_set(d, ci.to_u64(), drm_out_get(next, ci.to_u64()))
+        ci += 1i32
+    }
+    ci = out_count
+    while ci < DRM_MAX_OUTPUTS.to_i32() {
+        drm_out_set(d, ci.to_u64(), DrmHostOut.zero())
+        ci += 1i32
+    }
+    drm_state_free(next)
+    DrmNative.drm_lease_refresh()
+    let host = DrmNative.host_handle()
+    if changed && out_count > 0i32 {
+        drm_relayout(d)
+        let surface = drm_out_get(d, 0u64).egl
+        if DrmNative.egl_make_current(dpy, surface, surface, ctx) != 0i32 {
+            hostfield_set_WmwlHost_egl_surface(host, surface)
+        }
+    } else if out_count == 0i32 {
+        drm_wset_i32(d, ST_WIDTH, 0i32)
+        drm_wset_i32(d, ST_HEIGHT, 0i32)
+        drm_hostfield_set_size(host, 0i32, 0i32)
+    }
+    let ev = DrmNative.event_new(19u32, 0u32)
+    ev.w = drm_wget_i32(d, ST_WIDTH)
+    ev.h = drm_wget_i32(d, ST_HEIGHT)
+    DrmNative.push_event_activation(host, move ev)
+    drm_mark_all(d)
+    1i32
+}

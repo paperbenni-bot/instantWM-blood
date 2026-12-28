@@ -1,0 +1,803 @@
+namespace instantwm
+
+// Ownership: basic allocation, raw word/pointer/string and record helpers;
+// state blocks, root, slots and fixed record arrays; fixed-array helpers and
+// policy-hook wrappers.
+
+// ---------------------------------------------------------------------------
+// Basic allocation, raw word, pointer, string and record helpers
+// ---------------------------------------------------------------------------
+
+fn drm_calloc(size: u64) -> u64 needs { WlHeap, std.Unsafe } {
+    match WlHeap.calloc(1u64, size) {
+        .None => 0u64,
+        .Some(p) => p.raw(),
+    }
+}
+
+fn drm_free(ptr: u64) needs { WlHeap } {
+    if ptr != 0u64 { WlHeap.free(ptr) }
+}
+
+fn drm_u64_i32(value: u64) -> i32 {
+    value.to_u32().to_i32()
+}
+
+fn drm_f64_bits(value: f64) -> u64 {
+    std.f64.to_bits(value)
+}
+
+fn drm_bits_f64(value: u64) -> f64 {
+    std.f64.from_bits(value)
+}
+
+fn drm_wget(ptr: u64, idx: u64) -> u64 needs { std.Unsafe } {
+    if ptr == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<u64>(ptr).read_at(idx)
+}
+
+fn drm_wset(ptr: u64, idx: u64, value: u64) needs { std.Unsafe } {
+    if ptr == 0u64 { return }
+    std.ffi.MutPtr.from_raw<u64>(ptr).write_at(idx, value)
+}
+
+fn drm_wget_i32(ptr: u64, idx: u64) -> i32 needs { std.Unsafe } {
+    drm_u64_i32(drm_wget(ptr, idx))
+}
+
+fn drm_wset_i32(ptr: u64, idx: u64, value: i32) needs { std.Unsafe } {
+    drm_wset(ptr, idx, host_i32_bits(value))
+}
+
+fn drm_ptr_u8(addr: u64) -> std.ffi.MutPtr<u8> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(addr)
+}
+
+fn drm_ptr_u32(addr: u64) -> std.ffi.MutPtr<u32> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(addr)
+}
+
+fn drm_ptr_i32(addr: u64) -> std.ffi.MutPtr<i32> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<i32>(addr)
+}
+
+fn drm_ptr_u64(addr: u64) -> std.ffi.MutPtr<u64> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(addr)
+}
+
+fn drm_rec_get<T: std.Copy>(base: u64, idx: u64) -> T needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<T>(base).read_at(idx)
+}
+
+fn drm_rec_set<T: std.Copy>(base: u64, idx: u64, value: T) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<T>(base).write_at(idx, move value)
+}
+
+fn drm_cstr_len(ptr: u64) -> u64 needs { std.Unsafe } {
+    if ptr == 0u64 { return 0u64 }
+    let src = std.ffi.Ptr.from_raw<u8>(ptr)
+    let n: u64 = 0u64
+    while src.read_at(n) != 0u8 { n += 1u64 }
+    n
+}
+
+fn drm_cstr_eq_bytes(ptr: u64, bytes: [u8]) -> bool needs { std.Unsafe } {
+    if ptr == 0u64 { return bytes.len() == 0u64 }
+    let src = std.ffi.Ptr.from_raw<u8>(ptr)
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if src.read_at(i) != bytes[i] { return false }
+        i += 1u64
+    }
+    src.read_at(bytes.len()) == 0u8
+}
+
+fn drm_cstr_copy(ptr: u64, dst: u64, cap: u64) needs { std.Unsafe } {
+    if dst == 0u64 || cap == 0u64 { return }
+    let out = std.ffi.MutPtr.from_raw<u8>(dst)
+    if ptr == 0u64 {
+        out.write_at(0u64, 0u8)
+        return
+    }
+    let src = std.ffi.Ptr.from_raw<u8>(ptr)
+    let i: u64 = 0u64
+    while i + 1u64 < cap {
+        let b = src.read_at(i)
+        if b == 0u8 { break }
+        out.write_at(i, b)
+        i += 1u64
+    }
+    out.write_at(i, 0u8)
+}
+
+fn drm_cstr_copy_limited(ptr: u64, dst: u64, cap: u64, max_src: u64) needs { std.Unsafe } {
+    if dst == 0u64 || cap == 0u64 { return }
+    let out = std.ffi.MutPtr.from_raw<u8>(dst)
+    if ptr == 0u64 {
+        out.write_at(0u64, 0u8)
+        return
+    }
+    let src = std.ffi.Ptr.from_raw<u8>(ptr)
+    let i: u64 = 0u64
+    while i + 1u64 < cap && i < max_src {
+        let b = src.read_at(i)
+        if b == 0u8 { break }
+        out.write_at(i, b)
+        i += 1u64
+    }
+    out.write_at(i, 0u8)
+}
+
+fn drm_buf_clear(dst: u64, cap: u64) needs { std.Unsafe } {
+    if dst == 0u64 || cap == 0u64 { return }
+    let out = std.ffi.MutPtr.from_raw<u8>(dst)
+    let i: u64 = 0u64
+    while i < cap {
+        out.write_at(i, 0u8)
+        i += 1u64
+    }
+}
+
+fn drm_fixed_copy_bytes(dst: u64, cap: u64, src: u64, src_len: u64) needs { std.Unsafe } {
+    if dst == 0u64 || cap == 0u64 { return }
+    let out = std.ffi.MutPtr.from_raw<u8>(dst)
+    let n = if src_len < cap - 1u64 { src_len } else { cap - 1u64 }
+    if src != 0u64 {
+        let input = std.ffi.Ptr.from_raw<u8>(src)
+        let i: u64 = 0u64
+        while i < n {
+            out.write_at(i, input.read_at(i))
+            i += 1u64
+        }
+    }
+    out.write_at(n, 0u8)
+}
+
+fn drm_write_cstr_bytes(dst: u64, cap: u64, bytes: [u8]) needs { std.Unsafe } {
+    if dst == 0u64 || cap == 0u64 { return }
+    let out = std.ffi.MutPtr.from_raw<u8>(dst)
+    let n = if bytes.len() < cap - 1u64 { bytes.len() } else { cap - 1u64 }
+    let i: u64 = 0u64
+    while i < n {
+        out.write_at(i, bytes[i])
+        i += 1u64
+    }
+    out.write_at(n, 0u8)
+}
+
+fn drm_write_decimal(dst: u64, value: u32, start: u64, cap: u64) -> u64 needs { std.Unsafe } {
+    if dst == 0u64 || cap == 0u64 { return start }
+    let out = std.ffi.MutPtr.from_raw<u8>(dst)
+    let digits: [u8; 10] = [48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8]
+    let n: u64 = 0u64
+    let v = value
+    if v == 0u32 {
+        if start + 1u64 < cap {
+            out.write_at(start, 48u8)
+            out.write_at(start + 1u64, 0u8)
+            return start + 1u64
+        }
+        return start
+    }
+    while v > 0u32 && n < 10u64 {
+        digits[n] = 48u8 + (v % 10u32).to_u8()
+        n += 1u64
+        v = v / 10u32
+    }
+    let pos = start
+    let idx = n
+    while idx > 0u64 {
+        idx -= 1u64
+        if pos + 1u64 < cap {
+            out.write_at(pos, digits[idx])
+            pos += 1u64
+        }
+    }
+    if pos < cap { out.write_at(pos, 0u8) }
+    pos
+}
+
+
+fn drm_cstr_basename(ptr: u64) -> u64 needs { std.Unsafe } {
+    if ptr == 0u64 { return 0u64 }
+    let src = std.ffi.Ptr.from_raw<u8>(ptr)
+    let len = drm_cstr_len(ptr)
+    let last: u64 = 0u64
+    let found = false
+    let i: u64 = 0u64
+    while i < len {
+        if src.read_at(i) == 47u8 {
+            last = i + 1u64
+            found = true
+        }
+        i += 1u64
+    }
+    if found { ptr + last } else { ptr }
+}
+
+fn drm_basename_len(ptr: u64) -> u64 needs { std.Unsafe } {
+    if ptr == 0u64 { return 0u64 }
+    let base = drm_cstr_basename(ptr)
+    drm_cstr_len(base)
+}
+
+fn drm_fixed_has_prefix(ptr: u64, prefix: [u8]) -> bool needs { std.Unsafe } {
+    if drm_cstr_len(ptr) < prefix.len() { return false }
+    let src = std.ffi.Ptr.from_raw<u8>(ptr)
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if src.read_at(i) != prefix[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn drm_scratch_addr(d: u64) -> u64 {
+    d + ST_SCRATCH * 8u64
+}
+
+fn drm_scratch_u32(d: u64, offset_bytes: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(drm_scratch_addr(d) + offset_bytes).read_at(0u64)
+}
+
+fn drm_scratch_set_u32(d: u64, offset_bytes: u64, value: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(drm_scratch_addr(d) + offset_bytes).write_at(0u64, value)
+}
+
+fn drm_scratch_set_i32(d: u64, offset_bytes: u64, value: i32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<i32>(drm_scratch_addr(d) + offset_bytes).write_at(0u64, value)
+}
+
+fn drm_scratch_u64(d: u64, offset_bytes: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(drm_scratch_addr(d) + offset_bytes).read_at(0u64)
+}
+
+fn drm_scratch_set_u64(d: u64, offset_bytes: u64, value: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(drm_scratch_addr(d) + offset_bytes).write_at(0u64, value)
+}
+
+fn drm_log(msg: [u8]) needs { DrmNative } {
+    let _ = DrmNative.write_fd(2i32, msg)
+}
+
+fn drm_session_locked(host: u64) -> u32 needs { HostFieldAccessors } {
+    let lock = hostfield_get_WmwlHost_session_lock(host)
+    if lock == 0u64 { return 0u32 }
+    if hostfield_get_WmwlSessionLock_active(lock).to_u32() != 0u32 { return 1u32 }
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// State blocks, root, slots and fixed record arrays
+// ---------------------------------------------------------------------------
+
+fn drm_alloc_array(count: u64, elem: u64) -> u64 needs { WlHeap, std.Unsafe } {
+    drm_calloc(count * elem)
+}
+
+fn drm_state_new() -> u64 needs { WlHeap, BloodGlobals, std.Unsafe } {
+    let d = drm_calloc(ST_WORDS * 8u64)
+    if d == 0u64 { return 0u64 }
+    drm_wset(d, ST_DRM_FD, host_i32_bits(-1i32))
+    drm_wset(d, ST_LID, host_i32_bits(-1i32))
+    let ok = true
+    let p = drm_calloc(64u64)
+    drm_wset(d, ST_SEAT_NAME, p)
+    if p == 0u64 { ok = false }
+    p = drm_alloc_array(DRM_MAX_OUTPUTS, std.mem.size_of<DrmHostCard>())
+    drm_wset(d, ST_CARDS, p)
+    if p == 0u64 { ok = false }
+    p = drm_calloc(DRM_MAX_OUTPUTS * DRM_PATH_MAX)
+    drm_wset(d, ST_CARD_PATHS, p)
+    if p == 0u64 { ok = false }
+    p = drm_calloc(DRM_PATH_MAX)
+    drm_wset(d, ST_DRM_PATH, p)
+    if p == 0u64 { ok = false }
+    p = drm_alloc_array(DRM_MAX_DEVICES, DRM_PATH_MAX)
+    drm_wset(d, ST_ENUM_PATHS, p)
+    if p == 0u64 { ok = false }
+    p = drm_calloc(1048u64)
+    drm_wset(d, ST_RUNTIME, p)
+    if p == 0u64 { ok = false }
+    p = drm_alloc_array(DRM_MAX_LIDS, std.mem.size_of<DrmHostLid>())
+    drm_wset(d, ST_LIDS, p)
+    if p == 0u64 { ok = false }
+    p = drm_alloc_array(DRM_MAX_DEVICES, std.mem.size_of<DrmHostTabletDev>())
+    drm_wset(d, ST_TABLET_DEVS, p)
+    if p == 0u64 { ok = false }
+    p = drm_alloc_array(DRM_MAX_TABLET_TOOLS, std.mem.size_of<DrmHostToolEntry>())
+    drm_wset(d, ST_TABLET_TOOLS, p)
+    if p == 0u64 { ok = false }
+    p = drm_alloc_array(DRM_MAX_DEVICES + 2u64 * DRM_MAX_OUTPUTS + 1u64,
+                        std.mem.size_of<DrmHostDev>())
+    drm_wset(d, ST_DEVS, p)
+    if p == 0u64 { ok = false }
+    p = drm_alloc_array(DRM_MAX_DEVICES, 8u64)
+    drm_wset(d, ST_INPUT_DEVS, p)
+    if p == 0u64 { ok = false }
+    p = drm_calloc(TCFG_SIZE)
+    drm_wset(d, ST_TOUCH_CFG, p)
+    if p == 0u64 { ok = false }
+    p = drm_alloc_array(DRM_MAX_CRTCS + DRM_MAX_OUTPUTS, std.mem.size_of<DrmHostCrtc>())
+    drm_wset(d, ST_CRTCS, p)
+    if p == 0u64 { ok = false }
+    p = drm_alloc_array(DRM_MAX_OUTPUTS, std.mem.size_of<DrmHostConn>())
+    drm_wset(d, ST_CONNS, p)
+    if p == 0u64 { ok = false }
+    p = drm_alloc_array(DRM_MAX_OUTPUTS, std.mem.size_of<DrmHostOut>())
+    drm_wset(d, ST_OUTS, p)
+    if p == 0u64 { ok = false }
+    p = drm_alloc_array(DRM_MAX_FBS, std.mem.size_of<DrmHostFb>())
+    drm_wset(d, ST_FBS, p)
+    if p == 0u64 { ok = false }
+    p = drm_calloc(16u64)
+    drm_wset(d, ST_SEAT_LISTENER, p)
+    if p == 0u64 { ok = false }
+    p = drm_calloc(16u64)
+    drm_wset(d, ST_LI_IFACE, p)
+    if p == 0u64 { ok = false }
+    p = drm_calloc(72u64)
+    drm_wset(d, ST_MODE_SCRATCH, p)
+    if p == 0u64 { ok = false }
+    p = drm_calloc(40u64)
+    drm_wset(d, ST_DRM_CTX, p)
+    if p == 0u64 { ok = false }
+    if !ok {
+        drm_state_free(d)
+        return 0u64
+    }
+    d
+}
+
+fn drm_state_free(d: u64) needs { WlHeap, BloodGlobals, std.Unsafe } {
+    if d == 0u64 { return }
+    let indices: [u64; 20] = [
+        ST_SEAT_NAME, ST_CARDS, ST_CARD_PATHS, ST_DRM_PATH, ST_ENUM_PATHS,
+        ST_RUNTIME, ST_LIDS, ST_TABLET_DEVS, ST_TABLET_TOOLS, ST_DEVS,
+        ST_INPUT_DEVS, ST_TOUCH_CFG, ST_CRTCS, ST_CONNS, ST_OUTS, ST_FBS,
+        ST_SEAT_LISTENER, ST_LI_IFACE, ST_MODE_SCRATCH, ST_DRM_CTX,
+    ]
+    let i: u64 = 0u64
+    while i < 20u64 {
+        let p = drm_wget(d, indices[i])
+        if p != 0u64 { drm_free(p) }
+        i += 1u64
+    }
+    drm_free(d)
+}
+
+fn drm_root_ptr() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_DRM)
+}
+
+fn drm_root_ensure() -> u64 needs { WlHeap, BloodGlobals, std.Unsafe } {
+    let root = drm_root_ptr()
+    if root != 0u64 { return root }
+    root = drm_calloc(ROOT_WORDS * 8u64)
+    if root == 0u64 { return 0u64 }
+    blood_slot_write(BLOOD_SLOT_DRM, root)
+    root
+}
+
+fn drm_root_prod() -> u64 needs { BloodGlobals, std.Unsafe } {
+    let root = drm_root_ptr()
+    if root == 0u64 { return 0u64 }
+    drm_wget(root, ROOT_PROD)
+}
+
+fn drm_root_test() -> u64 needs { BloodGlobals, std.Unsafe } {
+    let root = drm_root_ptr()
+    if root == 0u64 { return 0u64 }
+    drm_wget(root, ROOT_TEST)
+}
+
+fn drm_root_release_if_idle() needs { WlHeap, BloodGlobals, std.Unsafe } {
+    let root = drm_root_ptr()
+    if root == 0u64 { return }
+    let prod = drm_wget(root, ROOT_PROD)
+    let test_state = drm_wget(root, ROOT_TEST)
+    if prod == 0u64 && test_state == 0u64 {
+        let dev = drm_wget(root, ROOT_TOUCH_DEV)
+        if dev != 0u64 { drm_free(dev) }
+        let hooks = blood_slot_read(BLOOD_SLOT_DRM_HOOKS)
+        if hooks != 0u64 {
+            blood_slot_write(BLOOD_SLOT_DRM_HOOKS, 0u64)
+            drm_free(hooks)
+        }
+        blood_slot_write(BLOOD_SLOT_DRM, 0u64)
+        drm_free(root)
+    }
+}
+
+fn drm_state_for_handle(handle: u64) -> u64 needs {
+    DrmNative, BloodGlobals, std.Unsafe,
+} {
+    if handle == 0u64 || handle != DrmNative.host_handle() { return 0u64 }
+    let root = drm_root_ptr()
+    if root == 0u64 { return 0u64 }
+    if drm_wget(root, ROOT_TEST_ACTIVE) != 0u64 {
+        return drm_wget(root, ROOT_TEST)
+    }
+    let prod = drm_wget(root, ROOT_PROD)
+    if prod != 0u64 && drm_wget_i32(prod, ST_OPEN) != 0i32 { return prod }
+    0u64
+}
+
+// Record array accessors.
+fn drm_crtc_get(d: u64, idx: u64) -> DrmHostCrtc needs { std.Unsafe } {
+    drm_rec_get<DrmHostCrtc>(drm_wget(d, ST_CRTCS), idx)
+}
+
+fn drm_crtc_set(d: u64, idx: u64, value: DrmHostCrtc) needs { std.Unsafe } {
+    drm_rec_set<DrmHostCrtc>(drm_wget(d, ST_CRTCS), idx, value)
+}
+
+fn drm_conn_get(d: u64, idx: u64) -> DrmHostConn needs { std.Unsafe } {
+    drm_rec_get<DrmHostConn>(drm_wget(d, ST_CONNS), idx)
+}
+
+fn drm_conn_set(d: u64, idx: u64, value: DrmHostConn) needs { std.Unsafe } {
+    drm_rec_set<DrmHostConn>(drm_wget(d, ST_CONNS), idx, value)
+}
+
+fn drm_out_get(d: u64, idx: u64) -> DrmHostOut needs { std.Unsafe } {
+    drm_rec_get<DrmHostOut>(drm_wget(d, ST_OUTS), idx)
+}
+
+fn drm_out_set(d: u64, idx: u64, value: DrmHostOut) needs { std.Unsafe } {
+    drm_rec_set<DrmHostOut>(drm_wget(d, ST_OUTS), idx, value)
+}
+
+fn drm_fb_get(d: u64, idx: u64) -> DrmHostFb needs { std.Unsafe } {
+    drm_rec_get<DrmHostFb>(drm_wget(d, ST_FBS), idx)
+}
+
+fn drm_fb_set(d: u64, idx: u64, value: DrmHostFb) needs { std.Unsafe } {
+    drm_rec_set<DrmHostFb>(drm_wget(d, ST_FBS), idx, value)
+}
+
+fn drm_card_get(d: u64, idx: u64) -> DrmHostCard needs { std.Unsafe } {
+    drm_rec_get<DrmHostCard>(drm_wget(d, ST_CARDS), idx)
+}
+
+fn drm_card_set(d: u64, idx: u64, value: DrmHostCard) needs { std.Unsafe } {
+    drm_rec_set<DrmHostCard>(drm_wget(d, ST_CARDS), idx, value)
+}
+
+fn drm_lid_get(d: u64, idx: u64) -> DrmHostLid needs { std.Unsafe } {
+    drm_rec_get<DrmHostLid>(drm_wget(d, ST_LIDS), idx)
+}
+
+fn drm_lid_set(d: u64, idx: u64, value: DrmHostLid) needs { std.Unsafe } {
+    drm_rec_set<DrmHostLid>(drm_wget(d, ST_LIDS), idx, value)
+}
+
+fn drm_tablet_dev_get(d: u64, idx: u64) -> DrmHostTabletDev needs { std.Unsafe } {
+    drm_rec_get<DrmHostTabletDev>(drm_wget(d, ST_TABLET_DEVS), idx)
+}
+
+fn drm_tablet_dev_set(d: u64, idx: u64, value: DrmHostTabletDev) needs { std.Unsafe } {
+    drm_rec_set<DrmHostTabletDev>(drm_wget(d, ST_TABLET_DEVS), idx, value)
+}
+
+fn drm_tool_get(d: u64, idx: u64) -> DrmHostToolEntry needs { std.Unsafe } {
+    drm_rec_get<DrmHostToolEntry>(drm_wget(d, ST_TABLET_TOOLS), idx)
+}
+
+fn drm_tool_set(d: u64, idx: u64, value: DrmHostToolEntry) needs { std.Unsafe } {
+    drm_rec_set<DrmHostToolEntry>(drm_wget(d, ST_TABLET_TOOLS), idx, value)
+}
+
+fn drm_dev_get(d: u64, idx: u64) -> DrmHostDev needs { std.Unsafe } {
+    drm_rec_get<DrmHostDev>(drm_wget(d, ST_DEVS), idx)
+}
+
+fn drm_dev_set(d: u64, idx: u64, value: DrmHostDev) needs { std.Unsafe } {
+    drm_rec_set<DrmHostDev>(drm_wget(d, ST_DEVS), idx, value)
+}
+
+fn drm_input_dev_get(d: u64, idx: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(drm_wget(d, ST_INPUT_DEVS)).read_at(idx)
+}
+
+fn drm_input_dev_set(d: u64, idx: u64, value: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(drm_wget(d, ST_INPUT_DEVS)).write_at(idx, value)
+}
+
+fn drm_card_path_ptr(d: u64, idx: u64) -> u64 needs { std.Unsafe } {
+    drm_wget(d, ST_CARD_PATHS) + idx * DRM_PATH_MAX
+}
+
+fn drm_enum_path_ptr(d: u64, idx: u64) -> u64 needs { std.Unsafe } {
+    drm_wget(d, ST_ENUM_PATHS) + idx * DRM_PATH_MAX
+}
+
+fn drm_runtime_ptr(d: u64) -> u64 needs { std.Unsafe } {
+    drm_wget(d, ST_RUNTIME)
+}
+
+fn drm_runtime_active(d: u64) -> bool needs { std.Unsafe } {
+    let rt = drm_runtime_ptr(d)
+    if rt == 0u64 { return false }
+    std.ffi.Ptr.from_raw<u32>(rt).read_at(0u64) != 0u32
+}
+
+fn drm_runtime_set_active(d: u64, active: bool) needs { DrmNative, std.Unsafe } {
+    DrmNative.drm_state_set_active(drm_runtime_ptr(d), if active { 1u32 } else { 0u32 })
+}
+
+fn drm_hostfield_get_width(host: u64) -> i32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlHost_width(host).to_u32().to_i32()
+}
+
+fn drm_hostfield_get_height(host: u64) -> i32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlHost_height(host).to_u32().to_i32()
+}
+
+fn drm_hostfield_set_size(host: u64, width: i32, height: i32) needs { HostFieldAccessors } {
+    hostfield_set_WmwlHost_width(host, host_i32_bits(width))
+    hostfield_set_WmwlHost_height(host, host_i32_bits(height))
+}
+
+fn drm_sync_host_output_identity(d: u64) needs {
+    DrmNative, HostFieldAccessors, std.Unsafe,
+} {
+    if d == 0u64 { return }
+    let host = DrmNative.host_handle()
+    if host == 0u64 { return }
+    hostfield_set_WmwlHost_drm_output_active(host, 1u64)
+    // The selected mode below owns the refresh period; clear any stale value
+    // from a previous mode/output until a valid vrefresh is found.
+    hostfield_set_WmwlHost_output_refresh(host, 0u64)
+    let name_dst = hostfield_addr_WmwlHost_drm_output_name(host)
+    let out_ptr = std.ffi.MutPtr.from_raw<u8>(name_dst)
+    let zi: u64 = 0u64
+    while zi < 32u64 {
+        out_ptr.write_at(zi, 0u8)
+        zi += 1u64
+    }
+    let count = drm_wget_i32(d, ST_OUT_COUNT)
+    let chosen = -1i32
+    let chosen_area: i64 = 0i64
+    let chosen_enabled = -1i32
+    let i: i32 = 0i32
+    while i < count {
+        let o = drm_out_get(d, i.to_u64())
+        if o.enabled != 0i32 {
+            if chosen_enabled < 0i32 { chosen_enabled = i }
+            let area = o.width.to_i64() * o.height.to_i64()
+            if o.width > 0u32 && o.height > 0u32 && area > chosen_area {
+                chosen = i
+                chosen_area = area
+            }
+        }
+        i += 1i32
+    }
+    if chosen < 0i32 { chosen = chosen_enabled }
+    if chosen < 0i32 && count > 0i32 { chosen = 0i32 }
+    if chosen < 0i32 {
+        let fallback = [68u8, 82u8, 77u8, 45u8, 49u8]
+        let fi: u64 = 0u64
+        while fi < fallback.len() {
+            out_ptr.write_at(fi, fallback[fi])
+            fi += 1u64
+        }
+        return
+    }
+    let o = drm_out_get(d, chosen.to_u64())
+    let c = drm_conn_get(d, o.conn_index.to_u64())
+    let ni: u64 = 0u64
+    while ni < 31u64 {
+        let b = c.name[ni]
+        if b == 0u8 { break }
+        out_ptr.write_at(ni, b)
+        ni += 1u64
+    }
+    if c.mode_index >= 0i32 && c.mode_index < 32i32 {
+        let m = c.modes[c.mode_index.to_u64()]
+        if m.vrefresh > 0u32 {
+            hostfield_set_WmwlHost_output_refresh(host, (m.vrefresh * 1000u32).to_u64())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-array string helpers and small policy-hook wrappers
+// ---------------------------------------------------------------------------
+
+fn drm_fill_fixed_from_cstr(ptr: u64, mut dst: [u8]) needs { std.Unsafe } {
+    let cap = dst.len()
+    if cap == 0u64 { return }
+    let i: u64 = 0u64
+    while i < cap {
+        dst[i] = 0u8
+        i += 1u64
+    }
+    if ptr == 0u64 { return }
+    let src = std.ffi.Ptr.from_raw<u8>(ptr)
+    i = 0u64
+    while i + 1u64 < cap {
+        let b = src.read_at(i)
+        if b == 0u8 { break }
+        dst[i] = b
+        i += 1u64
+    }
+    dst[i] = 0u8
+}
+
+fn drm_fixed_from_bytes(src: [u8], mut dst: [u8]) {
+    let cap = dst.len()
+    let i: u64 = 0u64
+    while i < cap {
+        dst[i] = if i < src.len() { src[i] } else { 0u8 }
+        i += 1u64
+    }
+    if cap > 0u64 { dst[cap - 1u64] = 0u8 }
+}
+
+fn drm_fixed_eq_cstr(fixed: [u8], ptr: u64) -> bool needs { std.Unsafe } {
+    let src = if ptr != 0u64 { std.ffi.Ptr.from_raw<u8>(ptr) } else { std.ffi.Ptr.from_raw<u8>(0u64) }
+    let i: u64 = 0u64
+    while i < fixed.len() {
+        let b = fixed[i]
+        let c = if ptr != 0u64 { src.read_at(i) } else { 0u8 }
+        if b != c { return false }
+        if b == 0u8 { return true }
+        i += 1u64
+    }
+    true
+}
+
+fn drm_cstr_equal(a: u64, b: u64) -> bool needs { std.Unsafe } {
+    if a == 0u64 || b == 0u64 { return a == b }
+    let la = drm_cstr_len(a)
+    let lb = drm_cstr_len(b)
+    if la != lb { return false }
+    let pa = std.ffi.Ptr.from_raw<u8>(a)
+    let pb = std.ffi.Ptr.from_raw<u8>(b)
+    let i: u64 = 0u64
+    while i < la {
+        if pa.read_at(i) != pb.read_at(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn drm_ptr_bytes(ptr: u64, len: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    if ptr == 0u64 { return out }
+    let src = std.ffi.Ptr.from_raw<u8>(ptr)
+    let i: u64 = 0u64
+    while i < len {
+        out.push(src.read_at(i))
+        i += 1u64
+    }
+    out
+}
+
+fn drm_hooks_table() -> u64 needs { WlHeap, BloodGlobals, std.Unsafe } {
+    let hooks = blood_slot_read(BLOOD_SLOT_DRM_HOOKS)
+    if hooks != 0u64 { return hooks }
+    hooks = drm_calloc(8u64 * 8u64)
+    if hooks != 0u64 { blood_slot_write(BLOOD_SLOT_DRM_HOOKS, hooks) }
+    hooks
+}
+
+fn drm_hook_ptr(idx: u64) -> u64 needs {
+    DrmPolicyHooks, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let hooks = drm_hooks_table()
+    if hooks != 0u64 {
+        let p = drm_wget(hooks, idx)
+        if p != 0u64 { return p }
+    }
+    if idx == HOOK_ASSIGN_CRTCS { return DrmPolicyHooks.assign_crtcs_ref().raw() }
+    if idx == HOOK_BEST_MODE { return DrmPolicyHooks.best_mode_ref().raw() }
+    if idx == HOOK_RELAYOUT { return DrmPolicyHooks.relayout_ref().raw() }
+    if idx == HOOK_LID_AGGREGATE { return DrmPolicyHooks.lid_aggregate_ref().raw() }
+    if idx == HOOK_CONNECTOR_NAME { return DrmPolicyHooks.connector_name_ref().raw() }
+    if idx == HOOK_CONNECTOR_INTERNAL { return DrmPolicyHooks.connector_internal_ref().raw() }
+    if idx == HOOK_CARD_NAME { return DrmPolicyHooks.card_name_ref().raw() }
+    DrmPolicyHooks.sort_paths_ref().raw()
+}
+
+fn drm_match_crtcs_apply(
+    crtc_count_in: u32, head_count_in: u32,
+    cand_masks: [u32], preferred: [i32], mut out: [i32],
+) -> u32 needs { DrmIndirect, DrmPolicyHooks, WlHeap, BloodGlobals, std.Unsafe } {
+    let mut_hc = head_count_in.to_u64()
+    if mut_hc > cand_masks.len() { mut_hc = cand_masks.len() }
+    if mut_hc > preferred.len() { mut_hc = preferred.len() }
+    if mut_hc > out.len() { mut_hc = out.len() }
+    if mut_hc > DRM_MAX_OUTPUTS { mut_hc = DRM_MAX_OUTPUTS }
+    let mut_crtcs = crtc_count_in
+    if mut_crtcs.to_u64() > DRM_MAX_CRTCS { mut_crtcs = DRM_MAX_CRTCS.to_u32() }
+    if mut_hc == 0u64 { return 0u32 }
+    let fp = drm_hook_ptr(HOOK_ASSIGN_CRTCS)
+    let hc_u32 = mut_hc.to_u32()
+    let got = DrmIndirect.assign_crtcs(
+        fp, mut_crtcs, cand_masks[0..mut_hc], preferred[0..mut_hc],
+        mut out[0..mut_hc],
+    )
+    if got != hc_u32 { return 0u32 }
+    let i: u64 = 0u64
+    while i < mut_hc {
+        let v = out[i]
+        if v < -1i32 || v >= mut_crtcs.to_i32() { return 0u32 }
+        i += 1u64
+    }
+    got
+}
+
+fn drm_lid_aggregate_check(known_mask: u32, closed_mask: u32) -> i32 needs {
+    DrmIndirect, DrmPolicyHooks, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let v = DrmIndirect.lid_aggregate(drm_hook_ptr(HOOK_LID_AGGREGATE), known_mask, closed_mask)
+    if v >= -1i32 && v <= 1i32 { v } else { -1i32 }
+}
+
+fn drm_connector_internal_check(connector_type: u32) -> u32 needs {
+    DrmIndirect, DrmPolicyHooks, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    if DrmIndirect.connector_internal(
+        drm_hook_ptr(HOOK_CONNECTOR_INTERNAL), connector_type,
+    ) != 0u32 { 1u32 } else { 0u32 }
+}
+
+fn drm_card_name_apply(ptr: u64, len: u64) -> u32 needs {
+    DrmIndirect, DrmPolicyHooks, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    if ptr == 0u64 { return 0u32 }
+    if DrmIndirect.card_name(drm_hook_ptr(HOOK_CARD_NAME), ptr, len) != 0u32 {
+        1u32
+    } else { 0u32 }
+}
+
+fn drm_sort_paths_apply(buf_ptr: u64, buf_len: u64, stride: u32, count: u32) -> u32 needs {
+    DrmIndirect, DrmPolicyHooks, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    if buf_ptr == 0u64 || stride == 0u32 || count == 0u32 { return 0u32 }
+    if count.to_u64() * stride.to_u64() > buf_len { return 0u32 }
+    let got = DrmIndirect.sort_paths(
+        drm_hook_ptr(HOOK_SORT_PATHS), buf_ptr, buf_len, stride, count,
+    )
+    if got != count { return 0u32 }
+    // Verify C strcmp order of the fixed-stride fields.
+    let i: u32 = 1u32
+    while i < count {
+        let a = buf_ptr + (i - 1u32).to_u64() * stride.to_u64()
+        let b = buf_ptr + i.to_u64() * stride.to_u64()
+        let ca = std.ffi.Ptr.from_raw<u8>(a)
+        let cb = std.ffi.Ptr.from_raw<u8>(b)
+        let k: u64 = 0u64
+        while k < stride.to_u64() {
+            let va = ca.read_at(k)
+            let vb = cb.read_at(k)
+            if va != vb {
+                if va > vb { return 0u32 }
+                break
+            }
+            if va == 0u8 { break }
+            k += 1u64
+        }
+        i += 1u32
+    }
+    count
+}
+
+fn drm_connector_name_write(connector_type: u32, id: u32, mut out: [u8]) -> i32 needs {
+    DrmIndirect, DrmPolicyHooks, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let out_len = out.len()
+    if out_len == 0u64 { return -1i32 }
+    let cap = out_len - 1u64
+    let n = DrmIndirect.connector_name(
+        drm_hook_ptr(HOOK_CONNECTOR_NAME), connector_type, id, mut out[0..out_len],
+    )
+    if n < 0i32 { return -1i32 }
+    let mut_n = n
+    if mut_n.to_u64() >= out.len() { mut_n = (out.len() - 1u64).to_i32() }
+    let _ = cap
+    out[mut_n.to_u64()] = 0u8
+    mut_n
+}

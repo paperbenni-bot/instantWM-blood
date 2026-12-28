@@ -1,0 +1,622 @@
+namespace instantwm
+
+// Ownership: libseat callbacks, udev monitor and device tracking; lid and
+// libinput open/close callbacks; libinput capabilities and touch output
+// mapping.
+
+// ---------------------------------------------------------------------------
+// Session/libseat callbacks, udev monitor and device tracking
+// ---------------------------------------------------------------------------
+
+fn drm_push_session_event(d: u64, kind: u32) needs {
+    DrmNative, std.Unsafe,
+} {
+    DrmNative.drm_session_push(drm_runtime_ptr(d), kind)
+}
+
+fn drm_retire_flip_record(mut o: DrmHostOut) needs { DrmNative } {
+    if o.flip_cookie == 0u64 { return }
+    if o.front != 0u64 && o.gbm != 0u64 {
+        DrmNative.gbm_surface_release_buffer(o.gbm, o.front)
+    }
+    o.front = o.pending
+    o.pending = 0u64
+    o.flip_cookie = 0u64
+}
+
+fn drm_send_modifiers(host: u64) needs { HostFieldAccessors, DrmNative } {
+    let st = hostfield_get_WmwlHost_xkb_state(host)
+    if st == 0u64 { return }
+    hostfield_set_WmwlHost_mods_depressed(
+        host, DrmNative.xkb_state_serialize_mods(st, 1i32).to_u64())
+    hostfield_set_WmwlHost_mods_latched(
+        host, DrmNative.xkb_state_serialize_mods(st, 2i32).to_u64())
+    hostfield_set_WmwlHost_mods_locked(
+        host, DrmNative.xkb_state_serialize_mods(st, 4i32).to_u64())
+    hostfield_set_WmwlHost_mods_group(
+        host, DrmNative.xkb_state_serialize_layout(st, 128i32).to_u64())
+    DrmNative.modifiers_send(host)
+}
+
+fn drm_release_keys(d: u64, host: u64) needs {
+    DrmNative, HostFieldAccessors, std.Unsafe,
+} {
+    DrmNative.shortcut_cancel(host)
+    let codes: [u32; 1024] = [0u32; 1024]
+    let n = DrmNative.drm_state_release_keys(drm_runtime_ptr(d), mut codes)
+    let i: u64 = 0u64
+    while i < n.to_u64() && i < 1024u64 {
+        DrmNative.host_key(host, codes[i], 0i32)
+        i += 1u64
+    }
+    let st = hostfield_get_WmwlHost_xkb_state(host)
+    if st != 0u64 {
+        let locked = hostfield_get_WmwlHost_mods_locked(host).to_u32()
+        let group = hostfield_get_WmwlHost_mods_group(host).to_u32()
+        DrmNative.xkb_state_update_mask(st, 0u32, 0u32, locked, 0u32, 0u32, group)
+        drm_send_modifiers(host)
+    }
+}
+
+fn drm_restore_outputs(d: u64) needs {
+    DrmNative, WlHeap, HostFieldAccessors, BloodGlobals, DrmPolicyHooks,
+    DrmIndirect, std.Unsafe,
+} {
+    let count = drm_wget_i32(d, ST_OUT_COUNT)
+    let i: i32 = 0i32
+    while i < count {
+        let idx = i.to_u64()
+        let o = drm_out_get(d, idx)
+        if o.enabled != 0i32 {
+            drm_retire_flip_record(mut o)
+            let fb = if o.front != 0u64 {
+                drm_fb_for_bo(d, o, o.front)
+            } else if o.current_copy == 0i32 {
+                o.copy0.fb
+            } else {
+                o.copy1.fb
+            }
+            if o.front == 0u64 && fb == 0u32 {
+                o.dirty = 1
+                drm_out_set(d, idx, o)
+                i += 1i32
+                continue
+            }
+            let ok = if fb != 0u32 { drm_commit_out(d, mut o, fb, true) } else { 0i32 }
+            if fb == 0u32 || ok == 0i32 {
+                o.needs_modeset = 1
+                drm_log(b"instantwm: failed to restore output after VT switch\n")
+            }
+            o.dirty = 1
+            drm_out_set(d, idx, o)
+        }
+        i += 1i32
+    }
+    DrmNative.mark_dirty(DrmNative.host_handle())
+}
+
+fn drm_seat_enable_impl(seat: u64, data: u64) needs {
+    DrmNative, DrmPolicyHooks, DrmIndirect, HostFieldAccessors,
+    WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let _ = seat
+    let d = data
+    if d == 0u64 { return }
+    drm_runtime_set_active(d, true)
+    let li = drm_wget(d, ST_LI)
+    if li != 0u64 { let _ = DrmNative.libinput_resume(li) }
+    drm_restore_outputs(d)
+    DrmNative.drm_lease_refresh()
+    drm_push_session_event(d, DRM_SESSION_EVENT_RESUME)
+}
+
+fn drm_seat_disable_impl(seat: u64, data: u64) needs {
+    DrmNative, HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let d = data
+    if d == 0u64 { return }
+    DrmNative.drm_lease_finish_all()
+    drm_runtime_set_active(d, false)
+    DrmNative.drm_lease_refresh()
+    let host = DrmNative.host_handle()
+    drm_release_keys(d, host)
+    let li = drm_wget(d, ST_LI)
+    if li != 0u64 { let _ = DrmNative.libinput_suspend(li) }
+    let count = drm_wget_i32(d, ST_OUT_COUNT)
+    let i: i32 = 0i32
+    while i < count {
+        let idx = i.to_u64()
+        let o = drm_out_get(d, idx)
+        drm_retire_flip_record(mut o)
+        o.dirty = 1
+        drm_out_set(d, idx, o)
+        i += 1i32
+    }
+    drm_push_session_event(d, DRM_SESSION_EVENT_PAUSE)
+    if DrmNative.libseat_disable_seat(seat) < 0i32 {
+        drm_log(b"instantwm: disable seat\n")
+    }
+}
+
+@c_fn("wmwl_drm_seat_enable_cb")
+pub fn drm_seat_enable_cb(seat: u64, data: u64) {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        drm_seat_enable_impl(seat, data)
+    }
+}
+}
+
+@c_fn("wmwl_drm_seat_disable_cb")
+pub fn drm_seat_disable_cb(seat: u64, data: u64) {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        drm_seat_disable_impl(seat, data)
+    }
+}
+}
+
+@c_fn("wmwl_drm_seat_dispatch_cb")
+pub fn drm_seat_dispatch_cb(fd: i32, mask: u32, data: u64) -> i32 {
+    provide { DrmNative, std.Unsafe } {
+        let _ = fd
+        let _ = mask
+        let d = data
+        if d == 0u64 { return 0i32 }
+        let seat = drm_wget(d, ST_SEAT)
+        if seat != 0u64 && DrmNative.libseat_dispatch(seat, 0i32) < 0i32 {
+            drm_log(b"instantwm: libseat dispatch failed\n")
+        }
+        0i32
+    }
+}
+
+fn drm_watch_connectors(d: u64) needs {
+    DrmNative, DrmCallbacks, HostFieldAccessors, std.Unsafe,
+} {
+    let udev = drm_wget(d, ST_UDEV)
+    if udev == 0u64 { return }
+    let monitor = DrmNative.udev_monitor_new_from_netlink(
+        udev, std.ffi.CStr.as_ptr(c"udev"),
+    )
+    drm_wset(d, ST_MONITOR, monitor)
+    if monitor == 0u64 { return }
+    if DrmNative.udev_monitor_filter_add_match_subsystem_devtype(
+        monitor, std.ffi.CStr.as_ptr(c"drm"), 0u64,
+    ) < 0i32 ||
+        DrmNative.udev_monitor_enable_receiving(monitor) < 0i32 {
+        return
+    }
+    let host = DrmNative.host_handle()
+    let evloop = hostfield_get_WmwlHost_loop(host)
+    let source = DrmNative.wl_event_loop_add_fd(
+        evloop, DrmNative.udev_monitor_get_fd(monitor), WL_EVENT_READABLE,
+        DrmCallbacks.hotplug().raw(), d,
+    )
+    drm_wset(d, ST_MONITOR_SOURCE, source)
+}
+
+fn drm_hotplug_impl(d: u64) needs {
+    DrmNative, HostFieldAccessors, std.Unsafe,
+} {
+    let monitor = drm_wget(d, ST_MONITOR)
+    if monitor == 0u64 { return }
+    let mut_changed = false
+    while true {
+        let dev = DrmNative.udev_monitor_receive_device(monitor)
+        if dev == 0u64 { break }
+        let node = DrmNative.udev_device_get_devnode(dev)
+        let hotplug = DrmNative.udev_device_get_property_value(
+            dev, std.ffi.CStr.as_ptr(c"HOTPLUG"),
+        )
+        let action = DrmNative.udev_device_get_action(dev)
+        if hotplug != 0u64 {
+            let hp = std.ffi.Ptr.from_raw<u8>(hotplug)
+            if hp.read_at(0u64) == 49u8 && hp.read_at(1u64) == 0u8 { mut_changed = true }
+        }
+        if node != 0u64 && action != 0u64 {
+            let node_len = drm_cstr_len(node)
+            if node_len >= 13u64 {
+                let prefix = b"/dev/dri/card"
+                let np = std.ffi.Ptr.from_raw<u8>(node)
+                let mut_match = true
+                let k: u64 = 0u64
+                while k < 13u64 {
+                    if np.read_at(k) != prefix[k] { mut_match = false }
+                    k += 1u64
+                }
+                if mut_match {
+                    let is_add = drm_cstr_equal(action, std.ffi.CStr.as_ptr(c"add"))
+                    let is_remove = drm_cstr_equal(action, std.ffi.CStr.as_ptr(c"remove"))
+                    if is_add || is_remove { mut_changed = true }
+                    if is_remove {
+                        let count = drm_wget_i32(d, ST_CARD_COUNT)
+                        let i: i32 = 0i32
+                        while i < count {
+                            let idx = i.to_u64()
+                            let path = drm_card_path_ptr(d, idx)
+                            if drm_cstr_equal(node, path) {
+                                let card = drm_card_get(d, idx)
+                                card.removed = 1
+                                drm_card_set(d, idx, card)
+                            }
+                            i += 1i32
+                        }
+                    }
+                }
+            }
+        }
+        let _ = DrmNative.udev_device_unref(dev)
+    }
+    if mut_changed { drm_push_session_event(d, DRM_SESSION_EVENT_HOTPLUG) }
+}
+
+@c_fn("wmwl_drm_hotplug_cb")
+pub fn drm_hotplug_cb(fd: i32, mask: u32, data: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        let _ = fd
+        if (mask & WL_EVENT_READABLE) == 0u32 { return 0i32 }
+        if data != 0u64 { drm_hotplug_impl(data) }
+        0i32
+    }
+}
+}
+
+fn drm_track_dev(d: u64, fd: i32, device_id: i32) needs { std.Unsafe } {
+    let count = drm_wget_i32(d, ST_DEV_COUNT)
+    if count.to_i64() < 0i64 ||
+        count.to_u64() >= DRM_MAX_DEVICES + 2u64 * DRM_MAX_OUTPUTS + 1u64 {
+        return
+    }
+    drm_dev_set(d, count.to_u64(), DrmHostDev { fd: fd, device_id: device_id })
+    drm_wset_i32(d, ST_DEV_COUNT, count + 1i32)
+}
+
+fn drm_dev_index(d: u64, fd: i32) -> i32 needs { std.Unsafe } {
+    let count = drm_wget_i32(d, ST_DEV_COUNT)
+    let i: i32 = 0i32
+    while i < count {
+        let rec = drm_dev_get(d, i.to_u64())
+        if rec.fd == fd { return i }
+        i += 1i32
+    }
+    -1i32
+}
+
+fn drm_untrack_dev(d: u64, fd: i32) needs { std.Unsafe } {
+    let idx = drm_dev_index(d, fd)
+    if idx < 0i32 { return }
+    let count = drm_wget_i32(d, ST_DEV_COUNT)
+    let last = drm_dev_get(d, (count - 1i32).to_u64())
+    drm_dev_set(d, idx.to_u64(), last)
+    drm_wset_i32(d, ST_DEV_COUNT, count - 1i32)
+}
+
+fn drm_open_node(d: u64, path_ptr: u64) -> i32 needs {
+    DrmNative, std.Unsafe,
+} {
+    let count = drm_wget_i32(d, ST_DEV_COUNT)
+    if count.to_u64() >= DRM_MAX_DEVICES + 2u64 * DRM_MAX_OUTPUTS + 1u64 {
+        return -1i32
+    }
+    let seat = drm_wget(d, ST_SEAT)
+    if seat == 0u64 { return -1i32 }
+    drm_scratch_set_i32(d, 0u64, -1i32)
+    let id = DrmNative.libseat_open_device(seat, path_ptr, drm_scratch_addr(d))
+    let fd = drm_scratch_u32(d, 0u64).to_i32()
+    if id < 0i32 || fd < 0i32 { return -1i32 }
+    drm_track_dev(d, fd, id)
+    fd
+}
+
+fn drm_close_node(d: u64, fd: i32) needs { DrmNative, std.Unsafe } {
+    let idx = drm_dev_index(d, fd)
+    if idx < 0i32 { return }
+    let rec = drm_dev_get(d, idx.to_u64())
+    drm_untrack_dev(d, fd)
+    let seat = drm_wget(d, ST_SEAT)
+    if seat != 0u64 {
+        let _ = DrmNative.libseat_close_device(seat, rec.device_id)
+    }
+    let _ = DrmNative.close(fd)
+}
+
+// ---------------------------------------------------------------------------
+// Lid switch and libinput open/close callbacks
+// ---------------------------------------------------------------------------
+
+fn drm_lid_recompute(d: u64) needs {
+    DrmIndirect, DrmPolicyHooks, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let mut_known: u32 = 0u32
+    let mut_closed: u32 = 0u32
+    let count = drm_wget_i32(d, ST_LID_COUNT)
+    let i: i32 = 0i32
+    while i < count && i < 32i32 {
+        let l = drm_lid_get(d, i.to_u64())
+        if l.known == 0i32 || l.dev == 0u64 {
+            i += 1i32
+            continue
+        }
+        mut_known |= 1u32 << i.to_u32()
+        if l.closed != 0i32 { mut_closed |= 1u32 << i.to_u32() }
+        i += 1i32
+    }
+    drm_wset_i32(d, ST_LID, drm_lid_aggregate_check(mut_known, mut_closed))
+}
+
+fn drm_lid_by_sysname(d: u64, sysname_ptr: u64) -> i32 needs { std.Unsafe } {
+    let count = drm_wget_i32(d, ST_LID_COUNT)
+    let i: i32 = 0i32
+    while i < count {
+        let l = drm_lid_get(d, i.to_u64())
+        if drm_fixed_eq_cstr(l.sysname, sysname_ptr) { return i }
+        i += 1i32
+    }
+    if count.to_u64() >= DRM_MAX_LIDS { return -1i32 }
+    let l = DrmHostLid.zero()
+    let name: [u8; 32] = [0u8; 32]
+    drm_fill_fixed_from_cstr(sysname_ptr, mut name)
+    let updated = l
+    updated.sysname = name
+    drm_lid_set(d, count.to_u64(), updated)
+    drm_wset_i32(d, ST_LID_COUNT, count + 1i32)
+    count
+}
+
+fn drm_lid_initial(d: u64, sysname_ptr: u64, closed: i32) needs {
+    DrmIndirect, DrmPolicyHooks, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let idx = drm_lid_by_sysname(d, sysname_ptr)
+    if idx < 0i32 { return }
+    let l = drm_lid_get(d, idx.to_u64())
+    l.known = 1
+    l.closed = closed
+    drm_lid_set(d, idx.to_u64(), l)
+    drm_lid_recompute(d)
+}
+
+fn drm_lid_device_added(d: u64, dev: u64) needs {
+    DrmNative, DrmIndirect, DrmPolicyHooks, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    if DrmNative.libinput_device_has_capability(dev, LIBINPUT_CAP_SWITCH) == 0i32 { return }
+    let idx = drm_lid_by_sysname(d, DrmNative.libinput_device_get_sysname(dev))
+    if idx < 0i32 { return }
+    let l = drm_lid_get(d, idx.to_u64())
+    l.dev = dev
+    drm_lid_set(d, idx.to_u64(), l)
+    drm_lid_recompute(d)
+}
+
+fn drm_lid_device_removed(d: u64, dev: u64) needs {
+    DrmIndirect, DrmPolicyHooks, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let count = drm_wget_i32(d, ST_LID_COUNT)
+    let i: i32 = 0i32
+    while i < count {
+        let l = drm_lid_get(d, i.to_u64())
+        if l.dev == dev {
+            l.dev = 0u64
+            l.known = 0i32
+            drm_lid_set(d, i.to_u64(), l)
+        }
+        i += 1i32
+    }
+    drm_lid_recompute(d)
+}
+
+fn drm_lid_switch(d: u64, dev: u64, closed: i32) needs {
+    DrmIndirect, DrmPolicyHooks, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let count = drm_wget_i32(d, ST_LID_COUNT)
+    let i: i32 = 0i32
+    while i < count {
+        let l = drm_lid_get(d, i.to_u64())
+        if l.dev == dev {
+            l.known = 1
+            l.closed = closed
+            drm_lid_set(d, i.to_u64(), l)
+        }
+        i += 1i32
+    }
+    drm_lid_recompute(d)
+}
+
+fn drm_li_open_impl(path: u64, flags: i32, data: u64) -> i32 needs {
+    DrmNative, DrmPolicyHooks, DrmIndirect, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let _ = flags
+    let d = data
+    if d == 0u64 { return -1i32 }
+    let seat = drm_wget(d, ST_SEAT)
+    if seat == 0u64 { return -1i32 }
+    let count = drm_wget_i32(d, ST_DEV_COUNT)
+    if count.to_u64() >= DRM_MAX_DEVICES + 2u64 * DRM_MAX_OUTPUTS + 1u64 {
+        return -1i32
+    }
+    drm_scratch_set_i32(d, 0u64, -1i32)
+    let id = DrmNative.libseat_open_device(seat, path, drm_scratch_addr(d))
+    let fd = drm_scratch_u32(d, 0u64).to_i32()
+    if id < 0i32 || fd < 0i32 { return -1i32 }
+    drm_track_dev(d, fd, id)
+    drm_scratch_set_u32(d, 16u64, 0u32)
+    if DrmNative.drm_ioctl(fd, DRM_EVIOCGSW_1, drm_scratch_addr(d) + 16u64) >= 0i32 {
+        let bits = std.ffi.Ptr.from_raw<u8>(drm_scratch_addr(d) + 16u64).read_at(0u64)
+        let base = drm_cstr_basename(path)
+        drm_lid_initial(d, base, if (bits & 1u8) != 0u8 { 1i32 } else { 0i32 })
+    }
+    fd
+}
+
+fn drm_li_close_impl(fd: i32, data: u64) needs { DrmNative, std.Unsafe } {
+    if data != 0u64 { drm_close_node(data, fd) }
+}
+
+@c_fn("wmwl_drm_li_open_cb")
+pub fn drm_li_open_cb(path: u64, flags: i32, data: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        drm_li_open_impl(path, flags, data)
+    }
+}
+}
+
+@c_fn("wmwl_drm_li_close_cb")
+pub fn drm_li_close_cb(fd: i32, data: u64) {
+    provide { DrmNative, WlHeap, std.Unsafe } {
+        drm_li_close_impl(fd, data)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// libinput capabilities and touch output mapping
+// ---------------------------------------------------------------------------
+
+fn drm_caps_of(dev: u64) -> u32 needs { DrmNative } {
+    let caps: u32 = 0u32
+    if DrmNative.libinput_device_has_capability(dev, LIBINPUT_CAP_KEYBOARD) != 0i32 {
+        caps |= DRM_CAP_KEYBOARD
+    }
+    if DrmNative.libinput_device_has_capability(dev, LIBINPUT_CAP_POINTER) != 0i32 {
+        caps |= DRM_CAP_POINTER
+    }
+    if DrmNative.libinput_device_has_capability(dev, LIBINPUT_CAP_TOUCH) != 0i32 {
+        caps |= DRM_CAP_TOUCH
+    }
+    if DrmNative.libinput_device_has_capability(dev, LIBINPUT_CAP_GESTURE) != 0i32 {
+        caps |= DRM_CAP_GESTURE
+    }
+    if DrmNative.libinput_device_has_capability(dev, LIBINPUT_CAP_SWITCH) != 0i32 {
+        caps |= DRM_CAP_SWITCH
+    }
+    caps
+}
+
+fn drm_live_output_zero() -> WmDrmTouchLiveOutput {
+    WmDrmTouchLiveOutput {
+        name: [0u8; 64], enabled: 0u32, mirrored: 0u32, x: 0i32, y: 0i32,
+        width: 0i32, height: 0i32, transform: 0i32, scale_milli: 0u32,
+    }
+}
+
+fn drm_touch_map_device(
+    d: u64, id_ptr: u64, id_len: u64, name_ptr: u64, name_len: u64,
+    out_ptr: u64, out_len: u64, out_present: u32, caps: u32, nx: f64, ny: f64,
+) -> (i32, f64, f64) needs {
+    DrmNative, std.Unsafe,
+} {
+    let live: [WmDrmTouchLiveOutput; 8] = [drm_live_output_zero(); 8]
+    let count = drm_wget_i32(d, ST_OUT_COUNT)
+    let n: i64 = 0i64
+    let i: i32 = 0i32
+    while i < count && n < 8i64 {
+        let o = drm_out_get(d, i.to_u64())
+        let row = drm_live_output_zero()
+        let name: [u8; 64] = [0u8; 64]
+        if o.conn_index >= 0i32 && o.conn_index < drm_wget_i32(d, ST_CONN_COUNT) {
+            let conn = drm_conn_get(d, o.conn_index.to_u64())
+            drm_fixed_from_bytes(conn.name, mut name)
+        }
+        let filled = row
+        filled.name = name
+        filled.enabled = if o.enabled != 0i32 { 1u32 } else { 0u32 }
+        filled.mirrored = if o.mirror.enabled != 0i32 { 1u32 } else { 0u32 }
+        filled.x = o.x
+        filled.y = o.y
+        filled.width = o.width.to_i32()
+        filled.height = o.height.to_i32()
+        filled.transform = o.transform
+        filled.scale_milli = if o.scale_milli > 0i32 { o.scale_milli.to_u32() } else { 0u32 }
+        live[n.to_u64()] = filled
+        n += 1i64
+        i += 1i32
+    }
+    let cfg = drm_wget(d, ST_TOUCH_CFG)
+    let outputs: [WmDrmTouchOutputCfg; 16] =
+        [drm_touch_output_cfg_zero(); 16]
+    let rules: [WmDrmTouchRule; 64] = [WmDrmTouchRule.empty(); 64]
+    let oc_raw = drm_tcfg_u32(cfg, TCFG_OUTPUT_COUNT_OFF)
+    let rc_raw = drm_tcfg_u32(cfg, TCFG_RULE_COUNT_OFF)
+    let oc = if oc_raw.to_u64() > 16u64 { 16u64 } else { oc_raw.to_u64() }
+    let rc = if rc_raw.to_u64() > 64u64 { 64u64 } else { rc_raw.to_u64() }
+    let oi: u64 = 0u64
+    while oi < oc {
+        outputs[oi] = drm_rec_get<WmDrmTouchOutputCfg>(cfg + TCFG_OUTPUTS_OFF, oi)
+        oi += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < rc {
+        rules[ri] = drm_rec_get<WmDrmTouchRule>(cfg + TCFG_RULES_OFF, ri)
+        ri += 1u64
+    }
+    let id_bytes = drm_ptr_bytes(id_ptr, id_len)
+    let name_bytes = drm_ptr_bytes(name_ptr, name_len)
+    let out_bytes = drm_ptr_bytes(out_ptr, out_len)
+    let point = WmDrmPointF { x: 0.0, y: 0.0 }
+    let ok = DrmNative.drm_touch_map(
+        live[0..n.to_u64()], outputs[0..oc], rules[0..rc],
+        id_bytes.view_of(), name_bytes.view_of(), out_bytes.view_of(),
+        out_present, caps, nx, ny, mut point,
+    )
+    (ok, point.x, point.y)
+}
+
+fn drm_tcfg_u32(base: u64, off: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(base + off).read_at(0u64)
+}
+
+fn drm_touch_output_cfg_zero() -> WmDrmTouchOutputCfg {
+    WmDrmTouchOutputCfg {
+        name: [0u8; 64], enabled: 0u32, x: 0i32, y: 0i32,
+        raw_w: 0i32, raw_h: 0i32, transform: 0i32, scale_milli: 0u32,
+    }
+}
+
+fn drm_touch_deliver_impl(
+    d: u64, id_ptr: u64, id_len: u64, name_ptr: u64, name_len: u64,
+    out_ptr: u64, out_len: u64, out_present: u32, caps: u32,
+    down: bool, slot: i32, time: u32, nx: f64, ny: f64,
+) -> i32 needs { DrmNative, std.Unsafe } {
+    let (ok, x, y) = drm_touch_map_device(
+        d, id_ptr, id_len, name_ptr, name_len, out_ptr, out_len,
+        out_present, caps, nx, ny,
+    )
+    if ok == 0i32 { return 0i32 }
+    let host = DrmNative.host_handle()
+    if down {
+        DrmNative.host_touch_down(host, slot, time, x, y)
+    } else {
+        DrmNative.host_touch_motion(host, slot, time, x, y)
+    }
+    1i32
+}
+
+fn drm_touch_deliver_libinput(
+    d: u64, dev: u64, down: bool, slot: i32, time: u32, nx: f64, ny: f64,
+) -> i32 needs { DrmNative, std.Unsafe } {
+    let id = DrmNative.libinput_device_get_sysname(dev)
+    let name = DrmNative.libinput_device_get_name(dev)
+    let outn = DrmNative.libinput_device_get_output_name(dev)
+    let id_len = drm_cstr_len(id)
+    let name_len = drm_cstr_len(name)
+    let out_len = if outn != 0u64 { drm_cstr_len(outn) } else { 0u64 }
+    let caps = drm_caps_of(dev)
+    drm_touch_deliver_impl(
+        d, id, id_len, name, name_len, outn, out_len,
+        if outn != 0u64 { 1u32 } else { 0u32 }, caps,
+        down, slot, time, nx, ny,
+    )
+}

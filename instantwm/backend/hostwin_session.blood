@@ -1,0 +1,440 @@
+namespace instantwm
+
+// Owns parent registry/output records, display fd pumping, host connect and
+// teardown, and compatibility hook installation.
+
+// ---------------------------------------------------------------------------
+// Parent registry/output records, display pump, connect and teardown
+// ---------------------------------------------------------------------------
+
+fn hw_parent_output_destroy(output: u64) needs {
+    HostFieldAccessors, WlProxyDirect, WlServerDirect, WlHeap, std.Unsafe,
+} {
+    if output == 0u64 { return }
+    let link = hostfield_addr_WmwlParentOutput_link(output)
+    hw_list_remove(link)
+    let proxy = hostfield_get_WmwlParentOutput_proxy(output)
+    if proxy != 0u64 { WlProxyDirect.proxy_destroy(proxy) }
+    hw_free(output)
+}
+
+fn hw_host_outputs_disconnect_impl(h: u64) needs {
+    HostFieldAccessors, WlProxyDirect, WlServerDirect, WlHeap, BloodGlobals,
+    std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let head = hostfield_addr_WmwlHost_host_outputs(h)
+    let link_off = hostfield_addr_WmwlParentOutput_link(0u64)
+    let link = hw_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = hw_list_read(link, 1u64)
+        let output = link - link_off
+        hw_parent_output_destroy(output)
+        link = next
+    }
+    let state_raw = hw_state_raw()
+    if state_raw != 0u64 {
+        let st = hw_state_load(state_raw)
+        hw_state_free_contents(st)
+        hw_free(state_raw)
+        blood_slot_write(BLOOD_SLOT_HOSTWIN, 0u64)
+    }
+}
+
+@c_fn("host_outputs_disconnect")
+pub fn host_outputs_disconnect_entry(h: u64) {
+    provide {
+        HostFieldAccessors, WlProxyDirect, WlServerDirect, WlHeap,
+        BloodGlobals, std.Unsafe,
+    } {
+        hw_host_outputs_disconnect_impl(h)
+    }
+}
+
+fn hw_registry_global_impl(
+    h: u64, reg: u64, name: u32, iface_ptr: u64, version: u32,
+) needs {
+    HostwinCHost, HostwinSymbols, HostFieldAccessors, WlProxyDirect,
+    WlServerDirect, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    if h == 0u64 || reg == 0u64 { return }
+    if hw_cstr_eq(iface_ptr, "wl_compositor") {
+        let v = if version < 4u32 { version } else { 4u32 }
+        let iface = WlServerDirect.wl_compositor_interface().raw()
+        let proxy = hw_registry_bind(reg, name, iface, c"wl_compositor", v)
+        hostfield_set_WmwlHost_host_compositor(h, proxy)
+    } else if hw_cstr_eq(iface_ptr, "xdg_wm_base") {
+        let v = if version < 2u32 { version } else { 2u32 }
+        let iface = WlServerDirect.xdg_wm_base_interface().raw()
+        let proxy = hw_registry_bind(reg, name, iface, c"xdg_wm_base", v)
+        hostfield_set_WmwlHost_host_xdg_wm_base(h, proxy)
+    } else if hw_cstr_eq(iface_ptr, "wl_shm") {
+        let iface = WlServerDirect.wl_shm_interface().raw()
+        let proxy = hw_registry_bind(reg, name, iface, c"wl_shm", 1u32)
+        hostfield_set_WmwlHost_host_shm(h, proxy)
+    } else if hw_cstr_eq(iface_ptr, "wl_seat") {
+        let v = if version < 9u32 { version } else { 9u32 }
+        let iface = WlServerDirect.wl_seat_interface().raw()
+        let proxy = hw_registry_bind(reg, name, iface, c"wl_seat", v)
+        hostfield_set_WmwlHost_host_seat(h, proxy)
+        let st = hw_state_listeners()
+        if proxy != 0u64 && st.seat_listener != 0u64 {
+            let _ = WlProxyDirect.proxy_add_listener(
+                proxy, st.seat_listener, h,
+            )
+        }
+    } else if hw_cstr_eq(iface_ptr, "zwp_pointer_gestures_v1") {
+        HostwinCHost.gestures_host_global(
+            h, reg, name, version, hostfield_get_WmwlHost_host_pointer(h),
+        )
+    } else if hw_cstr_eq(iface_ptr, "zwp_tablet_manager_v2") {
+        HostwinCHost.tablet_host_global(h, reg, name, version)
+    } else if hw_cstr_eq(iface_ptr, "wl_output") {
+        let output = hw_alloc(std.mem.size_of<HostwinParentOutputMirror>())
+        if output == 0u64 { return }
+        hostfield_set_WmwlParentOutput_host(output, h)
+        hostfield_set_WmwlParentOutput_name(output, name.to_u64())
+        hostfield_set_WmwlParentOutput_scale(output, 1u64)
+        let v = if version < 2u32 { version } else { 2u32 }
+        let iface = WlServerDirect.wl_output_interface().raw()
+        let proxy = hw_registry_bind(reg, name, iface, c"wl_output", v)
+        if proxy == 0u64 {
+            hw_free(output)
+            return
+        }
+        hostfield_set_WmwlParentOutput_proxy(output, proxy)
+        let head = hostfield_addr_WmwlHost_host_outputs(h)
+        let prev = hw_list_read(head, 0u64)
+        let link = hostfield_addr_WmwlParentOutput_link(output)
+        WlServerDirect.list_insert(prev, link)
+        let st = hw_state_listeners()
+        if st.output_listener != 0u64 {
+            let _ = WlProxyDirect.proxy_add_listener(
+                proxy, st.output_listener, output,
+            )
+        }
+    }
+}
+
+fn hw_registry_global_remove_impl(h: u64, name: u32) needs {
+    HostFieldAccessors, HostwinCHost, WlProxyDirect, WlServerDirect,
+    WlHeap, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let head = hostfield_addr_WmwlHost_host_outputs(h)
+    let link_off = hostfield_addr_WmwlParentOutput_link(0u64)
+    let link = hw_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = hw_list_read(link, 1u64)
+        let output = link - link_off
+        if hostfield_get_WmwlParentOutput_name(output).to_u32() == name {
+            hw_parent_output_destroy(output)
+            hw_refresh_scale_impl(h)
+            return
+        }
+        link = next
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_registry_global")
+pub fn hostwin_cb_registry_global(
+    data: u64, reg: u64, name: u32, iface_ptr: u64, version: u32,
+) {
+    provide {
+        HostwinCHost, HostwinSymbols, HostFieldAccessors, WlProxyDirect,
+        WlServerDirect, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        hw_registry_global_impl(data, reg, name, iface_ptr, version)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_registry_remove")
+pub fn hostwin_cb_registry_remove(data: u64, _reg: u64, name: u32) {
+    provide {
+        HostFieldAccessors, HostwinCHost, WlProxyDirect, WlServerDirect,
+        WlHeap, std.Unsafe,
+    } {
+        hw_registry_global_remove_impl(data, name)
+    }
+}
+
+fn hw_pump_once(h: u64, timeout_ms: i32) needs {
+    HostFieldAccessors, HostwinLibc, WlProxyDirect, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let display = hostfield_get_WmwlHost_host_display(h)
+    if display == 0u64 { return }
+    let _ = WlProxyDirect.display_flush(display)
+    if WlProxyDirect.display_prepare_read(display) == 0i32 {
+        let pfd = HostwinPollFd {
+            fd: WlProxyDirect.display_get_fd(display),
+            events: HW_POLLIN,
+            revents: 0i16,
+        }
+        let pr = HostwinLibc.poll(mut pfd, 1u64, timeout_ms)
+        if pr > 0i32 {
+            let _ = WlProxyDirect.display_read_events(display)
+            let _ = WlProxyDirect.display_dispatch_pending(display)
+        } else {
+            let _ = WlProxyDirect.display_cancel_read(display)
+        }
+    } else {
+        let _ = WlProxyDirect.display_dispatch_pending(display)
+    }
+}
+
+fn hw_roundtrip(display: u64) needs { HostwinCHost, WlProxyDirect } {
+    HostwinCHost.rt_tick()
+    let _ = WlProxyDirect.display_roundtrip(display)
+}
+
+@c_fn("wmwl_hostwin_fd_cb")
+pub fn hostwin_fd_cb(_fd: i32, mask: u32, data: u64) -> i32 {
+    provide {
+        HostwinCHost, HostFieldAccessors, WlProxyDirect, std.Unsafe,
+    } {
+        let h = data
+        if h == 0u64 { return 0i32 }
+        let display = hostfield_get_WmwlHost_host_display(h)
+        if display == 0u64 || hostfield_get_WmwlHost_host_closed(h) != 0u64 {
+            return 0i32
+        }
+        if (mask & (HW_WL_EVENT_HANGUP | HW_WL_EVENT_ERROR)) != 0u32 {
+            let _ = hw_request_close_impl(h)
+            return 0i32
+        }
+        if (mask & HW_WL_EVENT_READABLE) != 0u32 {
+            if WlProxyDirect.display_prepare_read(display) == 0i32 {
+                let _ = WlProxyDirect.display_read_events(display)
+                let _ = WlProxyDirect.display_dispatch_pending(display)
+            } else {
+                let _ = WlProxyDirect.display_dispatch_pending(display)
+            }
+        }
+        let _ = WlProxyDirect.display_flush(display)
+        0i32
+    }
+}
+
+fn hw_connect_impl(h: u64) -> i32 needs {
+    HostwinCHost, HostwinSymbols, HostFieldAccessors, WlProxyDirect,
+    WlServerDirect, WlHeap, BloodGlobals, HostwinEGL, HostwinLibc,
+    std.Unsafe,
+} {
+    if h == 0u64 { return 0i32 }
+    let display = hostfield_get_WmwlHost_host_display(h)
+    if display == 0u64 { return 0i32 }
+    let state_raw = hw_state_ensure()
+    if state_raw == 0u64 { return 0i32 }
+    hw_state_set_host(h)
+    let st = hw_state_listeners()
+    let registry = hw_display_get_registry(display)
+    hostfield_set_WmwlHost_host_registry(h, registry)
+    if registry != 0u64 && st.registry_listener != 0u64 {
+        let _ = WlProxyDirect.proxy_add_listener(
+            registry, st.registry_listener, h,
+        )
+    }
+    hw_roundtrip(display)
+    hw_roundtrip(display)
+    let compositor = hostfield_get_WmwlHost_host_compositor(h)
+    let base = hostfield_get_WmwlHost_host_xdg_wm_base(h)
+    let shm = hostfield_get_WmwlHost_host_shm(h)
+    if compositor == 0u64 || base == 0u64 || shm == 0u64 { return 0i32 }
+    if base != 0u64 && st.xdg_wm_base_listener != 0u64 {
+        let _ = WlProxyDirect.proxy_add_listener(
+            base, st.xdg_wm_base_listener, h,
+        )
+    }
+    let surface = hw_compositor_create_surface(compositor)
+    hostfield_set_WmwlHost_host_surface(h, surface)
+    if surface == 0u64 { return 0i32 }
+    if st.surface_listener != 0u64 {
+        let _ = WlProxyDirect.proxy_add_listener(
+            surface, st.surface_listener, h,
+        )
+    }
+    let xdg_surface = hw_xdg_wm_base_get_xdg_surface(base, surface)
+    hostfield_set_WmwlHost_host_xdg_surface(h, xdg_surface)
+    if xdg_surface == 0u64 { return 0i32 }
+    if st.xdg_surface_listener != 0u64 {
+        let _ = WlProxyDirect.proxy_add_listener(
+            xdg_surface, st.xdg_surface_listener, h,
+        )
+    }
+    let toplevel = hw_xdg_surface_get_toplevel(xdg_surface)
+    hostfield_set_WmwlHost_host_toplevel(h, toplevel)
+    if toplevel == 0u64 { return 0i32 }
+    if st.xdg_toplevel_listener != 0u64 {
+        let _ = WlProxyDirect.proxy_add_listener(
+            toplevel, st.xdg_toplevel_listener, h,
+        )
+    }
+    hw_xdg_toplevel_set_title(toplevel, c"instantWM nested")
+    hw_xdg_toplevel_set_app_id(toplevel, c"instantwm")
+    hw_wl_surface_commit(surface)
+
+    let tries: i32 = 0i32
+    while hostfield_get_WmwlHost_host_configured(h).to_u32() == 0u32 &&
+        hostfield_get_WmwlHost_host_closed(h) == 0u64 && tries < 200i32 {
+        hw_pump_once(h, 50i32)
+        tries += 1i32
+    }
+    if hostfield_get_WmwlHost_host_configured(h).to_u32() == 0u32 {
+        return 0i32
+    }
+    let mutw = hw_u64_to_i32(hostfield_get_WmwlHost_width(h))
+    let mutht = hw_u64_to_i32(hostfield_get_WmwlHost_height(h))
+    if mutw <= 0i32 {
+        mutw = 1280i32
+        hostfield_set_WmwlHost_width(h, host_i32_bits(mutw))
+    }
+    if mutht <= 0i32 {
+        mutht = 720i32
+        hostfield_set_WmwlHost_height(h, host_i32_bits(mutht))
+    }
+    let egl_win = WlProxyDirect.egl_window_create(surface, mutw, mutht)
+    hostfield_set_WmwlHost_host_egl_window(h, egl_win)
+    if egl_win == 0u64 { return 0i32 }
+    let mutegl_display = HostwinEGL.get_platform_display(
+        HW_EGL_PLATFORM_WAYLAND_KHR, display, 0u64,
+    )
+    if mutegl_display == 0u64 {
+        mutegl_display = HostwinEGL.get_display(display)
+    }
+    if mutegl_display == 0u64 { return 0i32 }
+    hostfield_set_WmwlHost_egl_display(h, mutegl_display)
+    let major = HostI32Box { value: 0i32 }
+    let minor = HostI32Box { value: 0i32 }
+    if HostwinEGL.initialize(mutegl_display, mut major, mut minor) == 0i32 {
+        return 0i32
+    }
+    if HostwinEGL.bind_api(HW_EGL_OPENGL_ES_API) == 0i32 { return 0i32 }
+    let cfg_attr: [i32; 13] = [
+        HW_EGL_SURFACE_TYPE, HW_EGL_WINDOW_BIT,
+        HW_EGL_RENDERABLE_TYPE, HW_EGL_OPENGL_ES2_BIT,
+        HW_EGL_RED_SIZE, 8i32, HW_EGL_GREEN_SIZE, 8i32,
+        HW_EGL_BLUE_SIZE, 8i32, HW_EGL_ALPHA_SIZE, 8i32,
+        HW_EGL_NONE,
+    ]
+    let config_box = HostU64Box { value: 0u64 }
+    let ncfg_box = HostI32Box { value: 0i32 }
+    if HostwinEGL.choose_config(
+        mutegl_display, cfg_attr, mut config_box, 1i32, mut ncfg_box,
+    ) == 0i32 || ncfg_box.value < 1i32 {
+        return 0i32
+    }
+    let egl_config = config_box.value
+    hostfield_set_WmwlHost_egl_config(h, egl_config)
+    let egl_surface = HostwinEGL.create_window_surface(
+        mutegl_display, egl_config, egl_win, 0u64,
+    )
+    if egl_surface == 0u64 { return 0i32 }
+    hostfield_set_WmwlHost_egl_surface(h, egl_surface)
+    let ctx_attr: [i32; 3] = [HW_EGL_CONTEXT_CLIENT_VERSION, 2i32, HW_EGL_NONE]
+    let egl_context = HostwinEGL.create_context(
+        mutegl_display, egl_config, 0u64, ctx_attr,
+    )
+    if egl_context == 0u64 { return 0i32 }
+    hostfield_set_WmwlHost_egl_context(h, egl_context)
+    if HostwinEGL.make_current(
+        mutegl_display, egl_surface, egl_surface, egl_context,
+    ) == 0i32 {
+        return 0i32
+    }
+    let _ = HostwinEGL.swap_interval(mutegl_display, 0i32)
+    if HostwinCHost.gl_init(h) == 0i32 { return 0i32 }
+    let event_loop = hostfield_get_WmwlHost_loop(h)
+    let fd = WlProxyDirect.display_get_fd(display)
+    let cb = HostwinSymbols.fd_cb().raw()
+    let source = WlServerDirect.event_loop_add_fd(
+        event_loop, fd, HW_WL_EVENT_READABLE, cb, h,
+    )
+    hostfield_set_WmwlHost_host_source(h, source)
+    1i32
+}
+
+@c_fn("host_connect")
+pub fn host_connect_entry(h: u64) -> i32 {
+    provide {
+        HostwinCHost, HostwinSymbols, HostFieldAccessors, WlProxyDirect,
+        WlServerDirect, WlHeap, BloodGlobals, HostwinEGL, HostwinLibc,
+        std.Unsafe,
+    } {
+        hw_connect_impl(h)
+    }
+}
+
+@c_fn("wmwl_window_protocol")
+pub fn hostwin_window_protocol_entry(handle: u64, win: u32) -> i32 {
+    provide { HostwinCHost, HostFieldAccessors, std.Unsafe } {
+        let h = HostwinCHost.host_of(handle)
+        let mutxwl_match: u32 = 0u32
+        let muts: u64 = 0u64
+        if h != 0u64 && win != 0u32 {
+            if HostwinCHost.xwl_win_by_id(h, win) != 0u64 {
+                mutxwl_match = 1u32
+            }
+            muts = HostwinCHost.surface_by_id(h, win)
+        }
+        let toplevel = muts != 0u64 &&
+            hostfield_get_WmwlSurface_role(muts).to_u32() == HW_WM_ROLE_TOPLEVEL
+        hostwin_window_protocol_code(
+            h != 0u64, win != 0u32, mutxwl_match != 0u32,
+            muts != 0u64, toplevel,
+        ).to_i32()
+    }
+}
+
+fn hw_hook_store(slot: u64, fp: u64) needs { std.Unsafe } {
+    if slot != 0u64 { hw_write_u64(slot, fp) }
+}
+
+@c_fn("wmwl_set_hooks")
+pub fn hostwin_set_hooks_entry(
+    buffer_mode: std.ffi.CFn<fn(u32, u32, u32) -> u32>,
+    idle: std.ffi.CFn<fn(u64, u64, u64, u32, u32) -> u64>,
+    fractional: std.ffi.CFn<fn(i32) -> i32>,
+) {
+    provide { HostwinCompatGlobals, std.Unsafe } {
+        hw_hook_store(
+            HostwinCompatGlobals.buffer_mode_global().raw(),
+            if buffer_mode.is_null() { 0u64 } else { buffer_mode.raw() },
+        )
+        hw_hook_store(
+            HostwinCompatGlobals.idle_decide_global().raw(),
+            if idle.is_null() { 0u64 } else { idle.raw() },
+        )
+        hw_hook_store(
+            HostwinCompatGlobals.fractional_scale_global().raw(),
+            if fractional.is_null() { 0u64 } else { fractional.raw() },
+        )
+    }
+}
+
+@c_fn("wmwl_set_cursor_hooks")
+pub fn hostwin_set_cursor_hooks_entry(
+    shape: std.ffi.CFn<fn(u32) -> u32>,
+    kind: std.ffi.CFn<fn(u32) -> u32>,
+    kind_builtin: std.ffi.CFn<fn(u32) -> u32>,
+    name: std.ffi.CFn<fn(u32, u32, mut [u8]) -> i32>,
+) {
+    provide { HostwinCompatGlobals, std.Unsafe } {
+        hw_hook_store(
+            HostwinCompatGlobals.cursor_shape_global().raw(),
+            if shape.is_null() { 0u64 } else { shape.raw() },
+        )
+        hw_hook_store(
+            HostwinCompatGlobals.cursor_kind_global().raw(),
+            if kind.is_null() { 0u64 } else { kind.raw() },
+        )
+        hw_hook_store(
+            HostwinCompatGlobals.cursor_kind_builtin_global().raw(),
+            if kind_builtin.is_null() { 0u64 } else { kind_builtin.raw() },
+        )
+        hw_hook_store(
+            HostwinCompatGlobals.cursor_name_global().raw(),
+            if name.is_null() { 0u64 } else { name.raw() },
+        )
+    }
+}

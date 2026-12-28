@@ -1,0 +1,194 @@
+namespace instantwm
+
+// Shared runtime config fingerprint/hash helpers.
+//
+// String fingerprints remain the public/test-facing canonical form; the tick
+// path uses the hash-only builder so an idle loop performs no heap work.
+// `ConfigDigest` keeps one field traversal in charge of both outputs: each
+// config's fingerprint and hash are derived from the same digest function.
+
+const CFG_FP_SEED: u64 = 0xcbf29ce484222325u64
+
+pub fn cfg_fp_mix(h: u64, v: u64) -> u64 {
+    std.hash.wymix(h ^ 0x9e3779b97f4a7c15u64, v ^ 0x517cc1b727220a95u64)
+}
+
+pub fn cfg_fp_str(h: u64, s: str) -> u64 {
+    cfg_fp_mix(h, std.hash.fnv1a(s))
+}
+
+pub fn cfg_fp_opt_bool(h: u64, v: Option<bool>) -> u64 {
+    match v {
+        .Some(b) => cfg_fp_mix(cfg_fp_mix(h, 1u64), if b { 1u64 } else { 0u64 }),
+        .None => cfg_fp_mix(h, 0u64),
+    }
+}
+
+pub fn cfg_fp_opt_f64(h: u64, v: Option<f64>) -> u64 {
+    match v {
+        .Some(n) => cfg_fp_mix(cfg_fp_mix(h, 1u64), n.to_bits()),
+        .None => cfg_fp_mix(h, 0u64),
+    }
+}
+
+pub fn cfg_fp_opt_str(h: u64, v: Option<str>) -> u64 {
+    match v {
+        .Some(s) => cfg_fp_str(cfg_fp_mix(h, 1u64), s),
+        .None => cfg_fp_mix(h, 0u64),
+    }
+}
+
+/// Updates canonical text and a 64-bit hash together. `new` builds both;
+/// `hash_only` skips all text formatting so per-tick change detection stays
+/// allocation-free.
+pub struct ConfigDigest {
+    pub text: str,
+    pub hash: u64,
+    priv with_text: bool,
+}
+
+pub fn ConfigDigest.new() -> ConfigDigest {
+    ConfigDigest { text: "", hash: CFG_FP_SEED, with_text: true }
+}
+
+pub fn ConfigDigest.hash_only() -> ConfigDigest {
+    ConfigDigest { text: "", hash: CFG_FP_SEED, with_text: false }
+}
+
+/// Append a literal separator or label to the canonical text (hash-neutral).
+pub fn ConfigDigest.literal(mut d: ConfigDigest, s: str) {
+    if d.with_text { d.text.push(s.clone()) }
+}
+
+/// Add a raw string field: text is verbatim, hash uses `cfg_fp_str`.
+pub fn ConfigDigest.add_str(mut d: ConfigDigest, s: str) {
+    d.hash = cfg_fp_str(d.hash, s)
+    if d.with_text { d.text.push(s.clone()) }
+}
+
+/// Add a length-prefixed string field (`len:text` text form).
+pub fn ConfigDigest.add_len_str(mut d: ConfigDigest, s: str) {
+    d.hash = cfg_fp_str(d.hash, s)
+    if d.with_text {
+        d.text.push(std.text.show(s.len()))
+        d.text.push(":")
+        d.text.push(s.clone())
+    }
+}
+
+/// Add an optional raw string field: missing values render as "-".
+pub fn ConfigDigest.add_opt_str(mut d: ConfigDigest, v: Option<str>) {
+    d.hash = cfg_fp_opt_str(d.hash, v)
+    if d.with_text {
+        match v {
+            .Some(s) => d.text.push(s.clone()),
+            .None => d.text.push("-"),
+        }
+    }
+}
+
+/// Add an optional tagged length-prefixed string field (`taglen:text`, or
+/// "-" when missing).
+pub fn ConfigDigest.add_opt_tagged_str(mut d: ConfigDigest, v: Option<str>, tag: str) {
+    d.hash = cfg_fp_opt_str(d.hash, v)
+    if d.with_text {
+        match v {
+            .Some(s) => {
+                d.text.push(tag.clone())
+                d.text.push(std.text.show(s.len()))
+                d.text.push(":")
+                d.text.push(s.clone())
+            }
+            .None => d.text.push("-"),
+        }
+    }
+}
+
+pub fn ConfigDigest.add_bool(mut d: ConfigDigest, v: bool) {
+    d.hash = cfg_fp_mix(d.hash, if v { 1u64 } else { 0u64 })
+    if d.with_text { d.text.push(if v { "1" } else { "0" }) }
+}
+
+pub fn ConfigDigest.add_opt_bool(mut d: ConfigDigest, v: Option<bool>) {
+    d.hash = cfg_fp_opt_bool(d.hash, v)
+    if d.with_text {
+        match v {
+            .Some(b) => d.text.push(if b { "1" } else { "0" }),
+            .None => d.text.push("-"),
+        }
+    }
+}
+
+pub fn ConfigDigest.add_f64(mut d: ConfigDigest, v: f64) {
+    d.hash = cfg_fp_mix(d.hash, v.to_bits())
+    if d.with_text { d.text.push(std.text.show(v)) }
+}
+
+pub fn ConfigDigest.add_opt_f64(mut d: ConfigDigest, v: Option<f64>) {
+    d.hash = cfg_fp_opt_f64(d.hash, v)
+    if d.with_text {
+        match v {
+            .Some(n) => d.text.push(std.text.show(n)),
+            .None => d.text.push("-"),
+        }
+    }
+}
+
+pub fn ConfigDigest.add_int<T: std.Show + std.Hash>(mut d: ConfigDigest, v: T) {
+    d.hash = cfg_fp_mix(d.hash, std.Hash.hash(v))
+    if d.with_text { d.text.push(std.text.show(v)) }
+}
+
+pub fn ConfigDigest.add_opt_int<T: std.Show + std.Hash>(mut d: ConfigDigest, v: Option<T>) {
+    match v {
+        .Some(n) => {
+            d.hash = cfg_fp_mix(cfg_fp_mix(d.hash, 1u64), std.Hash.hash(n))
+            if d.with_text { d.text.push(std.text.show(n)) }
+        }
+        .None => {
+            d.hash = cfg_fp_mix(d.hash, 0u64)
+            if d.with_text { d.text.push("-") }
+        }
+    }
+}
+
+pub fn ConfigDigest.add_size(mut d: ConfigDigest, v: Size) {
+    d.hash = cfg_fp_mix(cfg_fp_mix(d.hash, v.w.to_u64()), v.h.to_u64())
+    if d.with_text { d.text.push("${v.w}x${v.h}") }
+}
+
+pub fn ConfigDigest.add_opt_size(mut d: ConfigDigest, v: Option<Size>) {
+    match v {
+        .Some(sz) => {
+            d.hash = cfg_fp_mix(
+                cfg_fp_mix(cfg_fp_mix(d.hash, 1u64), sz.w.to_u64()), sz.h.to_u64(),
+            )
+            if d.with_text { d.text.push("${sz.w}x${sz.h}") }
+        }
+        .None => {
+            d.hash = cfg_fp_mix(d.hash, 0u64)
+            if d.with_text { d.text.push("-") }
+        }
+    }
+}
+
+pub fn ConfigDigest.add_opt_position(mut d: ConfigDigest, v: Option<MonitorPosition>) {
+    match v {
+        .Some(pos) => match pos {
+            .Absolute { x, y } => {
+                d.hash = cfg_fp_mix(
+                    cfg_fp_mix(cfg_fp_mix(d.hash, 1u64), x.to_u64()), y.to_u64(),
+                )
+                if d.with_text { d.text.push("${x},${y}") }
+            }
+            .Relative { relation, output } => {
+                d.hash = cfg_fp_str(cfg_fp_str(cfg_fp_mix(d.hash, 2u64), relation), output)
+                if d.with_text { d.text.push("${relation}:${output}") }
+            }
+        },
+        .None => {
+            d.hash = cfg_fp_mix(d.hash, 0u64)
+            if d.with_text { d.text.push("-") }
+        }
+    }
+}

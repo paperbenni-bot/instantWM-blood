@@ -13,6 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 COMMANDS = [
     ["python3", "scripts/check_test_boundaries.py"],
     ["python3", "scripts/test_boundaries_test.py"],
+    ["python3", "scripts/check_package_layout.py"],
+    ["python3", "scripts/package_layout_test.py"],
     ["python3", "scripts/check_backend_conformance.py"],
     ["python3", "scripts/generate_host_fields.py", "--check"],
     ["python3", "scripts/generate_wmwl_state.py", "--check"],

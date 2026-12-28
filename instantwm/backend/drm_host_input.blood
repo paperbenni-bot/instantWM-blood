@@ -1,0 +1,588 @@
+namespace instantwm
+
+// Ownership: libinput event dispatch.
+
+// ---------------------------------------------------------------------------
+// libinput dispatch
+// ---------------------------------------------------------------------------
+
+fn drm_pointer_move(d: u64, x_in: f64, y_in: f64) needs {
+    DrmNative, HostFieldAccessors, std.Unsafe,
+} {
+    let min_x = drm_wget_i32(d, ST_MIN_X)
+    let min_y = drm_wget_i32(d, ST_MIN_Y)
+    let width = drm_wget_i32(d, ST_WIDTH)
+    let height = drm_wget_i32(d, ST_HEIGHT)
+    let x = drm_clamp_axis(x_in, min_x, width)
+    let y = drm_clamp_axis(y_in, min_y, height)
+    DrmNative.host_pointer_motion(DrmNative.host_handle(), x, y)
+}
+
+fn drm_pointer_move_relative(
+    d: u64, x_in: f64, y_in: f64, dx: f64, dy: f64,
+    dx_unaccel: f64, dy_unaccel: f64, time: u32,
+) needs {
+    DrmNative, HostFieldAccessors, std.Unsafe,
+} {
+    let min_x = drm_wget_i32(d, ST_MIN_X)
+    let min_y = drm_wget_i32(d, ST_MIN_Y)
+    let width = drm_wget_i32(d, ST_WIDTH)
+    let height = drm_wget_i32(d, ST_HEIGHT)
+    let x = drm_clamp_axis(x_in, min_x, width)
+    let y = drm_clamp_axis(y_in, min_y, height)
+    DrmNative.host_pointer_motion_full(
+        DrmNative.host_handle(), x, y, dx, dy, dx_unaccel, dy_unaccel, time,
+    )
+}
+
+fn drm_round_i32(value: f64) -> i32 {
+    if value >= 0.0 {
+        (value + 0.5).to_i64().to_i32()
+    } else {
+        (value - 0.5).to_i64().to_i32()
+    }
+}
+
+fn drm_scroll_axis_impl(
+    host: u64, source: u32, axis: u32, time: u32, amount: f64, steps120: f64,
+) needs { DrmNative } {
+    DrmNative.host_axis_set_source(host, source)
+    if source == WL_POINTER_AXIS_SOURCE_FINGER && amount == 0.0 {
+        DrmNative.host_axis_set_stop(host, axis, time)
+        return
+    }
+    DrmNative.host_axis_add_time(
+        host, axis, drm_wl_fixed_from_double(amount), time,
+    )
+    if source == WL_POINTER_AXIS_SOURCE_WHEEL {
+        DrmNative.host_axis_set_value120(host, axis, drm_round_i32(steps120))
+    }
+}
+
+@c_fn("drm_scroll_axis")
+pub fn drm_scroll_axis_entry(
+    h: u64, source: u32, axis: u32, time: u32, amount: f64, steps120: f64,
+) {
+    provide { DrmNative } {
+        drm_scroll_axis_impl(h, source, axis, time, amount, steps120)
+    }
+}
+
+fn drm_scroll(host: u64, event: u64, ev_type: i32) needs { DrmNative } {
+    let source = if ev_type == LIBINPUT_EV_POINTER_SCROLL_WHEEL {
+        WL_POINTER_AXIS_SOURCE_WHEEL
+    } else if ev_type == LIBINPUT_EV_POINTER_SCROLL_FINGER {
+        WL_POINTER_AXIS_SOURCE_FINGER
+    } else {
+        WL_POINTER_AXIS_SOURCE_CONTINUOUS
+    }
+    let i: i32 = 0i32
+    while i < 2i32 {
+        let axis = if i == 1i32 {
+            LIBINPUT_POINTER_AXIS_HORIZONTAL
+        } else {
+            LIBINPUT_POINTER_AXIS_VERTICAL
+        }
+        if DrmNative.libinput_event_pointer_has_axis(event, axis) != 0i32 {
+            let steps = if source == WL_POINTER_AXIS_SOURCE_WHEEL {
+                DrmNative.libinput_event_pointer_get_scroll_value_v120(event, axis)
+            } else { 0.0 }
+            let amount = DrmNative.libinput_event_pointer_get_scroll_value(event, axis)
+            let time = DrmNative.libinput_event_pointer_get_time(event)
+            let wl_axis = if i == 1i32 {
+                WL_POINTER_AXIS_HORIZONTAL_SCROLL
+            } else {
+                WL_POINTER_AXIS_VERTICAL_SCROLL
+            }
+            drm_scroll_axis_impl(host, source, wl_axis, time, amount, steps)
+        }
+        i += 1i32
+    }
+    DrmNative.host_axis_frame(host)
+}
+
+fn drm_queue_pad_binding(
+    d: u64, host: u64, dev: u64, button: u32, pressed: bool,
+) needs { DrmNative, HostFieldAccessors, std.Unsafe } {
+    let locked = drm_session_locked(host)
+    if DrmNative.drm_state_pad_queue_allowed(
+        drm_runtime_ptr(d), if pressed { 1u32 } else { 0u32 }, locked,
+    ) == 0u32 {
+        return
+    }
+    let count = drm_wget_i32(d, ST_INPUT_DEV_COUNT)
+    let i: i32 = 0i32
+    while i < count {
+        if drm_input_dev_get(d, i.to_u64()) == dev {
+            let press = DrmNative.event_new(WM_EVENT_TABLET_PAD_PRESS_KIND, 0u32)
+            press.button = button
+            press.mode = i.to_u32()
+            let gen = std.ffi.Ptr.from_raw<u64>(drm_runtime_ptr(d) + 16u64).read_at(0u64)
+            press.serial = gen
+            DrmNative.push_event_activation(host, move press)
+            return
+        }
+        i += 1i32
+    }
+}
+
+fn drm_keyboard_event(d: u64, host: u64, code: u32, pressed: bool) -> u32 needs {
+    DrmNative, HostFieldAccessors, std.Unsafe,
+} {
+    let xkb = hostfield_get_WmwlHost_xkb_state(host)
+    let mods_valid = if xkb != 0u64 { 1u32 } else { 0u32 }
+    let mods = if xkb != 0u64 { DrmNative.x11_mods_of(xkb).to_u32() } else { 0u32 }
+    let plan = DrmNative.drm_state_key_step(
+        drm_runtime_ptr(d), code, if pressed { 1u32 } else { 0u32 },
+        mods_valid, mods,
+    )
+    let action = plan.to_u32()
+    if (action & DRM_KEY_ACT_VT) != 0u32 {
+        DrmNative.shortcut_cancel(host)
+        return (plan >> 32u64).to_u32()
+    }
+    if (action & DRM_KEY_ACT_SEND) != 0u32 {
+        DrmNative.host_key(host, code, if pressed { 1i32 } else { 0i32 })
+        drm_send_modifiers(host)
+        DrmNative.mark_dirty(host)
+    }
+    0u32
+}
+
+/// Convert one tablet tool event to clamped output coordinates and store
+/// them as the host pointer position. Shared by proximity-in and axis motion.
+fn drm_tablet_tool_pointer_xy(
+    host: u64, d: u64, te: u64,
+) -> (f64, f64) needs {
+    DrmNative, HostFieldAccessors, std.Unsafe,
+} {
+    let width = if drm_wget_i32(d, ST_WIDTH) > 0i32 {
+        drm_wget_i32(d, ST_WIDTH).to_u32()
+    } else { 1u32 }
+    let height = if drm_wget_i32(d, ST_HEIGHT) > 0i32 {
+        drm_wget_i32(d, ST_HEIGHT).to_u32()
+    } else { 1u32 }
+    let min_x = drm_wget_i32(d, ST_MIN_X)
+    let min_y = drm_wget_i32(d, ST_MIN_Y)
+    let mut_x = drm_clamp_axis(
+        DrmNative.libinput_event_tablet_tool_get_x_transformed(te, width) +
+            min_x.to_f64(), min_x, drm_wget_i32(d, ST_WIDTH),
+    )
+    let mut_y = drm_clamp_axis(
+        DrmNative.libinput_event_tablet_tool_get_y_transformed(te, height) +
+            min_y.to_f64(), min_y, drm_wget_i32(d, ST_HEIGHT),
+    )
+    hostfield_set_WmwlHost_pointer_x(host, drm_f64_bits(mut_x))
+    hostfield_set_WmwlHost_pointer_y(host, drm_f64_bits(mut_y))
+    (mut_x, mut_y)
+}
+
+/// Translate and forward all changed tablet tool axes for one event.
+fn drm_tablet_tool_axes(
+    host: u64, tool_idx: i32, te: u64, time: u32,
+) needs { DrmNative } {
+    let mut_mask: u32 = 0u32
+    if DrmNative.libinput_event_tablet_tool_pressure_has_changed(te) != 0i32 { mut_mask |= 1u32 }
+    if DrmNative.libinput_event_tablet_tool_distance_has_changed(te) != 0i32 { mut_mask |= 2u32 }
+    if DrmNative.libinput_event_tablet_tool_tilt_x_has_changed(te) != 0i32 ||
+        DrmNative.libinput_event_tablet_tool_tilt_y_has_changed(te) != 0i32 {
+        mut_mask |= 4u32
+    }
+    if DrmNative.libinput_event_tablet_tool_rotation_has_changed(te) != 0i32 { mut_mask |= 8u32 }
+    if DrmNative.libinput_event_tablet_tool_slider_has_changed(te) != 0i32 { mut_mask |= 16u32 }
+    if DrmNative.libinput_event_tablet_tool_wheel_has_changed(te) != 0i32 { mut_mask |= 32u32 }
+    let pressure = DrmNative.wmwl_tablet_unit(
+        DrmNative.libinput_event_tablet_tool_get_pressure(te),
+    )
+    let distance = DrmNative.wmwl_tablet_unit(
+        DrmNative.libinput_event_tablet_tool_get_distance(te),
+    )
+    let tilt_x = drm_tablet_deg_fixed(DrmNative.libinput_event_tablet_tool_get_tilt_x(te))
+    let tilt_y = drm_tablet_deg_fixed(DrmNative.libinput_event_tablet_tool_get_tilt_y(te))
+    let rotation = drm_tablet_deg_fixed(DrmNative.libinput_event_tablet_tool_get_rotation(te))
+    let slider = DrmNative.wmwl_tablet_slider(
+        DrmNative.libinput_event_tablet_tool_get_slider_position(te),
+    )
+    let wheel_deg = drm_tablet_deg_fixed(
+        DrmNative.libinput_event_tablet_tool_get_wheel_delta(te),
+    )
+    let wheel_clicks = DrmNative.libinput_event_tablet_tool_get_wheel_delta_discrete(te)
+    drm_tablet_send_axes(
+        host, tool_idx, time, mut_mask, pressure, distance,
+        tilt_x, tilt_y, rotation, slider, wheel_deg, wheel_clicks,
+    )
+}
+
+fn drm_tablet_tool_axis_payload(
+    host: u64, d: u64, tool_idx: i32, te: u64,
+) needs {
+    DrmNative, HostFieldAccessors, WlHeap, DrmPolicyHooks, DrmIndirect,
+    BloodGlobals, std.Unsafe,
+} {
+    let (mut_x, mut_y) = drm_tablet_tool_pointer_xy(host, d, te)
+    let time = DrmNative.libinput_event_tablet_tool_get_time(te)
+    DrmNative.host_tablet_tool_motion(host, tool_idx, time, mut_x, mut_y)
+    drm_tablet_tool_axes(host, tool_idx, te, time)
+}
+
+fn drm_handle_input(d: u64, ev: u64) needs {
+    DrmNative, HostFieldAccessors, DrmPolicyHooks, DrmIndirect,
+    WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let host = DrmNative.host_handle()
+    let ev_type = DrmNative.libinput_event_get_type(ev)
+    let dev = DrmNative.libinput_event_get_device(ev)
+    if ev_type == LIBINPUT_EV_DEVICE_ADDED {
+        let count = drm_wget_i32(d, ST_INPUT_DEV_COUNT)
+        if count.to_u64() < DRM_MAX_DEVICES {
+            drm_input_dev_set(d, count.to_u64(), dev)
+            drm_wset_i32(d, ST_INPUT_DEV_COUNT, count + 1i32)
+        }
+        if DrmNative.libinput_device_has_capability(dev, LIBINPUT_CAP_TOUCH) != 0i32 {
+            hostfield_set_WmwlHost_touch_available(host, 1u64)
+            DrmNative.seat_capabilities_update(host)
+        }
+        drm_tablet_register_device(d, dev)
+        drm_lid_device_added(d, dev)
+        DrmNative.drm_state_device_added(drm_runtime_ptr(d))
+        return
+    }
+    if ev_type == LIBINPUT_EV_DEVICE_REMOVED {
+        if DrmNative.libinput_device_has_capability(dev, LIBINPUT_CAP_KEYBOARD) != 0i32 {
+            DrmNative.shortcut_cancel(host)
+        }
+        let count = drm_wget_i32(d, ST_INPUT_DEV_COUNT)
+        let i: i32 = 0i32
+        while i < count {
+            if drm_input_dev_get(d, i.to_u64()) == dev {
+                let last = drm_input_dev_get(d, (count - 1i32).to_u64())
+                drm_input_dev_set(d, i.to_u64(), last)
+                drm_wset_i32(d, ST_INPUT_DEV_COUNT, count - 1i32)
+                DrmNative.drm_state_device_removed(drm_runtime_ptr(d), 1u32)
+                break
+            }
+            i += 1i32
+        }
+        drm_tablet_unregister_device(d, dev)
+        drm_lid_device_removed(d, dev)
+        return
+    }
+    if ev_type == LIBINPUT_EV_SWITCH_TOGGLE {
+        let se = DrmNative.libinput_event_get_switch_event(ev)
+        if DrmNative.libinput_event_switch_get_switch(se) == LIBINPUT_SWITCH_LID {
+            let closed = DrmNative.libinput_event_switch_get_switch_state(se) ==
+                LIBINPUT_SWITCH_STATE_ON
+            drm_lid_switch(d, dev, if closed { 1i32 } else { 0i32 })
+        }
+        return
+    }
+    if ev_type == LIBINPUT_EV_KEYBOARD_KEY {
+        let ke = DrmNative.libinput_event_get_keyboard_event(ev)
+        let code = DrmNative.libinput_event_keyboard_get_key(ke)
+        let pressed = DrmNative.libinput_event_keyboard_get_key_state(ke) ==
+            LIBINPUT_KEY_STATE_PRESSED
+        let want: u32 = if pressed { 1u32 } else { 0u32 }
+        if DrmNative.libinput_event_keyboard_get_seat_key_count(ke) != want { return }
+        let vt = drm_keyboard_event(d, host, code, pressed)
+        if vt != 0u32 {
+            let seat = drm_wget(d, ST_SEAT)
+            if seat != 0u64 &&
+                DrmNative.libseat_switch_session(seat, vt.to_i32()) < 0i32 {
+                drm_log(b"instantwm: switch VT\n")
+            }
+        }
+        return
+    }
+    if ev_type == LIBINPUT_EV_POINTER_MOTION {
+        let pe = DrmNative.libinput_event_get_pointer_event(ev)
+        let px = drm_bits_f64(hostfield_get_WmwlHost_pointer_x(host))
+        let py = drm_bits_f64(hostfield_get_WmwlHost_pointer_y(host))
+        let dx = DrmNative.libinput_event_pointer_get_dx(pe)
+        let dy = DrmNative.libinput_event_pointer_get_dy(pe)
+        let dx_unaccel = DrmNative.libinput_event_pointer_get_dx_unaccelerated(pe)
+        let dy_unaccel = DrmNative.libinput_event_pointer_get_dy_unaccelerated(pe)
+        let time = DrmNative.libinput_event_pointer_get_time(pe)
+        drm_pointer_move_relative(
+            d, px + dx, py + dy, dx, dy, dx_unaccel, dy_unaccel, time,
+        )
+        DrmNative.mark_dirty(host)
+        return
+    }
+    if ev_type == LIBINPUT_EV_POINTER_MOTION_ABSOLUTE {
+        let pe = DrmNative.libinput_event_get_pointer_event(ev)
+        let width = if drm_wget_i32(d, ST_WIDTH) > 0i32 {
+            drm_wget_i32(d, ST_WIDTH).to_u32()
+        } else { 1u32 }
+        let height = if drm_wget_i32(d, ST_HEIGHT) > 0i32 {
+            drm_wget_i32(d, ST_HEIGHT).to_u32()
+        } else { 1u32 }
+        let x = DrmNative.libinput_event_pointer_get_absolute_x_transformed(pe, width)
+        let y = DrmNative.libinput_event_pointer_get_absolute_y_transformed(pe, height)
+        drm_pointer_move(
+            d, x + drm_wget_i32(d, ST_MIN_X).to_f64(),
+            y + drm_wget_i32(d, ST_MIN_Y).to_f64(),
+        )
+        DrmNative.mark_dirty(host)
+        return
+    }
+    if ev_type == LIBINPUT_EV_POINTER_BUTTON {
+        let pe = DrmNative.libinput_event_get_pointer_event(ev)
+        let button = DrmNative.libinput_event_pointer_get_button(pe)
+        let pressed = DrmNative.libinput_event_pointer_get_button_state(pe) ==
+            LIBINPUT_BUTTON_STATE_PRESSED
+        DrmNative.host_pointer_button(host, button, if pressed { 1i32 } else { 0i32 })
+        DrmNative.mark_dirty(host)
+        return
+    }
+    if ev_type == LIBINPUT_EV_POINTER_AXIS { return }
+    if ev_type == LIBINPUT_EV_POINTER_SCROLL_WHEEL ||
+        ev_type == LIBINPUT_EV_POINTER_SCROLL_FINGER ||
+        ev_type == LIBINPUT_EV_POINTER_SCROLL_CONTINUOUS {
+        drm_scroll(host, DrmNative.libinput_event_get_pointer_event(ev), ev_type)
+        return
+    }
+    if ev_type >= LIBINPUT_EV_GESTURE_SWIPE_BEGIN && ev_type <= LIBINPUT_EV_GESTURE_HOLD_END {
+        let gesture = DrmNative.libinput_event_get_gesture_event(ev)
+        let time = DrmNative.libinput_event_gesture_get_time(gesture)
+        let fingers = DrmNative.libinput_event_gesture_get_finger_count(gesture)
+        DrmNative.idle_activity(host)
+        if ev_type == LIBINPUT_EV_GESTURE_SWIPE_BEGIN {
+            DrmNative.host_gesture_swipe_begin(host, time, fingers)
+        } else if ev_type == LIBINPUT_EV_GESTURE_PINCH_BEGIN {
+            DrmNative.host_gesture_pinch_begin(host, time, fingers)
+        } else if ev_type == LIBINPUT_EV_GESTURE_HOLD_BEGIN {
+            DrmNative.host_gesture_hold_begin(host, time, fingers)
+        } else if ev_type == LIBINPUT_EV_GESTURE_PINCH_UPDATE ||
+            ev_type == LIBINPUT_EV_GESTURE_SWIPE_UPDATE {
+            let dx = drm_wl_fixed_from_double(
+                DrmNative.libinput_event_gesture_get_dx(gesture),
+            )
+            let dy = drm_wl_fixed_from_double(
+                DrmNative.libinput_event_gesture_get_dy(gesture),
+            )
+            if ev_type == LIBINPUT_EV_GESTURE_SWIPE_UPDATE {
+                DrmNative.host_gesture_swipe_update(host, time, dx, dy)
+            } else {
+                let scale = drm_wl_fixed_from_double(
+                    DrmNative.libinput_event_gesture_get_scale(gesture),
+                )
+                let rotation = drm_wl_fixed_from_double(
+                    DrmNative.libinput_event_gesture_get_angle_delta(gesture),
+                )
+                DrmNative.host_gesture_pinch_update(host, time, dx, dy, scale, rotation)
+            }
+        } else {
+            let cancelled = DrmNative.libinput_event_gesture_get_cancelled(gesture)
+            if ev_type == LIBINPUT_EV_GESTURE_SWIPE_END {
+                DrmNative.host_gesture_swipe_end(host, time, cancelled)
+            } else if ev_type == LIBINPUT_EV_GESTURE_PINCH_END {
+                DrmNative.host_gesture_pinch_end(host, time, cancelled)
+            } else {
+                DrmNative.host_gesture_hold_end(host, time, cancelled)
+            }
+        }
+        return
+    }
+    if ev_type == LIBINPUT_EV_TOUCH_DOWN || ev_type == LIBINPUT_EV_TOUCH_MOTION {
+        let te = DrmNative.libinput_event_get_touch_event(ev)
+        let nx = DrmNative.libinput_event_touch_get_x_transformed(te, 1u32)
+        let ny = DrmNative.libinput_event_touch_get_y_transformed(te, 1u32)
+        let mut_slot = DrmNative.libinput_event_touch_get_slot(te)
+        if mut_slot < 0i32 { mut_slot = 0i32 }
+        let time = DrmNative.libinput_event_touch_get_time(te)
+        let _ = drm_touch_deliver_libinput(
+            d, dev, ev_type == LIBINPUT_EV_TOUCH_DOWN, mut_slot, time, nx, ny,
+        )
+        DrmNative.mark_dirty(host)
+        return
+    }
+    if ev_type == LIBINPUT_EV_TOUCH_UP {
+        let te = DrmNative.libinput_event_get_touch_event(ev)
+        let mut_slot = DrmNative.libinput_event_touch_get_slot(te)
+        if mut_slot < 0i32 { mut_slot = 0i32 }
+        DrmNative.host_touch_up(host, mut_slot, DrmNative.libinput_event_touch_get_time(te))
+        DrmNative.mark_dirty(host)
+        return
+    }
+    if ev_type == LIBINPUT_EV_TOUCH_CANCEL {
+        DrmNative.host_touch_cancel(host)
+        DrmNative.mark_dirty(host)
+        return
+    }
+    if ev_type == LIBINPUT_EV_TOUCH_FRAME {
+        DrmNative.host_touch_frame(host)
+        DrmNative.mark_dirty(host)
+        return
+    }
+    if ev_type == LIBINPUT_EV_TABLET_TOOL_AXIS {
+        let te = DrmNative.libinput_event_get_tablet_tool_event(ev)
+        let tool = DrmNative.libinput_event_tablet_tool_get_tool(te)
+        let tool_idx = drm_tablet_tool_ensure(d, dev, tool)
+        if tool_idx < 0i32 { return }
+        drm_tablet_tool_axis_payload(host, d, tool_idx, te)
+        DrmNative.mark_dirty(host)
+        return
+    }
+    if ev_type == LIBINPUT_EV_TABLET_TOOL_PROXIMITY {
+        let te = DrmNative.libinput_event_get_tablet_tool_event(ev)
+        let tool = DrmNative.libinput_event_tablet_tool_get_tool(te)
+        let tool_idx = drm_tablet_tool_ensure(d, dev, tool)
+        if tool_idx < 0i32 { return }
+        let inside = DrmNative.libinput_event_tablet_tool_get_proximity_state(te) ==
+            LIBINPUT_TABLET_PROXIMITY_IN
+        let time = DrmNative.libinput_event_tablet_tool_get_time(te)
+        if !inside {
+            DrmNative.host_tablet_tool_proximity_out(host, tool_idx, time)
+            DrmNative.host_tablet_tool_frame(host, tool_idx, time)
+            drm_tablet_tool_forget_pointer(tool_idx)
+            DrmNative.mark_dirty(host)
+            return
+        }
+        let slot_idx = drm_tablet_dev_slot(d, dev, true)
+        let mut_tablet_idx: i32 = 0i32
+        if slot_idx >= 0i32 {
+            let rec = drm_tablet_dev_get(d, slot_idx.to_u64())
+            if rec.tablet_idx >= 0i32 { mut_tablet_idx = rec.tablet_idx }
+        }
+        let (mut_x, mut_y) = drm_tablet_tool_pointer_xy(host, d, te)
+        DrmNative.host_tablet_tool_proximity_in(
+            host, tool_idx, mut_tablet_idx, mut_x, mut_y, time,
+        )
+        drm_tablet_tool_axes(host, tool_idx, te, time)
+        DrmNative.mark_dirty(host)
+        return
+    }
+    if ev_type == LIBINPUT_EV_TABLET_TOOL_TIP {
+        let te = DrmNative.libinput_event_get_tablet_tool_event(ev)
+        let tool = DrmNative.libinput_event_tablet_tool_get_tool(te)
+        let tool_idx = drm_tablet_tool_ensure(d, dev, tool)
+        if tool_idx < 0i32 { return }
+        let down = DrmNative.libinput_event_tablet_tool_get_tip_state(te) ==
+            LIBINPUT_TABLET_TIP_DOWN
+        drm_tablet_tip_event(
+            host, tool_idx, down, DrmNative.libinput_event_tablet_tool_get_time(te),
+        )
+        DrmNative.mark_dirty(host)
+        return
+    }
+    if ev_type == LIBINPUT_EV_TABLET_TOOL_BUTTON {
+        let te = DrmNative.libinput_event_get_tablet_tool_event(ev)
+        let tool = DrmNative.libinput_event_tablet_tool_get_tool(te)
+        let tool_idx = drm_tablet_tool_ensure(d, dev, tool)
+        if tool_idx < 0i32 { return }
+        let pressed = DrmNative.libinput_event_tablet_tool_get_button_state(te) ==
+            LIBINPUT_BUTTON_STATE_PRESSED
+        drm_tablet_button_event(
+            host, tool_idx, DrmNative.libinput_event_tablet_tool_get_button(te),
+            pressed, DrmNative.libinput_event_tablet_tool_get_time(te),
+        )
+        DrmNative.mark_dirty(host)
+        return
+    }
+    if ev_type == LIBINPUT_EV_TABLET_PAD_BUTTON {
+        let pe = DrmNative.libinput_event_get_tablet_pad_event(ev)
+        let slot_idx = drm_tablet_dev_slot(d, dev, true)
+        let mut_rec = if slot_idx >= 0i32 {
+            drm_tablet_dev_get(d, slot_idx.to_u64())
+        } else {
+            DrmHostTabletDev.zero()
+        }
+        if slot_idx >= 0i32 && mut_rec.pad_idx < 0i32 {
+            drm_tablet_register_device(d, dev)
+            mut_rec = drm_tablet_dev_get(d, slot_idx.to_u64())
+        }
+        if slot_idx < 0i32 || mut_rec.pad_idx < 0i32 { return }
+        let time = DrmNative.libinput_event_tablet_pad_get_time(pe)
+        drm_tablet_pad_sync_mode(d, slot_idx, pe, time)
+        DrmNative.host_tablet_pad_enter(host, mut_rec.pad_idx, time)
+        let pressed = DrmNative.libinput_event_tablet_pad_get_button_state(pe) ==
+            LIBINPUT_BUTTON_STATE_PRESSED
+        let button = DrmNative.libinput_event_tablet_pad_get_button_number(pe)
+        DrmNative.host_tablet_pad_button(
+            host, mut_rec.pad_idx, time, button, if pressed { 1i32 } else { 0i32 },
+        )
+        drm_queue_pad_binding(d, host, dev, button, pressed)
+        DrmNative.mark_dirty(host)
+        return
+    }
+    if ev_type == LIBINPUT_EV_TABLET_PAD_RING {
+        let pe = DrmNative.libinput_event_get_tablet_pad_event(ev)
+        let slot_idx = drm_tablet_dev_slot(d, dev, true)
+        let mut_rec = if slot_idx >= 0i32 {
+            drm_tablet_dev_get(d, slot_idx.to_u64())
+        } else {
+            DrmHostTabletDev.zero()
+        }
+        if slot_idx >= 0i32 && mut_rec.pad_idx < 0i32 {
+            drm_tablet_register_device(d, dev)
+            mut_rec = drm_tablet_dev_get(d, slot_idx.to_u64())
+        }
+        if slot_idx < 0i32 || mut_rec.pad_idx < 0i32 { return }
+        let time = DrmNative.libinput_event_tablet_pad_get_time(pe)
+        drm_tablet_pad_sync_mode(d, slot_idx, pe, time)
+        DrmNative.host_tablet_pad_enter(host, mut_rec.pad_idx, time)
+        drm_tablet_pad_ring_event(
+            host, mut_rec.pad_idx,
+            DrmNative.libinput_event_tablet_pad_get_ring_source(pe),
+            DrmNative.libinput_event_tablet_pad_get_ring_position(pe), time,
+        )
+        DrmNative.mark_dirty(host)
+        return
+    }
+    if ev_type == LIBINPUT_EV_TABLET_PAD_STRIP {
+        let pe = DrmNative.libinput_event_get_tablet_pad_event(ev)
+        let slot_idx = drm_tablet_dev_slot(d, dev, true)
+        let mut_rec = if slot_idx >= 0i32 {
+            drm_tablet_dev_get(d, slot_idx.to_u64())
+        } else {
+            DrmHostTabletDev.zero()
+        }
+        if slot_idx >= 0i32 && mut_rec.pad_idx < 0i32 {
+            drm_tablet_register_device(d, dev)
+            mut_rec = drm_tablet_dev_get(d, slot_idx.to_u64())
+        }
+        if slot_idx < 0i32 || mut_rec.pad_idx < 0i32 { return }
+        let time = DrmNative.libinput_event_tablet_pad_get_time(pe)
+        drm_tablet_pad_sync_mode(d, slot_idx, pe, time)
+        DrmNative.host_tablet_pad_enter(host, mut_rec.pad_idx, time)
+        drm_tablet_pad_strip_event(
+            host, mut_rec.pad_idx,
+            DrmNative.libinput_event_tablet_pad_get_strip_source(pe),
+            DrmNative.libinput_event_tablet_pad_get_strip_position(pe), time,
+        )
+        DrmNative.mark_dirty(host)
+        return
+    }
+}
+
+fn drm_li_dispatch_impl(fd: i32, mask: u32, data: u64) -> i32 needs {
+    DrmNative, HostFieldAccessors, DrmPolicyHooks, DrmIndirect,
+    WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let _ = fd
+    let _ = mask
+    let d = data
+    if d == 0u64 { return 0i32 }
+    let li = drm_wget(d, ST_LI)
+    if li == 0u64 { return 0i32 }
+    if DrmNative.libinput_dispatch(li) != 0i32 { return 0i32 }
+    while true {
+        let ev = DrmNative.libinput_get_event(li)
+        if ev == 0u64 { break }
+        drm_handle_input(d, ev)
+        DrmNative.libinput_event_destroy(ev)
+    }
+    0i32
+}
+
+@c_fn("wmwl_drm_li_dispatch_cb")
+pub fn drm_li_dispatch_cb(fd: i32, mask: u32, data: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        drm_li_dispatch_impl(fd, mask, data)
+    }
+    }
+}

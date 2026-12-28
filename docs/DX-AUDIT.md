@@ -30,6 +30,10 @@ into checks and proofs. Historical snapshots live in `TECH-DEBT.md` and
   fields, popup geometry and grab state (`xdh_role_state_reset`). The native
   xdg-shell test recreates a toplevel on the same surface and verifies clean
   size hints/geometry.
+- **XDG role reset also inherited committed logical size.** `xdh_role_state_reset`
+  now restores `sw`/`sh` to the 1x1 placeholder instead of keeping the
+  previous role's committed size; the native `wayland commit transitions match
+  the model` trace caught the host/model drift.
 - **Commit model drifted from the live surface host** after fixed-size
   toplevel support. `wayland_commit.blood` now calls the shared
   `toplevel_initial_size` (geometry then min hints then 1x1) and has a matching
@@ -109,16 +113,43 @@ into checks and proofs. Historical snapshots live in `TECH-DEBT.md` and
 - `scripts/README.md` is now a tool index; `AGENTS.md` and the tests README
   point at the static check entry point.
 
-## Remaining structural follow-ups (not attempted in this pass)
+## Structural follow-ups completed (2026-12-28 follow-up pass)
 
-- Very large port-era host files (`drm_host_impl.blood`, `hostwin_host.blood`,
-  `tablet_host.blood`, `xwayland_host.blood`, `surface_host.blood`) still mix
-  several ownership areas and contain many test-only `@c_fn` hooks linked into
-  production. Splitting them and gating test hooks needs a dedicated ABI move.
-- Several host modules still keep manual read/write mirrors of C records
-  (`surface_host.blood` pending/cache state, `tablet_host.blood` table
-  init/free lists) that would benefit from generated field helpers.
-- `scripts/bench-runtime.sh`/perf hash pairs and ABI field-offset mirrors are
-  covered by tests/checks now, but further consolidation is possible.
-- Native test clients and `*_tests.c` remain compiled into the package C
-  sources; a separate test target/package would reduce release surface.
+- **Large port-era host files split by ownership area.** `drm_host_impl.blood`
+  (7.2k lines) became `drm_host_impl.blood` (constants/ABI/services),
+  `drm_host_state.blood`, `drm_host_session.blood`, `drm_host_discovery.blood`,
+  `drm_host_scanout.blood`, `drm_host_tablet.blood`, `drm_host_input.blood`,
+  `drm_host_egl.blood`, `drm_host_api.blood` and `drm_host_test_hooks.blood`.
+  `hostwin_host.blood` split into host/proxy/xcursor/cursor/output/input/session
+  modules; `tablet_host.blood` into host/announce/tools/pad/resources/parent/
+  session; `xwayland_host.blood` into host/xcb/window/clipboard/process/session/
+  api; `surface_host.blood` into host/geometry/sync-cache/commit/requests/api.
+  `docs/CODEMAP.md` and `scripts/check_backend_conformance.py` (now locating
+  call edges across split modules) track the new boundaries.
+- **Test-only hooks gated to a `.Test` batch.** All test-only `@c_fn` adapters
+  moved to `instantwm/backend/*_test_hooks.blood` files (`drm_host_test_hooks`
+  and `hostwin_test_hooks` plus the smaller host modules). The `test_hooks`
+  batch is marked `.Test`; production builds skip these files and their C ABI
+  symbols. `scripts/check_package_layout.py` (run by `check_static.py`) fails
+  if test-named hooks return to production files or test hook files leave the
+  test batch.
+- **Generated C-record mirrors.** `scripts/generate_host_fields.py` now emits
+  field-offset helpers plus `surface_host_fields_generated.blood` (pending/cache
+  read/write mirrors validated field-for-field against `SurfacePendingState`
+  and `SubsurfaceCacheState`) and `tablet_host_fields_generated.blood`
+  (owned table/impl/listener allocation and free lists validated against every
+  `u64` field of `TabletHostState`). `data_host.blood` and
+  `input_ext_host.blood` use generated field addresses/offsets instead of
+  hand-maintained `Xwl.clip`/`WmwlKbd.link` offsets. Adding a field without
+  updating its mirror now fails `--check`.
+- **Config change detectors consolidated.** `runtime/config_digest.blood` owns
+  the shared FNV/wymix helpers and a `ConfigDigest` builder; input, monitor,
+  cursor and font modules derive their fingerprint and allocation-free hash
+  from one field traversal each, removing the duplicated textual/hash field
+  lists.
+- **Native test clients moved out of production C sources.** The 28
+  `*_tests.c` clients moved to the workspace `testclients/` package (a
+  `test_deps` entry for `instantwm`), with all test `extern service` wrappers
+  in `testclients/clients.blood`. Production `instantwm/package.blood` no
+  longer lists test clients in `c_sources`, and `scripts/check_package_layout.py`
+  pins the package/client boundary and workspace membership.

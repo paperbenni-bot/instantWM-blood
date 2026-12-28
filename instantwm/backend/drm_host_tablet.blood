@@ -1,0 +1,304 @@
+namespace instantwm
+
+// Ownership: tablet tool/pad translation from libinput to wayland_tablet.
+
+// ---------------------------------------------------------------------------
+// Tablet tool/pad translation (libinput -> wayland_tablet)
+// ---------------------------------------------------------------------------
+
+fn drm_wl_fixed_from_double(value: f64) -> i32 {
+    let scaled = value * 256.0
+    let rounded = if scaled >= 0.0 {
+        (scaled + 0.5).to_i64()
+    } else {
+        (scaled - 0.5).to_i64()
+    }
+    rounded.to_i32()
+}
+
+fn drm_tablet_deg_fixed(deg: f64) -> i32 needs { DrmNative } {
+    drm_wl_fixed_from_double(DrmNative.wmwl_tablet_degrees(deg))
+}
+
+fn drm_tablet_ring_angle_fixed(deg: f64) -> i32 needs { DrmNative } {
+    drm_wl_fixed_from_double(DrmNative.wmwl_tablet_ring_degrees(deg))
+}
+
+fn drm_tablet_axis_f64(
+    layout_x: i32, layout_y: i32, layout_w: i32, layout_h: i32,
+    nx: f64, ny: f64,
+) -> (f64, f64) needs { DrmNative } {
+    let x = DrmNative.wmwl_tablet_axis(layout_x, layout_w, nx)
+    let y = DrmNative.wmwl_tablet_axis(layout_y, layout_h, ny)
+    (x, y)
+}
+
+fn drm_tablet_dev_slot(d: u64, dev: u64, create: bool) -> i32 needs { std.Unsafe } {
+    let count = drm_wget_i32(d, ST_TABLET_DEV_COUNT)
+    let i: i32 = 0i32
+    while i < count {
+        let rec = drm_tablet_dev_get(d, i.to_u64())
+        if rec.dev == dev { return i }
+        i += 1i32
+    }
+    if !create { return -1i32 }
+    let mut_slot: i32 = -1i32
+    i = 0i32
+    while i < count {
+        let rec = drm_tablet_dev_get(d, i.to_u64())
+        if rec.dev == 0u64 {
+            mut_slot = i
+            break
+        }
+        i += 1i32
+    }
+    if mut_slot < 0i32 {
+        if count.to_u64() >= DRM_MAX_DEVICES { return -1i32 }
+        mut_slot = count
+        drm_wset_i32(d, ST_TABLET_DEV_COUNT, count + 1i32)
+    }
+    let rec = DrmHostTabletDev.zero()
+    rec.dev = dev
+    rec.tablet_idx = -1i32
+    rec.pad_idx = -1i32
+    drm_tablet_dev_set(d, mut_slot.to_u64(), rec)
+    mut_slot
+}
+
+fn drm_tablet_bus_type(dev: u64) -> u32 needs { DrmNative, std.Unsafe } {
+    let ud = DrmNative.libinput_device_get_udev_device(dev)
+    if ud == 0u64 { return 0u32 }
+    let bus = DrmNative.udev_device_get_property_value(
+        ud, std.ffi.CStr.as_ptr(c"ID_BUS"),
+    )
+    let mut_out: u32 = 0u32
+    if bus != 0u64 {
+        let len = drm_cstr_len(bus)
+        mut_out = DrmNative.wmwl_tablet_bus(bus, len)
+    }
+    let _ = DrmNative.udev_device_unref(ud)
+    mut_out
+}
+
+fn drm_tablet_register_device(d: u64, dev: u64) needs { DrmNative, std.Unsafe } {
+    let tool_cap = DrmNative.libinput_device_has_capability(dev, LIBINPUT_CAP_TABLET_TOOL) != 0i32
+    let pad_cap = DrmNative.libinput_device_has_capability(dev, LIBINPUT_CAP_TABLET_PAD) != 0i32
+    if !tool_cap && !pad_cap { return }
+    let slot_idx = drm_tablet_dev_slot(d, dev, true)
+    if slot_idx < 0i32 { return }
+    let slot = drm_tablet_dev_get(d, slot_idx.to_u64())
+    let sysname = DrmNative.libinput_device_get_sysname(dev)
+    let name = DrmNative.libinput_device_get_name(dev)
+    let host = DrmNative.host_handle()
+    if slot.tablet_idx < 0i32 && tool_cap {
+        let path = if sysname != 0u64 { sysname } else { std.ffi.CStr.as_ptr(c"") }
+        slot.tablet_idx = DrmNative.host_tablet_add(
+            host, name, DrmNative.libinput_device_get_id_vendor(dev),
+            DrmNative.libinput_device_get_id_product(dev), path,
+            drm_tablet_bus_type(dev),
+        )
+    }
+    if slot.pad_idx < 0i32 && pad_cap {
+        let buttons = DrmNative.libinput_device_tablet_pad_get_num_buttons(dev).to_u32()
+        let rings = DrmNative.libinput_device_tablet_pad_get_num_rings(dev)
+        let strips = DrmNative.libinput_device_tablet_pad_get_num_strips(dev)
+        let path = if sysname != 0u64 { sysname } else { std.ffi.CStr.as_ptr(c"") }
+        slot.pad_idx = DrmNative.host_tablet_pad_add(
+            host, path, buttons, if rings > 0i32 { 1i32 } else { 0i32 },
+            if strips > 0i32 { 1i32 } else { 0i32 }, 0i32,
+        )
+        slot.pad_mode = 0u32
+        slot.pad_mode_valid = 0i32
+    }
+    drm_tablet_dev_set(d, slot_idx.to_u64(), slot)
+}
+
+fn drm_tablet_unregister_device(d: u64, dev: u64) needs { DrmNative, std.Unsafe } {
+    let slot_idx = drm_tablet_dev_slot(d, dev, false)
+    if slot_idx < 0i32 { return }
+    let slot = drm_tablet_dev_get(d, slot_idx.to_u64())
+    let host = DrmNative.host_handle()
+    if slot.tablet_idx >= 0i32 {
+        let count = drm_wget_i32(d, ST_TABLET_TOOL_COUNT)
+        let i: i32 = 0i32
+        while i < count {
+            let e = drm_tool_get(d, i.to_u64())
+            if e.tablet_idx == slot.tablet_idx {
+                if e.host_idx >= 0i32 { DrmNative.host_tablet_tool_remove(host, e.host_idx) }
+                e.tool = 0u64
+                e.host_idx = -1i32
+                e.tablet_idx = -1i32
+                drm_tool_set(d, i.to_u64(), e)
+            }
+            i += 1i32
+        }
+        DrmNative.host_tablet_remove(host, slot.tablet_idx)
+    }
+    if slot.pad_idx >= 0i32 { DrmNative.host_tablet_pad_remove(host, slot.pad_idx) }
+    slot.dev = 0u64
+    slot.tablet_idx = -1i32
+    slot.pad_idx = -1i32
+    drm_tablet_dev_set(d, slot_idx.to_u64(), slot)
+}
+
+fn drm_tablet_tool_ensure(d: u64, dev: u64, tool: u64) -> i32 needs { DrmNative, std.Unsafe } {
+    if dev == 0u64 || tool == 0u64 { return -1i32 }
+    let count = drm_wget_i32(d, ST_TABLET_TOOL_COUNT)
+    let i: i32 = 0i32
+    while i < count {
+        let e = drm_tool_get(d, i.to_u64())
+        if e.tool == tool && e.host_idx >= 0i32 { return e.host_idx }
+        i += 1i32
+    }
+    let slot_idx = drm_tablet_dev_slot(d, dev, true)
+    if slot_idx < 0i32 { return -1i32 }
+    let mut_slot = drm_tablet_dev_get(d, slot_idx.to_u64())
+    if mut_slot.tablet_idx < 0i32 {
+        drm_tablet_register_device(d, dev)
+        mut_slot = drm_tablet_dev_get(d, slot_idx.to_u64())
+        if mut_slot.tablet_idx < 0i32 { return -1i32 }
+    }
+    let li_type = DrmNative.libinput_tablet_tool_get_type(tool).to_u32()
+    let serial = DrmNative.libinput_tablet_tool_get_serial(tool)
+    let tool_id = DrmNative.libinput_tablet_tool_get_tool_id(tool)
+    let caps = DrmNative.wmwl_tablet_caps(
+        if DrmNative.libinput_tablet_tool_has_tilt(tool) != 0i32 { 1u32 } else { 0u32 },
+        if DrmNative.libinput_tablet_tool_has_pressure(tool) != 0i32 { 1u32 } else { 0u32 },
+        if DrmNative.libinput_tablet_tool_has_distance(tool) != 0i32 { 1u32 } else { 0u32 },
+        if DrmNative.libinput_tablet_tool_has_rotation(tool) != 0i32 { 1u32 } else { 0u32 },
+        if DrmNative.libinput_tablet_tool_has_slider(tool) != 0i32 { 1u32 } else { 0u32 },
+        if DrmNative.libinput_tablet_tool_has_wheel(tool) != 0i32 { 1u32 } else { 0u32 },
+    )
+    i = 0i32
+    while i < count {
+        let e = drm_tool_get(d, i.to_u64())
+        if e.host_idx < 0i32 || e.tablet_idx != mut_slot.tablet_idx {
+            i += 1i32
+            continue
+        }
+        if e.li_type == li_type && e.serial == serial && e.tool_id == tool_id {
+            e.tool = tool
+            drm_tool_set(d, i.to_u64(), e)
+            return e.host_idx
+        }
+        i += 1i32
+    }
+    let host = DrmNative.host_handle()
+    let host_idx = DrmNative.host_tablet_tool_add(
+        host, DrmNative.wmwl_tablet_type(li_type), serial, tool_id, caps,
+    )
+    if host_idx < 0i32 { return -1i32 }
+    if count.to_u64() < DRM_MAX_TABLET_TOOLS {
+        let e = DrmHostToolEntry.zero()
+        e.tool = tool
+        e.host_idx = host_idx
+        e.tablet_idx = mut_slot.tablet_idx
+        e.li_type = li_type
+        e.serial = serial
+        e.tool_id = tool_id
+        drm_tool_set(d, count.to_u64(), e)
+        drm_wset_i32(d, ST_TABLET_TOOL_COUNT, count + 1i32)
+    }
+    host_idx
+}
+
+fn drm_tablet_tool_forget_pointer(host_idx: i32) needs {
+    BloodGlobals, DrmNative, std.Unsafe,
+} {
+    let d = drm_root_prod()
+    if d == 0u64 { return }
+    let count = drm_wget_i32(d, ST_TABLET_TOOL_COUNT)
+    let i: i32 = 0i32
+    while i < count {
+        let e = drm_tool_get(d, i.to_u64())
+        if e.host_idx == host_idx {
+            e.tool = 0u64
+            drm_tool_set(d, i.to_u64(), e)
+        }
+        i += 1i32
+    }
+}
+
+fn drm_tablet_send_axes(
+    host: u64, tool_idx: i32, time: u32, mask: u32,
+    pressure: u32, distance: u32, tilt_x: i32, tilt_y: i32,
+    rotation: i32, slider: i32, wheel_deg: i32, wheel_clicks: i32,
+) needs { DrmNative } {
+    if (mask & 1u32) != 0u32 { DrmNative.host_tablet_tool_pressure(host, tool_idx, pressure) }
+    if (mask & 2u32) != 0u32 { DrmNative.host_tablet_tool_distance(host, tool_idx, distance) }
+    if (mask & 4u32) != 0u32 { DrmNative.host_tablet_tool_tilt(host, tool_idx, tilt_x, tilt_y) }
+    if (mask & 8u32) != 0u32 { DrmNative.host_tablet_tool_rotation(host, tool_idx, rotation) }
+    if (mask & 16u32) != 0u32 { DrmNative.host_tablet_tool_slider(host, tool_idx, slider) }
+    if (mask & 32u32) != 0u32 { DrmNative.host_tablet_tool_wheel(host, tool_idx, wheel_deg, wheel_clicks) }
+    DrmNative.host_tablet_tool_frame(host, tool_idx, time)
+}
+
+fn drm_tablet_tip_event(host: u64, tool_idx: i32, down: bool, time: u32) needs { DrmNative } {
+    if down {
+        DrmNative.host_tablet_tool_down(host, tool_idx, time)
+    } else {
+        DrmNative.host_tablet_tool_up(host, tool_idx, time)
+    }
+    DrmNative.host_tablet_tool_frame(host, tool_idx, time)
+}
+
+fn drm_tablet_button_event(
+    host: u64, tool_idx: i32, button: u32, pressed: bool, time: u32,
+) needs { DrmNative } {
+    DrmNative.host_tablet_tool_button(
+        host, tool_idx, button, if pressed { 1i32 } else { 0i32 },
+    )
+    DrmNative.host_tablet_tool_frame(host, tool_idx, time)
+}
+
+fn drm_tablet_pad_ring_event(
+    host: u64, pad_idx: i32, source: i32, pos: f64, time: u32,
+) needs { DrmNative } {
+    if pos < 0.0 {
+        DrmNative.host_tablet_pad_ring_stop(host, pad_idx)
+    } else {
+        DrmNative.host_tablet_pad_ring_source(
+            host, pad_idx, DrmNative.wmwl_tablet_source(source.to_u32()),
+        )
+        DrmNative.host_tablet_pad_ring_angle(
+            host, pad_idx, drm_tablet_ring_angle_fixed(pos),
+        )
+    }
+    DrmNative.host_tablet_pad_ring_frame(host, pad_idx, time)
+}
+
+fn drm_tablet_pad_strip_event(
+    host: u64, pad_idx: i32, source: i32, pos: f64, time: u32,
+) needs { DrmNative } {
+    if pos < 0.0 {
+        DrmNative.host_tablet_pad_strip_stop(host, pad_idx)
+    } else {
+        DrmNative.host_tablet_pad_strip_source(
+            host, pad_idx, DrmNative.wmwl_tablet_source(source.to_u32()),
+        )
+        DrmNative.host_tablet_pad_strip_position(
+            host, pad_idx, DrmNative.wmwl_tablet_unit(pos),
+        )
+    }
+    DrmNative.host_tablet_pad_strip_frame(host, pad_idx, time)
+}
+
+fn drm_tablet_pad_sync_mode(
+    d: u64, slot_idx: i32, pe: u64, time: u32,
+) needs { DrmNative, std.Unsafe } {
+    if slot_idx < 0i32 { return }
+    let slot = drm_tablet_dev_get(d, slot_idx.to_u64())
+    if slot.pad_idx < 0i32 { return }
+    let grp = DrmNative.libinput_event_tablet_pad_get_mode_group(pe)
+    let mode = if grp != 0u64 {
+        DrmNative.libinput_tablet_pad_mode_group_get_mode(grp)
+    } else {
+        DrmNative.libinput_event_tablet_pad_get_mode(pe)
+    }
+    if slot.pad_mode_valid == 0i32 || slot.pad_mode != mode {
+        slot.pad_mode = mode
+        slot.pad_mode_valid = 1i32
+        drm_tablet_dev_set(d, slot_idx.to_u64(), slot)
+        DrmNative.host_tablet_pad_mode(DrmNative.host_handle(), slot.pad_idx, time, mode)
+    }
+}

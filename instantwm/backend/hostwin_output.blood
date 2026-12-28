@@ -1,0 +1,693 @@
+namespace instantwm
+
+// Owns host xdg configure/close, output scale/membership refresh, and
+// parent output/seat/keyboard/pointer/touch listener callbacks.
+
+// ---------------------------------------------------------------------------
+// Host xdg configure/close, output scale and parent listeners
+// ---------------------------------------------------------------------------
+
+fn hw_apply_toplevel_configure_impl(h: u64, w: i32, ht: i32) -> i32 needs {
+    HostwinCHost, HostFieldAccessors, WlProxyDirect, std.Unsafe,
+} {
+    if h == 0u64 { return 0i32 }
+    let cw = hw_u64_to_i32(hostfield_get_WmwlHost_width(h))
+    let ch = hw_u64_to_i32(hostfield_get_WmwlHost_height(h))
+    let plan = hostwin_size_plan(cw, ch, w, ht)
+    if plan.changed == 0u32 { return 0i32 }
+    hostfield_set_WmwlHost_width(h, host_i32_bits(plan.width))
+    hostfield_set_WmwlHost_height(h, host_i32_bits(plan.height))
+    let eglwin = hostfield_get_WmwlHost_host_egl_window(h)
+    if eglwin != 0u64 {
+        WlProxyDirect.egl_window_resize(
+            eglwin, plan.width, plan.height, 0i32, 0i32,
+        )
+    }
+    HostwinCHost.output_send_mode(h)
+    HostwinCHost.xdg_outputs_update(h)
+    let ev = HostwinCHost.event_new(HW_WM_EVENT_RANDR_NOTIFY, 0u32)
+    ev.w = plan.width
+    ev.h = plan.height
+    HostwinCHost.wmwl_push_event_activation(h, move ev)
+    HostwinCHost.mark_dirty(h)
+    1i32
+}
+
+fn hw_request_close_impl(h: u64) -> i32 needs {
+    HostwinCHost, HostFieldAccessors, std.Unsafe,
+} {
+    if h == 0u64 { return 0i32 }
+    let closed = hostfield_get_WmwlHost_host_closed(h).to_u32() != 0u32
+    if !hostwin_close_should_emit(closed) { return 0i32 }
+    hostfield_set_WmwlHost_host_closed(h, 1u64)
+    let ev = HostwinCHost.event_new(HW_WM_EVENT_HOST_CLOSED, 0u32)
+    HostwinCHost.wmwl_push_event_activation(h, move ev)
+    1i32
+}
+
+fn hw_window_sync_output_impl(h: u64) needs {
+    HostFieldAccessors, WlProxyDirect, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let surface = hostfield_get_WmwlHost_host_surface(h)
+    if surface != 0u64 {
+        hw_wl_surface_set_buffer_scale(surface, 1i32)
+    }
+    let eglwin = hostfield_get_WmwlHost_host_egl_window(h)
+    let w = hw_u64_to_i32(hostfield_get_WmwlHost_width(h))
+    let ht = hw_u64_to_i32(hostfield_get_WmwlHost_height(h))
+    if eglwin != 0u64 && w > 0i32 && ht > 0i32 {
+        WlProxyDirect.egl_window_resize(eglwin, w, ht, 0i32, 0i32)
+    }
+}
+
+fn hw_refresh_scale_impl(h: u64) needs {
+    HostwinCHost, HostFieldAccessors, WlServerDirect, WlProxyDirect,
+    std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let head = hostfield_addr_WmwlHost_host_outputs(h)
+    let link_off = hostfield_addr_WmwlParentOutput_link(0u64)
+    let has_surface = hostfield_get_WmwlHost_host_surface(h) != 0u64
+    let factor: i32 = 0i32
+    let seen = false
+    let link = hw_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = hw_list_read(link, 1u64)
+        let output = link - link_off
+        let entered = hw_u64_to_i32(
+            hostfield_get_WmwlParentOutput_entered(output),
+        ) != 0i32
+        let scale = hw_u64_to_i32(
+            hostfield_get_WmwlParentOutput_scale(output),
+        )
+        let (nf, ns) = hostwin_scale_admit(
+            has_surface, seen, entered, scale, factor,
+        )
+        factor = nf
+        seen = ns
+        link = next
+    }
+    if factor <= 0i32 { return }
+    let current_milli = hw_u64_to_i32(
+        hostfield_get_WmwlHost_scale_milli(h),
+    )
+    let (next_milli, changed) = hostwin_scale_commit(current_milli, factor)
+    if !changed { return }
+    hostfield_set_WmwlHost_scale_milli(h, host_i32_bits(next_milli))
+    hostfield_set_WmwlHost_scale(h, host_i32_bits(factor))
+    HostwinCHost.wmwl_fractional_scale_update_all(h)
+    HostwinCHost.surface_preferred_update_all(h)
+    let or_head = hostfield_addr_WmwlHost_output_resources(h)
+    let or_off = hostfield_addr_WmwlOutputRes_link(0u64)
+    let or_link = hw_list_read(or_head, 1u64)
+    while or_link != 0u64 && or_link != or_head {
+        let next = hw_list_read(or_link, 1u64)
+        let or = or_link - or_off
+        let res = hostfield_get_WmwlOutputRes_resource(or)
+        if res != 0u64 {
+            let ver = WlServerDirect.resource_get_version(
+                wire_resource_of(res),
+            ).to_u32()
+            if ver >= 2u32 {
+                let wr = wire_resource_of(res)
+                wl_event_uint(wr, 3u32, factor.to_u32())
+                let _ = wl_event_word(wr, 2u32, 0u64)
+            }
+        }
+        or_link = next
+    }
+    HostwinCHost.image_capture_output_changed(h)
+    HostwinCHost.xdg_outputs_update(h)
+    HostwinCHost.output_heads_broadcast(h)
+    let w = hw_u64_to_i32(hostfield_get_WmwlHost_width(h))
+    let ht = hw_u64_to_i32(hostfield_get_WmwlHost_height(h))
+    let ev = HostwinCHost.event_new(HW_WM_EVENT_RANDR_NOTIFY, 0u32)
+    ev.w = w
+    ev.h = ht
+    HostwinCHost.wmwl_push_event_activation(h, move ev)
+    HostwinCHost.mark_dirty(h)
+}
+
+fn hw_parent_output_scale_impl(output: u64, factor: i32) needs {
+    HostFieldAccessors, HostwinCHost, WlServerDirect, WlProxyDirect,
+    std.Unsafe,
+} {
+    if output == 0u64 { return }
+    let h = hostfield_get_WmwlParentOutput_host(output)
+    if h == 0u64 { return }
+    if !hostwin_scale_valid(factor) { return }
+    hostfield_set_WmwlParentOutput_scale(output, host_i32_bits(factor))
+    hw_refresh_scale_impl(h)
+}
+
+fn hw_parent_output_membership_impl(
+    h: u64, proxy: u64, entered: i32,
+) needs {
+    HostFieldAccessors, HostwinCHost, WlServerDirect, WlProxyDirect,
+    std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let head = hostfield_addr_WmwlHost_host_outputs(h)
+    let link_off = hostfield_addr_WmwlParentOutput_link(0u64)
+    let link = hw_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = hw_list_read(link, 1u64)
+        let output = link - link_off
+        if hostfield_get_WmwlParentOutput_proxy(output) == proxy {
+            hostfield_set_WmwlParentOutput_entered(output, host_i32_bits(entered))
+            hw_refresh_scale_impl(h)
+            return
+        }
+        link = next
+    }
+}
+
+@c_fn("host_refresh_scale")
+pub fn host_refresh_scale_entry(h: u64) {
+    provide {
+        HostwinCHost, HostFieldAccessors, WlServerDirect, WlProxyDirect,
+        std.Unsafe,
+    } {
+        hw_refresh_scale_impl(h)
+    }
+}
+
+@c_fn("host_parent_output_scale")
+pub fn host_parent_output_scale_entry(output: u64, factor: i32) {
+    provide {
+        HostFieldAccessors, HostwinCHost, WlServerDirect, WlProxyDirect,
+        std.Unsafe,
+    } {
+        hw_parent_output_scale_impl(output, factor)
+    }
+}
+
+@c_fn("host_parent_output_membership")
+pub fn host_parent_output_membership_entry(h: u64, proxy: u64, entered: i32) {
+    provide {
+        HostFieldAccessors, HostwinCHost, WlServerDirect, WlProxyDirect,
+        std.Unsafe,
+    } {
+        hw_parent_output_membership_impl(h, proxy, entered)
+    }
+}
+
+@c_fn("host_apply_toplevel_configure")
+pub fn host_apply_toplevel_configure_entry(h: u64, w: i32, ht: i32) -> i32 {
+    provide {
+        HostwinCHost, HostFieldAccessors, WlProxyDirect, std.Unsafe,
+    } {
+        hw_apply_toplevel_configure_impl(h, w, ht)
+    }
+}
+
+@c_fn("host_request_close")
+pub fn host_request_close_entry(h: u64) -> i32 {
+    provide { HostwinCHost, HostFieldAccessors, std.Unsafe } {
+        hw_request_close_impl(h)
+    }
+}
+
+@c_fn("host_window_sync_output")
+pub fn host_window_sync_output_entry(h: u64) {
+    provide { HostFieldAccessors, WlProxyDirect, std.Unsafe } {
+        hw_window_sync_output_impl(h)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_surface_enter")
+pub fn hostwin_cb_surface_enter(data: u64, _surface: u64, proxy: u64) {
+    provide {
+        HostFieldAccessors, HostwinCHost, WlServerDirect, WlProxyDirect,
+        std.Unsafe,
+    } {
+        hw_parent_output_membership_impl(data, proxy, 1i32)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_surface_leave")
+pub fn hostwin_cb_surface_leave(data: u64, _surface: u64, proxy: u64) {
+    provide {
+        HostFieldAccessors, HostwinCHost, WlServerDirect, WlProxyDirect,
+        std.Unsafe,
+    } {
+        hw_parent_output_membership_impl(data, proxy, 0i32)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_output_scale")
+pub fn hostwin_cb_output_scale(data: u64, _proxy: u64, factor: i32) {
+    provide {
+        HostFieldAccessors, HostwinCHost, WlServerDirect, WlProxyDirect,
+        std.Unsafe,
+    } {
+        hw_parent_output_scale_impl(data, factor)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_output_geometry")
+pub fn hostwin_cb_output_geometry(
+    _data: u64, _proxy: u64, _x: i32, _y: i32, _pw: i32, _ph: i32,
+    _subpixel: i32, _make: u64, _model: u64, _transform: i32,
+) {
+}
+
+@c_fn("wmwl_hostwin_cb_output_mode")
+pub fn hostwin_cb_output_mode(
+    _data: u64, _proxy: u64, _flags: u32, _w: i32, _h: i32, _refresh: i32,
+) {
+}
+
+@c_fn("wmwl_hostwin_cb_output_done")
+pub fn hostwin_cb_output_done(_data: u64, _proxy: u64) {
+}
+
+@c_fn("wmwl_hostwin_cb_output_name")
+pub fn hostwin_cb_output_name(_data: u64, _proxy: u64, _name: u64) {
+}
+
+@c_fn("wmwl_hostwin_cb_output_description")
+pub fn hostwin_cb_output_description(_data: u64, _proxy: u64, _desc: u64) {
+}
+
+@c_fn("wmwl_hostwin_cb_xdg_wm_base_ping")
+pub fn hostwin_cb_xdg_wm_base_ping(_data: u64, base: u64, serial: u32) {
+    provide { WlProxyDirect, std.Unsafe } {
+        hw_xdg_wm_base_pong(base, serial)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_xdg_surface_configure")
+pub fn hostwin_cb_xdg_surface_configure(data: u64, xs: u64, serial: u32) {
+    provide { HostFieldAccessors, WlProxyDirect, std.Unsafe } {
+        hw_xdg_surface_ack_configure(xs, serial)
+        hostfield_set_WmwlHost_host_configured(data, 1u64)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_xdg_toplevel_configure")
+pub fn hostwin_cb_xdg_toplevel_configure(
+    data: u64, _tl: u64, w: i32, ht: i32, _states: u64,
+) {
+    provide {
+        HostwinCHost, HostFieldAccessors, WlProxyDirect, std.Unsafe,
+    } {
+        let _ = hw_apply_toplevel_configure_impl(data, w, ht)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_xdg_toplevel_close")
+pub fn hostwin_cb_xdg_toplevel_close(data: u64, _tl: u64) {
+    provide { HostwinCHost, HostFieldAccessors, std.Unsafe } {
+        let _ = hw_request_close_impl(data)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_xdg_toplevel_configure_bounds")
+pub fn hostwin_cb_xdg_toplevel_configure_bounds(
+    _data: u64, _tl: u64, _w: i32, _h: i32,
+) {
+}
+
+@c_fn("wmwl_hostwin_cb_xdg_toplevel_wm_capabilities")
+pub fn hostwin_cb_xdg_toplevel_wm_capabilities(
+    _data: u64, _tl: u64, _caps: u64,
+) {
+}
+
+// --- parent seat/keyboard/pointer/touch listeners ---
+
+fn hw_seat_capabilities_impl(h: u64, seat: u64, caps: u32) needs {
+    HostFieldAccessors, HostwinCHost, HostwinSymbols, WlProxyDirect,
+    WlServerDirect, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    hostfield_set_WmwlHost_host_seat_caps(h, caps.to_u64())
+    let has_kb = hostfield_get_WmwlHost_host_keyboard(h) != 0u64
+    let has_ptr = hostfield_get_WmwlHost_host_pointer(h) != 0u64
+    let has_touch = hostfield_get_WmwlHost_host_touch(h) != 0u64
+    let plan = hostwin_seat_plan(caps, has_kb, has_ptr, has_touch)
+    let touch = (plan & HOSTWIN_SEAT_ACT_TOUCH) != 0u32
+    hostfield_set_WmwlHost_touch_available(
+        h, if touch { 1u64 } else { 0u64 },
+    )
+    let st = hw_state_listeners()
+    if (plan & HOSTWIN_SEAT_ACT_CREATE_KEYBOARD) != 0u32 {
+        let kb = hw_seat_get_keyboard(seat)
+        hostfield_set_WmwlHost_host_keyboard(h, kb)
+        if kb != 0u64 && st.keyboard_listener != 0u64 {
+            let _ = WlProxyDirect.proxy_add_listener(
+                kb, st.keyboard_listener, h,
+            )
+        }
+    }
+    if (plan & HOSTWIN_SEAT_ACT_CREATE_POINTER) != 0u32 {
+        let ptr = hw_seat_get_pointer(seat)
+        hostfield_set_WmwlHost_host_pointer(h, ptr)
+        if ptr != 0u64 && st.pointer_listener != 0u64 {
+            let _ = WlProxyDirect.proxy_add_listener(
+                ptr, st.pointer_listener, h,
+            )
+        }
+    }
+    if (plan & HOSTWIN_SEAT_ACT_CREATE_TOUCH) != 0u32 {
+        let touch_proxy = hw_seat_get_touch(seat)
+        hostfield_set_WmwlHost_host_touch(h, touch_proxy)
+        if touch_proxy != 0u64 && st.touch_listener != 0u64 {
+            let _ = WlProxyDirect.proxy_add_listener(
+                touch_proxy, st.touch_listener, h,
+            )
+        }
+    }
+    if (plan & HOSTWIN_SEAT_ACT_UPDATE_SEAT) != 0u32 {
+        HostwinCHost.seat_capabilities_update(h)
+    }
+    if (plan & HOSTWIN_SEAT_ACT_ATTACH_GESTURES) != 0u32 {
+        HostwinCHost.gestures_host_attach(
+            h, hostfield_get_WmwlHost_host_pointer(h),
+        )
+    }
+    if (plan & HOSTWIN_SEAT_ACT_ATTACH_TABLET) != 0u32 {
+        HostwinCHost.tablet_host_attach(h)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_seat_capabilities")
+pub fn hostwin_cb_seat_capabilities(data: u64, seat: u64, caps: u32) {
+    provide {
+        HostFieldAccessors, HostwinCHost, HostwinSymbols, WlProxyDirect,
+        WlServerDirect, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        hw_seat_capabilities_impl(data, seat, caps)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_seat_name")
+pub fn hostwin_cb_seat_name(_data: u64, _seat: u64, _name: u64) {
+}
+
+@c_fn("wmwl_hostwin_cb_kb_keymap")
+pub fn hostwin_cb_kb_keymap(
+    data: u64, _kb: u64, format: u32, fd: i32, size: u32,
+) {
+    provide {
+        HostwinCHost, HostwinLibc, HostwinXkb, HostFieldAccessors,
+        WlServerDirect, std.Unsafe,
+    } {
+        let h = data
+        if format != HW_WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || size == 0u32 {
+            let _ = HostwinLibc.close(fd)
+            return
+        }
+        if hostfield_get_WmwlHost_xkb_layout_configured(h).to_u32() != 0u32 {
+            let _ = HostwinLibc.close(fd)
+            return
+        }
+        let map = HostwinLibc.mmap(
+            0u64, size.to_u64(), HW_PROT_READ, HW_MAP_PRIVATE, fd, 0i64,
+        )
+        let _ = HostwinLibc.close(fd)
+        if map < 0i64 { return }
+        let ctx = hostfield_get_WmwlHost_xkb_ctx(h)
+        let km = HostwinXkb.keymap_new_from_string(
+            ctx, map.to_u64(), HW_WL_XKB_KEYMAP_FORMAT_TEXT_V1,
+            HW_WL_XKB_KEYMAP_COMPILE_NO_FLAGS,
+        )
+        let _ = HostwinLibc.munmap(map.to_u64(), size.to_u64())
+        if km != 0u64 {
+            HostwinCHost.keymap_set(h, km)
+            let head = hostfield_addr_WmwlHost_keyboard_resources(h)
+            let link_off = hostfield_addr_WmwlKbd_link(0u64)
+            let link = hw_list_read(head, 1u64)
+            while link != 0u64 && link != head {
+                let next = hw_list_read(link, 1u64)
+                let k = link - link_off
+                let res = hostfield_get_WmwlKbd_resource(k)
+                if res != 0u64 {
+                    HostwinCHost.send_keymap_to(h, res)
+                }
+                link = next
+            }
+            HostwinCHost.im_keyboard_grab_keymap(h)
+        }
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_kb_enter")
+pub fn hostwin_cb_kb_enter(
+    _data: u64, _kb: u64, _serial: u32, _surface: u64, _keys: u64,
+) {
+}
+
+@c_fn("wmwl_hostwin_cb_kb_leave")
+pub fn hostwin_cb_kb_leave(
+    _data: u64, _kb: u64, _serial: u32, _surface: u64,
+) {
+}
+
+@c_fn("wmwl_hostwin_cb_kb_key")
+pub fn hostwin_cb_kb_key(
+    data: u64, _kb: u64, _serial: u32, _time: u32, key: u32, state: u32,
+) {
+    provide { std.Unsafe } {
+      provide {
+        HostwinCHost, HostwinCompatGlobals, HostwinHookIndirect,
+        HostFieldAccessors, WlHeap, WlServerDirect, HostwinLibc,
+        HostwinXkb, WlProxyDirect,
+      } {
+        let pressed = if state == HW_WL_KEYBOARD_KEY_STATE_PRESSED { 1i32 } else { 0i32 }
+        hw_host_key_impl(data, key, pressed)
+      }
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_kb_modifiers")
+pub fn hostwin_cb_kb_modifiers(
+    data: u64, _kb: u64, _serial: u32, depressed: u32, latched: u32,
+    locked: u32, group: u32,
+) {
+    provide {
+        HostwinCHost, HostFieldAccessors, HostwinXkb, std.Unsafe,
+    } {
+        let h = data
+        hostfield_set_WmwlHost_mods_depressed(h, depressed.to_u64())
+        hostfield_set_WmwlHost_mods_latched(h, latched.to_u64())
+        hostfield_set_WmwlHost_mods_locked(h, locked.to_u64())
+        hostfield_set_WmwlHost_mods_group(h, group.to_u64())
+        let st = hostfield_get_WmwlHost_xkb_state(h)
+        if st != 0u64 {
+            let _ = HostwinXkb.state_update_mask(
+                st, depressed, latched, locked, 0u32, 0u32, group,
+            )
+        }
+        HostwinCHost.modifiers_send(h)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_kb_repeat_info")
+pub fn hostwin_cb_kb_repeat_info(data: u64, _kb: u64, rate: i32, delay: i32) {
+    provide { HostFieldAccessors, std.Unsafe } {
+        hostfield_set_WmwlHost_repeat_rate(data, host_i32_bits(rate))
+        hostfield_set_WmwlHost_repeat_delay(data, host_i32_bits(delay))
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_ptr_enter")
+pub fn hostwin_cb_ptr_enter(
+    data: u64, _ptr: u64, serial: u32, _surface: u64, sx: i32, sy: i32,
+) {
+    provide { std.Unsafe } {
+      provide {
+        HostwinCHost, HostwinCompatGlobals, HostwinHookIndirect,
+        HostwinLibc, HostFieldAccessors, WlProxyDirect, WlServerDirect,
+        WlHeap,
+      } {
+        let h = data
+        hostfield_set_WmwlHost_host_pointer_enter_serial(h, serial.to_u64())
+        hostfield_set_WmwlHost_host_cursor_hidden(h, 0u64)
+        hw_host_ensure_cursor_impl(h)
+        hw_host_pointer_parent_motion_impl(
+            h, hw_wl_fixed_to_double(sx), hw_wl_fixed_to_double(sy),
+        )
+      }
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_ptr_leave")
+pub fn hostwin_cb_ptr_leave(
+    _data: u64, _ptr: u64, _serial: u32, _surface: u64,
+) {
+}
+
+@c_fn("wmwl_hostwin_cb_ptr_motion")
+pub fn hostwin_cb_ptr_motion(
+    data: u64, _ptr: u64, _time: u32, sx: i32, sy: i32,
+) {
+    provide {
+        HostwinCHost, HostFieldAccessors, WlProxyDirect, WlServerDirect,
+        WlHeap, std.Unsafe,
+    } {
+        hw_host_pointer_parent_motion_impl(
+            data, hw_wl_fixed_to_double(sx), hw_wl_fixed_to_double(sy),
+        )
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_ptr_button")
+pub fn hostwin_cb_ptr_button(
+    data: u64, _ptr: u64, _serial: u32, _time: u32, button: u32, state: u32,
+) {
+    provide {
+        HostwinCHost, HostFieldAccessors, WlServerDirect, WlHeap,
+        WlProxyDirect, std.Unsafe,
+    } {
+        let pressed = if state == HW_WL_POINTER_BUTTON_STATE_PRESSED {
+            1i32
+        } else {
+            0i32
+        }
+        hw_host_pointer_button_impl(data, button, pressed)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_ptr_axis")
+pub fn hostwin_cb_ptr_axis(
+    data: u64, ptr: u64, time: u32, axis: u32, value: i32,
+) {
+    provide { HostwinCHost, WlProxyDirect, std.Unsafe } {
+        HostwinCHost.host_axis_add_time(data, axis, value, time)
+        if hw_proxy_version(ptr) < 5u32 {
+            HostwinCHost.host_axis_frame(data)
+        }
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_ptr_frame")
+pub fn hostwin_cb_ptr_frame(data: u64, _ptr: u64) {
+    provide { HostwinCHost, std.Unsafe } {
+        HostwinCHost.host_axis_frame(data)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_ptr_axis_source")
+pub fn hostwin_cb_ptr_axis_source(data: u64, _ptr: u64, source: u32) {
+    provide { HostwinCHost, std.Unsafe } {
+        HostwinCHost.host_axis_set_source(data, source)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_ptr_axis_stop")
+pub fn hostwin_cb_ptr_axis_stop(
+    data: u64, _ptr: u64, time: u32, axis: u32,
+) {
+    provide { HostwinCHost, std.Unsafe } {
+        HostwinCHost.host_axis_set_stop(data, axis, time)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_ptr_axis_discrete")
+pub fn hostwin_cb_ptr_axis_discrete(
+    data: u64, _ptr: u64, axis: u32, discrete: i32,
+) {
+    provide { HostwinCHost, std.Unsafe } {
+        HostwinCHost.host_axis_set_discrete(data, axis, discrete)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_ptr_axis_value120")
+pub fn hostwin_cb_ptr_axis_value120(
+    data: u64, _ptr: u64, axis: u32, value120: i32,
+) {
+    provide { HostwinCHost, std.Unsafe } {
+        HostwinCHost.host_axis_set_value120(data, axis, value120)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_ptr_axis_relative_direction")
+pub fn hostwin_cb_ptr_axis_relative_direction(
+    data: u64, _ptr: u64, axis: u32, direction: u32,
+) {
+    provide { HostwinCHost, std.Unsafe } {
+        HostwinCHost.host_axis_set_relative(data, axis, direction)
+    }
+}
+
+fn hw_wl_fixed_to_double(value: i32) -> f64 {
+    value.to_f64() / 256.0f64
+}
+
+fn hw_touch_parent_motion(
+    h: u64, rx: f64, ry: f64,
+) -> (f64, f64) needs { HostwinCHost } {
+    let lx = HostwinF64Box { value: rx }
+    let ly = HostwinF64Box { value: ry }
+    HostwinCHost.output_raw_to_logical(h, rx, ry, mut lx, mut ly)
+    (lx.value, ly.value)
+}
+
+@c_fn("wmwl_hostwin_cb_touch_down")
+pub fn hostwin_cb_touch_down(
+    data: u64, _touch: u64, _serial: u32, time: u32, _surface: u64,
+    id: i32, x: i32, y: i32,
+) {
+    provide { HostwinCHost, std.Unsafe } {
+        let (lx, ly) = hw_touch_parent_motion(
+            data, hw_wl_fixed_to_double(x), hw_wl_fixed_to_double(y),
+        )
+        HostwinCHost.host_touch_down(data, id, time, lx, ly)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_touch_up")
+pub fn hostwin_cb_touch_up(
+    data: u64, _touch: u64, _serial: u32, time: u32, id: i32,
+) {
+    provide { HostwinCHost, std.Unsafe } {
+        HostwinCHost.host_touch_up(data, id, time)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_touch_motion")
+pub fn hostwin_cb_touch_motion(
+    data: u64, _touch: u64, time: u32, id: i32, x: i32, y: i32,
+) {
+    provide { HostwinCHost, std.Unsafe } {
+        let (lx, ly) = hw_touch_parent_motion(
+            data, hw_wl_fixed_to_double(x), hw_wl_fixed_to_double(y),
+        )
+        HostwinCHost.host_touch_motion(data, id, time, lx, ly)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_touch_frame")
+pub fn hostwin_cb_touch_frame(data: u64, _touch: u64) {
+    provide { HostwinCHost, std.Unsafe } {
+        HostwinCHost.host_touch_frame(data)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_touch_cancel")
+pub fn hostwin_cb_touch_cancel(data: u64, _touch: u64) {
+    provide { HostwinCHost, std.Unsafe } {
+        HostwinCHost.host_touch_cancel(data)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_touch_shape")
+pub fn hostwin_cb_touch_shape(
+    data: u64, _touch: u64, id: i32, major: i32, minor: i32,
+) {
+    provide { HostwinCHost, std.Unsafe } {
+        HostwinCHost.host_touch_shape(data, id, major, minor)
+    }
+}
+
+@c_fn("wmwl_hostwin_cb_touch_orientation")
+pub fn hostwin_cb_touch_orientation(
+    data: u64, _touch: u64, id: i32, orientation: i32,
+) {
+    provide { HostwinCHost, std.Unsafe } {
+        HostwinCHost.host_touch_orientation(data, id, orientation)
+    }
+}
