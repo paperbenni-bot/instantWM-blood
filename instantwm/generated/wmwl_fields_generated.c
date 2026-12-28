@@ -9212,6 +9212,20 @@ uint64_t wmwl_field_addr_WmwlPendingKey_pressed(WmwlPendingKey *p) {
 uint64_t wmwl_field_offset_WmwlPendingKey_pressed(void) {
     return (uint64_t)offsetof(WmwlPendingKey, pressed);
 }
+uint64_t wmwl_field_get_WmwlPendingKey_time(const WmwlPendingKey *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->time, sizeof p->time < 8u ? sizeof p->time : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlPendingKey_time(WmwlPendingKey *p, uint64_t v) {
+    memcpy(&p->time, &v, sizeof p->time < 8u ? sizeof p->time : 8u);
+}
+uint64_t wmwl_field_addr_WmwlPendingKey_time(WmwlPendingKey *p) {
+    return (uint64_t)(uintptr_t)&p->time;
+}
+uint64_t wmwl_field_offset_WmwlPendingKey_time(void) {
+    return (uint64_t)offsetof(WmwlPendingKey, time);
+}
 uint64_t wmwl_field_get_WmwlPendingKey_serial(const WmwlPendingKey *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->serial, sizeof p->serial < 8u ? sizeof p->serial : 8u);

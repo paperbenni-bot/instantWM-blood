@@ -222,6 +222,7 @@ typedef struct TKbEvent {
     uint32_t kind; /* 1 = key, 2 = modifiers */
     uint32_t key;
     uint32_t state;
+    uint32_t time;
     uint32_t depressed, latched, locked, group;
 } TKbEvent;
 
@@ -722,7 +723,7 @@ static void tc_kb_leave(void *data, struct wl_keyboard *k, uint32_t serial, stru
 static void tc_kb_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t time,
                       uint32_t key, uint32_t state) {
     TClient *tc = data;
-    (void)k; (void)serial; (void)time;
+    (void)k; (void)serial;
     tc->kb_key_count++;
     if (tc->kb_event_count < TC_KB_EVENT_MAX) {
         TKbEvent *e = &tc->kb_events[tc->kb_event_count++];
@@ -730,6 +731,7 @@ static void tc_kb_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32
         e->kind = 1u;
         e->key = key;
         e->state = state;
+        e->time = time;
     }
 }
 static void tc_kb_modifiers(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t dep,
@@ -5877,6 +5879,175 @@ static int key_mod_reset_log(TClient *c) {
     if (!tc_pump(c, 2)) return 0;
     c->kb_event_count = 0;
     c->kb_key_count = 0;
+    return 1;
+}
+
+/* Feed one key through the native DRM path when a DRM test state is open,
+ * else through the nested host_key_at path, preserving the caller's source
+ * event timestamp. */
+static int key_source_feed(WmwlHost *h, uint64_t handle, uint32_t code,
+                           int pressed, uint32_t time, int *mode) {
+    if (*mode > 0) {
+        return wmwl_test_drm_key_input_at(handle, code, pressed, time) == 1;
+    }
+    if (*mode < 0) {
+        host_key_at(h, code, pressed, time);
+        return 1;
+    }
+    int rc = wmwl_test_drm_key_input_at(handle, code, pressed, time);
+    if (rc == 1) {
+        *mode = 1;
+        return 1;
+    }
+    if (rc != 0) return 0;
+    *mode = -1;
+    host_key_at(h, code, pressed, time);
+    return 1;
+}
+
+static int key_source_pop_verdict(WmwlHost *h, uint64_t handle, uint32_t code,
+                                  int pressed, int consumed) {
+    WmwlEvent ev;
+    if (!pop_event(h, &ev)) return 0;
+    uint32_t want_kind = pressed ? WM_EVENT_KEY_PRESS : WM_EVENT_KEY_RELEASE;
+    if (ev.kind != want_kind || ev.code != code) return 0;
+    return wmwl_key_result(handle, consumed ? 1 : 0) == 1;
+}
+
+static int key_source_expect(TClient *c, const uint32_t *codes,
+                             const int *pressed, const uint32_t *times, int n,
+                             const char *label) {
+    if (!tc_pump(c, 6)) return 0;
+    int key_idx = 0;
+    for (int i = 0; i < c->kb_event_count; i++) {
+        TKbEvent *e = &c->kb_events[i];
+        if (e->kind != 1u) continue;
+        if (key_idx >= n || e->key != codes[key_idx] ||
+            e->state != (pressed[key_idx] ? 1u : 0u) ||
+            e->time != times[key_idx]) {
+            fprintf(stderr,
+                    "instantwm[test]: key timing mismatch %s at %d "
+                    "(key=%u state=%u time=%u want key=%u state=%d time=%u)\n",
+                    label, key_idx, e->key, e->state, e->time,
+                    key_idx < n ? codes[key_idx] : 0u,
+                    key_idx < n ? (pressed[key_idx] ? 1 : 0) : 0,
+                    key_idx < n ? times[key_idx] : 0u);
+            return 0;
+        }
+        key_idx++;
+    }
+    if (key_idx != n) {
+        fprintf(stderr, "instantwm[test]: key timing count %s got=%d want=%d\n",
+                label, key_idx, n);
+        return 0;
+    }
+    return 1;
+}
+
+/* Short press/release pairs with distinct source timestamps must reach the
+ * client with those timestamps, not the delivery-time clock. Verdict queues
+ * and focus changes must keep pairs ordered and correctly targeted. */
+int32_t wmwl_test_key_source_timestamps(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    TClient *c = g_key_client;
+    if (h == NULL || c == NULL) return 0;
+    if (wmwl_set_key_policy(handle, 1) != 1) return 0;
+    if (h->dropped_events != 0u) return 0;
+    if (!key_mod_reset_log(c)) return 0;
+
+    int mode = 0;
+    const uint32_t base = now_ms() + 1000000u;
+    const uint32_t t0 = base + 100u;
+    const uint32_t t1 = base + 200u;
+
+    /* Queue two complete short taps before draining any policy verdict.
+     * Their source times are far from now_ms so now-stamping is visible. */
+    int dirty_before = h->dirty;
+    if (!key_source_feed(h, handle, 30u, 1, t0, &mode) ||
+        !key_source_feed(h, handle, 30u, 0, t0 + 8u, &mode) ||
+        !key_source_feed(h, handle, 31u, 1, t1, &mode) ||
+        !key_source_feed(h, handle, 31u, 0, t1 + 8u, &mode))
+        return 0;
+    if (h->dirty != dirty_before) {
+        fprintf(stderr, "instantwm[test]: key input marked host dirty\n");
+        return 0;
+    }
+    const uint32_t codes1[] = { 30u, 30u, 31u, 31u };
+    const int pressed1[] = { 1, 0, 1, 0 };
+    const uint32_t times1[] = { t0, t0 + 8u, t1, t1 + 8u };
+    for (int i = 0; i < 4; i++) {
+        if (!key_source_pop_verdict(h, handle, codes1[i], pressed1[i], 0))
+            return 0;
+    }
+    WmwlEvent ev;
+    if (pop_event(h, &ev)) return 0;
+    if (!key_source_expect(c, codes1, pressed1, times1, 4, "queued pairs"))
+        return 0;
+
+    /* A consumed press withholds its pair; the next forwarded pair keeps its
+     * exact order and timestamps. */
+    if (!key_mod_reset_log(c)) return 0;
+    const uint32_t t2 = base + 300u;
+    const uint32_t t3 = base + 400u;
+    if (!key_source_feed(h, handle, 32u, 1, t2, &mode) ||
+        !key_source_feed(h, handle, 32u, 0, t2 + 8u, &mode) ||
+        !key_source_feed(h, handle, 33u, 1, t3, &mode) ||
+        !key_source_feed(h, handle, 33u, 0, t3 + 8u, &mode))
+        return 0;
+    if (!key_source_pop_verdict(h, handle, 32u, 1, 1) ||
+        !key_source_pop_verdict(h, handle, 32u, 0, 0) ||
+        !key_source_pop_verdict(h, handle, 33u, 1, 0) ||
+        !key_source_pop_verdict(h, handle, 33u, 0, 0))
+        return 0;
+    if (pop_event(h, &ev)) return 0;
+    const uint32_t codes2[] = { 33u, 33u };
+    const int pressed2[] = { 1, 0 };
+    const uint32_t times2[] = { t3, t3 + 8u };
+    if (!key_source_expect(c, codes2, pressed2, times2, 2,
+                           "mixed verdicts"))
+        return 0;
+
+    /* Focus away and back while a pair waits for its verdicts: the pair is
+     * still delivered to the same client with its original timestamps. */
+    if (!key_mod_reset_log(c)) return 0;
+    const uint32_t t4 = base + 500u;
+    if (!key_source_feed(h, handle, 34u, 1, t4, &mode) ||
+        !key_source_feed(h, handle, 34u, 0, t4 + 8u, &mode))
+        return 0;
+    if (!wmwl_focus(handle, 0u) || !tc_pump(c, 4)) return 0;
+    if (!wmwl_focus(handle, g_key_client_mw.win) || !tc_pump(c, 4)) return 0;
+    if (!key_mod_reset_log(c)) return 0;
+    if (!key_source_pop_verdict(h, handle, 34u, 1, 0) ||
+        !key_source_pop_verdict(h, handle, 34u, 0, 0))
+        return 0;
+    if (pop_event(h, &ev)) return 0;
+    const uint32_t codes3[] = { 34u, 34u };
+    const int pressed3[] = { 1, 0 };
+    const uint32_t times3[] = { t4, t4 + 8u };
+    if (!key_source_expect(c, codes3, pressed3, times3, 2,
+                           "focus roundtrip"))
+        return 0;
+
+    /* Losing focus before the verdict withholds the whole pair rather than
+     * leaking a stray press or release to another target. */
+    if (!key_mod_reset_log(c)) return 0;
+    const uint32_t t5 = base + 600u;
+    if (!key_source_feed(h, handle, 35u, 1, t5, &mode) ||
+        !key_source_feed(h, handle, 35u, 0, t5 + 8u, &mode))
+        return 0;
+    if (!wmwl_focus(handle, 0u) || !tc_pump(c, 4)) return 0;
+    if (!key_mod_reset_log(c)) return 0;
+    if (!key_source_pop_verdict(h, handle, 35u, 1, 0) ||
+        !key_source_pop_verdict(h, handle, 35u, 0, 0))
+        return 0;
+    if (pop_event(h, &ev)) return 0;
+    if (!key_source_expect(c, codes3, pressed3, times3, 0,
+                           "focus loss"))
+        return 0;
+    if (h->pk_head != h->pk_tail || h->dropped_events != 0u) return 0;
+    if (!wmwl_focus(handle, g_key_client_mw.win)) return 0;
+    if (!tc_pump(c, 4)) return 0;
+    if (wmwl_set_key_policy(handle, 0) != 1) return 0;
     return 1;
 }
 

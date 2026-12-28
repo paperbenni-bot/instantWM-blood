@@ -1387,6 +1387,7 @@ typedef struct WmwlFallbackFace {
 typedef struct WmwlPendingKey {
     uint32_t code, target;
     int pressed;
+    uint32_t time; /* source input event timestamp (monotonic ms) */
     uint64_t serial; /* distinguish re-press before the first verdict */
     /* Modifier state captured after xkb_state_update_key for this event. It
      * is restored to the focused keyboard before the key is forwarded so
@@ -1917,9 +1918,14 @@ void host_parent_output_membership(WmwlHost *h, struct wl_output *proxy, int ent
 int host_apply_toplevel_configure(WmwlHost *h, int32_t w, int32_t ht);
 int host_request_close(WmwlHost *h);
 void host_key(WmwlHost *h, uint32_t evdev, int pressed);
+/* Same as host_key with the original source event timestamp (monotonic ms).
+ * host_key stamps the current time for callers without a source timestamp. */
+void host_key_at(WmwlHost *h, uint32_t evdev, int pressed, uint32_t time);
 /* Route a key through the already-selected keyboard device (virtual
  * keyboard path; physical host_key selects the physical device first). */
 void wmwl_hostwin_key_active(WmwlHost *h, uint32_t evdev, int pressed);
+void wmwl_hostwin_key_active_at(WmwlHost *h, uint32_t evdev, int pressed,
+                                uint32_t time);
 void host_pointer_motion(WmwlHost *h, double x, double y);
 void host_pointer_motion_full(WmwlHost *h, double x, double y, double dx, double dy,
                               double dx_unaccel, double dy_unaccel, uint64_t time);
@@ -2117,9 +2123,13 @@ void pointer_focus_update(WmwlHost *h, int motion);
 WmwlSurface *wmwl_border_ring_surface_at(WmwlHost *h, int32_t x, int32_t y);
 void pointer_button_send(WmwlHost *h, uint32_t button, int pressed);
 void key_send_to_focus(WmwlHost *h, uint32_t evdev_code, int pressed);
+void key_send_to_focus_at(WmwlHost *h, uint32_t evdev_code, int pressed,
+                          uint32_t time);
 int shortcut_repeat(void *data);
 void shortcut_cancel(WmwlHost *h);
 int key_policy_defer(WmwlHost *h, uint32_t evdev_code, int pressed);
+int key_policy_defer_at(WmwlHost *h, uint32_t evdev_code, int pressed,
+                        uint32_t time);
 void modifiers_send(WmwlHost *h);
 void seat_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void seat_capabilities_update(WmwlHost *h);
@@ -2353,16 +2363,21 @@ uint32_t wmwl_test_mods_mask(uint32_t flags);
 uint32_t wmwl_test_mods_mask_fallback(uint32_t flags);
 int32_t wmwl_warp_pointer(uint64_t handle, int32_t x, int32_t y);
 int32_t wmwl_test_inject_key(uint64_t handle, uint32_t keycode, int32_t pressed);
+int32_t wmwl_test_inject_key_at(uint64_t handle, uint32_t keycode, int32_t pressed,
+                                uint32_t time);
 int32_t wmwl_test_inject_pointer(uint64_t handle, int32_t x, int32_t y, uint32_t button, int32_t pressed);
 uint32_t wmwl_test_seat_caps(uint64_t handle);
 int32_t wmwl_test_key_client_open(uint64_t handle);
 int32_t wmwl_test_key_client_count(uint64_t handle);
 int32_t wmwl_test_key_burst(uint64_t handle);
 int32_t wmwl_test_key_modifier_order(uint64_t handle);
+int32_t wmwl_test_key_source_timestamps(uint64_t handle);
 int32_t wmwl_test_key_client_reset(uint64_t handle);
 int32_t wmwl_test_key_client_inhibit(uint64_t handle, int32_t on);
 void wmwl_test_key_client_close(uint64_t handle);
 int32_t wmwl_test_drm_key_input(uint64_t handle, uint32_t code, int32_t pressed);
+int32_t wmwl_test_drm_key_input_at(uint64_t handle, uint32_t code, int32_t pressed,
+                                   uint32_t time);
 int32_t wmwl_test_drm_led_observer(uint64_t ctx, uint32_t op, uint64_t dev, int32_t value);
 int32_t wmwl_test_drm_led_locks(uint64_t handle);
 int32_t wmwl_test_drm_led_session(uint64_t handle);

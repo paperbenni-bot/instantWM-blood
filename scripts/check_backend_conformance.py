@@ -111,7 +111,7 @@ HOST_CALLS = {
     "drm_find_and_open_card": ["drm_prepare_card", "drm_secondary_heads", "drm_discard_card"],
     "drm_submit_head": ["drm_fb_for_bo", "drm_submit_copy"],
     "drm_handle_input": ["drm_keyboard_event", "drm_queue_pad_binding"],
-    "drm_keyboard_event": ["host_key"],
+    "drm_keyboard_event": ["host_key_at"],
     "drm_seat_disable_impl": ["drm_release_keys", "libseat_disable_seat"],
     "drm_reprobe_impl": ["drm_discover", "drm_prepare_outputs", "drm_retire_outputs", "drm_close_unshared"],
     "drm_prepare_outputs": ["drm_borrow_scanout", "drm_allocate_scanout"],
