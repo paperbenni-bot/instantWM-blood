@@ -695,6 +695,19 @@ int32_t wmwl_test_xdg_shell_toplevel(uint64_t handle) {
             ok = 0;
         }
         if (ok) {
+            /* Re-sending identical size hints is a client no-op and must not
+             * wake the WM with another property event. */
+            xt_drain_events(h);
+            xdg_toplevel_set_max_size(t.tl, 640, 480);
+            xdg_toplevel_set_min_size(t.tl, 200, 150);
+            xt_pump(&c, 4);
+            n = xt_count_property_events(h, t.win, modes, 8);
+            if (n != 0) {
+                fprintf(stderr, "instantwm[xdg-test]: duplicate hints n=%d\n", n);
+                ok = 0;
+            }
+        }
+        if (ok) {
             /* Replacing the attached buffer on a mapped toplevel must keep
              * drawable state: no redundant expose (and wl_surface.enter). */
             xt_drain_events(h);
