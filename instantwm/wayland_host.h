@@ -2569,6 +2569,7 @@ GLuint dmabuf_texture(WmwlBuffer *b);
 int sync_surface_ready(WmwlSurface *s);
 void sync_pump(WmwlHost *h);
 void sync_surface_commit(WmwlSurface *s);
+void sync_surface_held_current(WmwlSurface *s);
 void sync_surface_presented(WmwlSurface *s);
 void sync_surface_reset(WmwlSurface *s);
 int dmabuf_format_supported(WmwlHost *h, uint32_t format);

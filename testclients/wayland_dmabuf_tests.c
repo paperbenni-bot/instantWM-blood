@@ -426,6 +426,47 @@ int32_t wmwl_test_dmabuf_sync_gating(uint64_t handle) {
         if (!ok) return 0;
     }
 
+    /* Staged points must survive an event-loop pump between set_*_point and
+     * the attach/commit that applies them. */
+    {
+        DmClient c;
+        if (!dm_open(h, &c)) return 0;
+        struct wl_surface *s = wl_compositor_create_surface(c.compositor);
+        DmShm shm;
+        if (s == NULL || !dm_shm_buffer(&c, 64, 64, &shm)) {
+            dm_close(&c);
+            return 0;
+        }
+        struct wp_linux_drm_syncobj_manager_v1 *mgr = dm_bind(
+            &c, "wp_linux_drm_syncobj_manager_v1",
+            &wp_linux_drm_syncobj_manager_v1_interface, 1);
+        if (mgr == NULL) { dm_shm_cleanup(&shm); dm_close(&c); return 0; }
+        struct wp_linux_drm_syncobj_surface_v1 *ss =
+            wp_linux_drm_syncobj_manager_v1_get_surface(mgr, s);
+        int tfd = dm_make_fd(4096);
+        if (tfd < 0) { dm_shm_cleanup(&shm); dm_close(&c); return 0; }
+        struct wp_linux_drm_syncobj_timeline_v1 *tl =
+            wp_linux_drm_syncobj_manager_v1_import_timeline(mgr, tfd);
+        close(tfd);
+        if (tl == NULL) { dm_shm_cleanup(&shm); dm_close(&c); return 0; }
+        wp_linux_drm_syncobj_surface_v1_set_acquire_point(ss, tl, 0, 1);
+        wp_linux_drm_syncobj_surface_v1_set_release_point(ss, tl, 0, 2);
+        if (!dm_pump(&c, 2)) { dm_shm_cleanup(&shm); dm_close(&c); return 0; }
+        (void)wmwl_flush(handle);
+        wl_surface_attach(s, shm.buffer, 0, 0);
+        wl_surface_commit(s);
+        if (!dm_pump(&c, 8) || wl_display_get_error(c.display) != 0) {
+            fprintf(stderr,
+                    "instantwm[dm-test]: syncobj staged points lost across pump (err=%d)\n",
+                    wl_display_get_error(c.display));
+            dm_shm_cleanup(&shm);
+            dm_close(&c);
+            return 0;
+        }
+        dm_shm_cleanup(&shm);
+        dm_close(&c);
+    }
+
     /* Acquire point without a committed buffer (NO_BUFFER), using the
      * unimportable-fd fallback on a host with no render node. */
     {

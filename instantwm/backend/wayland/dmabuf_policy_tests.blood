@@ -563,8 +563,9 @@ pub enum DmabufSyncModelAction {
     DestroySyncobj(u32),
     SetPoint(bool, bool),
     Commit(u32),
+    HeldCurrent,
     Presented,
-    Pump(bool, bool, bool),
+    Pump(bool, bool),
 }
 
 @derive(std.Copy)
@@ -624,6 +625,22 @@ fn sync_model_commit_expected(
     out.release_set = 0u32
     let applied = sync_model_apply_pending_expected(out)
     (applied, act | SYNC_ACT_CLEAR_ATTACH_PENDING)
+}
+
+fn sync_model_held_current_expected(
+    s: DmabufSyncState,
+) -> (DmabufSyncState, u32) {
+    if s.syncobj_token == 0u64 { return (s, SYNC_ACT_NONE) }
+    let out = s
+    let act = SYNC_ACT_REMOVE_SOURCE | SYNC_ACT_DROP_ACQUIRE
+        | SYNC_ACT_DROP_RELEASE
+    if s.release_set != 0u32 { act = act | SYNC_ACT_SIGNAL_RELEASE }
+    out.acquire_handle = -1i32
+    out.release_handle = -1i32
+    out.acquire_set = 0u32
+    out.release_set = 0u32
+    let applied = sync_model_apply_pending_expected(out)
+    (applied, act)
 }
 
 fn sync_model_presented_expected(s: DmabufSyncState) -> (DmabufSyncState, u32) {
@@ -698,14 +715,9 @@ fn sync_model_point_expected(
 }
 
 fn sync_model_pump_expected(
-    s: DmabufSyncState, can_apply: bool, drm_available: bool, kernel_ready: bool,
+    s: DmabufSyncState, drm_available: bool, kernel_ready: bool,
 ) -> (DmabufSyncState, u32) {
-    let out = if can_apply
-        && (s.pending_acquire_set != 0u32 || s.pending_release_set != 0u32) {
-        sync_model_apply_pending_expected(s)
-    } else {
-        s
-    }
+    let out = s
     if out.acquire_set != 0u32 {
         let ready = !(out.acquire_handle >= 0i32) || !drm_available || kernel_ready
         if ready {
@@ -738,17 +750,16 @@ impl verify.Model<DmabufSyncModelState, DmabufSyncModelAction> for DmabufSyncMod
         }
         if state.surface_live {
             out.push(DmabufSyncModelAction.DestroySurface)
+            out.push(DmabufSyncModelAction.HeldCurrent)
             out.push(DmabufSyncModelAction.Presented)
             let flags: u32 = 0u32
             while flags < 16u32 {
                 out.push(DmabufSyncModelAction.Commit(flags))
                 flags += 1u32
             }
-            for can_apply in [false, true] {
-                for drm in [false, true] {
-                    for ready in [false, true] {
-                        out.push(DmabufSyncModelAction.Pump(can_apply, drm, ready))
-                    }
+            for drm in [false, true] {
+                for ready in [false, true] {
+                    out.push(DmabufSyncModelAction.Pump(drm, ready))
                 }
             }
         }
@@ -839,6 +850,23 @@ impl verify.Model<DmabufSyncModelState, DmabufSyncModelAction> for DmabufSyncMod
                 actual_action = got_action
                 expected_sync = want_sync
                 expected_action = want_action
+                // Protocol rule: staged points only become current on commit
+                // (or held-buffer release), never as a side effect of a pump.
+                if attach_pending && !pending_buffer && committed &&
+                    state.sync.pending_acquire_set != 0u32 &&
+                    (got_action & SYNC_ACT_ERR_NO_ACQUIRE) != 0u32 {
+                    mismatch = true
+                }
+            },
+            .HeldCurrent => {
+                let (want_sync, want_action) = sync_model_held_current_expected(
+                    state.sync,
+                )
+                let (got_sync, got_action) = sync_surface_held_current(state.sync)
+                actual_sync = got_sync
+                actual_action = got_action
+                expected_sync = want_sync
+                expected_action = want_action
             },
             .Presented => {
                 let (want_sync, want_action) = sync_model_presented_expected(state.sync)
@@ -848,11 +876,11 @@ impl verify.Model<DmabufSyncModelState, DmabufSyncModelAction> for DmabufSyncMod
                 expected_sync = want_sync
                 expected_action = want_action
             },
-            .Pump(can_apply, drm_available, kernel_ready) => {
+            .Pump(drm_available, kernel_ready) => {
                 let (want_sync, want_action) = sync_model_pump_expected(
-                    state.sync, can_apply, drm_available, kernel_ready,
+                    state.sync, drm_available, kernel_ready,
                 )
-                let mid = sync_pump_apply(state.sync, can_apply)
+                let mid = state.sync
                 let got_sync = mid
                 let got_action: u32 = SYNC_ACT_NONE
                 if mid.acquire_set != 0u32 {
@@ -870,6 +898,16 @@ impl verify.Model<DmabufSyncModelState, DmabufSyncModelAction> for DmabufSyncMod
                 actual_action = got_action
                 expected_sync = want_sync
                 expected_action = want_action
+                // Pumping the event loop may sample readiness but must leave
+                // all staged acquire/release state untouched.
+                if actual_sync.pending_acquire_set != state.sync.pending_acquire_set ||
+                    actual_sync.pending_release_set != state.sync.pending_release_set ||
+                    actual_sync.pending_acquire_handle != state.sync.pending_acquire_handle ||
+                    actual_sync.pending_release_handle != state.sync.pending_release_handle ||
+                    actual_sync.pending_acquire_point != state.sync.pending_acquire_point ||
+                    actual_sync.pending_release_point != state.sync.pending_release_point {
+                    mismatch = true
+                }
             },
         }
         if actual_sync != expected_sync || actual_action != expected_action {
@@ -1032,6 +1070,10 @@ test "dmabuf sync model explores commit presentation destroy stale and fallback"
     assert sync_get_surface_decide(false, false) == SYNC_GET_ACT_CREATE_INERT
     let (s2, a2) = sync_point_set(att, true, true, 1i32, 7u64)
     assert a2 == SYNC_ACT_DROP_PENDING_ACQUIRE && s2.pending_acquire_set == 1u32
+    // An event-loop pump between set_point and commit leaves staged points
+    // staged instead of promoting them to the previous buffer.
+    let (s2p, a2p) = sync_pump_sample(s2, true)
+    assert a2p == SYNC_ACT_NONE && s2p == s2
     // Commit missing acquire point with buffer -> error, still resets.
     let (s3, a3) = sync_surface_commit(att, true, true, false)
     assert (a3 & SYNC_ACT_ERR_NO_ACQUIRE) != 0u32
@@ -1082,4 +1124,26 @@ test "dmabuf sync model explores commit presentation destroy stale and fallback"
     assert (a15 & SYNC_ACT_DETACH_RESOURCE) != 0u32
     assert s15.syncobj_token == 0u64 && s15.acquire_set == 0u32
     assert s15.pending_release_set == 0u32 && s15.acquire_handle == -1i32
+    // A held commit's staged points become current only when its buffer is
+    // unparked; the previous buffer's release point is signaled/superseded.
+    let held = DmabufSyncState.empty()
+    held.syncobj_token = 1u64
+    held.acquire_handle = 1i32
+    held.acquire_set = 1u32
+    held.release_handle = 2i32
+    held.release_set = 1u32
+    let (h1, _) = sync_point_set(held, true, true, 3i32, 4u64)
+    let (h2, _) = sync_point_set(h1, true, false, 4i32, 5u64)
+    let (h3, ah) = sync_surface_held_current(h2)
+    assert (ah & SYNC_ACT_SIGNAL_RELEASE) != 0u32
+    assert (ah & (SYNC_ACT_DROP_ACQUIRE | SYNC_ACT_DROP_RELEASE)) != 0u32
+    assert h3.acquire_handle == 3i32 && h3.acquire_point == 4u64
+    assert h3.release_handle == 4i32 && h3.release_point == 5u64
+    assert h3.acquire_set == 1u32 && h3.release_set == 1u32
+    assert h3.acquire_blocked == 1u32 && h3.pending_acquire_set == 0u32
+    assert h3.pending_release_set == 0u32
+    let inert = h2
+    inert.syncobj_token = 0u64
+    let (h4, a4) = sync_surface_held_current(inert)
+    assert a4 == SYNC_ACT_NONE && h4 == inert
 }

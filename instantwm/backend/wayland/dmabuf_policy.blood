@@ -779,23 +779,6 @@ pub fn sync_apply_pending(state: DmabufSyncState) -> DmabufSyncState {
     next
 }
 
-pub fn sync_pump_apply(
-    state: DmabufSyncState, can_apply: bool,
-) -> DmabufSyncState {
-    if can_apply
-        && (state.pending_acquire_set != 0u32 || state.pending_release_set != 0u32) {
-        return sync_apply_pending(state)
-    }
-    state
-}
-
-@c_fn("wmwl_sync_pump_apply")
-pub fn sync_pump_apply_host(mut state: DmabufSyncState, can_apply: u32) -> u32 {
-    let next = sync_pump_apply(state, can_apply != 0u32)
-    dmabuf_sync_state_store(mut state, next)
-    SYNC_ACT_NONE
-}
-
 pub fn sync_pump_sample(
     state: DmabufSyncState, ready: bool,
 ) -> (DmabufSyncState, u32) {
@@ -811,6 +794,19 @@ pub fn sync_pump_sample_host(mut state: DmabufSyncState, ready: u32) -> u32 {
     let (next, action) = sync_pump_sample(state, ready != 0u32)
     dmabuf_sync_state_store(mut state, next)
     action
+}
+
+fn sync_surface_swap_points(state: DmabufSyncState) -> (DmabufSyncState, u32) {
+    let action = SYNC_ACT_REMOVE_SOURCE
+        | SYNC_ACT_DROP_ACQUIRE | SYNC_ACT_DROP_RELEASE
+    if state.release_set != 0u32 { action = action | SYNC_ACT_SIGNAL_RELEASE }
+    let next = state
+    next.acquire_handle = -1i32
+    next.release_handle = -1i32
+    next.acquire_set = 0u32
+    next.release_set = 0u32
+    let applied = sync_apply_pending(next)
+    (applied, action)
 }
 
 // A commit is validated against the syncobj surface object. Without one only
@@ -834,16 +830,25 @@ pub fn sync_surface_commit(
     if pending_buffer_present {
         return (state, action | SYNC_ACT_CLEAR_ATTACH_PENDING)
     }
-    let next = state
-    if state.release_set != 0u32 { action = action | SYNC_ACT_SIGNAL_RELEASE }
-    action = action | SYNC_ACT_REMOVE_SOURCE
-        | SYNC_ACT_DROP_ACQUIRE | SYNC_ACT_DROP_RELEASE
-    next.acquire_handle = -1i32
-    next.release_handle = -1i32
-    next.acquire_set = 0u32
-    next.release_set = 0u32
-    let applied = sync_apply_pending(next)
-    (applied, action | SYNC_ACT_CLEAR_ATTACH_PENDING)
+    let (applied, swap_action) = sync_surface_swap_points(state)
+    (applied, action | swap_action | SYNC_ACT_CLEAR_ATTACH_PENDING)
+}
+
+// A held fifo/commit-timing commit keeps its staged points with the parked
+// buffer. Apply them only when that buffer becomes current, never on an
+// event-loop pump between set_*_point and the following attach/commit.
+pub fn sync_surface_held_current(
+    state: DmabufSyncState,
+) -> (DmabufSyncState, u32) {
+    if state.syncobj_token == 0u64 { return (state, SYNC_ACT_NONE) }
+    sync_surface_swap_points(state)
+}
+
+@c_fn("wmwl_sync_surface_held_current")
+pub fn sync_surface_held_current_host(mut state: DmabufSyncState) -> u32 {
+    let (next, action) = sync_surface_held_current(state)
+    dmabuf_sync_state_store(mut state, next)
+    action
 }
 
 @c_fn("wmwl_sync_surface_commit")
