@@ -195,6 +195,27 @@ int32_t wmwl_test_xwayland_clipboard(uint64_t handle) {
     return 1;
 }
 
+static int xwtest_pid_has_arg(const WmwlHost *h, const char *want) {
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/cmdline", (int)h->xwl.pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buf[2048];
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    size_t want_len = strlen(want) + 1u;
+    size_t pos = 0;
+    while (pos < (size_t)n) {
+        size_t len = strlen(buf + pos);
+        if (len + 1u == want_len && memcmp(buf + pos, want, want_len) == 0)
+            return 1;
+        pos += len + 1u;
+    }
+    return 0;
+}
+
 /* Seat routing to an X11 client: an xev window is mapped and focused through
  * the WM path, a pointer motion and a key are injected through the nested
  * seat, and the X11 client must report EnterNotify and KeyPress. Returns 1 on
@@ -204,6 +225,8 @@ int32_t wmwl_test_xwayland_input(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || !h->xwl.available) return -1;
     if (!xwtest_ensure_ready(h, 5000)) return -1;
+    /* Accelerated startup must not force Xwayland's software -shm path. */
+    if (xwtest_pid_has_arg(h, "-shm")) return 0;
     int op[2];
     if (pipe2(op, O_CLOEXEC) != 0) return 0;
     pid_t pid = fork();
