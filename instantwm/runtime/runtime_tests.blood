@@ -2523,6 +2523,138 @@ priv layer PropertyEventBackend: Backend {
     fn set_cursor(shape: u32) {}
 }
 
+// Test-only Backend that adopts win 7 like a game setting
+// _NET_WM_STATE_FULLSCREEN before its first MapRequest.
+priv layer FullscreenStartupBackend: Backend {
+    fn fd() -> i32 { -1 }
+    fn next_event() -> Option<BackendEvent> { Option<BackendEvent>.None }
+    fn flush() {}
+    fn apply(effect: Effect) {}
+    fn screen_rect() -> Rect { Rect { x: 0, y: 0, w: 1280, h: 800 } }
+    fn outputs() -> Vec<BackendOutput> { [] }
+    fn read_props(win: u32) -> WindowProps {
+        let p = WindowProps.new(win)
+        if win == 7u32 {
+            p.geo = Rect { x: 237, y: 113, w: 800, h: 600 }
+            p.fullscreen_hint = true
+        }
+        p
+    }
+    fn create_bar(mon_id: u64, rect: Rect) -> u32 { 0 }
+    fn paint_bar(win: u32, list: PaintList) {}
+    fn pointer_location() -> Option<Point> { Option<Point>.None }
+    fn set_cursor(shape: u32) {}
+}
+
+@tag("integration")
+test "initial fullscreen adoption and later configure requests keep output geometry" {
+    provide { FullscreenStartupBackend, std.sys.Host, DbusHost } {
+        let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+        cfg.tags.count = 3u32
+        let model = Model.new()
+        let monitor = Monitor.new(
+            1u64, 0i32, "DP-1", Rect { x: 0i32, y: 0i32, w: 1280i32, h: 800i32 },
+            tag_template(cfg.tags.clone()),
+        )
+        model.monitors.push(monitor)
+        model.selected_mon = 1u64
+        let s = CoreState.new(move model, move cfg)
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let full = Rect { x: 0i32, y: 0i32, w: 1280i32, h: 800i32 }
+
+        // Adoption applies the pre-map fullscreen hint and configures the
+        // full output rect, hiding the bar while the underlying normal
+        // geometry stays available for restore.
+        let fx = handle_event(mut rt, .MapRequest { win: 7u32 })
+        assert runtime_fixture_configured_rect(fx.clone(), 7u32)
+            == Option<Rect>.Some(full)
+        let atom_on = false
+        for e in fx.view_of() {
+            match e.clone() {
+                .SetFullscreenAtom { win, on } => if win == 7u32 && on { atom_on = true },
+                _ => {}
+            }
+        }
+        assert atom_on
+        let c = match managed_client_of(rt.state.model, 7u32) {
+            .Some(c) => c,
+            .None => { Runtime.close(move rt); return },
+        }
+        assert ClientMode.is_true_fullscreen(c.mode)
+        assert c.geo != full
+        assert !Monitor.shows_bar(rt.state.model.monitors[0].clone())
+
+        // SDL/game startup may send a ConfigureRequest for its initial
+        // 800x600 centered window after the fullscreen request; re-assert the
+        // output-sized fullscreen rect rather than the stored normal geo.
+        let fx2 = handle_event(mut rt, .ConfigureRequest {
+            win: 7u32, x: 237i32, y: 113i32, w: 800i32, h: 600i32, border: 0i32,
+        })
+        assert runtime_fixture_configured_rect(fx2.clone(), 7u32)
+            == Option<Rect>.Some(full)
+        let border_zero = false
+        for e in fx2.view_of() {
+            match e.clone() {
+                .SetBorder { win, width } => if win == 7u32 && width == 0i32 { border_zero = true },
+                _ => {}
+            }
+        }
+        assert border_zero
+
+        // Leave fullscreen: normal geometry/bar return and a ConfigureRequest
+        // re-asserts the effective normal rect.
+        let off = handle_event(mut rt, .ClientMessage {
+            win: 7u32,
+            kind: .NetWmState { action: 0u32, first: 4u32, second: 0u32 },
+        })
+        let normal_geo = runtime_fixture_client_geometry(rt.state.model, 7u32)
+        assert normal_geo != full
+        let c_off = match managed_client_of(rt.state.model, 7u32) {
+            .Some(c) => c,
+            .None => { Runtime.close(move rt); return },
+        }
+        assert !ClientMode.is_fullscreen(c_off.mode)
+        assert Monitor.shows_bar(rt.state.model.monitors[0].clone())
+        assert runtime_fixture_configured_rect(off.clone(), 7u32)
+            == Option<Rect>.Some(normal_geo)
+        let off_atom = false
+        for e in off.view_of() {
+            match e.clone() {
+                .SetFullscreenAtom { win, on } => if win == 7u32 && !on { off_atom = true },
+                _ => {}
+            }
+        }
+        assert off_atom
+        let fx3 = handle_event(mut rt, .ConfigureRequest {
+            win: 7u32, x: 237i32, y: 113i32, w: 800i32, h: 600i32, border: 0i32,
+        })
+        assert runtime_fixture_configured_rect(fx3.clone(), 7u32)
+            == Option<Rect>.Some(normal_geo)
+
+        // Re-entering fullscreen still configures the full output and ignores
+        // a subsequent ConfigureRequest.
+        let on = handle_event(mut rt, .ClientMessage {
+            win: 7u32,
+            kind: .NetWmState { action: 1u32, first: 4u32, second: 0u32 },
+        })
+        let c_on = match managed_client_of(rt.state.model, 7u32) {
+            .Some(c) => c,
+            .None => { Runtime.close(move rt); return },
+        }
+        assert ClientMode.is_true_fullscreen(c_on.mode)
+        assert c_on.geo == normal_geo
+        assert !Monitor.shows_bar(rt.state.model.monitors[0].clone())
+        assert runtime_fixture_configured_rect(on.clone(), 7u32)
+            == Option<Rect>.Some(full)
+        let fx4 = handle_event(mut rt, .ConfigureRequest {
+            win: 7u32, x: 237i32, y: 113i32, w: 800i32, h: 600i32, border: 0i32,
+        })
+        assert runtime_fixture_configured_rect(fx4.clone(), 7u32)
+            == Option<Rect>.Some(full)
+        Runtime.close(move rt)
+    }
+}
+
 @tag("integration")
 test "property event re-evaluates rules updates urgency and dirties layout+bar" {
     provide { PropertyEventBackend, TextMetrics.Approx, std.sys.Host, DbusHost } {

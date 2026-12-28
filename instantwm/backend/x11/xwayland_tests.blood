@@ -448,6 +448,29 @@ fn xwt_kill_child(pid: u64) needs { std.sys.Process } {
     let _ = try { std.sys.Process.kill(pid, 15i32)? } catch { std.os.Errno { .. } => () }
 }
 
+fn xwt_run_xdotool(disp: u32, args: str) needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "DISPLAY=${display_env(disp)} exec xdotool ${args}")
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let _ = try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => true,
+            .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
+                std.sys.IoChild.abort(move leaked)
+                false
+            },
+        }
+    } catch { std.sys.IoError { .. } => false }
+}
+
 @tag("integration")
 test "nested XWayland adopts an X11 client" {
     provide { WlHost, std.sys.Host, DbusHost } {
@@ -1492,6 +1515,71 @@ test "nested XWayland xterm -fullscreen enters fullscreen via EWMH" {
                 wait_prop += 1u64
             }
             assert fs_prop
+
+            // A post-map ConfigureRequest for the old 800x600 centered size
+            // (SDL/game startup resetting its window) must re-assert the
+            // fullscreen output rect instead of the stored normal geometry.
+            xwt_run_xdotool(disp.to_u32(), "windowsize ${xid} 800 600")
+            xwt_run_xdotool(disp.to_u32(), "windowmove ${xid} 237 113")
+            std.sys.Clock.sleep(std.time.millis(150i64))
+            xwt_pump_events(mut rt, h, 8u64)
+            let g_after: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+            let _ = XcbHost.get_geometry(xid.to_u64(), mut g_after)
+            assert g_after.x == 0i32 && g_after.y == 0i32
+            assert g_after.w == scr.width && g_after.h == scr.height
+
+            // Leaving and re-entering fullscreen through EWMH still works,
+            // and the re-entered fullscreen ignores another late request.
+            let sent_unfs = XwlHost.test_send_root_message(
+                h, xid, b"_NET_WM_STATE", 0u32, fs.to_u32(), 0u32, 1u32)
+            assert sent_unfs == 1i32
+            let unfs_ok = false
+            let wait_unfs: u64 = 0u64
+            while wait_unfs < 400u64 && !unfs_ok {
+                xwt_pump_events(mut rt, h, 1u64)
+                match managed_client_of(rt.state.model, win) {
+                    .Some(c) => if !ClientMode.is_fullscreen(c.mode) { unfs_ok = true },
+                    .None => {}
+                }
+                if !unfs_ok { std.sys.Clock.sleep(std.time.millis(5i64)) }
+                wait_unfs += 1u64
+            }
+            assert unfs_ok
+            xwt_pump_events(mut rt, h, 4u64)
+            assert !xwt_prop_has(xid, net_wm_state, fs)
+            let g_normal: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+            let _ = XcbHost.get_geometry(xid.to_u64(), mut g_normal)
+            assert g_normal.w != g_after.w || g_normal.h != g_after.h
+                || g_normal.x != g_after.x || g_normal.y != g_after.y
+
+            let sent_fs2 = XwlHost.test_send_root_message(
+                h, xid, b"_NET_WM_STATE", 1u32, fs.to_u32(), 0u32, 1u32)
+            assert sent_fs2 == 1i32
+            let fs_ok2 = false
+            let wait_fs2: u64 = 0u64
+            while wait_fs2 < 400u64 && !fs_ok2 {
+                xwt_pump_events(mut rt, h, 1u64)
+                match managed_client_of(rt.state.model, win) {
+                    .Some(c) => if ClientMode.is_true_fullscreen(c.mode) { fs_ok2 = true },
+                    .None => {}
+                }
+                if !fs_ok2 { std.sys.Clock.sleep(std.time.millis(5i64)) }
+                wait_fs2 += 1u64
+            }
+            assert fs_ok2
+            xwt_pump_events(mut rt, h, 4u64)
+            assert xwt_prop_has(xid, net_wm_state, fs)
+            let g_re: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+            let _ = XcbHost.get_geometry(xid.to_u64(), mut g_re)
+            assert g_re.x == 0i32 && g_re.y == 0i32
+            assert g_re.w == scr.width && g_re.h == scr.height
+            xwt_run_xdotool(disp.to_u32(), "windowsize ${xid} 800 600")
+            std.sys.Clock.sleep(std.time.millis(150i64))
+            xwt_pump_events(mut rt, h, 8u64)
+            let g_re2: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+            let _ = XcbHost.get_geometry(xid.to_u64(), mut g_re2)
+            assert g_re2.x == 0i32 && g_re2.y == 0i32
+            assert g_re2.w == scr.width && g_re2.h == scr.height
             Runtime.close(move rt)
         }
     }
