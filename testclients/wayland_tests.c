@@ -389,6 +389,10 @@ static const struct wl_registry_listener tc_registry_listener = {
 extern uint64_t wmwl_test_drm_touch_host_open(void);
 extern void wmwl_test_drm_touch_host_close(void);
 extern int32_t wmwl_drm_poll_event(uint64_t handle, WmwlEvent *ev);
+extern int32_t wmwl_drm_flush(uint64_t handle);
+extern int32_t wmwl_test_drm_render_delay(uint64_t handle, uint32_t delay_ms);
+extern int32_t wmwl_test_drm_frame(uint64_t handle, int32_t active, int32_t dirty,
+                                   int32_t accepted, int32_t blocked, int32_t *out);
 
 static int tc_pump(TClient *tc, int rounds) {
     WmwlHost *h = tc->host;
@@ -4079,7 +4083,6 @@ int32_t wmwl_test_fifo(uint64_t handle) {
  * pixels while the WM border stayed). The compositor must keep composing the
  * cached pixels until a replacement buffer is attached, and free the orphan
  * afterwards without touching freed memory. */
-extern int32_t wmwl_drm_flush(uint64_t handle);
 int32_t wmwl_test_drm_protocol_frame(uint64_t handle, int32_t fifo) {
     return fifo ? test_fifo_with_flush(handle, wmwl_drm_flush)
                 : test_presentation_with_flush(handle, wmwl_drm_flush);
@@ -6071,6 +6074,108 @@ int32_t wmwl_test_key_source_timestamps(uint64_t handle) {
     if (!tc_pump(c, 4)) return 0;
     if (wmwl_set_key_policy(handle, 0) != 1) return 0;
     return 1;
+}
+
+static int key_delivery_count(const TClient *c) {
+    int n = 0;
+    for (int i = 0; i < c->kb_event_count; i++) {
+        if (c->kb_events[i].kind == 1u) n++;
+    }
+    return n;
+}
+
+/* A short physical tap must reach the focused client while an expensive
+ * synchronous software render is pending. Dirtying the scene (the terminal
+ * redrawing after a key) used to start a slow render ahead of the key release
+ * and before clients were flushed, stretching the tap past the repeat delay.
+ * The injected submit sleeps to model a constrained software DRM render:
+ * input must keep flowing, and the deferred frame must still present once the
+ * keyboard has been quiet for the render grace period. */
+int32_t wmwl_test_key_delivery(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    TClient *c = g_key_client;
+    int stage = 0;
+    if (h == NULL || c == NULL) { stage = 1; goto fail; }
+    const uint32_t render_delay_ms = 160u;
+    const uint32_t prompt_limit_ms = render_delay_ms * 3u / 4u;
+    if (wmwl_test_drm_render_delay(handle, render_delay_ms) != 1) { stage = 2; goto fail; }
+    if (wmwl_set_key_policy(handle, 1) != 1) { stage = 3; goto fail; }
+    if (!key_mod_reset_log(c)) { stage = 4; goto fail; }
+    h->dirty = 0;
+    h->sync_blocked = 0;
+
+    /* Measure one expensive render with no keyboard activity. The baseline
+     * also activates the DRM test seat so presentation attempts are live. */
+    int32_t probe[3] = { 0, 0, 0 };
+    uint64_t started = (uint64_t)now_ms();
+    if (wmwl_test_drm_frame(handle, 1, 1, 1, 0, probe) != 1) { stage = 5; goto fail; }
+    uint64_t baseline_ms = (uint64_t)now_ms() - started;
+    if (probe[0] != 1 || probe[2] != 0 || h->dirty) { stage = 6; goto fail; }
+    if (baseline_ms < render_delay_ms / 2u) { stage = 7; goto fail; }
+
+    int mode = 0;
+    const uint32_t t0 = now_ms() + 2000000u;
+    if (!key_source_feed(h, handle, 30u, 1, t0, &mode)) { stage = 8; goto fail; }
+    if (!key_source_pop_verdict(h, handle, 30u, 1, 0)) { stage = 9; goto fail; }
+    if (!tc_pump(c, 4)) { stage = 10; goto fail; }
+    if (key_delivery_count(c) != 1) { stage = 11; goto fail; }
+    uint64_t press_arrival = (uint64_t)now_ms();
+
+    /* The client redraw after the press marks the scene dirty while the
+     * physical key is still held. Flushing must not start the slow render. */
+    h->dirty = 1;
+    started = (uint64_t)now_ms();
+    if (wmwl_drm_flush(handle) != 1) { stage = 12; goto fail; }
+    uint64_t blocked_ms = (uint64_t)now_ms() - started;
+    if (blocked_ms >= prompt_limit_ms) { stage = 13; goto fail; }
+    if (!h->dirty) { stage = 14; goto fail; }
+
+    /* Release the key ~8 ms later, matching the short kernel hold. */
+    usleep(8000u);
+    if (!key_source_feed(h, handle, 30u, 0, t0 + 8u, &mode)) { stage = 15; goto fail; }
+    if (!key_source_pop_verdict(h, handle, 30u, 0, 0)) { stage = 16; goto fail; }
+    uint64_t deadline = (uint64_t)now_ms() + 100u;
+    while (key_delivery_count(c) < 2 && (uint64_t)now_ms() < deadline) {
+        if (!tc_pump(c, 1)) { stage = 17; goto fail; }
+        if (key_delivery_count(c) < 2) usleep(1000u);
+    }
+    uint64_t release_arrival = (uint64_t)now_ms();
+    if (key_delivery_count(c) != 2 || c->kb_key_count != 2) { stage = 18; goto fail; }
+    if (release_arrival - press_arrival >= prompt_limit_ms) { stage = 19; goto fail; }
+
+    const TKbEvent *first = NULL;
+    const TKbEvent *second = NULL;
+    for (int i = 0; i < c->kb_event_count; i++) {
+        if (c->kb_events[i].kind != 1u) continue;
+        if (first == NULL) first = &c->kb_events[i];
+        else if (second == NULL) second = &c->kb_events[i];
+    }
+    if (first == NULL || second == NULL) { stage = 20; goto fail; }
+    if (first->key != 30u || first->state != 1u || first->time != t0) { stage = 21; goto fail; }
+    if (second->key != 30u || second->state != 0u ||
+        second->time != t0 + 8u) { stage = 22; goto fail; }
+    if (second->time - first->time != 8u) { stage = 23; goto fail; }
+
+    /* A release that just arrived still defers the expensive render. */
+    started = (uint64_t)now_ms();
+    if (wmwl_drm_flush(handle) != 1) { stage = 24; goto fail; }
+    blocked_ms = (uint64_t)now_ms() - started;
+    if (blocked_ms >= prompt_limit_ms) { stage = 25; goto fail; }
+    if (!h->dirty) { stage = 26; goto fail; }
+
+    /* After the keyboard goes quiet the deferred frame presents normally. */
+    usleep(220000u);
+    started = (uint64_t)now_ms();
+    if (wmwl_drm_flush(handle) != 1) { stage = 27; goto fail; }
+    uint64_t render_ms = (uint64_t)now_ms() - started;
+    if (h->dirty) { stage = 28; goto fail; }
+    if (render_ms < render_delay_ms / 2u) { stage = 29; goto fail; }
+
+    if (wmwl_set_key_policy(handle, 0) != 1) { stage = 30; goto fail; }
+    return 1;
+fail:
+    fprintf(stderr, "instantwm[test]: key delivery failed at stage %d\n", stage);
+    return 0;
 }
 
 int32_t wmwl_test_key_modifier_order(uint64_t handle) {

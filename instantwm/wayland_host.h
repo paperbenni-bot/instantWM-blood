@@ -2378,6 +2378,8 @@ void wmwl_test_key_client_close(uint64_t handle);
 int32_t wmwl_test_drm_key_input(uint64_t handle, uint32_t code, int32_t pressed);
 int32_t wmwl_test_drm_key_input_at(uint64_t handle, uint32_t code, int32_t pressed,
                                    uint32_t time);
+int32_t wmwl_test_drm_render_delay(uint64_t handle, uint32_t delay_ms);
+int32_t wmwl_test_key_delivery(uint64_t handle);
 int32_t wmwl_test_drm_led_observer(uint64_t ctx, uint32_t op, uint64_t dev, int32_t value);
 int32_t wmwl_test_drm_led_locks(uint64_t handle);
 int32_t wmwl_test_drm_led_session(uint64_t handle);
