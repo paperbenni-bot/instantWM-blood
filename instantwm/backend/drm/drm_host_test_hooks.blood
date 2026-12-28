@@ -292,7 +292,7 @@ pub fn drm_test_frame_host(
 pub fn drm_test_vt_keys_host(handle: u64) -> i32 {
     provide { std.Unsafe } {
     provide {
-        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        DrmNative, DrmCallbacks, DrmLedObserver, DrmPolicyHooks, DrmIndirect,
         HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
     } {
         let d = drm_state_for_handle(handle)
@@ -336,7 +336,7 @@ pub fn drm_test_vt_keys_host(handle: u64) -> i32 {
 pub fn drm_test_key_input_host(handle: u64, code: u32, pressed: i32) -> i32 {
     provide { std.Unsafe } {
     provide {
-        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        DrmNative, DrmCallbacks, DrmLedObserver, DrmPolicyHooks, DrmIndirect,
         HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
     } {
         let d = drm_state_for_handle(handle)
@@ -930,3 +930,315 @@ pub fn drm_test_pointer_bounds_host(handle: u64) -> i32 {
     }
 
     }}
+
+// ---------------------------------------------------------------------------
+// Keyboard LED update observation hooks (test-only)
+// ---------------------------------------------------------------------------
+
+const LED_TEST_DEV_SLOTS: u64 = 16u64
+const LED_TEST_FAKE_N: u64 = 32u64
+const LED_TEST_QUERIES: u64 = 33u64
+const LED_TEST_UPDATES: u64 = 34u64
+const LED_TEST_CAPS_BASE: u64 = 16u64
+const LED_TEST_UPD_BASE: u64 = 64u64
+const LED_TEST_TRACE_WORDS: u64 = 160u64
+
+const LED_TEST_KBD1: u64 = 0x1001u64
+const LED_TEST_POINTER: u64 = 0x1002u64
+const LED_TEST_KBD2: u64 = 0x1003u64
+const LED_TEST_KBD3: u64 = 0x1004u64
+
+extern service DrmTestLedCallbacks {
+    @c_symbol("wmwl_test_drm_led_observer")
+    fn observer() -> std.ffi.CFn<fn(u64, u32, u64, i32) -> i32>
+}
+
+@c_fn("wmwl_test_drm_led_observer")
+pub fn drm_test_led_observer(ctx: u64, op: u32, dev: u64, value: i32) -> i32 {
+    provide { std.Unsafe } {
+        if ctx == 0u64 { return 0i32 }
+        if op == 0u32 {
+            let queries = drm_wget(ctx, LED_TEST_QUERIES) + 1u64
+            drm_wset(ctx, LED_TEST_QUERIES, queries)
+            let n = drm_wget(ctx, LED_TEST_FAKE_N)
+            let i: u64 = 0u64
+            while i < n && i < LED_TEST_DEV_SLOTS {
+                if drm_wget(ctx, i) == dev {
+                    return if drm_wget(ctx, LED_TEST_CAPS_BASE + i) != 0u64 {
+                        1i32
+                    } else {
+                        0i32
+                    }
+                }
+                i += 1u64
+            }
+            return 0i32
+        }
+        if op == 1u32 {
+            let count = drm_wget(ctx, LED_TEST_UPDATES)
+            if count < 32u64 {
+                drm_wset(ctx, LED_TEST_UPD_BASE + count * 2u64, dev)
+                drm_wset(
+                    ctx, LED_TEST_UPD_BASE + count * 2u64 + 1u64,
+                    value.to_u32().to_u64(),
+                )
+                drm_wset(ctx, LED_TEST_UPDATES, count + 1u64)
+            }
+            return 1i32
+        }
+        0i32
+    }
+}
+
+fn drm_test_led_trace_clear(trace: u64) needs { std.Unsafe } {
+    drm_wset(trace, LED_TEST_QUERIES, 0u64)
+    drm_wset(trace, LED_TEST_UPDATES, 0u64)
+}
+
+fn drm_test_led_trace_add_dev(trace: u64, dev: u64, keyboard: bool) needs {
+    std.Unsafe,
+} {
+    let n = drm_wget(trace, LED_TEST_FAKE_N)
+    if n >= LED_TEST_DEV_SLOTS { return }
+    drm_wset(trace, n, dev)
+    drm_wset(
+        trace, LED_TEST_CAPS_BASE + n,
+        if keyboard { 1u64 } else { 0u64 },
+    )
+    drm_wset(trace, LED_TEST_FAKE_N, n + 1u64)
+}
+
+fn drm_test_led_updates(trace: u64) -> u64 needs { std.Unsafe } {
+    drm_wget(trace, LED_TEST_UPDATES)
+}
+
+fn drm_test_led_update_dev(trace: u64, idx: u64) -> u64 needs { std.Unsafe } {
+    drm_wget(trace, LED_TEST_UPD_BASE + idx * 2u64)
+}
+
+fn drm_test_led_update_mask(trace: u64, idx: u64) -> i32 needs { std.Unsafe } {
+    drm_wget(trace, LED_TEST_UPD_BASE + idx * 2u64 + 1u64)
+        .to_u32().to_i32()
+}
+
+fn drm_test_led_expect_none(trace: u64) -> bool needs { std.Unsafe } {
+    drm_test_led_updates(trace) == 0u64
+}
+
+fn drm_test_led_expect_two(
+    trace: u64, mask: i32, queries: u64,
+) -> bool needs { std.Unsafe } {
+    drm_test_led_updates(trace) == 2u64 &&
+        drm_wget(trace, LED_TEST_QUERIES) == queries &&
+        drm_test_led_update_dev(trace, 0u64) == LED_TEST_KBD1 &&
+        drm_test_led_update_dev(trace, 1u64) == LED_TEST_KBD2 &&
+        drm_test_led_update_mask(trace, 0u64) == mask &&
+        drm_test_led_update_mask(trace, 1u64) == mask
+}
+
+fn drm_test_led_expect_one(
+    trace: u64, dev: u64, mask: i32,
+) -> bool needs { std.Unsafe } {
+    drm_test_led_updates(trace) == 1u64 &&
+        drm_wget(trace, LED_TEST_QUERIES) == 1u64 &&
+        drm_test_led_update_dev(trace, 0u64) == dev &&
+        drm_test_led_update_mask(trace, 0u64) == mask
+}
+
+fn drm_test_led_expect_three(trace: u64, mask: i32) -> bool needs { std.Unsafe } {
+    drm_test_led_updates(trace) == 3u64 &&
+        drm_wget(trace, LED_TEST_QUERIES) == 4u64 &&
+        drm_test_led_update_dev(trace, 0u64) == LED_TEST_KBD1 &&
+        drm_test_led_update_dev(trace, 1u64) == LED_TEST_KBD2 &&
+        drm_test_led_update_dev(trace, 2u64) == LED_TEST_KBD3 &&
+        drm_test_led_update_mask(trace, 0u64) == mask &&
+        drm_test_led_update_mask(trace, 1u64) == mask &&
+        drm_test_led_update_mask(trace, 2u64) == mask
+}
+
+fn drm_test_led_begin(
+    d: u64, root: u64, host: u64,
+) -> u64 needs {
+    DrmNative, DrmTestLedCallbacks, HostFieldAccessors, WlHeap,
+    BloodGlobals, std.Unsafe,
+} {
+    if d == 0u64 || root == 0u64 || host == 0u64 { return 0u64 }
+    let xkb = hostfield_get_WmwlHost_xkb_state(host)
+    if xkb == 0u64 { return 0u64 }
+    let observer = DrmTestLedCallbacks.observer().raw()
+    if observer == 0u64 { return 0u64 }
+    let trace = drm_calloc(LED_TEST_TRACE_WORDS * 8u64)
+    if trace == 0u64 { return 0u64 }
+    drm_test_led_trace_clear(trace)
+    drm_test_led_trace_add_dev(trace, LED_TEST_KBD1, true)
+    drm_test_led_trace_add_dev(trace, LED_TEST_POINTER, false)
+    drm_test_led_trace_add_dev(trace, LED_TEST_KBD2, true)
+    drm_wset_i32(d, ST_INPUT_DEV_COUNT, 4i32)
+    drm_input_dev_set(d, 0u64, LED_TEST_KBD1)
+    drm_input_dev_set(d, 1u64, LED_TEST_POINTER)
+    drm_input_dev_set(d, 2u64, LED_TEST_KBD2)
+    drm_input_dev_set(d, 3u64, 0u64)
+    let _ = DrmNative.xkb_state_update_mask(xkb, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+    drm_sync_modifiers(host)
+    DrmNative.drm_state_set_active(drm_runtime_ptr(d), 1u32)
+    drm_wset(root, ROOT_LED_HOOK, observer)
+    drm_wset(root, ROOT_LED_CTX, trace)
+    trace
+}
+
+fn drm_test_led_cleanup(d: u64, root: u64, trace: u64) needs {
+    WlHeap, BloodGlobals, std.Unsafe,
+} {
+    if root != 0u64 {
+        drm_wset(root, ROOT_LED_HOOK, 0u64)
+        drm_wset(root, ROOT_LED_CTX, 0u64)
+    }
+    if d != 0u64 {
+        drm_wset_i32(d, ST_INPUT_DEV_COUNT, 0i32)
+        let i: u64 = 0u64
+        while i < 8u64 {
+            drm_input_dev_set(d, i, 0u64)
+            i += 1u64
+        }
+    }
+    drm_free(trace)
+}
+
+fn drm_test_led_cycle(
+    d: u64, host: u64, trace: u64, code: u32, mask: i32, queries: u64,
+) -> bool needs {
+    DrmNative, DrmLedObserver, HostFieldAccessors, BloodGlobals, std.Unsafe,
+} {
+    drm_test_led_trace_clear(trace)
+    let _ = drm_keyboard_event(d, host, code, true)
+    let _ = drm_keyboard_event(d, host, code, false)
+    drm_test_led_expect_two(trace, mask, queries)
+}
+
+@c_fn("wmwl_test_drm_led_locks")
+pub fn drm_test_led_locks_host(handle: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmTestLedCallbacks, DrmLedObserver,
+        HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        let d = drm_state_for_handle(handle)
+        let root = drm_root_ptr()
+        if d == 0u64 || root == 0u64 || drm_wget(root, ROOT_TEST) != d {
+            return 0i32
+        }
+        let host = DrmNative.host_handle()
+        let trace = drm_test_led_begin(d, root, host)
+        if trace == 0u64 { return 0i32 }
+        let mut_ok = true
+
+        // Caps Lock toggles on press or release; each completed cycle updates
+        // every keyboard-capable device once with the new mask.
+        if !drm_test_led_cycle(
+            d, host, trace, 58u32, LIBINPUT_LED_CAPS_LOCK, 3u64,
+        ) { mut_ok = false }
+        if !drm_test_led_cycle(d, host, trace, 58u32, 0i32, 3u64) {
+            mut_ok = false
+        }
+
+        // Non-lock keys never rewrite the LEDs.
+        drm_test_led_trace_clear(trace)
+        let _ = drm_keyboard_event(d, host, 30u32, true)
+        let _ = drm_keyboard_event(d, host, 30u32, false)
+        if !drm_test_led_expect_none(trace) { mut_ok = false }
+
+        // Num Lock and Scroll Lock combine with Caps Lock in one bitmask.
+        if !drm_test_led_cycle(
+            d, host, trace, 69u32, LIBINPUT_LED_NUM_LOCK, 3u64,
+        ) { mut_ok = false }
+        if !drm_test_led_cycle(
+            d, host, trace, 70u32,
+            LIBINPUT_LED_NUM_LOCK | LIBINPUT_LED_SCROLL_LOCK, 3u64,
+        ) { mut_ok = false }
+        if !drm_test_led_cycle(
+            d, host, trace, 58u32,
+            LIBINPUT_LED_NUM_LOCK | LIBINPUT_LED_CAPS_LOCK |
+                LIBINPUT_LED_SCROLL_LOCK,
+            3u64,
+        ) { mut_ok = false }
+        if !drm_test_led_cycle(
+            d, host, trace, 69u32,
+            LIBINPUT_LED_CAPS_LOCK | LIBINPUT_LED_SCROLL_LOCK, 3u64,
+        ) { mut_ok = false }
+        if !drm_test_led_cycle(
+            d, host, trace, 70u32, LIBINPUT_LED_CAPS_LOCK, 3u64,
+        ) { mut_ok = false }
+        if !drm_test_led_cycle(d, host, trace, 58u32, 0i32, 3u64) {
+            mut_ok = false
+        }
+
+        drm_test_led_cleanup(d, root, trace)
+        if mut_ok { 1i32 } else { 0i32 }
+    }
+    }
+}
+
+@c_fn("wmwl_test_drm_led_session")
+pub fn drm_test_led_session_host(handle: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        DrmNative, DrmTestLedCallbacks, DrmLedObserver, DrmPolicyHooks,
+        DrmIndirect, HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        let d = drm_state_for_handle(handle)
+        let root = drm_root_ptr()
+        if d == 0u64 || root == 0u64 || drm_wget(root, ROOT_TEST) != d {
+            return 0i32
+        }
+        let host = DrmNative.host_handle()
+        let trace = drm_test_led_begin(d, root, host)
+        if trace == 0u64 { return 0i32 }
+        let mut_ok = true
+
+        // Initial session enable pushes the unlocked LED mask to every
+        // keyboard-capable device and ignores pointer-only/null entries.
+        drm_test_led_trace_clear(trace)
+        drm_seat_enable_impl(0u64, d)
+        if !drm_test_led_expect_two(trace, 0i32, 3u64) { mut_ok = false }
+
+        // Lock Caps, then pause/release held keys; locked state survives and
+        // resume republishes it to the LEDs.
+        let _ = drm_keyboard_event(d, host, 58u32, true)
+        let _ = drm_keyboard_event(d, host, 58u32, false)
+        let _ = drm_keyboard_event(d, host, 30u32, true)
+        drm_test_led_trace_clear(trace)
+        DrmNative.drm_state_set_active(drm_runtime_ptr(d), 0u32)
+        drm_release_keys(d, host)
+        if !drm_test_led_expect_none(trace) { mut_ok = false }
+        drm_test_led_trace_clear(trace)
+        drm_seat_enable_impl(0u64, d)
+        if !drm_test_led_expect_two(
+            trace, LIBINPUT_LED_CAPS_LOCK, 3u64,
+        ) { mut_ok = false }
+        if hostfield_get_WmwlHost_mods_locked(host).to_u32() == 0u32 {
+            mut_ok = false
+        }
+
+        // A hotplugged keyboard gets the current lock LEDs on device add.
+        drm_test_led_trace_add_dev(trace, LED_TEST_KBD3, true)
+        drm_input_dev_set(d, 4u64, LED_TEST_KBD3)
+        drm_wset_i32(d, ST_INPUT_DEV_COUNT, 5i32)
+        drm_test_led_trace_clear(trace)
+        drm_refresh_device_leds(host, LED_TEST_KBD3)
+        if !drm_test_led_expect_one(
+            trace, LED_TEST_KBD3, LIBINPUT_LED_CAPS_LOCK,
+        ) { mut_ok = false }
+        drm_test_led_trace_clear(trace)
+        drm_refresh_device_leds(host, LED_TEST_POINTER)
+        if !drm_test_led_expect_none(trace) { mut_ok = false }
+        drm_test_led_trace_clear(trace)
+        drm_update_leds(d, host)
+        if !drm_test_led_expect_three(trace, LIBINPUT_LED_CAPS_LOCK) {
+            mut_ok = false
+        }
+
+        drm_test_led_cleanup(d, root, trace)
+        if mut_ok { 1i32 } else { 0i32 }
+    }
+    }
+}

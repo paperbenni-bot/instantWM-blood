@@ -127,7 +127,13 @@ fn drm_queue_pad_binding(
 }
 
 fn drm_led_mask(host: u64) -> i32 needs { DrmNative, HostFieldAccessors } {
-    let xkb = hostfield_get_WmwlHost_xkb_state(host)
+    if host == 0u64 { return 0i32 }
+    let physical = hostfield_get_WmwlHost_physical_xkb_state(host)
+    let xkb = if physical != 0u64 {
+        physical
+    } else {
+        hostfield_get_WmwlHost_xkb_state(host)
+    }
     if xkb == 0u64 { return 0i32 }
     let mask: i32 = 0i32
     if DrmNative.xkb_state_led_name_is_active(xkb, c"Num Lock") > 0i32 {
@@ -142,25 +148,66 @@ fn drm_led_mask(host: u64) -> i32 needs { DrmNative, HostFieldAccessors } {
     mask
 }
 
+fn drm_led_device_is_keyboard(dev: u64) -> bool needs {
+    DrmNative, DrmLedObserver, BloodGlobals, std.Unsafe,
+} {
+    let root = drm_root_ptr()
+    if root != 0u64 {
+        let fp = drm_wget(root, ROOT_LED_HOOK)
+        if fp != 0u64 {
+            return DrmLedObserver.observe(
+                fp, drm_wget(root, ROOT_LED_CTX), 0u32, dev, 0i32,
+            ) != 0i32
+        }
+    }
+    DrmNative.libinput_device_has_capability(dev, LIBINPUT_CAP_KEYBOARD) != 0i32
+}
+
+fn drm_led_device_apply(dev: u64, mask: i32) needs {
+    DrmNative, DrmLedObserver, BloodGlobals, std.Unsafe,
+} {
+    let root = drm_root_ptr()
+    if root != 0u64 {
+        let fp = drm_wget(root, ROOT_LED_HOOK)
+        if fp != 0u64 {
+            let _ = DrmLedObserver.observe(
+                fp, drm_wget(root, ROOT_LED_CTX), 1u32, dev, mask,
+            )
+            return
+        }
+    }
+    DrmNative.libinput_device_led_update(dev, mask)
+}
+
+/// Push the current xkb LED state to one newly added input device.
+fn drm_refresh_device_leds(host: u64, dev: u64) needs {
+    DrmNative, DrmLedObserver, HostFieldAccessors, BloodGlobals, std.Unsafe,
+} {
+    if host == 0u64 || dev == 0u64 { return }
+    if drm_led_device_is_keyboard(dev) {
+        drm_led_device_apply(dev, drm_led_mask(host))
+    }
+}
+
 /// Push the xkb LED state to every keyboard-capable input device.
 fn drm_update_leds(d: u64, host: u64) needs {
-    DrmNative, HostFieldAccessors, std.Unsafe,
+    DrmNative, DrmLedObserver, HostFieldAccessors, BloodGlobals, std.Unsafe,
 } {
+    if d == 0u64 || host == 0u64 { return }
     let mask = drm_led_mask(host)
     let count = drm_wget_i32(d, ST_INPUT_DEV_COUNT)
     let i: i32 = 0i32
     while i < count {
         let dev = drm_input_dev_get(d, i.to_u64())
-        if dev != 0u64 &&
-            DrmNative.libinput_device_has_capability(dev, LIBINPUT_CAP_KEYBOARD) != 0i32 {
-            DrmNative.libinput_device_led_update(dev, mask)
+        if dev != 0u64 && drm_led_device_is_keyboard(dev) {
+            drm_led_device_apply(dev, mask)
         }
         i += 1i32
     }
 }
 
 fn drm_keyboard_event(d: u64, host: u64, code: u32, pressed: bool) -> u32 needs {
-    DrmNative, HostFieldAccessors, std.Unsafe,
+    DrmNative, DrmLedObserver, HostFieldAccessors, BloodGlobals, std.Unsafe,
 } {
     DrmNative.keyboard_physical_select(host)
     let xkb = hostfield_get_WmwlHost_xkb_state(host)
@@ -263,7 +310,7 @@ fn drm_tablet_tool_axis_payload(
 }
 
 fn drm_handle_input(d: u64, ev: u64) needs {
-    DrmNative, HostFieldAccessors, DrmPolicyHooks, DrmIndirect,
+    DrmNative, DrmLedObserver, HostFieldAccessors, DrmPolicyHooks, DrmIndirect,
     WlHeap, BloodGlobals, std.Unsafe,
 } {
     let host = DrmNative.host_handle()
@@ -275,6 +322,7 @@ fn drm_handle_input(d: u64, ev: u64) needs {
             drm_input_dev_set(d, count.to_u64(), dev)
             drm_wset_i32(d, ST_INPUT_DEV_COUNT, count + 1i32)
         }
+        drm_refresh_device_leds(host, dev)
         if DrmNative.libinput_device_has_capability(dev, LIBINPUT_CAP_TOUCH) != 0i32 {
             hostfield_set_WmwlHost_touch_available(host, 1u64)
             DrmNative.seat_capabilities_update(host)
@@ -595,7 +643,7 @@ fn drm_handle_input(d: u64, ev: u64) needs {
 }
 
 fn drm_li_dispatch_impl(fd: i32, mask: u32, data: u64) -> i32 needs {
-    DrmNative, HostFieldAccessors, DrmPolicyHooks, DrmIndirect,
+    DrmNative, DrmLedObserver, HostFieldAccessors, DrmPolicyHooks, DrmIndirect,
     WlHeap, BloodGlobals, std.Unsafe,
 } {
     let _ = fd
@@ -618,7 +666,7 @@ fn drm_li_dispatch_impl(fd: i32, mask: u32, data: u64) -> i32 needs {
 pub fn drm_li_dispatch_cb(fd: i32, mask: u32, data: u64) -> i32 {
     provide { std.Unsafe } {
     provide {
-        DrmNative, DrmCallbacks, DrmPolicyHooks, DrmIndirect,
+        DrmNative, DrmCallbacks, DrmLedObserver, DrmPolicyHooks, DrmIndirect,
         HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
     } {
         drm_li_dispatch_impl(fd, mask, data)
