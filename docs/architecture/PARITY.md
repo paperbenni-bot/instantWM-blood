@@ -27,9 +27,12 @@ implementation to inspect when checking a regression.
 
 - Hot corners latch on entry, remain quiet on startup and require leaving
   the larger zone before they can fire again.
-- The compositor draws the selection for `draw_window` and applies its bounds
-  to the pinned client. The action finishes on release without opening a
-  second selector.
+- `draw_window` spawns the backend's external region-selection tool
+  (`instantslop` on X11, `slurp` on Wayland/DRM) asynchronously and applies its
+  rectangle to the window pinned at trigger time. The tool owns the overlay
+  rendering and pointer capture; bar-widget presses start it from the shared
+  tick after release so the tool cannot mistake the trigger release for a
+  cancellation.
 - Monitor layout uses logical units on DRM and framebuffer units on X11.
   A DRM mirror presents its source and adds no second workspace.
 - The standalone client lives in `ctl/`. Use the

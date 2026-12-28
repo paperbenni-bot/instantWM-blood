@@ -5141,3 +5141,79 @@ test "x11 randr rotation grows before shrinking and rejects unrepresentable exte
     assert x == -1 && y == -1
     assert mode_refresh_milli(1u32, 0xffffffffu32, 0xffffffffu32, RANDR_MODE_DOUBLE_SCAN) == 0
 }
+
+fn x11_region_write_script(
+    path: str, body: str,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.write_text(path.clone(), "#!/bin/sh\n${body}\n")?
+    let chmod = std.sys.command("chmod")
+    std.sys.arg(mut chmod, "+x")
+    std.sys.arg(mut chmod, path.clone())
+    let _ = std.sys.Process.run_status(chmod)?
+}
+
+fn x11_region_tick_until_idle(
+    mut rt: Runtime, max_rounds: u64,
+) -> bool needs { Backend, std.sys.Host } {
+    let rounds: u64 = 0u64
+    while rounds < max_rounds {
+        tick_region_selection(mut rt)
+        if !rt.region_selection.is_active() { return true }
+        std.sys.Clock.sleep(std.time.millis(2i64))
+        rounds += 1u64
+    }
+    false
+}
+
+@tag("integration")
+test "x11 draw_window spawns external selector without an overlay and configures the client" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let tmp = std.test.TempDir.with_prefix("x11-region")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let script = std.test.TempDir.join(tmp, "instantslop")?
+            let argv_path = std.test.TempDir.join(tmp, "argv")?
+            x11_region_write_script(script.clone(),
+                "printf '%s\\n' \"$@\" > '${argv_path}'\nsleep 0.03\nprintf 'x150x120x480x320x\\n'\n",
+            )?
+            let rt = x11_fixture_runtime(scr)
+            rt.region_selection_program = Option<str>.Some(script.clone())
+            assert Backend.region_selection_program() == "instantslop"
+            let w1 = x11_fixture_window(100i32, 100i32, 300i32, 220i32)
+            defer { let _ = XcbHost.kill(w1.to_u64()) }
+            x11_fixture_add(mut rt, w1, tag_single(1))
+            if rt.state.model.monitors.len() > 0u64 {
+                rt.state.model.monitors[0].selected = Option<u32>.Some(w1)
+            }
+            let before: [u32; 64] = [0u32; 64]
+            let before_n = XcbHost.query_tree_of(0u64, mut before)
+            let _ = handle_event(mut rt, .KeyPress {
+                keysym: 100u32, mods: MOD_SUPER | MOD_SHIFT, code: 0u8,
+            })
+            assert rt.region_selection.is_active()
+            assert x11_region_tick_until_idle(mut rt, 800u64)
+            Backend.flush()
+            let c = x11_fixture_client(rt.state.model, w1)
+            assert c.mode.placement == .Floating
+            assert c.geo == Rect { x: 150i32, y: 120i32, w: 480i32, h: 320i32 }
+            let g = x11_fixture_geometry(w1)
+            assert g.x == 150i32 && g.y == 120i32
+            assert g.w == 480i32 && g.h == 320i32
+            // The selector is an external client/tool; the WM creates no
+            // full-screen helper overlay window for the gesture.
+            let after: [u32; 64] = [0u32; 64]
+            let after_n = XcbHost.query_tree_of(0u64, mut after)
+            assert after_n == before_n
+            let argv = try { std.sys.Fs.read_text(argv_path.clone())? } catch { _ => "" }
+            assert argv == "-f\nx%xx%yx%wx%hx\n"
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}

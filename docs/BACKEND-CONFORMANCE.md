@@ -39,6 +39,7 @@ actual layers around each `run_session` call in `session.blood`.
 | paint_bar | impl | impl | impl |
 | pointer_location | impl | impl | impl |
 | read_props | impl | impl | impl |
+| region_selection_program | noop: default is X11 instantslop | impl | impl |
 | screen_rect | impl | impl | impl |
 | set_colors | impl | impl | impl |
 | set_cursor | impl | impl | impl |
