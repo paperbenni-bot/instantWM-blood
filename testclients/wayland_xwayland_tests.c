@@ -242,7 +242,7 @@ int32_t wmwl_test_xwayland_input(uint64_t handle) {
         setenv("DISPLAY", disp, 1);
         /* -oL: xev's stdout is a pipe, unbuffer it per line. */
         execlp("stdbuf", "stdbuf", "-oL", "xev", "-name", "xevtest",
-               "-geometry", "200x120+30+30", (char *)NULL);
+               "-bw", "0", "-geometry", "200x120+30+30", (char *)NULL);
         _exit(127);
     }
     close(op[1]);
@@ -292,7 +292,12 @@ int32_t wmwl_test_xwayland_input(uint64_t handle) {
         if (w->surface != NULL) {
             /* Do not call xwl_focus_win again: association itself must
              * restore the Xwayland keyboard focus. */
-            host_pointer_motion(h, 60, 60);
+            /* Cross into xev from outside and click before another motion.
+             * Xwayland must not apply the crossing delta again at frame. */
+            host_pointer_absolute(h, 660, 100);
+            host_pointer_absolute(h, 60, 60);
+            host_pointer_button(h, 274 /* BTN_MIDDLE */, 1);
+            host_pointer_button(h, 274, 0);
             host_key(h, 38 /* KEY_A */, 1);
             host_key(h, 38, 0);
             wl_display_flush_clients(h->display);
@@ -310,7 +315,7 @@ int32_t wmwl_test_xwayland_input(uint64_t handle) {
             }
         }
 
-        char out[4096];
+        char out[16384];
         size_t got = 0;
         deadline = (uint64_t)now_ms() + 3000u;
         while (got < sizeof out - 1 && (uint64_t)now_ms() < deadline) {
@@ -322,7 +327,13 @@ int32_t wmwl_test_xwayland_input(uint64_t handle) {
         }
         out[got] = 0;
         NESTED_DEBUG("xev reported: %s\n", out);
-        if (strstr(out, "EnterNotify") != NULL && strstr(out, "KeyPress") != NULL) ok = 1;
+        const char *press = strstr(out, "ButtonPress event");
+        const char *release = strstr(out, "ButtonRelease event");
+        const char *pos = press ? strstr(press, "root:(60,60)") : NULL;
+        if (strstr(out, "EnterNotify") && strstr(out, "KeyPress") &&
+            pos && release && pos < release && strstr(release, "root:(60,60)"))
+            ok = 1;
+        if (!ok) fprintf(stderr, "xev crossing trace: %s\n", out);
     }
     close(op[0]);
     kill(pid, SIGTERM);

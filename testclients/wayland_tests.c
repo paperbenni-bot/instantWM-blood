@@ -2318,6 +2318,8 @@ static int tc_sc_start_frame(TClient *c, TScFrame *f) {
     return 1;
 }
 
+static void *tc_bind(TClient *, const char *, const struct wl_interface *, uint32_t);
+
 int32_t wmwl_test_screencopy_damage(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;
@@ -2328,6 +2330,8 @@ int32_t wmwl_test_screencopy_damage(uint64_t handle) {
     int stage = 0;
     struct wl_buffer *layer_buf = NULL;
     uint8_t *layer_data = NULL;
+    struct wp_viewporter *vpm = NULL;
+    struct wp_viewport *vp = NULL;
     TScFrame fr;
     memset(&fr, 0, sizeof fr);
     if (c == NULL) return 0;
@@ -2357,6 +2361,9 @@ int32_t wmwl_test_screencopy_damage(uint64_t handle) {
     if (!tc_pump(c, 6) || !layer.configured) goto out;
     layer_buf = tc_shm_buffer(c, 200, 100, &layer_data);
     if (layer_buf == NULL || layer_data == NULL) goto out;
+    vpm = tc_bind(c, "wp_viewporter", &wp_viewporter_interface, 1);
+    if (!vpm || !(vp = wp_viewporter_get_viewport(vpm, surf))) goto out;
+    wp_viewport_set_destination(vp, 200, 100);
     uint32_t red = 0xFFFF0000u;
     for (int i = 0; i < 200 * 100; i++)
         memcpy(layer_data + (size_t)i * 4u, &red, 4u);
@@ -2424,8 +2431,11 @@ int32_t wmwl_test_screencopy_damage(uint64_t handle) {
                    &blue, 4u);
         }
     }
+    /* Foot repeats scale and destination on each damage_buffer commit. */
+    wl_surface_damage_buffer(surf, 50, 40, 8, 7);
+    wl_surface_set_buffer_scale(surf, 1);
+    wp_viewport_set_destination(vp, 200, 100);
     wl_surface_attach(surf, layer_buf, 0, 0);
-    wl_surface_damage(surf, 50, 40, 8, 7);
     wl_surface_commit(surf);
     if (!tc_sc_pump_until_done(c, &fr, 300) || fr.failed || !fr.ready) goto out;
     if (fr.damage_count != 1 || fr.damage[0][0] != 50u ||
@@ -2474,10 +2484,27 @@ int32_t wmwl_test_screencopy_damage(uint64_t handle) {
             fr.damage[0][3] != 3u) goto out;
         tc_sc_destroy_frame(&fr);
     }
+    stage = 5;
+    /* A status redraw must wake a waiter with just the bar strip. A new
+     * destination must still contain pixels from earlier, untouched rows. */
+    uint32_t bar = wmwl_create_bar(handle, 0, 700, 1280, 30);
+    if (!bar || !tc_sc_start_frame(c, &fr) ||
+        !tc_sc_pump_until_done(c, &fr, 600) || !fr.ready) goto out;
+    tc_sc_destroy_frame(&fr);
+    if (!tc_sc_start_frame(c, &fr) || !tc_pump(c, 4) || fr.ready ||
+        !wmwl_draw_begin(handle, bar, 1280, 30) ||
+        !wmwl_draw_present(handle, bar) ||
+        !tc_sc_pump_until_done(c, &fr, 300) || !fr.ready ||
+        fr.damage_count != 1 || fr.damage[0][0] != 0 ||
+        fr.damage[0][1] != 700 || fr.damage[0][2] != 1280 ||
+        fr.damage[0][3] != 30 || !fr.data ||
+        fr.data[25u * fr.stride + 15u * 4u + 1u] < 200u) goto out;
     rc = 1;
 out:
     if (rc != 1) fprintf(stderr, "instantwm[test]: screencopy damage fail stage %d\n", stage);
     tc_sc_destroy_frame(&fr);
+    if (vp) wp_viewport_destroy(vp);
+    if (vpm) wp_viewporter_destroy(vpm);
     if (layer_buf != NULL) wl_buffer_destroy(layer_buf);
     if (layer.proxy != NULL)
         wl_proxy_marshal_flags(layer.proxy, LAYER_DESTROY, NULL,
@@ -3889,6 +3916,16 @@ int32_t wmwl_test_input_protocols(uint64_t handle) {
     tc_pump(c, 4);
     stage = 2;
     if (t.rel_count < 1 || t.rel_dx < 9.0 || t.rel_dx > 11.0 || t.rel_dy < 24.0 || t.rel_dy > 26.0) goto out;
+
+    /* Absolute crossing must not replay the jump as relative motion. */
+    host_pointer_absolute(h, 500, 300);
+    tc_pump(c, 4);
+    t.rel_count = 0;
+    tc_reset_input_trace(c);
+    host_pointer_absolute(h, 110, 125);
+    tc_pump(c, 4);
+    if (t.rel_count || c->ptr_frame_count != 1 ||
+        !wmwl_pointer_location(handle, &pt) || pt.x != 110 || pt.y != 125) goto out;
 
     /* confine: the pointer is clamped into the region (surface at 0,0) */
     cons = tc_bind(c, "zwp_pointer_constraints_v1", &zwp_pointer_constraints_v1_interface, 1);
@@ -6875,6 +6912,12 @@ int32_t wmwl_test_key_delivery(uint64_t handle) {
     if (key_delivery_count(c) != 1) { stage = 11; goto fail; }
     uint64_t press_arrival = (uint64_t)now_ms();
 
+    /* An independent recorder has work queued while the key is held.
+     * Drain enough turns to finish a complete capture without the guard. */
+    TScFrame recording = {0};
+    if (!tc_sc_start_frame(c, &recording) || !tc_pump(c, 200) ||
+        recording.ready || recording.failed) { stage = 31; goto fail; }
+
     /* The client redraw after the press marks the scene dirty while the
      * physical key is still held. Flushing must not start the slow render. */
     h->dirty = 1;
@@ -6916,6 +6959,12 @@ int32_t wmwl_test_key_delivery(uint64_t handle) {
     blocked_ms = (uint64_t)now_ms() - started;
     if (blocked_ms >= prompt_limit_ms) { stage = 25; goto fail; }
     if (!h->dirty) { stage = 26; goto fail; }
+
+    /* The timer must wake the original job even without fresh damage. */
+    usleep(12000u);
+    if (!tc_sc_pump_until_done(c, &recording, 400) ||
+        !recording.ready || recording.failed) { stage = 32; goto fail; }
+    tc_sc_destroy_frame(&recording);
 
     /* After the keyboard goes quiet the deferred frame presents normally. */
     usleep(220000u);
