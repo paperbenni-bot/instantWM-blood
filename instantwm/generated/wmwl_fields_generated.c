@@ -1978,6 +1978,76 @@ uint64_t wmwl_field_addr_WmwlHost_active_keyboard_device(WmwlHost *p) {
 uint64_t wmwl_field_offset_WmwlHost_active_keyboard_device(void) {
     return (uint64_t)offsetof(WmwlHost, active_keyboard_device);
 }
+uint64_t wmwl_field_get_WmwlHost_sent_mods_depressed(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->sent_mods_depressed, sizeof p->sent_mods_depressed < 8u ? sizeof p->sent_mods_depressed : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_sent_mods_depressed(WmwlHost *p, uint64_t v) {
+    memcpy(&p->sent_mods_depressed, &v, sizeof p->sent_mods_depressed < 8u ? sizeof p->sent_mods_depressed : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_sent_mods_depressed(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->sent_mods_depressed;
+}
+uint64_t wmwl_field_offset_WmwlHost_sent_mods_depressed(void) {
+    return (uint64_t)offsetof(WmwlHost, sent_mods_depressed);
+}
+uint64_t wmwl_field_get_WmwlHost_sent_mods_latched(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->sent_mods_latched, sizeof p->sent_mods_latched < 8u ? sizeof p->sent_mods_latched : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_sent_mods_latched(WmwlHost *p, uint64_t v) {
+    memcpy(&p->sent_mods_latched, &v, sizeof p->sent_mods_latched < 8u ? sizeof p->sent_mods_latched : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_sent_mods_latched(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->sent_mods_latched;
+}
+uint64_t wmwl_field_offset_WmwlHost_sent_mods_latched(void) {
+    return (uint64_t)offsetof(WmwlHost, sent_mods_latched);
+}
+uint64_t wmwl_field_get_WmwlHost_sent_mods_locked(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->sent_mods_locked, sizeof p->sent_mods_locked < 8u ? sizeof p->sent_mods_locked : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_sent_mods_locked(WmwlHost *p, uint64_t v) {
+    memcpy(&p->sent_mods_locked, &v, sizeof p->sent_mods_locked < 8u ? sizeof p->sent_mods_locked : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_sent_mods_locked(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->sent_mods_locked;
+}
+uint64_t wmwl_field_offset_WmwlHost_sent_mods_locked(void) {
+    return (uint64_t)offsetof(WmwlHost, sent_mods_locked);
+}
+uint64_t wmwl_field_get_WmwlHost_sent_mods_group(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->sent_mods_group, sizeof p->sent_mods_group < 8u ? sizeof p->sent_mods_group : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_sent_mods_group(WmwlHost *p, uint64_t v) {
+    memcpy(&p->sent_mods_group, &v, sizeof p->sent_mods_group < 8u ? sizeof p->sent_mods_group : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_sent_mods_group(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->sent_mods_group;
+}
+uint64_t wmwl_field_offset_WmwlHost_sent_mods_group(void) {
+    return (uint64_t)offsetof(WmwlHost, sent_mods_group);
+}
+uint64_t wmwl_field_get_WmwlHost_sent_mods_valid(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->sent_mods_valid, sizeof p->sent_mods_valid < 8u ? sizeof p->sent_mods_valid : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_sent_mods_valid(WmwlHost *p, uint64_t v) {
+    memcpy(&p->sent_mods_valid, &v, sizeof p->sent_mods_valid < 8u ? sizeof p->sent_mods_valid : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_sent_mods_valid(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->sent_mods_valid;
+}
+uint64_t wmwl_field_offset_WmwlHost_sent_mods_valid(void) {
+    return (uint64_t)offsetof(WmwlHost, sent_mods_valid);
+}
 uint64_t wmwl_field_get_WmwlHost_host_display(const WmwlHost *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->host_display, sizeof p->host_display < 8u ? sizeof p->host_display : 8u);
@@ -9071,6 +9141,62 @@ uint64_t wmwl_field_addr_WmwlPendingKey_serial(WmwlPendingKey *p) {
 }
 uint64_t wmwl_field_offset_WmwlPendingKey_serial(void) {
     return (uint64_t)offsetof(WmwlPendingKey, serial);
+}
+uint64_t wmwl_field_get_WmwlPendingKey_mods_depressed(const WmwlPendingKey *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->mods_depressed, sizeof p->mods_depressed < 8u ? sizeof p->mods_depressed : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlPendingKey_mods_depressed(WmwlPendingKey *p, uint64_t v) {
+    memcpy(&p->mods_depressed, &v, sizeof p->mods_depressed < 8u ? sizeof p->mods_depressed : 8u);
+}
+uint64_t wmwl_field_addr_WmwlPendingKey_mods_depressed(WmwlPendingKey *p) {
+    return (uint64_t)(uintptr_t)&p->mods_depressed;
+}
+uint64_t wmwl_field_offset_WmwlPendingKey_mods_depressed(void) {
+    return (uint64_t)offsetof(WmwlPendingKey, mods_depressed);
+}
+uint64_t wmwl_field_get_WmwlPendingKey_mods_latched(const WmwlPendingKey *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->mods_latched, sizeof p->mods_latched < 8u ? sizeof p->mods_latched : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlPendingKey_mods_latched(WmwlPendingKey *p, uint64_t v) {
+    memcpy(&p->mods_latched, &v, sizeof p->mods_latched < 8u ? sizeof p->mods_latched : 8u);
+}
+uint64_t wmwl_field_addr_WmwlPendingKey_mods_latched(WmwlPendingKey *p) {
+    return (uint64_t)(uintptr_t)&p->mods_latched;
+}
+uint64_t wmwl_field_offset_WmwlPendingKey_mods_latched(void) {
+    return (uint64_t)offsetof(WmwlPendingKey, mods_latched);
+}
+uint64_t wmwl_field_get_WmwlPendingKey_mods_locked(const WmwlPendingKey *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->mods_locked, sizeof p->mods_locked < 8u ? sizeof p->mods_locked : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlPendingKey_mods_locked(WmwlPendingKey *p, uint64_t v) {
+    memcpy(&p->mods_locked, &v, sizeof p->mods_locked < 8u ? sizeof p->mods_locked : 8u);
+}
+uint64_t wmwl_field_addr_WmwlPendingKey_mods_locked(WmwlPendingKey *p) {
+    return (uint64_t)(uintptr_t)&p->mods_locked;
+}
+uint64_t wmwl_field_offset_WmwlPendingKey_mods_locked(void) {
+    return (uint64_t)offsetof(WmwlPendingKey, mods_locked);
+}
+uint64_t wmwl_field_get_WmwlPendingKey_mods_group(const WmwlPendingKey *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->mods_group, sizeof p->mods_group < 8u ? sizeof p->mods_group : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlPendingKey_mods_group(WmwlPendingKey *p, uint64_t v) {
+    memcpy(&p->mods_group, &v, sizeof p->mods_group < 8u ? sizeof p->mods_group : 8u);
+}
+uint64_t wmwl_field_addr_WmwlPendingKey_mods_group(WmwlPendingKey *p) {
+    return (uint64_t)(uintptr_t)&p->mods_group;
+}
+uint64_t wmwl_field_offset_WmwlPendingKey_mods_group(void) {
+    return (uint64_t)offsetof(WmwlPendingKey, mods_group);
 }
 uint64_t wmwl_field_size_WmwlPendingKey(void) {
     return (uint64_t)sizeof(WmwlPendingKey);

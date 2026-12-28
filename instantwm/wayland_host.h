@@ -1387,8 +1387,12 @@ typedef struct WmwlPendingKey {
     uint32_t code, target;
     int pressed;
     uint64_t serial; /* distinguish re-press before the first verdict */
+    /* Modifier state captured after xkb_state_update_key for this event. It
+     * is restored to the focused keyboard before the key is forwarded so
+     * batched/queued modifier changes cannot overtake deferred key events. */
+    uint32_t mods_depressed, mods_latched, mods_locked, mods_group;
 } WmwlPendingKey;
-_Static_assert(sizeof(WmwlPendingKey) == 24u, "WmwlPendingKey layout");
+_Static_assert(sizeof(WmwlPendingKey) == 40u, "WmwlPendingKey layout");
 _Static_assert(sizeof(WmwlFallbackFace) == 16u, "WmwlFallbackFace array element stride");
 
 /* Bounded history of recent user-interaction input serials delivered to a
@@ -1613,6 +1617,11 @@ struct WmwlHost {
     /* Opaque virtual-keyboard device token currently owning the active view,
      * or 0 while the physical keyboard is active. */
     uint64_t active_keyboard_device;
+    /* Last modifier state delivered to the focused keyboard clients. Kept
+     * separate from the physical xkb state so deferred key verdicts can
+     * restore each forwarded key's modifier snapshot in event order. */
+    uint32_t sent_mods_depressed, sent_mods_latched, sent_mods_locked, sent_mods_group;
+    int sent_mods_valid;
 
     /* parent (host window) side */
     struct wl_display *host_display;
@@ -2051,6 +2060,9 @@ void wmwl_keyboard_physical_select(WmwlHost *h);
 void wmwl_keyboard_physical_modifiers(WmwlHost *h, uint32_t depressed,
                                       uint32_t latched, uint32_t locked,
                                       uint32_t group);
+void wmwl_keyboard_physical_modifiers_deferred(WmwlHost *h, uint32_t depressed,
+                                               uint32_t latched, uint32_t locked,
+                                               uint32_t group);
 void wmwl_keyboard_sync_active_mods(WmwlHost *h);
 uint64_t wmwl_keyboard_virtual_create(WmwlHost *h);
 void wmwl_keyboard_virtual_destroy(WmwlHost *h, uint64_t device);
@@ -2343,9 +2355,11 @@ uint32_t wmwl_test_seat_caps(uint64_t handle);
 int32_t wmwl_test_key_client_open(uint64_t handle);
 int32_t wmwl_test_key_client_count(uint64_t handle);
 int32_t wmwl_test_key_burst(uint64_t handle);
+int32_t wmwl_test_key_modifier_order(uint64_t handle);
 int32_t wmwl_test_key_client_reset(uint64_t handle);
 int32_t wmwl_test_key_client_inhibit(uint64_t handle, int32_t on);
 void wmwl_test_key_client_close(uint64_t handle);
+int32_t wmwl_test_drm_key_input(uint64_t handle, uint32_t code, int32_t pressed);
 /* Deferred key forwarding policy (backend/wayland/wayland.blood wrapper). */
 int32_t wmwl_set_key_policy(uint64_t handle, int32_t enabled);
 int32_t wmwl_key_result(uint64_t handle, int32_t consumed);

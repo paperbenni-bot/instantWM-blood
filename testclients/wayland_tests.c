@@ -216,6 +216,14 @@ out:
  */
 
 #define TC_MAX_MIMES 8
+#define TC_KB_EVENT_MAX 128
+
+typedef struct TKbEvent {
+    uint32_t kind; /* 1 = key, 2 = modifiers */
+    uint32_t key;
+    uint32_t state;
+    uint32_t depressed, latched, locked, group;
+} TKbEvent;
 
 typedef struct TClient {
     int pump_drm;
@@ -257,6 +265,9 @@ typedef struct TClient {
     uint32_t seen_version[64];
     int seen_count;
     int kb_key_count;
+    TKbEvent kb_events[TC_KB_EVENT_MAX];
+    int kb_event_count;
+    uint32_t kb_mods_depressed, kb_mods_latched, kb_mods_locked, kb_mods_group;
     int ptr_button_count;
     uint32_t want_seat_version; /* 0: legacy cap at v5 for existing tests */
     uint32_t seat_version;
@@ -710,12 +721,34 @@ static void tc_kb_leave(void *data, struct wl_keyboard *k, uint32_t serial, stru
 }
 static void tc_kb_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t time,
                       uint32_t key, uint32_t state) {
-    ((TClient *)data)->kb_key_count++;
-    (void)data; (void)k; (void)serial; (void)time; (void)key; (void)state;
+    TClient *tc = data;
+    (void)k; (void)serial; (void)time;
+    tc->kb_key_count++;
+    if (tc->kb_event_count < TC_KB_EVENT_MAX) {
+        TKbEvent *e = &tc->kb_events[tc->kb_event_count++];
+        memset(e, 0, sizeof *e);
+        e->kind = 1u;
+        e->key = key;
+        e->state = state;
+    }
 }
 static void tc_kb_modifiers(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t dep,
                             uint32_t lat, uint32_t lock, uint32_t group) {
-    (void)data; (void)k; (void)serial; (void)dep; (void)lat; (void)lock; (void)group;
+    TClient *tc = data;
+    (void)k; (void)serial;
+    tc->kb_mods_depressed = dep;
+    tc->kb_mods_latched = lat;
+    tc->kb_mods_locked = lock;
+    tc->kb_mods_group = group;
+    if (tc->kb_event_count < TC_KB_EVENT_MAX) {
+        TKbEvent *e = &tc->kb_events[tc->kb_event_count++];
+        memset(e, 0, sizeof *e);
+        e->kind = 2u;
+        e->depressed = dep;
+        e->latched = lat;
+        e->locked = lock;
+        e->group = group;
+    }
 }
 static void tc_kb_repeat(void *data, struct wl_keyboard *k, int32_t rate, int32_t delay) {
     (void)data; (void)k; (void)rate; (void)delay;
@@ -5306,6 +5339,7 @@ int32_t wmwl_test_key_client_open(uint64_t handle) {
     tc_pump(c, 6);
     g_key_client = c;
     c->kb_key_count = 0;
+    c->kb_event_count = 0;
     WmwlEvent ev;
     while (pop_event(h, &ev)) {}
     return (int32_t)g_key_client_mw.win;
@@ -5321,6 +5355,7 @@ int32_t wmwl_test_key_client_reset(uint64_t handle) {
     if (host_of(handle) == NULL || g_key_client == NULL) return -1;
     tc_pump(g_key_client, 2);
     g_key_client->kb_key_count = 0;
+    g_key_client->kb_event_count = 0;
     return 1;
 }
 
@@ -5752,6 +5787,170 @@ int32_t wmwl_test_key_burst(uint64_t handle) {
     wl_event_source_remove(h->shortcut_timer);
     h->shortcut_timer = NULL;
     if (!ok) return 0;
+    return 1;
+}
+
+/* Queue complete modifier chords while key policy withholds their verdicts,
+ * then drain the verdicts and inspect the real client event stream. Modifier
+ * updates must be restored around the forwarded keys, and consumed shortcuts
+ * must not leak key or modifier events. With a DRM test state open the keys
+ * are fed through drm_keyboard_event (the native DRM path); otherwise through
+ * host_key (nested/parent path). */
+typedef struct KeyModStep {
+    uint32_t code;
+    int pressed;
+    int consumed;
+} KeyModStep;
+
+static int key_mod_feed(WmwlHost *h, uint64_t handle,
+                        const KeyModStep *steps, int n) {
+    int drm_ok = -1;
+    for (int i = 0; i < n; i++) {
+        if (drm_ok != 0) {
+            int rc = wmwl_test_drm_key_input(handle, steps[i].code, steps[i].pressed);
+            if (rc == 1) {
+                drm_ok = 1;
+                continue;
+            }
+            if (i != 0) return 0;
+            drm_ok = 0;
+        }
+        host_key(h, steps[i].code, steps[i].pressed);
+    }
+    WmwlEvent ev;
+    for (int i = 0; i < n; i++) {
+        if (!pop_event(h, &ev)) return 0;
+        uint32_t want_kind = steps[i].pressed ? WM_EVENT_KEY_PRESS : WM_EVENT_KEY_RELEASE;
+        if (ev.kind != want_kind || ev.code != steps[i].code) return 0;
+        if (wmwl_key_result(handle, steps[i].consumed ? 1 : 0) != 1) return 0;
+    }
+    if (pop_event(h, &ev)) return 0;
+    if (!tc_pump(g_key_client, 6)) return 0;
+    return 1;
+}
+
+static int key_mod_reset_log(TClient *c) {
+    if (!tc_pump(c, 2)) return 0;
+    c->kb_event_count = 0;
+    c->kb_key_count = 0;
+    return 1;
+}
+
+int32_t wmwl_test_key_modifier_order(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || g_key_client == NULL) return 0;
+    if (wmwl_set_key_policy(handle, 1) != 1) return 0;
+    if (h->dropped_events != 0u) return 0;
+    TClient *c = g_key_client;
+    if (!key_mod_reset_log(c)) return 0;
+
+    /* Ctrl+A, Ctrl+S, Shift+A queued completely before any verdict drains. */
+    const KeyModStep chords[] = {
+        { 29u, 1, 0 }, { 30u, 1, 0 }, { 30u, 0, 0 }, { 29u, 0, 0 },
+        { 29u, 1, 0 }, { 31u, 1, 0 }, { 31u, 0, 0 }, { 29u, 0, 0 },
+        { 42u, 1, 0 }, { 30u, 1, 0 }, { 30u, 0, 0 }, { 42u, 0, 0 },
+    };
+    if (!key_mod_feed(h, handle, chords, (int)(sizeof chords / sizeof chords[0])))
+        return 0;
+    const uint32_t want_code[] = { 29u, 30u, 30u, 29u, 29u, 31u, 31u, 29u,
+                                   42u, 30u, 30u, 42u };
+    const uint32_t want_state[] = { 1u, 1u, 0u, 0u, 1u, 1u, 0u, 0u,
+                                    1u, 1u, 0u, 0u };
+    uint32_t cur_mods = 0u;
+    int key_idx = 0;
+    int mod_events = 0;
+    for (int i = 0; i < c->kb_event_count; i++) {
+        TKbEvent *e = &c->kb_events[i];
+        if (e->kind == 2u) {
+            cur_mods = e->depressed;
+            mod_events++;
+            continue;
+        }
+        if (e->kind != 1u || key_idx >= (int)(sizeof want_code / sizeof want_code[0]) ||
+            e->key != want_code[key_idx] || e->state != want_state[key_idx]) {
+            fprintf(stderr, "instantwm[test]: key modifier order mismatch at key %d\n",
+                    key_idx);
+            return 0;
+        }
+        /* Shift = 1, Control = 4 in the default XKB evdev modifier mask. */
+        if ((key_idx == 1 || key_idx == 5) &&
+            ((cur_mods & 4u) == 0u || (cur_mods & 1u) != 0u)) {
+            fprintf(stderr, "instantwm[test]: ctrl chord key %d mods=0x%x\n",
+                    key_idx, cur_mods);
+            return 0;
+        }
+        if (key_idx == 9 && ((cur_mods & 1u) == 0u || (cur_mods & 4u) != 0u)) {
+            fprintf(stderr, "instantwm[test]: shift chord key %d mods=0x%x\n",
+                    key_idx, cur_mods);
+            return 0;
+        }
+        key_idx++;
+    }
+    if (key_idx != 12 || mod_events == 0 || mod_events > 12 ||
+        c->kb_mods_depressed != 0u || cur_mods != 0u) {
+        fprintf(stderr, "instantwm[test]: key modifier trace keys=%d mods=%d final=0x%x\n",
+                key_idx, mod_events, c->kb_mods_depressed);
+        return 0;
+    }
+
+    /* A WM-consumed shortcut key is withheld while its modifier key survives. */
+    if (!key_mod_reset_log(c)) return 0;
+    const KeyModStep consumed_key[] = {
+        { 29u, 1, 0 }, { 48u, 1, 1 }, { 48u, 0, 0 }, { 29u, 0, 0 },
+    };
+    if (!key_mod_feed(h, handle, consumed_key,
+                      (int)(sizeof consumed_key / sizeof consumed_key[0])))
+        return 0;
+    cur_mods = 0u;
+    key_idx = 0;
+    for (int i = 0; i < c->kb_event_count; i++) {
+        TKbEvent *e = &c->kb_events[i];
+        if (e->kind == 2u) { cur_mods = e->depressed; continue; }
+        if (e->kind != 1u || e->key != 29u || e->state != (key_idx == 0 ? 1u : 0u)) {
+            fprintf(stderr, "instantwm[test]: consumed shortcut leaked event %u\n",
+                    e->kind == 1u ? e->key : 0u);
+            return 0;
+        }
+        if (key_idx == 0 && (cur_mods & 4u) == 0u) return 0;
+        key_idx++;
+    }
+    if (key_idx != 2 || c->kb_mods_depressed != 0u) return 0;
+
+    /* Consuming the modifier keys too must leak neither keys nor modifiers. */
+    if (!key_mod_reset_log(c)) return 0;
+    const KeyModStep consumed_all[] = {
+        { 29u, 1, 1 }, { 30u, 1, 1 }, { 30u, 0, 0 }, { 29u, 0, 0 },
+    };
+    if (!key_mod_feed(h, handle, consumed_all,
+                      (int)(sizeof consumed_all / sizeof consumed_all[0])))
+        return 0;
+    if (c->kb_event_count != 0 || c->kb_key_count != 0) {
+        fprintf(stderr, "instantwm[test]: consumed chord leaked %d events\n",
+                c->kb_event_count);
+        return 0;
+    }
+
+    /* Focus changes send the current modifier state to the new focus and a
+     * later modifier release clears it even across the enter/leave pair. */
+    if (!key_mod_reset_log(c)) return 0;
+    const KeyModStep shift_down[] = { { 42u, 1, 0 } };
+    if (!key_mod_feed(h, handle, shift_down, 1)) return 0;
+    if ((c->kb_mods_depressed & 1u) == 0u) return 0;
+    if (!key_mod_reset_log(c)) return 0;
+    if (!wmwl_focus(handle, 0u)) return 0;
+    if (!tc_pump(c, 4)) return 0;
+    if (!wmwl_focus(handle, g_key_client_mw.win)) return 0;
+    if (!tc_pump(c, 4)) return 0;
+    if ((c->kb_mods_depressed & 1u) == 0u || c->kb_key_count != 0) {
+        fprintf(stderr, "instantwm[test]: focus enter mods=0x%x keys=%d\n",
+                c->kb_mods_depressed, c->kb_key_count);
+        return 0;
+    }
+    if (!key_mod_reset_log(c)) return 0;
+    const KeyModStep shift_up[] = { { 42u, 0, 0 } };
+    if (!key_mod_feed(h, handle, shift_up, 1)) return 0;
+    if (c->kb_mods_depressed != 0u || c->kb_key_count != 1) return 0;
+    if (h->dropped_events != 0u) return 0;
     return 1;
 }
 
