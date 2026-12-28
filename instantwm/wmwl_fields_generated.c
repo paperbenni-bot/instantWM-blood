@@ -9857,6 +9857,62 @@ uint64_t wmwl_field_addr_Xwl_sel_mime(Xwl *p) {
 uint64_t wmwl_field_offset_Xwl_sel_mime(void) {
     return (uint64_t)offsetof(Xwl, sel_mime);
 }
+uint64_t wmwl_field_get_Xwl_dnd_source(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->dnd_source, sizeof p->dnd_source < 8u ? sizeof p->dnd_source : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_dnd_source(Xwl *p, uint64_t v) {
+    memcpy(&p->dnd_source, &v, sizeof p->dnd_source < 8u ? sizeof p->dnd_source : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_dnd_source(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->dnd_source;
+}
+uint64_t wmwl_field_offset_Xwl_dnd_source(void) {
+    return (uint64_t)offsetof(Xwl, dnd_source);
+}
+uint64_t wmwl_field_get_Xwl_dnd_target(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->dnd_target, sizeof p->dnd_target < 8u ? sizeof p->dnd_target : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_dnd_target(Xwl *p, uint64_t v) {
+    memcpy(&p->dnd_target, &v, sizeof p->dnd_target < 8u ? sizeof p->dnd_target : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_dnd_target(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->dnd_target;
+}
+uint64_t wmwl_field_offset_Xwl_dnd_target(void) {
+    return (uint64_t)offsetof(Xwl, dnd_target);
+}
+uint64_t wmwl_field_get_Xwl_dnd_accepted(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->dnd_accepted, sizeof p->dnd_accepted < 8u ? sizeof p->dnd_accepted : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_dnd_accepted(Xwl *p, uint64_t v) {
+    memcpy(&p->dnd_accepted, &v, sizeof p->dnd_accepted < 8u ? sizeof p->dnd_accepted : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_dnd_accepted(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->dnd_accepted;
+}
+uint64_t wmwl_field_offset_Xwl_dnd_accepted(void) {
+    return (uint64_t)offsetof(Xwl, dnd_accepted);
+}
+uint64_t wmwl_field_get_Xwl_dnd_dropped(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->dnd_dropped, sizeof p->dnd_dropped < 8u ? sizeof p->dnd_dropped : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_dnd_dropped(Xwl *p, uint64_t v) {
+    memcpy(&p->dnd_dropped, &v, sizeof p->dnd_dropped < 8u ? sizeof p->dnd_dropped : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_dnd_dropped(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->dnd_dropped;
+}
+uint64_t wmwl_field_offset_Xwl_dnd_dropped(void) {
+    return (uint64_t)offsetof(Xwl, dnd_dropped);
+}
 uint64_t wmwl_field_get_Xwl_selection_streams(const Xwl *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->selection_streams, sizeof p->selection_streams < 8u ? sizeof p->selection_streams : 8u);

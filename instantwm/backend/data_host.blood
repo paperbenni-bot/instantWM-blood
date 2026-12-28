@@ -38,10 +38,10 @@ namespace instantwm
 
 const DATA_WL_DATA_SOURCE_EV_TARGET: u32 = 0u32
 const DATA_WL_DATA_SOURCE_EV_SEND: u32 = 1u32
-const DATA_WL_DATA_SOURCE_EV_CANCELLED: u32 = 2u32
+pub const DATA_WL_DATA_SOURCE_EV_CANCELLED: u32 = 2u32
 const DATA_WL_DATA_SOURCE_EV_DND_DROP_PERFORMED: u32 = 3u32
-const DATA_WL_DATA_SOURCE_EV_DND_FINISHED: u32 = 4u32
-const DATA_WL_DATA_SOURCE_EV_ACTION: u32 = 5u32
+pub const DATA_WL_DATA_SOURCE_EV_DND_FINISHED: u32 = 4u32
+pub const DATA_WL_DATA_SOURCE_EV_ACTION: u32 = 5u32
 
 const DATA_WL_DATA_OFFER_EV_OFFER: u32 = 0u32
 const DATA_WL_DATA_OFFER_EV_SOURCE_ACTIONS: u32 = 1u32
@@ -328,6 +328,8 @@ extern service DataHostCHost {
     fn surface_by_id(host: u64, id: u32) -> u64 = "surface_by_id"
     fn surface_client(surface: u64) -> u64 = "surface_client"
     fn input_keyboard_target(host: u64) -> u64 = "input_keyboard_target"
+    fn xdnd_motion(host: u64, surface: u64, x: i32, y: i32, time: u32) -> i32 = "wmwl_xdnd_motion"
+    fn xdnd_drop(host: u64, time: u32) -> i32 = "wmwl_xdnd_drop"
     fn drag_target_surface_at(host: u64, x: i32, y: i32) -> u64 = "drag_target_surface_at"
     fn xwl_selection_notify_wayland(host: u64, cleared: i32) = "xwl_selection_notify_wayland"
     fn toplevel_drag_sync(host: u64) = "toplevel_drag_sync"
@@ -1845,6 +1847,10 @@ fn data_drag_motion_impl(h: u64) needs {
     let under = DataHostCHost.drag_target_surface_at(
         h, px.to_i32(), py.to_i32(),
     )
+    if DataHostCHost.xdnd_motion(h, under, px.to_i32(), py.to_i32(), DataHostCHost.now_ms()) != 0i32 {
+        // Leave the native offer as we enter the X11 target.
+        under = 0u64
+    }
     let focus = hostfield_get_WmwlHost_drag_focus(h)
     let cur_id = if focus != 0u64 { data_surface_id(focus) } else { 0u32 }
     let target_id = if under != 0u64 { data_surface_id(under) } else { 0u32 }
@@ -1923,6 +1929,17 @@ fn data_drag_drop_impl(h: u64) needs {
         if s.resource != 0u64 { drag_source } else { 0u64 }
     } else {
         0u64
+    }
+    if src_raw != 0u64 && DataHostCHost.xdnd_drop(h, DataHostCHost.now_ms()) != 0i32 {
+        let src = data_source_load(src_raw)
+        if data_resource_version_raw(src.resource) >= 3i32 {
+            data_event_empty(src.resource, DATA_WL_DATA_SOURCE_EV_DND_DROP_PERFORMED)
+        }
+        DataHostCHost.toplevel_drag_drag_ended(h, src_raw)
+        hostfield_set_WmwlHost_drag_active(h, 0u64)
+        hostfield_set_WmwlHost_drag_source(h, 0u64)
+        hostfield_set_WmwlHost_drag_focus(h, 0u64)
+        return
     }
     let phase = 0u32
     let action = 0u32
@@ -2035,6 +2052,12 @@ fn data_source_destroyed_impl(res: WireResource) needs {
     data_source_store(src_raw, src)
     data_list_remove_record(src_raw)
     let h = data_g_host()
+    if h != 0u64 {
+        let xwl = hostfield_addr_WmwlHost_xwl(h)
+        if hostfield_get_Xwl_dnd_source(xwl) == src_raw {
+            xwh_xdnd_reset(xwl)
+        }
+    }
     let flags = data_source_destroy_step(
         data_host_live(h),
         hostfield_get_WmwlHost_selection_source(h) == src_raw,
@@ -2111,6 +2134,7 @@ fn data_device_start_drag_impl(
     }
     let button = pointer_grab_button(h, _serial)
     if hostfield_get_WmwlHost_implicit_grab(h) != 0u64 && button == 0u32 { return }
+    xwh_xdnd_reset(hostfield_addr_WmwlHost_xwl(h))
     hostfield_set_WmwlHost_drag_button(h, button.to_u64())
     pointer_grab_clear(h)
     hostfield_set_WmwlHost_drag_active(h, 1u64)
@@ -2377,6 +2401,7 @@ fn data_offer_set_actions_impl(
         return
     }
     if (flags & DATA_ACTIONS_APPLY) == 0u32 { return }
+    if off.action == chosen { return }
     off.action = chosen
     data_offer_store(off_raw, off)
     data_event_uint(res_raw, DATA_WL_DATA_OFFER_EV_ACTION, chosen)
@@ -3862,5 +3887,22 @@ pub fn data_stream_source(src: u64, mime: u64, fd: i32) {
         DataHostLibc, DataHostSymbols, std.Unsafe,
     } {
         data_source_send(src, mime, fd)
+    }
+}
+
+@c_fn("wmwl_xdnd_source_event")
+pub fn data_xdnd_source_event(src: u64, event: u32, action: u32) {
+    provide { WlServerDirect, std.Unsafe } {
+        let resource = data_source_load(src).resource
+        if resource == 0u64 { return }
+        if event == DATA_WL_DATA_SOURCE_EV_CANCELLED {
+            data_event_empty(resource, event)
+        } else if data_resource_version_raw(resource) >= 3i32 {
+            if event == DATA_WL_DATA_SOURCE_EV_ACTION {
+                data_event_uint(resource, event, action)
+            } else {
+                data_event_empty(resource, event)
+            }
+        }
     }
 }

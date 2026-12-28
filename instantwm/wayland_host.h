@@ -1108,6 +1108,16 @@ enum {
     XWL_A_NET_SYSTEM_TRAY_ORIENTATION, XWL_A_NET_WM_WINDOW_TYPE_DIALOG,
     XWL_A_NET_STARTUP_ID,
     XWL_A_NET_WM_MOVERESIZE,
+    XWL_A_XDND_AWARE,
+    XWL_A_XDND_ENTER,
+    XWL_A_XDND_LEAVE,
+    XWL_A_XDND_POSITION,
+    XWL_A_XDND_STATUS,
+    XWL_A_XDND_DROP,
+    XWL_A_XDND_FINISHED,
+    XWL_A_XDND_SELECTION,
+    XWL_A_XDND_ACTION_COPY,
+    XWL_A_XDND_TYPE_LIST,
     XWL_A_COUNT
 };
 
@@ -1317,6 +1327,10 @@ typedef struct Xwl {
     XwlClipboardState clip;
     int sel_syncing;
     char *sel_mime;
+    WmwlDataSource *dnd_source;
+    uint32_t dnd_target;
+    uint32_t dnd_accepted;
+    uint32_t dnd_dropped;
     void *selection_streams;
     uint32_t primary_owner;
     int primary_pending;
@@ -1333,7 +1347,7 @@ typedef struct Xwl {
 } Xwl;
 
 _Static_assert(offsetof(Xwl, ready) == 116, "Xwl prefix ready offset");
-_Static_assert(offsetof(Xwl, clip) == 20952, "Xwl clipboard offset");
+_Static_assert(offsetof(Xwl, clip) == 20992, "Xwl clipboard offset");
 
 /* One committed xdg-activation token (bounded ring). Externally minted
  * tokens (XDG_ACTIVATION_TOKEN for spawned children) also carry the launch
