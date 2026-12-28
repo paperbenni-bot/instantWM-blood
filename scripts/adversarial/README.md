@@ -1,17 +1,17 @@
 # Adversarial X11 client harness
 
-Reusable client source: [`instantwm/test_clients/adv_x11.c`](../../instantwm/test_clients/adv_x11.c).
+Reusable client source: [`testclients/adv_x11.c`](../../testclients/adv_x11.c).
 
 Native regression tests live in
-[`instantwm/adversarial/x11_tests.blood`](../../instantwm/adversarial/x11_tests.blood);
+[`instantwm/backend/x11/adversarial_x11_tests.blood`](../../instantwm/backend/x11/adversarial_x11_tests.blood);
 they compile the client into a temporary directory and run it against the
 real X11 backend under Xvfb (10 native tests + 1 VM layout test). Results and
-findings are in [`docs/ADVERSARIAL-X11.md`](../../docs/ADVERSARIAL-X11.md).
+findings are in [`docs/audits/ADVERSARIAL-X11.md`](../../docs/audits/ADVERSARIAL-X11.md).
 
 ## Build and run manually
 
 ```sh
-gcc -std=c11 -O2 instantwm/test_clients/adv_x11.c -o /tmp/adv_x11 -lX11 -lXext
+gcc -std=c11 -O2 testclients/adv_x11.c -o /tmp/adv_x11 -lX11 -lXext
 
 # Inside a running instantWM X11 session:
 ./adv_x11 window --state fullscreen --class Demo --report /tmp/demo.report

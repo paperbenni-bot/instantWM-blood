@@ -1,6 +1,6 @@
 # Wayland implementation history
 
-These are dated implementation notes. See [current coverage](../PROTOCOLS.md) for the latest status.
+These are dated implementation notes. See [current coverage](../architecture/PROTOCOLS.md) for the latest status.
 
 ## Upright captures and WM cursor override (2026-12-25)
 
@@ -25,7 +25,7 @@ These are dated implementation notes. See [current coverage](../PROTOCOLS.md) fo
   while logical geometry is Rust `OutputHeadConfiguration::logical_size`:
   `wl_output_transform` swaps width/height for 90/270/flipped-90/270 and
   divides by integer output scale with ceil (`output_logical_size` in
-  `backend/monitor_policy.blood`). `BackendOutput.rect` / `WmwlScreen` report
+  `backend/common/monitor_policy.blood`). `BackendOutput.rect` / `WmwlScreen` report
   logical size; `WaylandBackend.apply_monitor_config` projects raw mode,
   refresh, position, transform and scale through `wmwl_apply_output_config`
   and syncs the nested host EGL window.
@@ -54,7 +54,7 @@ These are dated implementation notes. See [current coverage](../PROTOCOLS.md) fo
   `surface_logical_w/h` now applies the same 90/270/flipped swap (before
   buffer-scale division) to WM geometry when the client sets no xdg window
   geometry (fixed on `wt/proto4`; explicit xdg window geometry still wins).
-- `MirrorProjection` (`backend/monitor_policy.blood`) ports Rust
+- `MirrorProjection` (`backend/common/monitor_policy.blood`) ports Rust
   `render/mirror.rs`: `mirror_projection_fit` contain/cover ratio/round/
   centered offsets, `mirror_projection_fit_rotated` transformed sizes, and
   `unproject` rejecting contain bars. The renderer mirror path
@@ -83,7 +83,7 @@ These are dated implementation notes. See [current coverage](../PROTOCOLS.md) fo
   `runtime/runtime.blood` or `runtime/loop.blood`. `activate` still commits to
   `WM_CLIENT_MSG_WORKSPACE_ACTIVATE` -> `ClientMsgKind.NetCurrentDesktop`;
   `create_workspace`/`remove` host behavior is unchanged and still covered by
-  the lifecycle test. Tests: `backend/protocol_tests.blood` (pure snapshot
+  the lifecycle test. Tests: `backend/wayland/protocol_tests.blood` (pure snapshot
   state/urgent/rename/icon + native runtime tag-switch/rename via a fresh
   ext-workspace client query) and existing `wayland ext-workspace lifecycle,
   activation and sync`.
@@ -146,7 +146,7 @@ These are dated implementation notes. See [current coverage](../PROTOCOLS.md) fo
 - XWayland XWM `_NET_WM_MOVERESIZE`: `wayland_xwayland.c` now interns and
   advertises `_NET_WM_MOVERESIZE` in root `_NET_SUPPORTED` and decodes client
   messages on X11 windows into `WM_CLIENT_MSG_NET_WM_MOVERESIZE` (signed root
-  x/y, direction, button), translated by `backend/wayland.blood` to
+  x/y, direction, button), translated by `backend/wayland/wayland.blood` to
   `ClientMsgKind.NetWmMoveresize` so the existing runtime CSD edge-grip drag
   path (directions 0..8, invalid/fullscreen ignored, button 0->left) starts
   move/resize drags for XWayland clients (xterm/CSD apps). Pure translation
@@ -218,7 +218,7 @@ These are dated implementation notes. See [current coverage](../PROTOCOLS.md) fo
   senders (`wayland_drm.c` tool/pad registration, type/capability translation,
   layout-confined axes, proximity/tip/button/frame and pad enter/button/ring/
   strip/mode; libinput has no dial getter so dial stays host-injected) and
-  adds pure `backend/tablet_policy.blood` tests plus a native injected
+  adds pure `backend/wayland/tablet_policy.blood` tests plus a native injected
   tablet-v2 DRM test. Parent forwarding now carries pad group buttons/modes
   and flushes pending proximity on frame. Hardware verification remains
   TODO(hw); WM `[[tablet_buttons]]` actions from libinput pad buttons remain
@@ -301,7 +301,7 @@ These are dated implementation notes. See [current coverage](../PROTOCOLS.md) fo
   The listener survives creator disconnect and stops when close_fd hangs up.
   Tests verify filter lists, metadata query by client index and by sandboxed
   window id, unsandboxed windows reporting 0, and metadata persistence.
-  WM-side policy wiring (`backend/wayland.blood` + `wm/manage.blood` +
+  WM-side policy wiring (`backend/wayland/wayland.blood` + `wm/manage.blood` +
   `wm/rules.blood`) queries `wmwl_security_context_window_meta` in
   `WaylandBackend.read_props`, stores the presence-tracked
   `SandboxMeta` (`sandbox_engine`/`app_id`/`instance_id`) on
@@ -337,7 +337,7 @@ These are dated implementation notes. See [current coverage](../PROTOCOLS.md) fo
 
 ## Adversarial protocol hardening notes (wt/wladv, base 3389444)
 
-The adversarial Wayland wave (`docs/ADVERSARIAL-WAYLAND.md`) tightened
+The adversarial Wayland wave (`docs/audits/ADVERSARIAL-WAYLAND.md`) tightened
 validation and lifetime handling without changing advertised interfaces except
 `wl_compositor` (now v6, adds `preferred_buffer_scale/transform`):
 
@@ -380,15 +380,15 @@ validation and lifetime handling without changing advertised interfaces except
   the adversarial report. `wt/proto4` also rejects xdg-activation token
   `commit`/setters after commit with `already_used`, validates positioner
   arithmetic in int64 with clamped outputs (`wayland_xdg.c` +
-  `backend/wayland.blood`), double-buffers layer-shell `set_layer` on commit,
+  `backend/wayland/wayland.blood`), double-buffers layer-shell `set_layer` on commit,
   and sends the shortcuts-inhibitor `active` event on creation.
 
 ## Protocol semantic residuals wave (`wt/proto4`, base `4eb4e1c`)
 
 Files owned/edited: `wayland_surface.c`, `wayland_desktop_ext.c`,
 `wayland_xdg.c`, `wayland_desktop.c`, `wayland_extra.c`,
-`wayland_input_ext.c`, `backend/wayland.blood`,
-`wayland_more_protocol_tests.c`, `backend/protocol_more_tests.blood`, docs.
+`wayland_input_ext.c`, `backend/wayland/wayland.blood`,
+`wayland_more_protocol_tests.c`, `backend/wayland/protocol_more_tests.blood`, docs.
 No unowned files (`wayland_host.h`, `wayland_core.c`, `wayland_input.c`,
 `wayland_render.c`, `wayland_hostwin.c`, etc.) were changed.
 
@@ -457,12 +457,12 @@ No unowned files (`wayland_host.h`, `wayland_core.c`, `wayland_input.c`,
   `set_surface` after commit, post
   `xdg_activation_token_v1.already_used` (matching Smithay/Rust behavior),
   tested for all four request kinds.
-- **Tests:** 9 new native tests in `backend/protocol_more_tests.blood` (8
+- **Tests:** 9 new native tests in `backend/wayland/protocol_more_tests.blood` (8
   semantic cases + positioner extreme cross-check) all pass; existing
-  `backend/wayland_tests.blood` 135/135 and
-  `backend/adversarial_wayland_tests.blood` 17/17 still pass. Full suite
+  `backend/wayland/wayland_tests.blood` 135/135 and
+  `backend/wayland/adversarial_wayland_tests.blood` 17/17 still pass. Full suite
   results and failing-before evidence are recorded in
-  `docs/QA-FINDINGS-WL2.md`.
+  `docs/audits/QA-FINDINGS-WL2.md`.
 
 
 ## Subsurface/cursor/session-lock residual wave (`wt/proto5`, base `3453c51`)
@@ -516,7 +516,7 @@ failures. Failing-before log `/home/benjamin/stuff/.tmp/proto5-failing-before.lo
 - `ext-image-copy-capture` pointer-cursor sessions inherit dmabuf export
   through `host_cursor_rgba`; live enter/leave/position/hotspot updates,
   constraint size changes and both shm and dmabuf frame targets are covered.
-- Tests: `wayland_cursor_tests.c` / `backend/wayland_cursor_tests.blood` add
+- Tests: `wayland_cursor_tests.c` / `backend/wayland/wayland_cursor_tests.blood` add
   `wayland dmabuf client cursor exports pixels and capture frames` and
   `wayland dmabuf client cursor composites mixed subsurface tree` (existing 7
   cursor tests still pass; targeted cursor suite 39/39). Failing-before:

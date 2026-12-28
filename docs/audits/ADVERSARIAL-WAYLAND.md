@@ -15,7 +15,7 @@ The main `/home/benjamin/stuff/instantWM-blood` working tree was not modified.
   client sockets against the headless host, drives protocol/error paths, and
   checks host state, event delivery, focus, accounting, fd bounds and
   liveness. Hooks return 1 pass, 0 fail, -1 when no host socket exists.
-- `instantwm/backend/adversarial_wayland_tests.blood` — 17 regression tests
+- `instantwm/backend/wayland/adversarial_wayland_tests.blood` — 17 regression tests
   (1 VM pure test for saturating layer-reserve/logical-size arithmetic, 16
   native headless tests, one per C hook). Each native test installs the Blood
   host hooks (`host_hooks_install`) and opens a fresh 640x480 headless host.
@@ -329,7 +329,7 @@ the adversarial suite.
    `wayland viewport commit validates bounds and fractional sources`.
 4. **Positioner solver overflow arithmetic — FIXED (`wt/proto4`)** —
    `wayland_xdg.c` `positioner_geometry`/`positioner_solve` and
-   `backend/wayland.blood` `xdg_positioner_geometry`/`xdg_positioner_solve`
+   `backend/wayland/wayland.blood` `xdg_positioner_geometry`/`xdg_positioner_solve`
    now use i64 intermediates with int32-clamped outputs; solve keeps
    width/height >= 1 and `popup_place`/`popup_configure_send` clamp
    coordinates/sizes. The native cross-check grid now includes INT32_MIN/MAX
@@ -397,7 +397,7 @@ the adversarial suite.
     (`wt/proto5`)** — `wayland_surface.c` clears `h->lock_focus` when a lock
     surface/dies and the existing lock teardown paths were already hardened;
     the raw-proxy native test `wmwl_test_lock_destroy_uaf` (new
-    `wayland_subsurface_tests.c`, `backend/wayland_tests.blood`) binds
+    `wayland_subsurface_tests.c`, `backend/wayland/wayland_tests.blood`) binds
     `ext_session_lock_manager_v1` with raw `wl_proxy_marshal_flags` (no
     vendored client header) and exercises four destruction orders: destroy
     lock-surface role resource then `wl_surface`, destroy `wl_surface` then
@@ -522,7 +522,7 @@ ignored entirely (`pointer_set_cursor` no-op):
   `wt/capcursor` (unsupported dmabuf formats/modifiers fail creation/export
   without crashing and dead-buffer attach is inert); cursor-session snapshot
   scaling on output scale>1/transform still follows the wlrender raw-capture
-  residual. See `PARITY.md` wave notes for UX questions (WM shape vs client
+  residual. See `docs/architecture/PARITY.md` wave notes for UX questions (WM shape vs client
   cursor precedence, focus-enter cursor reuse).
 
 ## 7. Protocol semantic residuals wave (branch `wt/proto4`, base `4eb4e1c`)
@@ -550,7 +550,7 @@ Validation: `blood check` ok; full VM 1498 picked / 975 executed / 975 passed
 / 523 refused; full native release under Xvfb 1498 picked / 1486 executed /
 1486 passed / 12 refused; release build ok. Failing-before log
 `/home/benjamin/stuff/.tmp/proto4-failing-before.log` (7 new tests fail with
-temporary behavior-disable); detailed matrix in `docs/QA-FINDINGS-WL2.md`.
+temporary behavior-disable); detailed matrix in `docs/audits/QA-FINDINGS-WL2.md`.
 
 
 ## 8. Subsurface, cursor and session-lock residual wave (branch `wt/proto5`, base `3453c51`)
@@ -562,8 +562,8 @@ Worktree `/home/benjamin/stuff/.worktrees/proto5`; all Blood commands used
 `wayland_hostwin.c`, `wayland_image_capture.c` (no code change needed), new
 `wayland_subsurface_tests.c` + `package.blood`, `wayland_cursor_tests.c`,
 `wayland_tests.c`/`wayland_adversarial_tests.c` (unchanged beyond earlier
-additions), `backend/wayland_tests.blood`, `backend/wayland_cursor_tests.blood`,
-`backend/adversarial_wayland_tests.blood`, docs. Unowned files
+additions), `backend/wayland/wayland_tests.blood`, `backend/wayland/wayland_cursor_tests.blood`,
+`backend/wayland/adversarial_wayland_tests.blood`, docs. Unowned files
 (`wayland_touch.c`, `wayland_tablet.c`, `wayland_input_ext.c`,
 `wayland_desktop.c`, etc.) were not modified.
 
@@ -608,7 +608,7 @@ Worktree `/home/benjamin/stuff/.worktrees/capcursor`; all Blood commands used
 `--db /home/benjamin/stuff/instantWM-blood/.blood` and
 `TMPDIR=/home/benjamin/stuff/.tmp`. Owned files only: `wayland_render.c`,
 `wayland_hostwin.c`, `wayland_host.h`, `wayland_cursor_tests.c`,
-`backend/wayland_cursor_tests.blood`, docs. `wayland_image_capture.c` needed no
+`backend/wayland/wayland_cursor_tests.blood`, docs. `wayland_image_capture.c` needed no
 production change (cursor-session frames already call `host_cursor_rgba`;
 dmabuf frame targets already write through EGLImage/FBO).
 

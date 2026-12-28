@@ -1,7 +1,7 @@
 # TECH-DEBT — instantWM Blood port
 
 > Historical snapshot (2026-12-23). The working-tree warnings and line
-> counts below describe that revision; see `docs/DX-AUDIT.md` for the current
+> counts below describe that revision; see `docs/audits/DX-AUDIT.md` for the current
 > developer-experience pass and remaining follow-ups, and `docs/CODEMAP.md`
 > for the current module map.
 
@@ -10,8 +10,8 @@ Audit of `/home/benjamin/stuff/instantWM-blood` (working tree, 2026-12-23).
 Read-only audit: nothing but this file was written. One `blood check` was run.
 
 Sources read: `instantwm/**` (Blood + C), `ctl/`, `docs/`, `README.md`,
-`STATUS.md`, `PARITY.md`, `C-AUDIT.md`, `PERF-NOTES.md`, `FOOT-NOTES.md`,
-`PROTOCOLS.md`, plus the Rust original at `/home/benjamin/stuff/instantWM` for
+`STATUS.md`, `docs/architecture/PARITY.md`, `docs/audits/C-AUDIT.md`, `docs/notes/PERF-NOTES.md`, `docs/notes/FOOT-NOTES.md`,
+`docs/architecture/PROTOCOLS.md`, plus the Rust original at `/home/benjamin/stuff/instantWM` for
 reference.
 
 ## Working-tree snapshot (read this before assigning work)
@@ -23,7 +23,7 @@ reference.
   before treating any wave's gate as meaningful.
 - Other agents are concurrently editing: `layout/insertion_targets*`,
   `runtime/mouse_runtime*` + `runtime/*`, `wayland_input/xdg/desktop/extra/host.h`,
-  `backend/wayland.blood`. Waves below avoid those paths until W6.
+  `backend/wayland/wayland.blood`. Waves below avoid those paths until W6.
 - Sizes measured now (they move while agents work):
   - Blood production: **34,842 lines** in 54 non-test files; Blood tests:
     **20,144 lines** in 57 `*_tests.blood` files.
@@ -128,14 +128,14 @@ in the tree. The seeded tests at `verify_tests.blood:755,763` do the same thing.
 - **R4 E2 → 16**, wave W6 (file is owned by another agent).
 
 ### D4. `BarList` vs `WlBarList` (and other fixed-capacity twins)
-- `instantwm/backend/x11_backend.blood:145-170` and
-  `instantwm/backend/wayland.blood:216-240` define the same
+- `instantwm/backend/x11/x11_backend.blood:145-170` and
+  `instantwm/backend/wayland/wayland.blood:216-240` define the same
   `{ wins: [u32; 16], count: u64 }` type with identical `empty`, `contains`,
   `push` bodies.
 - The same shape repeats in `GrabState` (`x11_backend:178`, keys `[u64; 1024]`,
   buttons `[u64; 64]`), `PendingUnmaps` (`:225`), `ManagedWins` (`:272`),
   `BorderState` (`:1421`, 512 entries + 512-bit `colored`), `GeoState` (`:1492`),
-  and the Wayland bar list used by `wayland_drm.blood`.
+  and the Wayland bar list used by `backend/drm/wayland_drm.blood`.
 - **R2 E1 → 10**, wave W3 (X11 half) / W6 (Wayland half).
 
 ### D5. C helper duplication across the two rasterizers
@@ -150,7 +150,7 @@ in the tree. The seeded tests at `verify_tests.blood:755,763` do the same thing.
 
 The two `utf8_next` implementations differ in strictness (U+FFFD + validation
 vs `'?'`), so the same invalid bytes render differently on X11 and Wayland.
-`C-AUDIT.md §5 S6–S9` already flags this. A shared `host_text_util.c/.h` (still
+`docs/audits/C-AUDIT.md §5 S6–S9` already flags this. A shared `host_text_util.c/.h` (still
 C, not touching the busy `wayland_host.h`) removes 6 copies.
 - **R3 E2 → 12**, wave W3.
 
@@ -176,8 +176,8 @@ and the shared guard is duplicated verbatim (two chances to fix a race bug).
 - **R4 E1 → 20**, wave W1.
 
 ### D8. Output compaction implemented twice
-`instantwm/backend/monitor_policy.blood:430 compact_automatic_positions` and
-`instantwm/wayland_drm.blood:359 drm_compact_layout` are the same insertion-sort
+`instantwm/backend/common/monitor_policy.blood:430 compact_automatic_positions` and
+`instantwm/backend/drm/wayland_drm.blood:359 drm_compact_layout` are the same insertion-sort
 by `(rect.x, name)` + left-to-right cursor packing, over two different structs
 (`PlannedOutput` vs `DrmPlacement`). ~30 lines each.
 - **R2 E2 → 8**, wave W1.
@@ -185,9 +185,9 @@ by `(rect.x, name)` + left-to-right cursor packing, over two different structs
 ### D9. Numeric-helper sprawl
 | Kind | Implementations |
 |---|---|
-| saturating i32 add | `insertion_targets.blood:284 sat_add`, `wayland_drm.blood:287 drm_sat_add_i32` (identical) |
+| saturating i32 add | `insertion_targets.blood:284 sat_add`, `backend/drm/wayland_drm.blood:287 drm_sat_add_i32` (identical) |
 | abs | `mouse_runtime.blood:20 i32_abs`, `:2559 f64_abs`, `insertion_targets.blood:124 i64_abs`, `layout.blood:477 ln_abs`, `ipc_server.blood:909 ipc_abs_diff`, `icon_theme.blood:38 icon_absolute` (different meaning) |
-| clamp | `types.blood:364 clamp_i32`, `:413 clamp01`, `insertion_targets.blood:117 clamp_f64`, `bar.blood:489 bar_clamp_i32`, `:493 bar_clamp_non_negative`, `icon_theme.blood:497 icon_clamp_size`, `wayland.blood:956 wl_scale_clamp`, `mouse_runtime.blood:2555 clamp_weight_min`, `:1333 title_clamp_geometry` |
+| clamp | `types.blood:364 clamp_i32`, `:413 clamp01`, `insertion_targets.blood:117 clamp_f64`, `bar.blood:489 bar_clamp_i32`, `:493 bar_clamp_non_negative`, `icon_theme.blood:497 icon_clamp_size`, `backend/wayland/wayland.blood:956 wl_scale_clamp`, `mouse_runtime.blood:2555 clamp_weight_min`, `:1333 title_clamp_geometry` |
 | Rect→FRect | `mouse_runtime.blood:2484 frect_of_rect`, `insertion_targets.blood:95 frect_of`, plus `layout.blood:136 FRect.to_rect` |
 
 A single `geom.blood` (clamp/abs/sat/frect conversions) would remove ~10 copies.
@@ -196,10 +196,10 @@ A single `geom.blood` (clamp/abs/sat/frect conversions) would remove ~10 copies.
 ### D10. Three layers of mirror structs for Point/Rect/Screen/Event
 | Concept | C host | Blood extern | Core |
 |---|---|---|---|
-| Point | `WmPoint` (`x11_host.h:72`), `WmwlPoint` (`wayland_host.h:188`) | `WmPoint` (`x11.blood:116`), `WmwlPoint` (`wayland.blood:169`) | `Point` (`types.blood:29`) |
-| Rect | `WmwlRect` (`wayland_host.h:192`) | `WmwlRect` (`wayland.blood:175`), `WmGeometry` (`x11.blood:122`) | `Rect` (`types.blood:38`) |
-| Screen | `WmScreen` (`x11_host.h:66`) | `WmScreen` (`x11.blood:109`), `WmwlScreen` (`wayland.blood:163`) | `Size` |
-| Event | `WmEvent` (`x11_host.h:136`), `WmwlEvent` (`wayland_host.h:171`) | `WmEvent` (`x11.blood:185`), `WmwlEvent` (`wayland.blood:111`, 13 fields vs X11's 17) | `BackendEvent` (`backend.blood:26`) |
+| Point | `WmPoint` (`x11_host.h:72`), `WmwlPoint` (`wayland_host.h:188`) | `WmPoint` (`backend/x11/x11.blood:116`), `WmwlPoint` (`backend/wayland/wayland.blood:169`) | `Point` (`types.blood:29`) |
+| Rect | `WmwlRect` (`wayland_host.h:192`) | `WmwlRect` (`backend/wayland/wayland.blood:175`), `WmGeometry` (`backend/x11/x11.blood:122`) | `Rect` (`types.blood:38`) |
+| Screen | `WmScreen` (`x11_host.h:66`) | `WmScreen` (`backend/x11/x11.blood:109`), `WmwlScreen` (`backend/wayland/wayland.blood:163`) | `Size` |
+| Event | `WmEvent` (`x11_host.h:136`), `WmwlEvent` (`wayland_host.h:171`) | `WmEvent` (`backend/x11/x11.blood:185`), `WmwlEvent` (`backend/wayland/wayland.blood:111`, 13 fields vs X11's 17) | `BackendEvent` (`backend.blood:26`) |
 
 The C ABI needs its own layout, but the Blood mirror structs are pure copies of
 the C ones and are converted field-by-field anyway; at least `Point`/`Rect`
@@ -207,8 +207,8 @@ could be converted once at the extern boundary instead of existing 3×.
 - **R2 E3 → 6**, wave W6.
 
 ### D11. `drm_apply_effect` duplicates `WaylandBackend.apply`
-`instantwm/wayland_drm.blood:889-931` matches the same 13 window effects with
-the same `WlHost.*` calls as `instantwm/backend/wayland_backend.blood:50-96`.
+`instantwm/backend/drm/wayland_drm.blood:889-931` matches the same 13 window effects with
+the same `WlHost.*` calls as `instantwm/backend/wayland/wayland_backend.blood:50-96`.
 The DRM version can simply call a shared `apply_wl_effect(handle, one)`; the
 only difference is which handle is threaded. Both also carry the three
 unreachable process arms (see M5).
@@ -281,9 +281,9 @@ writes (26 outside model.blood) make it easier to desync.
 | `percent_or`, `Rect.total_width/height` | `types.blood:20,44,45` | 0 callers |
 | `toggle_view_tag_idx`, `tag_cell_drawn` | `wm/tags.blood`, `wm/actions` | 0 callers |
 | `pending_prune_launches` | `wm/rules.blood` | 0 callers |
-| `drm_apply_lid_policy` | `wayland_drm.blood:852` | 0 callers; lid policy is unit-tested but never wired (the backend never reads `drm_lid_state`) |
+| `drm_apply_lid_policy` | `backend/drm/wayland_drm.blood:852` | 0 callers; lid policy is unit-tested but never wired (the backend never reads `drm_lid_state`) |
 | `config_value_is_valid_number` | `config/config_runtime.blood:7` | 0 callers |
-| `dbus.blood get_property/get_all_properties/dbus_on_method`, `sni.blood fetch_item/watcher_registered_items/sni_register_host` | | 0 callers |
+| `services/dbus.blood get_property/get_all_properties/dbus_on_method`, `services/sni.blood fetch_item/watcher_registered_items/sni_register_host` | | 0 callers |
 
 - **R2 E1 → 10**, wave W1 (except the Runtime fields, which need W6 because `runtime.blood` is busy).
 
@@ -339,8 +339,8 @@ clients or monitors this loses borders/grabs invisibly.
 - **R5 E3 → 15**, wave W3 (X11) / W6 (Wayland).
 
 ### M7. Backend state in `std.cell.Cell` globals
-55 uses of `std.cell.Cell` in production, concentrated in `x11_backend.blood`
-(40), `wayland_drm.blood` (9), `wayland_backend.blood` (6). The layer has no
+55 uses of `std.cell.Cell` in production, concentrated in `backend/x11/x11_backend.blood`
+(40), `backend/drm/wayland_drm.blood` (9), `backend/wayland/wayland_backend.blood` (6). The layer has no
 mutable state, so every counter, list and cache is a `Cell` read/modify/set
 sequence; the `BorderState.set`-style functions then both take `mut` and return
 the value (M11). This is the main source of the take/replace verbosity.
@@ -377,7 +377,7 @@ Overlay preview/path/grab windows are created through
 7 production functions mutate a `mut` parameter and still return it, forcing
 `x = x.foo(...)` at every call site:
 `mouse_runtime.blood:1034 tag_drag_motion`, `ipc/ctl.blood:351 MonitorField.apply`,
-`x11_backend.blood:1492 BorderState.set`, `:1511 BorderState.mark_colored`,
+`backend/x11/x11_backend.blood:1492 BorderState.set`, `:1511 BorderState.mark_colored`,
 `:1556 GeoState.set`, `core/keyboard_layout.blood:99,106 LayoutState.cycle_next/prev`.
 - **R1 E1 → 5**, wave W1 (x11/ctl) and W6 (mouse_runtime).
 
@@ -389,10 +389,10 @@ Overlay preview/path/grab windows are created through
 `let _ = …` count excluding tests and vendored deps: **371**.
 Breakdown: `XcbHost` 74, `WlHost` 45, `DbusHost` 46, `std.sys.Stdio` 10,
 `let _ = try` 25, other 171. Per file: `wm/actions.blood` 42,
-`backend/x11_backend.blood` 41, `wayland_drm.blood` 35, `runtime.blood` 32,
-`backend/wayland_backend.blood` 29, `backend/systray.blood` 25,
-`runtime/mouse_runtime.blood` 21, `sni.blood` 18, `dbus_runtime.blood` 18,
-`portal.blood` 16, `ipc_server.blood` 15, `main.blood` 12, `dbus.blood` 11.
+`backend/x11/x11_backend.blood` 41, `backend/drm/wayland_drm.blood` 35, `runtime.blood` 32,
+`backend/wayland/wayland_backend.blood` 29, `backend/x11/systray.blood` 25,
+`runtime/mouse_runtime.blood` 21, `services/sni.blood` 18, `services/dbus_runtime.blood` 18,
+`services/portal.blood` 16, `ipc_server.blood` 15, `main.blood` 12, `services/dbus.blood` 11.
 The host functions return `int` status (52 X11 host functions, 85 Wayland ones
 return a status), so `let _ = XcbHost.configure(...)` is a silently ignored
 failure. Some are legitimately fire-and-forget, but nothing distinguishes them.
@@ -414,7 +414,7 @@ session error and returns success.
 ### H3. Test-only code in the production binary
 - `instantwm/wayland_tests.c` (**2,757 lines, 169 functions**) is listed
   unconditionally in `package.blood:11 c_sources`; `wayland_host.h:1004-1202`
-  declares ~48 `wmwl_test_*` entry points and `backend/wayland.blood:1109-1210`
+  declares ~48 `wmwl_test_*` entry points and `backend/wayland/wayland.blood:1109-1210`
   declares them as `WlHost` externs. `wmwl_selftest` and the per-feature test
   clients are linked into every release build.
 - `ipc_server.blood:1763` gates the `TestCommand` IPC surface on
@@ -422,7 +422,7 @@ session error and returns success.
   C test host has no such gate.
 - `runtime/backend.blood:122-169` defines `FakeBackend`/`FakeBackendLive` in a
   production module (used by only 4 test files).
-- **R2 E3 → 6**, wave W6 (touches busy `wayland_host.h`/`backend/wayland.blood`).
+- **R2 E3 → 6**, wave W6 (touches busy `wayland_host.h`/`backend/wayland/wayland.blood`).
 
 ### H4. Magic numbers instead of named constants
 - **`1920×1080` fallback** in 9 production sites: `runtime/backend.blood:141,142,161`,
@@ -438,9 +438,9 @@ session error and returns success.
 - **R3 E1 → 15**, wave W1 (free files), W6 (`mouse_runtime:2842`).
 
 ### H5. Theme colours hardcoded in backends
-`BAR_BG_PIXEL/BORDER_PIXEL` (`x11_backend.blood:56,60`),
-`WL_BAR_BG_PIXEL/WL_BORDER_PIXEL` (`wayland_backend.blood:25,29`, reused by
-`wayland_drm.blood:895`), and `menu_ui.blood:323` (`0x1E1E2E`).
+`BAR_BG_PIXEL/BORDER_PIXEL` (`backend/x11/x11_backend.blood:56,60`),
+`WL_BAR_BG_PIXEL/WL_BORDER_PIXEL` (`backend/wayland/wayland_backend.blood:25,29`, reused by
+`backend/drm/wayland_drm.blood:895`), and `menu_ui.blood:323` (`0x1E1E2E`).
 The comments say it: “the Backend interface does not carry the colour scheme
 yet”. Changing theme leaves borders/menus catppuccin. Needs a small Backend
 API extension (`set_colors` or a `Theme` in `grab_bindings`-style init).
@@ -462,22 +462,22 @@ Fix: `if !attach_client(...) { return .None }` or `?? return .None`.
 `CLICOLOR`, `INSTANTWM_{TEST,SOCKET,SOCKET_BIND,AUTOSTART,DRM_NODE,NESTED_DEBUG}`,
 `XCURSOR_{THEME,SIZE}`. `INSTANTWM_SOCKET` has two spellings of the same concept
 (`INSTANTWM_SOCKET` in ipc.blood, `INSTANTWM_SOCKET_BIND` in ipc_server), and
-`INSTANTWM_PERF_PUMP` is documented in `PERF-NOTES.md:86` but **does not exist
+`INSTANTWM_PERF_PUMP` is documented in `docs/notes/PERF-NOTES.md:86` but **does not exist
 in the code** (0 hits).
 - **R1 E1 → 5**, wave W1 (docs) / W4 (env cleanup).
 
 ### H8. Documentation drift (stale claims a maintainer will trust)
-- `STATUS.md:34` says “63-method flat `XcbHost`”; `backend/x11.blood` now
+- `STATUS.md:34` says “63-method flat `XcbHost`”; `backend/x11/x11.blood` now
   declares **75**.
 - `STATUS.md:78` says “259 pass on the VM engine; 285 natively”; the tree has
   **1,348** `test` blocks in 57 test files (some native-only, some seeded, but
   the numbers are an order of magnitude apart).
-- `wayland_drm.blood:928-966` still contains a commented-out “Wiring into
+- `backend/drm/wayland_drm.blood:928-966` still contains a commented-out “Wiring into
   main.blood (NOT changed by this backend; exact lines needed)” block; main.blood
   has since been wired (`main.blood:227-247`).
-- `C-AUDIT.md` line counts no longer match the tree: `wayland_tests.c` 2,689 →
+- `docs/audits/C-AUDIT.md` line counts no longer match the tree: `wayland_tests.c` 2,689 →
   2,757; `wayland_host.h` 1,261 → 1,279.
-- `PERF-NOTES.md:86` references `INSTANTWM_PERF_PUMP`, absent from the code.
+- `docs/notes/PERF-NOTES.md:86` references `INSTANTWM_PERF_PUMP`, absent from the code.
 - **R1 E1 → 5**, wave W1 (docs only).
 
 ### H9. Tautological branches
@@ -511,32 +511,32 @@ known gaps live in STATUS.md/PROTOCOLS.md instead of next to the code.
 | 6 | `layout/insertion_targets.blood` | 1,800 |
 | 7 | `ui/bar.blood` | 1,784 |
 | 8 | `runtime/mouse_runtime_tests.blood` | 1,748 |
-| 9 | `backend/x11_backend.blood` | 1,577 |
-| 10 | `backend/wayland_tests.blood` | 1,576 |
+| 9 | `backend/x11/x11_backend.blood` | 1,577 |
+| 10 | `backend/wayland/wayland_tests.blood` | 1,576 |
 | 11 | `wayland_drm.c` | 1,459 |
-| 12 | `backend/x11_backend_tests.blood` | 1,362 |
+| 12 | `backend/x11/x11_backend_tests.blood` | 1,362 |
 | 13 | `ipc/ipc_server_tests.blood` | 1,305 |
 | 14 | `wayland_host.h` | 1,279 |
-| 15 | `backend/wayland.blood` | 1,264 |
+| 15 | `backend/wayland/wayland.blood` | 1,264 |
 | 16 | `wm/actions.blood` | 1,211 |
 | 17 | `config/config_toml.blood` | 1,196 |
 | 18 | `runtime/runtime_tests.blood` | 1,158 |
 | 19 | `wayland_desktop_ext.c` | 1,115 |
-| 20 | `wayland_drm.blood` | 1,082 |
+| 20 | `backend/drm/wayland_drm.blood` | 1,082 |
 
 (21 is `core/model.blood`, 1,074; the largest generated file,
-`xdg-shell-client-protocol.h`, is 2,381 but is not hand-written.)
+`protocols/xdg-shell-client-protocol.h`, is 2,381 but is not hand-written.)
 
 ### L1-L10. Functions ≥ ~100 lines
 
 | ID | Function | Lines | Suggested split |
 |---|---|---:|---|
 | L1 | `config_toml.blood:119 apply_config_entries` | 537 | one `apply_<section>` per the existing 14 `// ---- section ----` comments (fonts, window, bar, layout, tags, focus, animations, cursor, systray, keyboard, input, monitors, rules, exec/hooks/status, tablet, keybinds) |
-| L2 | `x11_backend.blood:825 monitor_apply_requests` | 505 | separate CRTC matching, mode selection, request diff/commit (it already has `requests_are_current`, `free_crtc_offer`, `crtc_extent` helpers) |
+| L2 | `backend/x11/x11_backend.blood:825 monitor_apply_requests` | 505 | separate CRTC matching, mode selection, request diff/commit (it already has `requests_are_current`, `free_crtc_offer`, `crtc_extent` helpers) |
 | L3 | `wm/actions.blood:625 execute_named` | 316 | dispatch groups by the existing comments: lifecycle/focus, layout, tags, scratchpad, config, spawn, mouse |
 | L4 | `ipc/ipc_server.blood:1522 route_command_at` | 269 | one `route_<family>` per nested match (`Monitor`, `Window`, `Tag`, `Scratchpad`, `Keyboard`, `Config`, `Input`, `PendingTmpRule`, `Test`), mirroring `handle_query`'s already-flat structure |
 | L5 | `ipc/ipc.blood:306 IpcRequest.new` | 263 | per-command constructors or a JSON decode helper table |
-| L6 | `backend/wayland.blood:1012 mime_pick` | 253 | MIME matching vs priority ranking; `mime_matches` is already separate |
+| L6 | `backend/wayland/wayland.blood:1012 mime_pick` | 253 | MIME matching vs priority ranking; `mime_matches` is already separate |
 | L7 | `ipc/ctl.blood:67 ctl_parse` | 252 | one parser per command family (`ctl_parse_monitor`, `ctl_parse_window`, …) |
 | L8 | `ipc/ipc.blood:68 socket_path` | 238 | path selection vs live-socket probing vs suffix search |
 | L9 | `runtime/runtime.blood:250 handle_event` | 231 | one handler per `BackendEvent` variant (several already exist: `handle_button_press`, `handle_motion`, `handle_client_message`) |
@@ -552,8 +552,8 @@ Also large: `layout/insertion_targets.blood:583 edge_scopes` (180),
 `layout/arrange.blood:112 arrange_monitor` (160),
 `wm/manage.blood:65 manage_client` (159),
 `config/config_decode.blood:142 default_keybinds` (156),
-`wayland_drm.blood:889 drm_apply_effect` (194, see D11),
-`backend/monitor_policy.blood:233 plan_outputs` (197).
+`backend/drm/wayland_drm.blood:889 drm_apply_effect` (194, see D11),
+`backend/common/monitor_policy.blood:233 plan_outputs` (197).
 
 ---
 
@@ -621,13 +621,13 @@ the actual variant would make failures debuggable. **R1 E2 → 4**, wave W5.
 
 ### T7. Test file size mirrors the god modules
 `runtime/mouse_runtime_tests.blood` 1,748 (94 tests),
-`backend/wayland_tests.blood` 1,576 (77),
+`backend/wayland/wayland_tests.blood` 1,576 (77),
 `ipc/ipc_server_tests.blood` 1,305 (78),
 `runtime/runtime_tests.blood` 1,158 (50). These are as large as their subjects;
 they should shrink when the modules split (W6). **R2 E3 → 6**, wave W6.
 
 ### T8. Two native test suites for the same Wayland host
-`wayland_tests.c` (2,757 C lines, 169 functions) and `backend/wayland_tests.blood`
+`wayland_tests.c` (2,757 C lines, 169 functions) and `backend/wayland/wayland_tests.blood`
 (77 Blood tests) both drive the same compositor, with different assertions and
 no shared fixtures. One is compiled into production (H3), the other is not.
 **R2 E4 → 4**, wave W6.
@@ -687,9 +687,9 @@ Split into `ipc_socket.blood`, `ipc_persist.blood`, `ipc_query.blood`,
 `runtime/backend.blood:56-80` declares 17 methods implemented by
 `X11Backend`, `WaylandBackend`, `WaylandDrmBackend` and `FakeBackendLive`.
 `apply` is implemented 3 times (D11), and 3 of its arms are unreachable by
-construction (M5). The implementations are very unequal: `x11_backend.blood`
+construction (M5). The implementations are very unequal: `backend/x11/x11_backend.blood`
 is 1,577 lines with 10 state structs and 40 Cells (it caches borders,
-geometries, managed windows, grabs, drag state), while `wayland_backend.blood`
+geometries, managed windows, grabs, drag state), while `backend/wayland/wayland_backend.blood`
 is thin (state lives in the C host). Same interface, different semantics:
 `read_props`, `outputs` and `create_bar` do substantially different amounts of
 work per backend, so parity bugs are easy and hard to test.
@@ -699,15 +699,15 @@ shared conformance test suite run against all four implementations.
 - **R3 E4 → 6**, wave W6.
 
 ### S7. 231 extern functions behind 3 flat services
-`XcbHost` **75** methods (`backend/x11.blood`), `WlHost` **112**
-(`backend/wayland.blood`), `DbusHost` **44** (`dbus.blood`); one more in a test.
+`XcbHost` **75** methods (`backend/x11/x11.blood`), `WlHost` **112**
+(`backend/wayland/wayland.blood`), `DbusHost` **44** (`services/dbus.blood`); one more in a test.
 This is a flat, ungrouped FFI namespace per backend: no sub-grouping by domain
 (window/input/output/selection/tray), so every Blood file that needs one call
 pulls the whole service into its `needs` clause. It is also where the dead
 externs live (H4-adjacent; e.g. 8 `XcbHost` methods with 0 call sites:
 `send_wm_delete`, `send_client_message`, `send_manager_message`,
 `send_configure`, `change_property8`, `grab_buttons`, `ungrab_buttons`,
-`allow_events`, declared at `backend/x11.blood:371-399`).
+`allow_events`, declared at `backend/x11/x11.blood:371-399`).
 - **R2 E4 → 4**, wave W6.
 
 ### S8. `ctl` does not duplicate the IPC wire types (good), but adds a third monitor field table
@@ -771,7 +771,7 @@ landable and gated. “Free” means no agent is currently editing the file.
 - **Files**: `core/types.blood`, `core/model.blood`, `core/core_state.blood`,
   `core/startup.blood`, `wm/rules.blood`, `wm/tags.blood`, `wm/desktop.blood`,
   `wm/floating.blood`, `ipc/ctl.blood`, `ipc/ipc_server.blood`,
-  `backend/monitor_policy.blood`, `wayland_drm.blood`, `ui/bar.blood`,
+  `backend/common/monitor_policy.blood`, `backend/drm/wayland_drm.blood`, `ui/bar.blood`,
   `runtime/backend.blood` (only the 7 px fallback), `README/STATUS/C-AUDIT/PERF-NOTES`.
 - **Items**: M2 (all except Runtime fields), M9, M11 (x11/ctl part), H6, H8,
   H9, D7, D8, D13, D14. Partial H4 (free files only).
@@ -807,7 +807,7 @@ landable and gated. “Free” means no agent is currently editing the file.
 
 ### W3. C host shared helpers + X11 backend caps
 - **Files**: `x11_draw.c`, `wayland_bar.c`, `x11_core.c`, `wayland_core.c`,
-  new `host_text_util.h/.c` (do **not** touch `wayland_host.h`), `backend/x11_backend.blood`.
+  new `host_text_util.h/.c` (do **not** touch `wayland_host.h`), `backend/x11/x11_backend.blood`.
 - **Items**: D5, D4 (X11 half), M6 (X11 half).
 - **Fix description**: move `utf8_next`, `role_for_cp`, `nomatch_*`,
   `cstr_arg`, `host_handle` into one C utility; decide the strict/lenient UTF-8
@@ -821,8 +821,8 @@ landable and gated. “Free” means no agent is currently editing the file.
   and `-k "bar|font"`; compare a captured bar screenshot on both backends.
 
 ### W4. Effect/Backend boundary, duplication in free modules
-- **Files**: `core/model.blood` (Effect), `backend/x11_backend.blood`,
-  `backend/wayland_backend.blood`, `wayland_drm.blood`, `wm/menus.blood`,
+- **Files**: `core/model.blood` (Effect), `backend/x11/x11_backend.blood`,
+  `backend/wayland/wayland_backend.blood`, `backend/drm/wayland_drm.blood`, `wm/menus.blood`,
   `ui/menu_ui.blood`, `main.blood`, `core/startup.blood`.
 - **Items**: M5, M10, D11, H5, S3, S4, D9 (free-file halves).
 - **Fix description**: split `Effect` into `WindowEffect`/`ProcessEffect`;
@@ -882,8 +882,8 @@ landable and gated. “Free” means no agent is currently editing the file.
 ### W6. Structural splits after the four agents land
 - **Files**: `runtime/mouse_runtime.blood`, `runtime/runtime.blood`,
   `layout/insertion_targets.blood` + tests, `layout/layout.blood`,
-  `backend/wayland.blood`, `ui/bar.blood` + `bar_runtime.blood`,
-  `ipc/ipc_server.blood`, `wayland_host.h`, `backend/wayland_tests.blood`.
+  `backend/wayland/wayland.blood`, `ui/bar.blood` + `bar_runtime.blood`,
+  `ipc/ipc_server.blood`, `wayland_host.h`, `backend/wayland/wayland_tests.blood`.
 - **Items**: D1 (remaining sites), D2, D3/T1, D4 (Wayland half), M1, M3, M7,
   S1, S2, S5, S6, S7, S10, H3, T7, T8, L9, L10.
 - **Fix description**: move `resize_edge*` into `layout.blood`; split
@@ -908,7 +908,7 @@ landable and gated. “Free” means no agent is currently editing the file.
   it only as part of W6's broad rename, not on its own.
 - H1's 371 sites: convert per-file inside whichever wave owns that file; a
   dedicated sweep would conflict with every agent.
-- The Rust-original parity gaps are out of scope (PARITY.md owns them).
+- The Rust-original parity gaps are out of scope (docs/architecture/PARITY.md owns them).
 
 ---
 
@@ -966,12 +966,12 @@ monitor.blood duplicate Rect helpers             2
 `Model.record_client_geometry` (`:1034`), `Model.scratchpad_windows` (`:829`),
 `percent_or` (`types.blood:20`), `Rect.total_width/total_height`
 (`types.blood:44-45`), `toggle_view_tag_idx`, `tag_cell_drawn`,
-`pending_prune_launches`, `drm_apply_lid_policy` (`wayland_drm.blood:852`),
+`pending_prune_launches`, `drm_apply_lid_policy` (`backend/drm/wayland_drm.blood:852`),
 `config_value_is_valid_number`, `CoreState.num_tags`, `CoreState.selected_mon_id`,
 `CoreState.pending_scratchpad_hide_windows`,
-`dbus.blood get_property/get_all_properties/dbus_on_method`,
-`sni.blood fetch_item/watcher_registered_items/sni_register_host`,
-8 dead `XcbHost` externs (`backend/x11.blood:371-399`),
+`services/dbus.blood get_property/get_all_properties/dbus_on_method`,
+`services/sni.blood fetch_item/watcher_registered_items/sni_register_host`,
+8 dead `XcbHost` externs (`backend/x11/x11.blood:371-399`),
 and the dead C functions behind them (`wm_grab_buttons`, `wm_ungrab_buttons`,
 `wm_allow_events`).
 
@@ -1042,8 +1042,8 @@ noted):
   `bar_status`, `bar_paint` extracted and `hit_test` living with
   `ui/bar_hit.blood`; `bar_runtime` remains the CoreState bridge.
 - **D4 (Wayland half)**: `WlBarList` is now a thin wrapper in
-  `backend/wayland_bar_list.blood` over the shared `BarList`; `BarList.remove`
-  added in `backend/bar_list_ext.blood`; Wayland backend/DRM callers unchanged.
+  `backend/wayland/wayland_bar_list.blood` over the shared `BarList`; `BarList.remove`
+  added in `backend/wayland/bar_list_ext.blood`; Wayland backend/DRM callers unchanged.
   `fuzz/parser_fuzz_tests.blood` was updated (3 lines) to fill through
   `WlBarList.push` instead of touching the old fields directly.
 - **D1 / M1**: `Model.update_client`, `update_client_at`, `update_monitor`,
@@ -1060,8 +1060,8 @@ Deferred / skipped (ownership or low-value churn):
   the remaining `ref_insertion_targets` pipeline is an intentional independent
   differential oracle and was kept.
 - **S6 / S7 / M7 / H3 / T8**: require edits in non-owned `runtime/backend.blood`,
-  `backend/x11*.blood`, `backend/wayland_backend.blood`, `wayland_host.h`,
-  `wayland_tests.c`, `package.blood` or `wayland_drm.blood`.
+  `backend/x11*.blood`, `backend/wayland/wayland_backend.blood`, `wayland_host.h`,
+  `wayland_tests.c`, `package.blood` or `backend/drm/wayland_drm.blood`.
 - **M4**: `core/core_state.blood` is not owned. **M1** runtime hookup of
   `invariant_violations` is limited to tests (no production debug toggle).
 - **T7**: `*_tests.blood` files were not moved/split (pure churn, same tests);

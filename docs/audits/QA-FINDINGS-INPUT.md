@@ -26,13 +26,13 @@ startup apply and tests. No C host files were changed.
 
 - `Backend.apply_input_config(patches)` default no-op
   (`runtime/backend.blood`).
-- Nested Wayland (`backend/wayland_backend.blood`):
+- Nested Wayland (`backend/wayland/wayland_backend.blood`):
   `wayland_scroll_factor_x10000` resolves `type:pointer` -> `type:touchpad`
   -> `*` with `scroll_factor_of`, clamps to the host 1000x bound and encodes
   1/10000 fixed-point; `wayland_apply_input_config` calls
   `WlHost.set_scroll_factor`; `WaylandBackend` overrides
   `apply_input_config`.
-- DRM (`wayland_drm.blood`): `WaylandDrmBackend.apply_input_config` calls
+- DRM (`backend/drm/wayland_drm.blood`): `WaylandDrmBackend.apply_input_config` calls
   `drm_apply_input_config`, which queries the live host device list
   (`WlHost.drm_input_devices`) on every call and pushes each device's resolved
   libinput settings through `WlHost.drm_input_config`. Pure

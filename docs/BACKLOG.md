@@ -1,8 +1,8 @@
 # Rewrite queue
 
 Start with [status](../STATUS.md) and the relevant section of the
-[code map](CODEMAP.md). The [previous queue](BACKLOG-HISTORY.md),
-[parity audit](../PARITY.md) and adversarial reports record multiple
+[code map](CODEMAP.md). The [previous queue](history/BACKLOG-HISTORY.md),
+[parity audit](architecture/PARITY.md) and adversarial reports record multiple
 revisions. Check the implementation and nearby tests before acting on an
 old OPEN or PARTIAL label.
 
@@ -10,8 +10,8 @@ old OPEN or PARTIAL label.
 
 - [x] Add per-card discovery, hotplug and PRIME or CPU transfer to secondary
   KMS outputs. Exercise reused object IDs, failed commits and frame ownership
-  by the route/card/copy tests in `drm_routes_tests.blood` and
-  `wayland_drm_tests.blood`.
+  by the route/card/copy tests in `backend/drm/drm_routes_tests.blood` and
+  `backend/drm/wayland_drm_tests.blood`.
 
 - [x] Defer client flushing until after Wayland dispatch. The nested gate
   checks a peer that stops reading with surface commits still queued.
@@ -79,5 +79,5 @@ old OPEN or PARTIAL label.
   unmatched client delivery on hardware. Remap an attached touchscreen
   during a gesture, then remove the mapping without reconnecting.
 
-See [protocol coverage](../PROTOCOLS.md) for individual interfaces and
-[technical debt](../TECH-DEBT.md) for structural work.
+See [protocol coverage](architecture/PROTOCOLS.md) for individual interfaces and
+[technical debt](notes/TECH-DEBT.md) for structural work.

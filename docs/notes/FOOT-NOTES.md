@@ -178,7 +178,7 @@ into CSD (subsurfaces), which is where the second rendering bug below bites.
    even though their buffers are 1290x5 / 5x687. Even with fix 1, foot's
    titlebar/borders would stay almost invisible.
 3. **Border alpha 0 (WM bug, cosmetic).** `WL_BORDER_PIXEL = 0x89B4FAu32`
-   in `backend/wayland_backend.blood` has no alpha byte; `wmwl_set_border`
+   in `backend/wayland/wayland_backend.blood` has no alpha byte; `wmwl_set_border`
    stores it verbatim, overriding the opaque default.
 4. **`xdg_surface.set_window_geometry` ignored (WM gap).** foot sends
    `(0,-26,1280,687)`; the comment in `srv_xdg_surface_set_window_geometry`
@@ -213,7 +213,7 @@ In `instantwm/wayland_host.c` (line numbers at 15:43 UTC):
    `int is_toplevel = s->role == WM_ROLE_TOPLEVEL || s->role == WM_ROLE_LAYER || s->role == WM_ROLE_POPUP;`
    `cw = is_toplevel && s->sw > 0 ? s->sw : w;` (same for `ch`), or set
    `sw/sh` from the buffer in `surface_attach_req` for `WM_ROLE_SUBSURFACE`.
-6. `backend/wayland_backend.blood:28`: `WL_BORDER_PIXEL = 0xFF89B4FAu32`
+6. `backend/wayland/wayland_backend.blood:28`: `WL_BORDER_PIXEL = 0xFF89B4FAu32`
    (or force `argb |= 0xFF000000` in `wmwl_set_border`, line 9362).
 7. `keyboard_focus_update` (line 3428) / `pointer_focus_update`
    (line 3486): skip the send when `focused->resource == NULL`, and clear

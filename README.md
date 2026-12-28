@@ -24,32 +24,40 @@ Captured on Xvfb (1600×900) with the X11 backend:
 
 ```
 instantWM-blood/
-├── STATUS.md, TECH-DEBT.md, C-AUDIT.md, PARITY.md, PROTOCOLS.md
-├── docs/                  # architecture map, audits, backlog, perf/QA notes
+├── README.md, STATUS.md, AGENTS.md
+├── docs/                  # living docs, audits, notes, history (see docs/README.md)
 │   ├── CODEMAP.md         # file map, data flow, host boundaries, recipes
-│   ├── DX-AUDIT.md        # current maintainability/DX audit
-│   └── READABILITY-AUDIT.md
+│   ├── TESTING.md, BACKLOG.md, BACKEND-CONFORMANCE.md
+│   ├── architecture/      # docs/architecture/PARITY.md, docs/architecture/PROTOCOLS.md
+│   ├── audits/            # DX/readability/C/parity audits, adversarial + QA reports
+│   ├── notes/             # TECH-DEBT, perf notes, client investigations
+│   └── history/           # dated snapshots
 ├── instantwm/             # the WM package (entry: instantwm.main)
 │   ├── package.blood      # manifest (deps: toml/image/svg; test: verify + testclients)
-│   ├── main.blood, session.blood, config_load.blood
+│   ├── main.blood, session.blood, config_load.blood, logging.blood
 │   ├── core/              # types, model, core_state, keyboard, startup
 │   ├── layout/            # split tree, presets, insertion targets, arrange
 │   ├── wm/                # actions, focus, tags, rules, manage, floating,
 │   │                      # overview, menus, desktop
 │   ├── config/            # typed config, themes, TOML decode, runtime keys
 │   ├── runtime/           # event loop, Backend/TextMetrics services, input/config apply
-│   ├── backend/           # X11/Wayland/DRM backends, host services, tray/selection
+│   ├── services/          # D-Bus, SNI tray, GlobalShortcuts portal, wallpaper helper
 │   ├── ui/                # bar scene/runtime, paint list, status, tray menu
 │   ├── ipc/               # JSON IPC protocol, server, instantwmctl client
 │   ├── systray/           # icon theme lookup
-│   ├── dbus*.blood, portal.blood, sni.blood, wayland_drm.blood
-│   ├── backend/*.blood    # split Blood FFI hosts/hooks; x11_host.h/wayland_host.h C ABI contracts
-│   ├── *-protocol.c/.h    # generated protocol bindings
+│   ├── backend/
+│   │   ├── common/        # shared FFI/window ABI, monitor policy, selection, dbus host
+│   │   ├── x11/           # X11 backend + hosts, XWayland, XEmbed tray
+│   │   ├── wayland/       # Wayland compositor/protocol hosts, nested host window
+│   │   └── drm/           # DRM/KMS direct backend + lease/route policy
+│   ├── protocols/         # vendored/generated Wayland protocol .xml/.c/.h bindings
+│   ├── generated/         # generated ABI/state/event C and Blood files
+│   ├── x11_host.h, wayland_host.h  # shared C ABI contracts
 │   ├── bench/, fuzz/      # benchmarks and stress tests
 │   └── *_tests.blood      # tests (shared fixtures: test_fixtures_tests.blood)
-├── testclients/           # test-only native C clients (test_deps of instantwm)
+├── testclients/           # test-only native C clients + adv_x11.c (test_deps of instantwm)
 ├── ctl/                   # standalone instantwmctl package
-└── scripts/               # worktree helper, screenshot harness, benchmarks
+└── scripts/               # checks, generators, test runner, harnesses, benchmarks
 ```
 
 See [`docs/CODEMAP.md`](docs/CODEMAP.md) for the per-file map, event/effect
@@ -73,7 +81,7 @@ blood run --release --backend nested  # inside another Wayland compositor
 
 For a local edit, start with `blood check` and the tests for the changed
 file; `just check` also runs the static drift/conformance/generator checks
-(`python3 scripts/check_static.py`). From the repository root, `scripts/test.sh vm portal_prompt.blood`
+(`python3 scripts/check_static.py`). From the repository root, `scripts/test.sh vm services/portal_prompt.blood`
 checks shortcut prompt logic. Use `scripts/test.sh native -k 'clipboard roundtrip'`
 for a real Wayland client on a private display. The wrapper runs Blood
 inside Bubblewrap and keeps desktop effects out of the active session.
@@ -187,7 +195,7 @@ Clean snapshot of `d717177`, warmed store, two runs (median identical to
 | `blood build --release` (no-op) | 2.46 s | - | 2.6 s |
 | `blood test --engine vm` | 183.7 s | 1489 / 975 / 514 | 128.6 s (779 passed) |
 | `blood test --release --engine native` (Xvfb) | 91.2 s | 1489 / 1477 / 12 | 51.8 s (1112 passed) |
-| native, single target `backend/x11_backend.blood` | 63.8 s | 120 / 118 / 2 | 17.7 s (81 passed) |
+| native, single target `backend/x11/x11_backend.blood` | 63.8 s | 120 / 118 / 2 | 17.7 s (81 passed) |
 
 The suite grew from 1124 picked tests (779 executed on VM, 1112 on native) to
 1489 picked (975 executed on VM, 1477 on native): VM wall time grew 1.43x

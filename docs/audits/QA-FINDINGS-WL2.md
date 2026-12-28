@@ -182,7 +182,7 @@ or parity question).
    `rig/wl8/shots/wl8_layoutmenu_open.png` vs IPC error log. Belongs to
    `ipc/ipc_server.blood` / `runtime/runtime.blood` (reserved).
 
-8. **FIXED (medium, XWayland — `wayland_xwayland.c` / `backend/xwayland.blood`,
+8. **FIXED (medium, XWayland — `wayland_xwayland.c` / `backend/x11/xwayland.blood`,
    branch `wt/xwlroot`) — XWayland root window published no EWMH properties,
    so xterm -fullscreen/-maximized never sent `_NET_WM_STATE` and stayed
    tiled.**
@@ -214,7 +214,7 @@ or parity question).
    `_NET_ACTIVE_WINDOW` (including root-addressed targets) and
    `_NET_WM_STATE` are decoded to the existing runtime client-message path;
    `WM_CLOSE`/`_NET_CLOSE_WINDOW`, selection/clipboard and override-redirect
-   menu focus are unchanged. Native tests in `backend/xwayland_tests.blood`
+   menu focus are unchanged. Native tests in `backend/x11/xwayland_tests.blood`
    verify root properties before and after adoption, tag/desktop changes,
    root `_NET_CURRENT_DESKTOP`/`_NET_WM_DESKTOP`/`_NET_WM_STATE` messages,
    modal/fullscreen atom mirroring, X geometry on fullscreen, and a real
@@ -341,10 +341,10 @@ or parity question).
 | File | Change | Regression test |
 |---|---|---|
 | `wayland_render.c` | Orphan current-content buffers stay composed until replaced/surface destroyed; `buffer_send_release` frees orphan once dropped | native `wayland destroying the current buffer keeps content composed until replaced` |
-| `wayland_render.c`, `wayland_tests.c`, `wayland_host.h`, `backend/wayland.blood` | Surface tree composition from parent surface origin with recursive subsurfaces and root-rect clipping; `wmwl_test_csd_subsurface` | native `wayland csd subsurface titlebar lands inside its slot and clips outside` |
+| `wayland_render.c`, `wayland_tests.c`, `wayland_host.h`, `backend/wayland/wayland.blood` | Surface tree composition from parent surface origin with recursive subsurfaces and root-rect clipping; `wmwl_test_csd_subsurface` | native `wayland csd subsurface titlebar lands inside its slot and clips outside` |
 | `layout/arrange.blood`, `layout/insertion_targets.blood`, `layout/arrange_tests.blood` | `soft_constrained_bounds` exported; constrained tiled slots; hints gated by `resize_hints && constraints_fit` and clamped to slot; maximized ignores hints; z-order projection (`tiled_focus`, maximized selected, layers) | VM/property/native arrange tests in `layout/arrange_tests.blood` |
 | `wm/manage.blood` | Manage uses configured border width, marks Motif-borderless clients `is_borderless`; `layout_all` raises projected z-order after visibility | VM `managed window takes configured border width, motif borderless still wins`, VM/native z-order tests |
-| `wayland_input.c`, `wayland_hostwin.c`, `wayland_host.h`, `wayland_tests.c`, `backend/wayland.blood`, `backend/wayland_tests.blood` | Level-0 `xkb_raw_keysym` for WM binding chords; `wmwl_test_raw_keysym`; updated headless input translation expectation (level-0 `a` + MOD_SHIFT) | native `wayland shifted key gives the unshifted binding keysym` |
+| `wayland_input.c`, `wayland_hostwin.c`, `wayland_host.h`, `wayland_tests.c`, `backend/wayland/wayland.blood`, `backend/wayland/wayland_tests.blood` | Level-0 `xkb_raw_keysym` for WM binding chords; `wmwl_test_raw_keysym`; updated headless input translation expectation (level-0 `a` + MOD_SHIFT) | native `wayland shifted key gives the unshifted binding keysym` |
 
 Failing-before logs: `logs/orphan_failing_before.log` (stage 2),
 `logs/csd_failing_before.log` (stage 1),
@@ -411,7 +411,7 @@ interception are wired and covered by pure + native tests:
 - UX question (documented, not invented here): Rust's `src/shortcuts/ui.rs`
   opens an instantMENU approval list (Allow/Cancel + per-shortcut edit rows,
   `--input-only --initial-text` editor, conflict error menu); Blood's default
-  stays headless auto-withdraw/auto-grant while `portal_prompt.blood` +
+  stays headless auto-withdraw/auto-grant while `services/portal_prompt.blood` +
   `PortalBackend.interactive`/Request.Close remain available and tested
   (superseded by `wt/portalprompt`, see the final section). Minor residual: contested/unavailable
   X11 grab does not yet reject/withdraw the backend grant.
@@ -426,9 +426,9 @@ interception are wired and covered by pure + native tests:
 ## 8. Adversarial Wayland robustness wave (branch `wt/wladv`, base `3389444`)
 
 - New harness: `instantwm/wayland_adversarial_tests.c` (16 native hooks) +
-  `instantwm/backend/adversarial_wayland_tests.blood` (1 VM + 16 native
+  `instantwm/backend/wayland/adversarial_wayland_tests.blood` (1 VM + 16 native
   tests); full case table, failing-before evidence and OPEN items in
-  [`docs/ADVERSARIAL-WAYLAND.md`](ADVERSARIAL-WAYLAND.md). The focused
+  [`docs/audits/ADVERSARIAL-WAYLAND.md`](ADVERSARIAL-WAYLAND.md). The focused
   `-k adversarial` native run passes all 28 tests (17 new Wayland + 11 X11).
 - Host/protocol fixes relevant to nested QA sessions: subsurface cycles and
   outliving `wl_subsurface` UAF; nested popup dismissal/grab chains and
@@ -450,7 +450,7 @@ interception are wired and covered by pure + native tests:
   `wmwl_test_popup_placement` now creates a real button serial;
   `wmwl_test_input_protocols` no longer holds confine+lock simultaneously.
 - Residual/UX/parity: OPEN items 1-12 in
-  `docs/ADVERSARIAL-WAYLAND.md` §4 (subsurface sync/desync/stacking/input
+  `docs/audits/ADVERSARIAL-WAYLAND.md` §4 (subsurface sync/desync/stacking/input
   routing, buffer transform rendering and viewport `out_of_buffer`, positioner
   i32 wrap, xdg-shell v2 `reposition`/topmost-popup error, pointer-constraint
   activation/region commit semantics, shortcuts-inhibit active/inactive and
@@ -465,9 +465,9 @@ Closes the nested-Wayland output scale/transform rendering + mirror_fit
 contain/cover gaps without editing `wayland_host.h`, input/touch/xdg/drm or
 the main working tree. Files: `wayland_render.c`, `wayland_hostwin.c`,
 `wayland_output_ext.c`, `wayland_core.c` (geometry helpers),
-`backend/monitor_policy.blood`/`_tests.blood`,
-`backend/wayland.blood`, `backend/wayland_backend.blood`,
-`backend/wayland_tests.blood`, new `wayland_render_tests.c` + `package.blood`.
+`backend/common/monitor_policy.blood`/`_tests.blood`,
+`backend/wayland/wayland.blood`, `backend/wayland/wayland_backend.blood`,
+`backend/wayland/wayland_tests.blood`, new `wayland_render_tests.c` + `package.blood`.
 
 - **Output scale/transform:** raw output framebuffer remains configured mode
   size; logical geometry is transformed mode / integer scale ceil. Renderer
@@ -511,7 +511,7 @@ the main working tree. Files: `wayland_render.c`, `wayland_hostwin.c`,
 Addressed the remaining Wayland input/gesture protocol gaps from H14/M13
 without touching the renderer or X11 paths:
 
-- **WM touch capture (`wayland_touch.c`, `backend/wayland_input_policy.blood`,
+- **WM touch capture (`wayland_touch.c`, `backend/wayland/wayland_input_policy.blood`,
   `runtime/input.blood`, `wm/touch.blood`):** WM-owned contacts (bar cells,
   border rings, overview cards, sidebar/root) are deferred until Blood returns
   a deliver/consumed/captured verdict; clients keep normal `wl_touch` or
@@ -521,7 +521,7 @@ without touching the renderer or X11 paths:
   `wmwl_test_touch_wm` + pure route tests + FakeBackend runtime drag/cancel
   tests; failing-before behavior disable failed at stage 1.
 - **Tablet-v2 DRM/libinput wiring (`wayland_drm.c`, `wayland_tablet.c`,
-  `backend/tablet_policy.blood`):** libinput tablet tools/pads translate into
+  `backend/wayland/tablet_policy.blood`):** libinput tablet tools/pads translate into
   the existing tablet-v2 senders (descriptors, layout-confined axes,
   proximity/tip/button/frame, pad enter/button/ring/strip/mode, device
   removal); parent forwarding now carries group buttons/modes and flushes
@@ -555,7 +555,7 @@ Closes the remaining client cursor rendering TODO from the wlrender wave in the
 owned Wayland host files: `wayland_host.h`, `wayland_input.c`,
 `wayland_render.c`, `wayland_hostwin.c`, `wayland_core.c`,
 `wayland_image_capture.c`, new `wayland_cursor_tests.c` + `package.blood` entry,
-new `backend/wayland_cursor_tests.blood`; docs only otherwise. The main
+new `backend/wayland/wayland_cursor_tests.blood`; docs only otherwise. The main
 `/home/benjamin/stuff/instantWM-blood` working tree was not modified.
 
 - **Protocol/lifecycle:** `wl_pointer.set_cursor` validates the latest enter
@@ -624,10 +624,10 @@ Worktree `/home/benjamin/stuff/.worktrees/proto4`; all Blood commands used
 `TMPDIR=/home/benjamin/stuff/.tmp`. Edited only owned files:
 `wayland_surface.c`, `wayland_desktop_ext.c`, `wayland_xdg.c`,
 `wayland_desktop.c`, `wayland_extra.c`, `wayland_input_ext.c`,
-`backend/wayland.blood`, `wayland_more_protocol_tests.c`,
-`backend/protocol_more_tests.blood`, `PROTOCOLS.md`,
-`docs/ADVERSARIAL-WAYLAND.md`, `PARITY.md`,
-`docs/RUST-PARITY-AUDIT-2.md`, and this file. `wayland_host.h`,
+`backend/wayland/wayland.blood`, `wayland_more_protocol_tests.c`,
+`backend/wayland/protocol_more_tests.blood`, `docs/architecture/PROTOCOLS.md`,
+`docs/audits/ADVERSARIAL-WAYLAND.md`, `docs/architecture/PARITY.md`,
+`docs/audits/RUST-PARITY-AUDIT-2.md`, and this file. `wayland_host.h`,
 `wayland_core.c`, `wayland_input.c`, `wayland_render.c`, `wayland_hostwin.c`
 and all other unowned files were not modified.
 
@@ -645,7 +645,7 @@ and all other unowned files were not modified.
   `out_of_buffer`, viewport-destroy reset discards pending invalid state.
   Native tests use fresh clients for each protocol error and verify valid
   fractional-with-destination and reset states.
-- **Positioner overflow:** `wayland_xdg.c` and `backend/wayland.blood` solve
+- **Positioner overflow:** `wayland_xdg.c` and `backend/wayland/wayland.blood` solve
   and geometry use i64 intermediates with clamped int32 outputs; solve keeps
   width/height >= 1; `popup_place`/`popup_configure_send` clamp coordinates and
   sizes. Cross-check grid extended to 1296 INT32_MIN/MAX cases; live extreme
@@ -673,7 +673,7 @@ and all other unowned files were not modified.
   `set_surface` after commit post `already_used` (matching Smithay/Rust).
 - **Shortcuts-inhibit:** emits `active` on inhibitor creation (matching Rust
   `new_inhibitor`).
-- New native tests (9) in `backend/protocol_more_tests.blood` /
+- New native tests (9) in `backend/wayland/protocol_more_tests.blood` /
   `wayland_more_protocol_tests.c`; existing Wayland protocol (135) and
   adversarial (17) test files still pass.
 
@@ -715,7 +715,7 @@ and all other unowned files were not modified.
 
 Temporary behavior-disable (source restored afterwards; log
 `/home/benjamin/stuff/.tmp/proto4-failing-before.log`) disabled 7 fixes and ran
-`backend/protocol_more_tests.blood` release native:
+`backend/wayland/protocol_more_tests.blood` release native:
 `picked=22 executed=22 passed=15 failed=7`. Failing cases: activation token
 after-commit case 0, buffer-transform logical size, layer set_layer buffering,
 non-topmost popup destroy error, pointer constraints state, shortcuts active
@@ -728,9 +728,9 @@ live extreme popup test.
 
 - `blood check`: **ok**; `blood lint` only pre-existing
   `layout/arrange.blood:538` clone warnings.
-- Focused `backend/protocol_more_tests.blood`: 22/22 passed (native release).
-- Existing `backend/wayland_tests.blood`: 135/135 passed;
-  `backend/adversarial_wayland_tests.blood`: 17/17 passed.
+- Focused `backend/wayland/protocol_more_tests.blood`: 22/22 passed (native release).
+- Existing `backend/wayland/wayland_tests.blood`: 135/135 passed;
+  `backend/wayland/adversarial_wayland_tests.blood`: 17/17 passed.
 - Full VM (`blood test --engine vm`): picked=1498, executed=975, passed=975,
   failed=0, skipped=0, refused=523 (exit status 2 expected; log
   `/home/benjamin/stuff/.tmp/proto4-vm-full.log`).
@@ -749,8 +749,8 @@ Worktree `/home/benjamin/stuff/.worktrees/proto5`; all Blood commands used
 `TMPDIR=/home/benjamin/stuff/.tmp`. Edited owned files only:
 `wayland_surface.c`, `wayland_core.c`, `wayland_host.h`, `wayland_render.c`,
 `wayland_input.c`, `wayland_hostwin.c`, new `wayland_subsurface_tests.c` +
-`package.blood`, `wayland_cursor_tests.c`, `backend/wayland_tests.blood`,
-`backend/wayland_cursor_tests.blood`, docs/QA/PARITY/PROTOCOLS. Unowned files
+`package.blood`, `wayland_cursor_tests.c`, `backend/wayland/wayland_tests.blood`,
+`backend/wayland/wayland_cursor_tests.blood`, docs/QA/PARITY/PROTOCOLS. Unowned files
 (`wayland_touch.c`, `wayland_tablet.c`, `wayland_input_ext.c`,
 `wayland_desktop.c`, `wayland_xdg.c`, etc.) were not modified.
 
@@ -857,7 +857,7 @@ Worktree `/home/benjamin/stuff/.worktrees/capcursor`; all Blood commands used
 `--db /home/benjamin/stuff/instantWM-blood/.blood` and
 `TMPDIR=/home/benjamin/stuff/.tmp`. Edited owned files only:
 `wayland_render.c`, `wayland_hostwin.c`, `wayland_host.h`,
-`wayland_cursor_tests.c`, `backend/wayland_cursor_tests.blood`, docs.
+`wayland_cursor_tests.c`, `backend/wayland/wayland_cursor_tests.blood`, docs.
 `wayland_image_capture.c` needed no production change: pointer-cursor session
 frames already call `host_cursor_rgba`, and dmabuf frame targets already write
 through their EGLImage/FBO.
@@ -891,7 +891,7 @@ through their EGLImage/FBO.
   shape cursor fallback. Surface/buffer destroy in both orders frees dmabuf
   `WmwlBuffer`s/EGLImages/textures with no leak (verified by counting
   `WM_BUF_DMABUF` entries in `h->buffers`).
-- **Tests:** `wayland_cursor_tests.c` / `backend/wayland_cursor_tests.blood`
+- **Tests:** `wayland_cursor_tests.c` / `backend/wayland/wayland_cursor_tests.blood`
   add two native headless tests:
   `wayland dmabuf client cursor exports pixels and capture frames` (dmabuf
   export RGBA, scene pixels, cursor-session enter/position/hotspot, shm and
@@ -952,7 +952,7 @@ native tests:
 The Rust `src/shortcuts/ui.rs` instantMENU approval/conflict/editor flow is now
 ported and wired into the portal backend runtime path:
 
-- **Pure presentation model (`portal_prompt_runtime.blood`):** `portal_prompt_clean`
+- **Pure presentation model (`services/portal_prompt_runtime.blood`):** `portal_prompt_clean`
   drops control characters and instantMENU braces and bounds text (Rust `clean`);
   `portal_prompt_approval_entries` builds the exact Rust approval markup (blue
   app heading with `mdkeyboard`, explanation/Fade, Permission, Allow/Green check,
@@ -991,7 +991,7 @@ ported and wired into the portal backend runtime path:
   auto-withdraw/auto-grant policy so requests never hang. Existing headless
   tests remain valid (direct `PortalBackend` defaults to `interactive=false`;
   new headless test sets it explicitly).
-- **Tests (`portal_backend_tests.blood`):** pure markup/argv/line/room/mode
+- **Tests (`services/portal_backend_tests.blood`):** pure markup/argv/line/room/mode
   tests; native fake-instantmenu tests for exact approval argv/stdin + Allow
   (`ShortcutsChanged`/Activated), Cancel response 1, edit flow with invalid
   retry (`--input-only --initial-text` initial and preserved previous text),

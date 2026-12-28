@@ -9,7 +9,7 @@ masquerade as a verification gain.
 The starting inventory counts physical lines in tracked files, including
 comments and embedded tests. There are 34,649 lines in 38 host C files,
 3,033 in other headers, 52,181 in generated protocol files and 21,828 in
-tests, clients and scripts. See the [earlier audit](docs/C-AUDIT-HISTORY.md)
+tests, clients and scripts. See the [earlier audit](../history/C-AUDIT-HISTORY.md)
 for historical context.
 
 ## Handoff at af30af1
@@ -28,12 +28,12 @@ Current inventory from `python3 scripts/audit_native.py`:
 - 0 production host implementation C files (started at 38 files / 34,649 lines)
 - 4 host/protocol header files, 3,482 lines
 - 2 generated ABI glue C files, 8,306 lines (plus the generated Blood
-  `backend/wayland_host_fields_generated.blood` accessors)
+  `generated/wayland_host_fields_generated.blood` accessors)
 - 136 generated protocol C/header files, 52,181 lines
 - 31 test/client/tool C files, 40,312 lines
 - 44 Blood host modules, ~89,300 lines, plus shared ABI modules
-  `backend/host_abi.blood`, `backend/x11_host_abi.blood` and
-  `backend/xcb_host_abi.blood`
+  `backend/common/host_abi.blood`, `backend/x11/x11_host_abi.blood` and
+  `backend/x11/xcb_host_abi.blood`
 - 1,934 tests, 570 integration tests, 92 native-only units, 13 VM-only units
   and 149 verification models
 - 3,157 explicit `std.Unsafe` references across the Blood FFI hosts, confined to
@@ -53,10 +53,10 @@ and `scripts/check_backend_conformance.py` passes `36 methods x 3 stacks`.
   capture, data device, tablet-v2, touch, input, DMA-BUF/wl_drm/syncobj,
   xdg-shell, surface/compositor/region, bar, renderer/shm, XWayland, DRM/KMS,
   parent hostwin, all six X11 hosts and the Wayland core host.
-- Added direct FFI/shared ABI infrastructure: `wayland_ffi.blood`,
+- Added direct FFI/shared ABI infrastructure: `backend/wayland/wayland_ffi.blood`,
   generated host-field accessors, per-process `wmwl_blood_state` slots, and
-  shared canonical mirrors/helpers in `host_abi.blood`, `x11_host_abi.blood`
-  and `xcb_host_abi.blood`.
+  shared canonical mirrors/helpers in `backend/common/host_abi.blood`, `backend/x11/x11_host_abi.blood`
+  and `backend/x11/xcb_host_abi.blood`.
 - Added focused VM/native host tests for each port wave and kept all native
   protocol regression clients in dedicated `*_tests.c` files.
 - Deduplicated ABI mirrors and FFI plumbing after the ports: removed duplicate
@@ -68,16 +68,16 @@ and `scripts/check_backend_conformance.py` passes `36 methods x 3 stacks`.
 ### Earlier policy-extraction wave (4a8b1e1)
 
 The earlier policy extraction moved host-independent decisions into finite
-models: DMA-BUF/explicit-sync (`dmabuf_policy.blood`), D-Bus queue/portal
-policy (`dbus_policy.blood`, `dbus_runtime.blood`), tablet lifecycle/proximity/
-pad (`tablet_state.blood`), renderer projection/frame policy
-(`render_policy.blood`), core event/activation/flush policy
-(`wayland_core_policy.blood`), output/bar/compat policy (`bar_policy.blood`,
-`ext_compat.blood`), DRM runtime/host policy (`drm_host_policy.blood`),
-extension host policy (`extension_host_policy.blood`), input host policy
-(`input_host_policy.blood`), X11 policy (`x11_host_policy.blood`), parent host
-policy (`hostwin_policy.blood`) and desktop host policy
-(`desktop_host_policy.blood`). Native regression clients were split into
+models: DMA-BUF/explicit-sync (`backend/wayland/dmabuf_policy.blood`), D-Bus queue/portal
+policy (`backend/common/dbus_policy.blood`, `services/dbus_runtime.blood`), tablet lifecycle/proximity/
+pad (`backend/wayland/tablet_state.blood`), renderer projection/frame policy
+(`backend/wayland/render_policy.blood`), core event/activation/flush policy
+(`backend/wayland/wayland_core_policy.blood`), output/bar/compat policy (`backend/wayland/bar_policy.blood`,
+`backend/wayland/ext_compat.blood`), DRM runtime/host policy (`backend/drm/drm_host_policy.blood`),
+extension host policy (`backend/wayland/extension_host_policy.blood`), input host policy
+(`backend/wayland/input_host_policy.blood`), X11 policy (`backend/x11/x11_host_policy.blood`), parent host
+policy (`backend/wayland/hostwin_policy.blood`) and desktop host policy
+(`backend/wayland/desktop_host_policy.blood`). Native regression clients were split into
 `*_tests.c` files and `host_text_util.c` was removed.
 
 ### Remaining follow-up
@@ -98,12 +98,12 @@ failed=0 skipped=0 refused=0`). Focused native Wayland runs passed 364/364 with
 one expected VM-only refusal; Xvfb native X11 host tests passed 164/164 under `xvfb-run`.
 Re-run after any follow-up change.
 
-Prefer the [sandboxed runners](docs/TESTING.md). On this machine Bubblewrap
+Prefer the [sandboxed runners](../TESTING.md). On this machine Bubblewrap
 0.8.0 failed with `loopback: Failed RTM_NEWADDR: Operation not permitted`.
 The successful workspace run used the following commands in a subshell.
 This isolates the runtime directory only. Use a disposable environment for
 desktop integration tests. Physical DRM, monitor and tablet acceptance remains
-open. See [the hardware backlog](docs/BACKLOG.md).
+open. See [the hardware backlog](../BACKLOG.md).
 
 ```sh
 (
@@ -143,20 +143,20 @@ that a callback supplies valid pointers or that a driver releases a buffer.
 ## Migration evidence
 
 Run `python3 scripts/audit_native.py` from the checkout to repeat the count.
-It includes the embedded generated pair wayland_protocols.c and .h with
+It includes the embedded generated pair protocols/wayland_protocols.c and .h with
 the scanner output. A zero count of explicit std.Unsafe references still
 leaves every foreign call and callback ABI in the trusted boundary.
 
 - Transient seats use the owner resource's destructor to release the global.
   Bound seats retain no back pointer. The native lifecycle and adversarial
   tests cover removal while a client still owns the inert seat.
-- Both rasterizers use backend/raster_text.blood. Invalid UTF-8 consumes
+- Both rasterizers use backend/wayland/raster_text.blood. Invalid UTF-8 consumes
   one byte. The bounded miss cache rejects invalid counts before indexing.
 - IPC stale socket checks now use Linux statx and a nonblocking connect in
   ipc/ipc_socket.blood. The two identity checks narrow the race with a
   replacement. They cannot make a pathname unlink atomic with the check.
 - Selection and drag callbacks default to Blood even during startup.
-  The [offer model](instantwm/backend/drag_offer_tests.blood) explores
+  The [offer model](../../instantwm/backend/wayland/drag_offer_tests.blood) explores
   three phases under leave, drop, source destruction and finish. Separate
   tests cover 256 combinations of source mask, target mask and preference.
   Native clients release an offer early or bind late and finish after the
@@ -226,7 +226,7 @@ null attachment across FIFO or timer delays. Blood's `toplevel_commit_plan`
 decides whether to request mapping, expose content or withdraw the window.
 The Blood FFI host executes those actions against live resources.
 
-The [lifecycle model](instantwm/backend/wayland_lifecycle_tests.blood)
+The [lifecycle model](../../instantwm/backend/wayland/wayland_lifecycle_tests.blood)
 explores five phases under commit, attach, detach, show and hide operations.
 It checks the resulting phase against independent expectations. The native
 trace in `wayland_tests.c` also exercises buffer identity, delayed commits and
@@ -236,7 +236,7 @@ wiring errors, but only the independent expectations check the rule itself.
 ## Scene targeting
 
 The native pointer, drag and border queries share a reverse walk of live
-Wayland lists. The [Blood reference](instantwm/backend/wayland_scene.blood)
+Wayland lists. The [Blood reference](../../instantwm/backend/wayland/wayland_scene.blood)
 assigns each root a paint pass and an order within it. Native tests compare
 the two on a grid, including overlapping bars and a popup over a window.
 A separate client test in `wayland_subsurface_tests.c` checks child-local
@@ -253,7 +253,7 @@ The native code owns timer handles, synchronized child caches and buffer
 references. It keeps a timestamp for the next commit separate from the
 active deadline.
 
-The [schedule model](instantwm/backend/wayland_lifecycle_tests.blood)
+The [schedule model](../../instantwm/backend/wayland/wayland_lifecycle_tests.blood)
 explores 30 states with two buffer identities, null attachments and both
 completion orders. It checks which buffer remains visible during a hold.
 Native tests cover first content, superseded attachments, uncommitted
@@ -266,6 +266,6 @@ The XWM uses Blood defaults for launcher focus, EWMH state decoding,
 WM_STATE transitions, property flags and clipboard ownership. Null hook
 overrides restore those defaults. The old C rules live in `wayland_tests.c`
 as independent references behind the existing `*_fallback` test functions.
-The [differential tests](instantwm/backend/xwayland_tests.blood) exercise
+The [differential tests](../../instantwm/backend/x11/xwayland_tests.blood) exercise
 both implementations. The host still owns XCB connections, atoms, resource
 lifetimes and event delivery.

@@ -3,9 +3,9 @@
 Rewrite of instantWM (Rust, `../instantWM`) in Blood. Package: `instantwm/`
 (entry `instantwm.main`). Built with Blood 0.0.25; `BLOOD_CC=clang-19`
 (debug native linking currently needs `--release`; VM tests work in debug).
-Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
-`docs/RUST-PARITY-AUDIT-2.md`, `TECH-DEBT.md`, `C-AUDIT.md`,
-`docs/QA-FINDINGS*.md` and `docs/BACKLOG.md`; module map in `docs/CODEMAP.md`.
+Detailed parity/evidence lives in `docs/architecture/PARITY.md`, `docs/architecture/PROTOCOLS.md`,
+`docs/audits/RUST-PARITY-AUDIT-2.md`, `docs/notes/TECH-DEBT.md`, `docs/audits/C-AUDIT.md`,
+`docs/audits/QA-FINDINGS*.md` and `docs/BACKLOG.md`; module map in `docs/CODEMAP.md`.
 
 ## Done
 
@@ -53,7 +53,7 @@ Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
   gestures (`wm/gestures.blood`), latched/hysteretic top-right hot corners
   (`wm/hot_corner.blood`, deliberately immune to slow-motion/jitter thrash),
   WM touch drag capture (`wm/touch.blood` + deferred touch claim handshake),
-  wallpaper helper lifecycle manager (`wallpaper.blood`), animations (spawn,
+  wallpaper helper lifecycle manager (`services/wallpaper.blood`), animations (spawn,
   tag-slide, layout preview, per-effect durations, border-width interpolation +
   anchored frames); live input-config apply fingerprint (`runtime/input_apply.blood`);
   spawn
@@ -104,7 +104,7 @@ Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
 
 Use the [current queue](docs/BACKLOG.md) for runtime gaps, hardware
 verification and pending UX decisions. Historical audits include closed
-items. [Protocol coverage](PROTOCOLS.md) and [technical debt](TECH-DEBT.md)
+items. [Protocol coverage](docs/architecture/PROTOCOLS.md) and [technical debt](docs/notes/TECH-DEBT.md)
 give more detail by subsystem.
 
 - `instantwmctl` is provided via the `ctl` IPC client in this package; separate
@@ -149,4 +149,4 @@ build (`instantwm` and `ctl`), `scripts/check_backend_conformance.py` and
 `scripts/check_nested_session.sh` (including an XWayland `xterm` tag-switch
 pixel check and a real Kitty Wayland EGL launch) passed.
 Lint still reports warnings and advice. See [Testing](docs/TESTING.md) for commands
-and [iteration notes](docs/ITERATION.md) for benchmarks.
+and [iteration notes](docs/notes/ITERATION.md) for benchmarks.

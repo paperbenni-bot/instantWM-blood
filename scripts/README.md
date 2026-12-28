@@ -75,7 +75,7 @@ pass its absolute path explicitly. Blood rejects symlinked stores.
 export BLOOD_DB="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.blood"
 printf '%s' "$PWD" > "$BLOOD_DB/k2-cache/checkout-root.main"
 blood check --db "$BLOOD_DB"
-scripts/test.sh vm portal_prompt.blood
+scripts/test.sh vm services/portal_prompt.blood
 ```
 
 The runner sets the shared checkout marker before invoking Blood. Avoid
@@ -229,7 +229,7 @@ establish event timing, resource ownership or client-visible behavior.
 ### Multi-GPU DRM
 
 Blood tests cover local/PRIME/CPU-copy route selection and card identity in
-`drm_routes_tests.blood`; `wayland_drm_tests.blood` exercises synthetic
+`backend/drm/drm_routes_tests.blood`; `backend/drm/wayland_drm_tests.blood` exercises synthetic
 multi-card distinct-object-id matching and pitched row copies without opening
 a seat. Physical driver and dock behavior still needs a real seat (see
 `docs/BACKLOG.md`).

@@ -11,7 +11,7 @@ test lane and about **3 %** with the native test lane. Test execution dominates.
 Blood's incremental compilation already handles `.blood` edits in ~0.1 s; C only
 matters when you edit C, and even then one file costs at most ~0.7 s.
 
-Reproduce with [`scripts/bench-iteration.sh`](../scripts/bench-iteration.sh).
+Reproduce with [`scripts/bench-iteration.sh`](../../scripts/bench-iteration.sh).
 
 ## Refresh 2026-12-24 (`bf6adb3`, Blood 0.0.22)
 
@@ -34,7 +34,7 @@ within ~0.1 s except cold builds, where best-of-two is reported in README).
 | `blood build instantwm.main` | warm, one edit | **2.3** | (2.47 / 2.34 s) |
 | `blood test --engine vm` | no-op | **128.6** | 1124 picked, 779 executed/passed, 345 refused |
 | `blood test --release --engine native` | no-op (Xvfb) | **51.8** | 1124 picked, 1112 executed/passed, 12 refused |
-| native, single target `backend/x11_backend.blood` | no-op (Xvfb) | **17.7** | 83 picked, 81 passed, 2 refused |
+| native, single target `backend/x11/x11_backend.blood` | no-op (Xvfb) | **17.7** | 83 picked, 81 passed, 2 refused |
 
 Per executed test: VM went from 110 ms to 165 ms (1.97x wall time for 1.32x
 tests); native from 37.7 ms to 46.6 ms (1.87x wall time for 1.51x tests).
@@ -60,7 +60,7 @@ treat differences under ~20 % as noise. Rust numbers were not re-run.
 | `blood build instantwm.main --release` | warm, one edit | **2.94** | (2.94 / 2.97 s) |
 | `blood test --engine vm` | no-op | **183.7** | 1489 picked, 975 executed/passed, 514 refused (184.25 / 183.19 s) |
 | `blood test --release --engine native` | no-op (Xvfb) | **91.2** | 1489 picked, 1477 executed/passed, 12 refused (91.02 / 91.45 s) |
-| native, single target `backend/x11_backend.blood` | no-op (Xvfb) | **63.8** | 120 picked, 118 passed, 2 refused |
+| native, single target `backend/x11/x11_backend.blood` | no-op (Xvfb) | **63.8** | 120 picked, 118 passed, 2 refused |
 
 Per executed test: VM 165 -> 188 ms (1.43x wall time for 1.25x tests); native
 46.6 -> 61.8 ms (1.76x wall time for 1.33x tests). The native suite still
@@ -111,7 +111,7 @@ All values in seconds, median of 2 runs, from `instantwm/`:
 | `blood test --engine vm` | `ui/paint.blood` edited | **66.45** | same 590 executed: unchanged tests are *not* skipped |
 | `blood test --release --engine native` | no-op | **27.70** | picked 747, executed 735, refused 12 |
 | `blood test --release --engine native` | `ui/paint.blood` edited | **28.33** | same 735 executed |
-| native, single target `backend/x11_backend.blood` | 2 runs | **6.52** | 32 picked, 30 executed, 2 refused; 10.49 s first (compiles the cohort), 2.55 s warm |
+| native, single target `backend/x11/x11_backend.blood` | 2 runs | **6.52** | 32 picked, 30 executed, 2 refused; 10.49 s first (compiles the cohort), 2.55 s warm |
 
 Both test lanes re-run every test on every invocation (no verdict reuse was
 observed): the counts are identical before and after an edit. VM executes 590
@@ -168,7 +168,7 @@ optimization, not `-O2`), median of 2:
 | `wayland_window.c` | 212 | 0.235 |
 | `wayland_tests.c` | 1320 | 0.435 |
 | `wayland_drm.c` | 1459 | 0.680 |
-| `wayland_protocols.c` | 464 | 0.060 |
+| `protocols/wayland_protocols.c` | 464 | 0.060 |
 | `dbus_host.c` | 844 | 0.190 |
 | 9 generated protocol files | 831 | 0.505 total |
 | **All C sources** | 15.5k | **6.40 total** |

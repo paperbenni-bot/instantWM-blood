@@ -134,7 +134,7 @@ duration. Hover does **not** engage the queue (`frames=0` in every hover storm).
 (`instantwm/wm/manage.blood:300-315`, loop at :309; also :211 and :253). In the
 X11 backend each SetBorder does `geometry_of` (XGetGeometry round trip) + a
 checked Configure (round trip) + a checked border-color change (round trip)
-(`instantwm/backend/x11_backend.blood:778-790`, Configure at :774-777,
+(`instantwm/backend/x11/x11_backend.blood:778-790`, Configure at :774-777,
 `geometry_of` at :595-602). Measured ≈0.5 ms each. Plain pointer motion never
 sets `dirty_layout` (`Motion` branch `instantwm/runtime/runtime.blood:187-198`
 only focuses), so this hits key/button/map/IPC-driven rearranges, not hover.
@@ -222,7 +222,7 @@ Classification:
      frame callback / a pending-frame flag so at most one swap is in flight).
    - Expected: `next_us` from ~16 ms to microseconds; hover change from ~33 ms
      to ~16 ms (or ~1 ms with swap interval 0).
-2. **X11 border storm, `backend/x11_backend.blood:778-790`:**
+2. **X11 border storm, `backend/x11/x11_backend.blood:778-790`:**
    - Skip entirely when `BorderState.get(win) == width`.
    - Drop `geometry_of`; set only the border width
      (`xcb_configure_window` with `XCB_CONFIG_WINDOW_BORDER_WIDTH`, or
@@ -287,7 +287,7 @@ HEAD`, **after** = the fixed working tree. Same machine, same session script.
    paces the next swap), and a monotonic half-refresh rate limit as a
    fallback. A skipped frame stays dirty and is presented on the next tick.
    The DRM path's page-flip logic is untouched.
-2. **SetBorder** (`x11_backend.blood`): the layer caches the last configured
+2. **SetBorder** (`backend/x11/x11_backend.blood`): the layer caches the last configured
    geometry per window (`GeoState`, a Copy Cell map) and whether the border
    colour was applied (`BorderState.colored`). A repeat SetBorder is a pure
    comparison (no `XGetGeometry`, no configure, no attribute change); a width

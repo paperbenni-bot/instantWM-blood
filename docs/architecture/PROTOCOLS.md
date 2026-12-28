@@ -90,4 +90,4 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 - [x] EGL/GLES2 composition, shm buffers
 - [x] dmabuf import (linux-dmabuf) + explicit sync (linux-drm-syncobj)
 
-See the [hardware checklist](docs/BACKLOG.md) and [implementation history](docs/PROTOCOL-HISTORY.md).
+See the [hardware checklist](../BACKLOG.md) and [implementation history](../history/PROTOCOL-HISTORY.md).

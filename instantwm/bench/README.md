@@ -3,8 +3,8 @@
 Performance harness for the instantWM Blood port. Everything here is new
 files only: the benchmarks never change WM behaviour. The one exception is
 the round-trip counters in the Blood hosts (`wm_round_trips` in
-`backend/x11_core_host.blood`, `wmwl_round_trips` in
-`backend/core_host.blood` plus their service declarations) - counter
+`backend/x11/x11_core_host.blood`, `wmwl_round_trips` in
+`backend/wayland/core_host.blood` plus their service declarations) - counter
 increments only.
 
 | File | What it measures |
@@ -21,7 +21,7 @@ increments only.
 
 ## Running
 
-The full harness (clean snapshot, all layers, writes `docs/RUNTIME-PERF.md`):
+The full harness (clean snapshot, all layers, writes `docs/notes/RUNTIME-PERF.md`):
 
 ```sh
 scripts/bench-runtime.sh
@@ -30,7 +30,7 @@ scripts/bench-runtime.sh
 Against a previous run (exits non-zero on a >20% regression):
 
 ```sh
-BENCH_BASE=docs/RUNTIME-PERF.base.md scripts/bench-runtime.sh
+BENCH_BASE=docs/notes/RUNTIME-PERF.base.md scripts/bench-runtime.sh
 ```
 
 Individual pieces:
@@ -58,7 +58,7 @@ blood test --release --engine native --show-output -k roundtrip bench/wayland_ro
   so the tree stays the same size across iterations; the removal is part of
   the number. `plan_64` plans a fixed two-target prefix of the enumerated list
   because one full list is far too slow to repeat (documented in
-  `docs/RUNTIME-PERF.md`).
+  `docs/notes/RUNTIME-PERF.md`).
 - The event-loop tests report `ns_per_event`, `allocs_per_1000` and
   `cost_per_1000` on stderr. Allocation counts come from
   `std.perf.heap_allocs()` deltas around each `handle_event` call; backend
@@ -81,8 +81,8 @@ blood test --release --engine native --show-output -k roundtrip bench/wayland_ro
 
 1. Run `scripts/bench-runtime.sh` on a quiet machine.
 2. Copy the result somewhere safe, e.g.
-   `cp docs/RUNTIME-PERF.md docs/RUNTIME-PERF.base.md`.
-3. Later runs: `BENCH_BASE=docs/RUNTIME-PERF.base.md scripts/bench-runtime.sh`.
+   `cp docs/notes/RUNTIME-PERF.md docs/notes/RUNTIME-PERF.base.md`.
+3. Later runs: `BENCH_BASE=docs/notes/RUNTIME-PERF.base.md scripts/bench-runtime.sh`.
 
 The per-test budgets live next to the measurements: `EB_BUDGET_*` in
 `events_bench_tests.blood`, the asserts in `x11_roundtrip_tests.blood` /
@@ -99,7 +99,7 @@ INSTANTWM_STRICT_PERF=1 xvfb-run -a -s "-screen 0 1280x800x24" \
 Without `INSTANTWM_STRICT_PERF=1` the throughput and round-trip tests still
 measure and print their counts (`# bench ...`, `# roundtrip ...`), but only
 functional assertions run. Raise a budget only together with a documented
-reason in `docs/RUNTIME-PERF.md`.
+reason in `docs/notes/RUNTIME-PERF.md`.
 
 ## Visibility and tag lookup
 

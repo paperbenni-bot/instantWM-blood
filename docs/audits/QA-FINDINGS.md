@@ -19,7 +19,7 @@ design decision). Severity is user impact.
    Fix: `X11Backend.MapWin` preserves the bar/helper event mask (BAR_EVENT_MASK)
    instead of overwriting it with the client mask. Regression test (native):
    `x11 bar MapWin preserves button mask and delivers clicks to Bar`.
-   `x11_backend.blood` `MapWin` calls `select_input(win, CLIENT_EVENT_MASK)`
+   `backend/x11/x11_backend.blood` `MapWin` calls `select_input(win, CLIENT_EVENT_MASK)`
    (StructureNotify/FocusChange/PropertyChange only) for every mapped window,
    including bars. `paint_bars_tray` applies `MapWin(mon.bar_win)` on every
    paint, replacing the ButtonPress/ButtonRelease/Exposure/Leave mask set by
@@ -31,7 +31,7 @@ design decision). Severity is user impact.
    no-op. Evidence: `shots/x11e_clicktag2.png`, `shots/x11b_tag_click2.png`,
    `shots/x11e_hover3.png` (hover colour changes, click does not).
    Suspected fix: do not overwrite the bar event mask in `MapWin` (or skip
-   `select_input` for `BarList` windows); belongs in `backend/x11_backend.blood`.
+   `select_input` for `BarList` windows); belongs in `backend/x11/x11_backend.blood`.
 
 2. **FIXED (critical, X11; fixed after this pass) — Client-window mouse bindings and click-to-focus
    are swallowed by clients.**
@@ -53,10 +53,10 @@ design decision). Severity is user impact.
    Expected: click-to-focus and Super+LMB/RMB drags on every managed client.
    Suspected fix: install ClientWin grabs on each managed client window (and
    track map/unmap), replay plain clicks if needed; belongs in
-   `backend/x11_backend.blood`.
+   `backend/x11/x11_backend.blood`.
 
 3. **FIXED (high, X11) — Floating interactive resize honors the grabbed edge and syncs the model.**
-   `drag_step` in `x11_backend.blood` used to change `w/h` by
+   `drag_step` in `backend/x11/x11_backend.blood` used to change `w/h` by
    `dx/dy` with `x/y` fixed, regardless of which edge/corner was grabbed.
    Repro: float a window, move pointer from its interior to the left hover
    band (x=402,y=400 for outer 405..1200), left-drag 50 px left. Expected:
@@ -398,13 +398,13 @@ design decision). Severity is user impact.
 | `runtime/mouse_runtime.blood` | `preview_strip_effects`: SetBorder 0 + Configure + MapWin before paint | `preview strip effects clear border before configure and map` |
 | `wayland_window.c`, `wayland_bar.c`, `wayland_host.h` | Bar Configure/Map/Unmap/Kill lifecycle, desired/active size, pixel buffer size tracking, dead slot reuse; surface content inset by border | `wayland bars configure map unmap and kill cleanly`, `wayland border ring and content align with the outer rect` (native) |
 | `wayland_render.c` | Draw border as four ring strips instead of a filled rect behind the surface | same native border test |
-| `wayland_tests.c`, `wayland_host.h`, `backend/wayland.blood` | Native host test hooks for bar lifecycle and border layout | above two tests |
+| `wayland_tests.c`, `wayland_host.h`, `backend/wayland/wayland.blood` | Native host test hooks for bar lifecycle and border layout | above two tests |
 | `wm/qa_regression_tests.blood` | New regression suite | all tests above |
-| `wayland_hostwin.c`, `wayland_input.c`, `wayland_host.h`, `backend/wayland.blood`, `runtime/runtime.blood`, `runtime/backend.blood`, `session.blood` | Deferred key forwarding policy: consumed keys withheld from focused client, unbound/inhibited keys forwarded | `wayland key policy withholds bound keys and forwards unbound keys`, `wayland inhibited shortcuts forward keys to the focused client`, `wayland key policy consumes menu and overview keys` (native) |
-| `wayland_hostwin.c`, `wayland_host.h`, `backend/wayland.blood`, `runtime/runtime.blood`, `runtime/backend.blood`, `session.blood`, `ipc/ipc.blood`, `ipc/ipc_server.blood` | Per-window protocol (Wayland/XWayland/X11) in IPC Window List; Rust snake_case JSON | `wayland key policy withholds bound keys and forwards unbound keys`, `ipc windows list reports per-window backend protocol`, `window protocol wire names match Rust snake_case` |
+| `wayland_hostwin.c`, `wayland_input.c`, `wayland_host.h`, `backend/wayland/wayland.blood`, `runtime/runtime.blood`, `runtime/backend.blood`, `session.blood` | Deferred key forwarding policy: consumed keys withheld from focused client, unbound/inhibited keys forwarded | `wayland key policy withholds bound keys and forwards unbound keys`, `wayland inhibited shortcuts forward keys to the focused client`, `wayland key policy consumes menu and overview keys` (native) |
+| `wayland_hostwin.c`, `wayland_host.h`, `backend/wayland/wayland.blood`, `runtime/runtime.blood`, `runtime/backend.blood`, `session.blood`, `ipc/ipc.blood`, `ipc/ipc_server.blood` | Per-window protocol (Wayland/XWayland/X11) in IPC Window List; Rust snake_case JSON | `wayland key policy withholds bound keys and forwards unbound keys`, `ipc windows list reports per-window backend protocol`, `window protocol wire names match Rust snake_case` |
 | `wm/actions.blood`, `runtime/runtime.blood` | Edge scratchpad actions use deferred hide/reverse; 233 ms emphasized slide duration | `edge scratchpad hide action defers concealment until slide finishes`, `edge scratchpad toggle action defers hide and reverses a pending slide`, `edge scratchpad slide animation uses the emphasized 233ms duration` |
-| `core/startup.blood`, `core/model.blood`, `wm/manage.blood`, `wm/floating.blood`, `runtime/runtime.blood`, `runtime/mouse_runtime.blood`, `ipc/ipc_server.blood`, `backend/x11_backend.blood`, `backend/wayland_backend.blood`, `wayland_drm.blood` | Focus/placement-aware border colours (`normal`/`tile_focus`/`float_focus`), `SetBorderColor` effect, X11/Wayland/DRM per-window colour tracking + repaint on focus/theme, Super+RMB floating resize through runtime FloatDrag | `backend colors derive bar background and border from the theme palette`, `border colour selection covers focus and floating states`, `x11 border colour follows focus, floating, theme and dedupes repeats`, `wayland backend border colours follow focus, floating and theme`, `drm backend border colours follow focus and theme`, `x11 floating super right drag anchors the grabbed left and top edges`, `x11 hover drag resizes a floating window from every side and corner` |
-| `backend/x11.blood`, `x11_window.c`, `x11_host.h`, `backend/wayland.blood`, `wayland_host.h`, `wayland_tests.c` | Minimal border-colour query test hooks (`wm_get_border_color`, `wmwl_test_border_get`/`WmwlBorderInfo`) | native border colour tests above |
+| `core/startup.blood`, `core/model.blood`, `wm/manage.blood`, `wm/floating.blood`, `runtime/runtime.blood`, `runtime/mouse_runtime.blood`, `ipc/ipc_server.blood`, `backend/x11/x11_backend.blood`, `backend/wayland/wayland_backend.blood`, `backend/drm/wayland_drm.blood` | Focus/placement-aware border colours (`normal`/`tile_focus`/`float_focus`), `SetBorderColor` effect, X11/Wayland/DRM per-window colour tracking + repaint on focus/theme, Super+RMB floating resize through runtime FloatDrag | `backend colors derive bar background and border from the theme palette`, `border colour selection covers focus and floating states`, `x11 border colour follows focus, floating, theme and dedupes repeats`, `wayland backend border colours follow focus, floating and theme`, `drm backend border colours follow focus and theme`, `x11 floating super right drag anchors the grabbed left and top edges`, `x11 hover drag resizes a floating window from every side and corner` |
+| `backend/x11/x11.blood`, `x11_window.c`, `x11_host.h`, `backend/wayland/wayland.blood`, `wayland_host.h`, `wayland_tests.c` | Minimal border-colour query test hooks (`wm_get_border_color`, `wmwl_test_border_get`/`WmwlBorderInfo`) | native border colour tests above |
 
 Existing test assertions updated for intentional geometry fixes:
 `core/types_tests.blood` (snap target x/y), `wm/core_tests.blood` (regular
@@ -433,7 +433,7 @@ scratchpad content width/height 954x622).
 
 ### Wallpaper lifecycle follow-up (`wt/wallpaper`, base `7d0c834`, Blood 0.0.22)
 
-- **Wayland/DRM/nested:** IPC `wallpaper` now routes into the runtime `WallpaperProcess` manager (`instantwm/wallpaper.blood`): rapid requests coalesce to one latest pending path, the tick launches exactly `swaybg -i <path> -m fill`, replacement spawns the new helper then kills/reaps only the owned previous helper (failed spawn keeps the old helper alive), helper exits are reaped with `wallpaper helper exited with ...` warnings on failure, missing swaybg logs `failed to launch wallpaper` without crashing, and session exit stops/reaps the helper with a 1 s bounded wait (TERM, timeout warning, forced owned-group kill).
+- **Wayland/DRM/nested:** IPC `wallpaper` now routes into the runtime `WallpaperProcess` manager (`instantwm/services/wallpaper.blood`): rapid requests coalesce to one latest pending path, the tick launches exactly `swaybg -i <path> -m fill`, replacement spawns the new helper then kills/reaps only the owned previous helper (failed spawn keeps the old helper alive), helper exits are reaped with `wallpaper helper exited with ...` warnings on failure, missing swaybg logs `failed to launch wallpaper` without crashing, and session exit stops/reaps the helper with a 1 s bounded wait (TERM, timeout warning, forced owned-group kill).
 - **X11:** remains a direct detached `feh --bg-fill <path>` spawn matching Rust's external setter; UX residual to review: unlike Rust's shared `reap_child_async`, Blood's detached spawn path does not wait, so a short-lived `feh` can remain a zombie until WM exit. Rust has no wallpaper config field or named action; none added.
 - **UX sanity:** repeated rapid `instantwmctl wallpaper <path>` changes in a nested/DRM session leave one swaybg child on the latest path; switching wallpapers stops the previous helper; deleting swaybg leaves the WM running with an error log and the next request recovers once the binary exists. Native tests use a temp fake-swaybg script (no real swaybg needed).
 
@@ -451,7 +451,7 @@ scratchpad content width/height 954x622).
   event time, and the final frame matches the static model rect and border
   exactly. Native runtime sequence (`runtime/animation_tests.blood`: border
   frames through a recording Backend at t=0/28%/end + idle cleanup) and a real
-  X11 host geometry test (`backend/x11_backend_tests.blood`: SetBorder +
+  X11 host geometry test (`backend/x11/x11_backend_tests.blood`: SetBorder +
   Configure frames produce matching X server geometry/border) pass. Floating
   toggle now restores the preferred border before resolving/centering the
   float rect (Rust `set_window_placement_from_policy` parity), avoiding a

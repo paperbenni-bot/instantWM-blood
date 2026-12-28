@@ -1,6 +1,6 @@
 # Historical work queue
 
-Snapshot from earlier audits. See [the current queue](BACKLOG.md) before picking work.
+Snapshot from earlier audits. See [the current queue](../BACKLOG.md) before picking work.
 
 ## Confirmed UX decisions for the user
 
@@ -19,7 +19,7 @@ Snapshot from earlier audits. See [the current queue](BACKLOG.md) before picking
 
 ## Rust→Blood parity audit 2 follow-ups
 
-Source: `docs/RUST-PARITY-AUDIT-2.md` (function/behaviour audit at Blood
+Source: `docs/audits/RUST-PARITY-AUDIT-2.md` (function/behaviour audit at Blood
 `d582511`, Rust `dc307359`). Work the high-severity gaps first, each with a
 model/runtime regression test; mark UX questions for the user before encoding.
 
@@ -84,10 +84,10 @@ handling that the normal happy-path apps never exercise.
 
 - **X11 adversarial apps** — **initial wave `wt/advx` (base `98edcdb`) +
   follow-up hardening `wt/advx2` (base `5e6e2b5`)**:
-  `instantwm/test_clients/adv_x11.c` + `instantwm/adversarial/x11_tests.blood`
+  `testclients/adv_x11.c` + `instantwm/backend/x11/adversarial_x11_tests.blood`
   (2 VM + 15 native Xvfb tests; additional pure helper tests in
-  `backend/x11_backend_tests.blood`), findings/evidence in
-  [`docs/ADVERSARIAL-X11.md`](ADVERSARIAL-X11.md). Initial fixes: InputOnly
+  `backend/x11/x11_backend_tests.blood`), findings/evidence in
+  [`docs/audits/ADVERSARIAL-X11.md`](../audits/ADVERSARIAL-X11.md). Initial fixes: InputOnly
   MapRequests adopted as tiled/focused clients; dropped-event event-pump
   stalls (`ConfigureNotify`/error/non-owned `MapNotify`/selection bursts,
   measured 3.6 s dialog delay); EWMH mirror property feedback plus
@@ -126,9 +126,9 @@ handling that the normal happy-path apps never exercise.
   and bad UTF-8 titles, 100-window EWMH responsiveness.
 - **Wayland adversarial clients** — **done on `wt/wladv` (base `3389444`)**:
   `instantwm/wayland_adversarial_tests.c` +
-  `instantwm/backend/adversarial_wayland_tests.blood` (1 VM + 16 native
+  `instantwm/backend/wayland/adversarial_wayland_tests.blood` (1 VM + 16 native
   headless tests), findings/evidence in
-  [`docs/ADVERSARIAL-WAYLAND.md`](ADVERSARIAL-WAYLAND.md). Covered xdg popups
+  [`docs/audits/ADVERSARIAL-WAYLAND.md`](../audits/ADVERSARIAL-WAYLAND.md). Covered xdg popups
   (nested grabs/dismissal, invalid positioners, unmapped parent), nested
   subsurfaces and stale role objects, layer-shell anchors/margins/exclusive
   zones/validation/focus handoff, fractional-scale and buffer-scale/transform/
@@ -150,7 +150,7 @@ handling that the normal happy-path apps never exercise.
   out_of_buffer, positioner i32 overflow, xdg-shell v2 reposition, pointer
   constraint activation state, inhibit active/events and menu/overview UX,
   layer strict invalid_size/v1, session-lock client helper) are listed with
-  exact locations/proposed fixes in `docs/ADVERSARIAL-WAYLAND.md` §4.
+  exact locations/proposed fixes in `docs/audits/ADVERSARIAL-WAYLAND.md` §4.
 - **Hardening goal**: the WM must not crash, hang, leak, steal focus, lose
   track of a client, misplace borders or leave a client unresponsive when any
   of these misbehaves. Every fix needs a regression test; genuine UX/design
@@ -159,7 +159,7 @@ handling that the normal happy-path apps never exercise.
 ## Remaining parity / debt
 
 - Wayland adversarial residual semantics/open decisions from `wt/wladv`:
-  see `docs/ADVERSARIAL-WAYLAND.md` §4 (subsurface sync/stacking/input
+  see `docs/audits/ADVERSARIAL-WAYLAND.md` §4 (subsurface sync/stacking/input
   routing, buffer transform rendering and viewport out_of_buffer, positioner
   i64 clamp, xdg-shell v2 reposition/topmost-popup error, pointer-constraint
   activation/region commit semantics, shortcuts-inhibit active/inactive and
@@ -167,7 +167,7 @@ handling that the normal happy-path apps never exercise.
   raw client test).
 - DRM/KMS hardware verification (`TODO(hw)`: no GPU on this machine; policy
   is tested).
-- Unchecked/partial Wayland protocols in `PROTOCOLS.md` (tablet-v2 DRM
+- Unchecked/partial Wayland protocols in `docs/architecture/PROTOCOLS.md` (tablet-v2 DRM
   libinput device wiring + parent path hardware check, input-method-v2 popup
   surface compositing, wlr-gamma-control, wp_drm_lease, touchpad hints,
   ext_image_copy_capture, security-context, WM touch gesture capture).
@@ -175,5 +175,5 @@ handling that the normal happy-path apps never exercise.
   (7+ after wave 6 selection/DnD).
 - `blood lint` clusters: 173 `unwired_export` entries and the remaining
   `clone_in_loop` / `empty_catch_swallow` / `silent_catch` batches
-  (see `TECH-DEBT.md` Appendix C).
-- `STATUS.md`/`PARITY.md` stale entries once the current wave lands.
+  (see `docs/notes/TECH-DEBT.md` Appendix C).
+- `STATUS.md`/`docs/architecture/PARITY.md` stale entries once the current wave lands.

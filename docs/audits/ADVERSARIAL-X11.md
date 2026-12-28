@@ -11,7 +11,7 @@ The main `/home/benjamin/stuff/instantWM-blood` working tree was not modified.
 
 ## 1. Client harness and tests
 
-- `instantwm/test_clients/adv_x11.c` — reusable, dependency-light Xlib/Xext
+- `testclients/adv_x11.c` — reusable, dependency-light Xlib/Xext
   client (`gcc -std=c11 -O2 adv_x11.c -o adv_x11 -lX11 -lXext`). It writes
   unbuffered `WIN <id> <role>`, `READY`, `FOCUS_*`, `MAP`, `CONFIGURE`,
   `WM_PROTOCOL ...`, `GRAB/KGRAB`, `DONE`, `SKIPPED` lines to `--report PATH`
@@ -26,7 +26,7 @@ The main `/home/benjamin/stuff/instantWM-blood` working tree was not modified.
   `popupstorm N`, `grab pointer|keyboard|confine`, `propschurn N`,
   `confstorm N`, `selftile`, `closecheck`, `badmessages`.
 - `scripts/adversarial/README.md` — build/run notes for the harness.
-- `instantwm/adversarial/x11_tests.blood` — 17 regression tests (2 VM,
+- `instantwm/backend/x11/adversarial_x11_tests.blood` — 17 regression tests (2 VM,
   15 native under Xvfb): the original 11 (1 VM + 10 native) plus the
   `wt/advx2` follow-up `sane_floating_spawn_rect` pure test and 5 native tests
   (130-window tracking, 34-window hide/destroy pending-unmap storm, close
@@ -40,7 +40,7 @@ The main `/home/benjamin/stuff/instantWM-blood` working tree was not modified.
   responsiveness with a following client or event where applicable. Additional
   pure unit coverage for the new helpers (`position_explicit_at`,
   close-policy matrix, `EwmhWriteCache`, expanded `ManagedWins`/`PendingUnmaps`
-  sets) lives in `instantwm/backend/x11_backend_tests.blood`.
+  sets) lives in `instantwm/backend/x11/x11_backend_tests.blood`.
 - Live verification additionally ran the real release WM under fresh
   Xvfb 1280x800x24 sessions (window geometry/stacking via `xwininfo`/`xprop`,
   RSS/fd checks in `/proc`).
@@ -76,7 +76,7 @@ encoded in tests; needs a user/product decision).
 | Map/unmap/withdraw storms and destroy-while-managed races | **FIXED pending-unmap bookkeeping** | `mapstorm 20` remains one managed client; `destroystorm 16` ephemerals all removed, survivor managed/selected; `destroyrace 40` map+destroy-before-handle leaves model count unchanged; next client maps/focuses. `PendingUnmaps` cap raised 32 -> 256, entries retire after the second suppressed UnmapNotify, and DestroyNotify/withdrawal/map remove stale ids; native `adversarial x11 hide destroy storm beyond 32 pending unmaps` hides 34 windows, destroys them, then verifies a fresh client's self-withdraw is delivered and EWMH props written. |
 | Property churn, malformed properties, stale properties | **PASS safe** | `propschurn 15` mutates bad UTF-8 title/class, state/hints, deletes title/class; `badmessages` sends bogus `_NET_WM_STATE` actions/unknown atoms/`_NET_CURRENT_DESKTOP`/`_NET_WM_DESKTOP`/`_NET_WM_MOVERESIZE`/tray opcodes plus self-transient modal mutation. Client stays tracked, valid UTF-8 strings, geometry/invariants consistent. Deletion keeps stale title (Rust filters empty titles too — parity; UX question). |
 | Malformed event / error / property-notify bursts | **FIXED** | See §3.2/§3.3; host pump skips dropped events and WM-owned mirror echoes; direct host test verifies `ConfigureNotify`, async `XError`, non-owned `MapNotify`, root `_NET_CLIENT_LIST` echo are skipped while sentinel `WM_NAME` PropertyNotify and own `MapNotify` still arrive. |
-| WM responsiveness / leaks | **FIXED EWMH property amplification** | Storm group live RSS 17,464 → 17,692 KiB, fds 8 → 8, still handled ping client after 40-cycle storms; every native test ends with responsiveness/invariant checks. `sync_ewmh` now caches root property groups and per-client `_NET_CLIENT_INFO`/`_NET_WM_DESKTOP` (invalidated on destroy/withdraw/map), and native `adversarial x11 hundred window EWMH sync stays incremental` maps 100 real windows in 2698 ms, then a one-client desktop/tag change costs 2 round trips instead of the baseline 208 (steady snapshot 0). Cache pure tests in `x11_backend_tests.blood`. |
+| WM responsiveness / leaks | **FIXED EWMH property amplification** | Storm group live RSS 17,464 → 17,692 KiB, fds 8 → 8, still handled ping client after 40-cycle storms; every native test ends with responsiveness/invariant checks. `sync_ewmh` now caches root property groups and per-client `_NET_CLIENT_INFO`/`_NET_WM_DESKTOP` (invalidated on destroy/withdraw/map), and native `adversarial x11 hundred window EWMH sync stays incremental` maps 100 real windows in 2698 ms, then a one-client desktop/tag change costs 2 round trips instead of the baseline 208 (steady snapshot 0). Cache pure tests in `backend/x11/x11_backend_tests.blood`. |
 
 ## 3. Bugs found and fixed
 
@@ -96,7 +96,7 @@ unmanaged`.
 
 ### 3.2 Dropped raw events made the event pump stall for a poll timeout each
 
-`x11_backend.blood` `next_event` calls `XcbHost.poll_event` and then
+`backend/x11/x11_backend.blood` `next_event` calls `XcbHost.poll_event` and then
 `translate_wm_event`; event kinds with no `BackendEvent` translation
 (`ConfigureNotify`, `CreateNotify`, `ReparentNotify`, selection events,
 errors, non-WM-owned `MapNotify`) made `next_event` return `None`. Because
@@ -190,10 +190,10 @@ monitor geometry + focus invariants.
 
 ## 4. Follow-up wave (`wt/advx2`) fixes and remaining items
 
-The follow-up wave owned `backend/x11_backend.blood`,
-`backend/x11_backend_tests.blood`, `backend/x11.blood`, `x11_*.c/h`,
-`backend/x11_tests.blood`, `wm/manage.blood`, `layout/arrange.blood`, tests,
-`test_clients/adv_x11.c`, and docs. `core/types.blood` item 1 was owned
+The follow-up wave owned `backend/x11/x11_backend.blood`,
+`backend/x11/x11_backend_tests.blood`, `backend/x11/x11.blood`, `x11_*.c/h`,
+`backend/x11/x11_tests.blood`, `wm/manage.blood`, `layout/arrange.blood`, tests,
+`testclients/adv_x11.c`, and docs. `core/types.blood` item 1 was owned
 separately and was not touched. Every fix below has a regression test and a
 temporary behavior-disable failing-before observation (sources restored).
 
@@ -209,7 +209,7 @@ temporary behavior-disable failing-before observation (sources restored).
    --last-configure`: last client asks for 3,7 999x777 and ends at its tiled
    geometry). Failing-before: temporary cap 128 failed the native test at
    `assert !(g.w == 999 && g.h == 777)` (warning emitted, 130th window moved
-   itself). Pure set/overflow test in `x11_backend_tests.blood`.
+   itself). Pure set/overflow test in `backend/x11/x11_backend_tests.blood`.
 
 2. **`PendingUnmaps` cap/stale entries** — **FIXED.**
    `PendingUnmaps` capacity is now `PENDING_UNMAP_CAP = 256`; each entry
@@ -277,7 +277,7 @@ temporary behavior-disable failing-before observation (sources restored).
    and changing one client's desktop/tag then restoring costs **2** sync
    round trips (baseline old writer: **208** = 8 root + 200 client writes).
    Failing-before: temporary uncached writer failed at `208 > 4`. Pure cache
-   store/change/removal/overflow tests in `x11_backend_tests.blood`.
+   store/change/removal/overflow tests in `backend/x11/x11_backend_tests.blood`.
    Residual scaling (not this item): per-map full `manage_client` arrange,
    spawn animation queue and bar repaint are still O(N²) for very large
    bursts; 100-window settle is ~2.7 s in the native test and no clients are

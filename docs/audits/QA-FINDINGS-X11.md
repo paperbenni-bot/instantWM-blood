@@ -19,7 +19,7 @@ documented only (reserved area or design decision). Severity is user impact.
 
 1. **FIXED (high, X11) — The WM saw no pointer motion over GTK / XI2 clients.**
    `run_x11` only called `select_input(root, ROOT_EVENT_MASK)`; the XI2 raw
-   motion helper was only invoked by `backend/x11.blood` `smoke()`. Core motion
+   motion helper was only invoked by `backend/x11/x11.blood` `smoke()`. Core motion
    events are delivered to the client window under the pointer when that client
    selects motion itself (GTK3 selects XI2 pointer events on its toplevel, which
    also stops core motion reaching other core selectors). Consequences on the
@@ -288,14 +288,14 @@ documented only (reserved area or design decision). Severity is user impact.
 |---|---|---|
 | `session.blood` | New `x11_configure_root`: root event mask + production XI2 raw-motion subscription. `run_x11` calls it. | native `x11 root setup receives XI2 motion over clients that select XI2 themselves` |
 | `x11_host.h`, `x11_core.c` | Track XInput extension major opcode; decode `XCB_GE_GENERIC` XInput `RawMotion`/`Motion` events (was dead `first_event+opcode` branch). | same native test |
-| `x11_input.c`, `backend/x11.blood`, `backend/x11_backend.blood` | New `wm_xi_select_window_motion`; `MapWin` selects XI2 motion on managed clients; `CLIENT_EVENT_MASK` includes PointerMotion fallback. | same native test |
+| `x11_input.c`, `backend/x11/x11.blood`, `backend/x11/x11_backend.blood` | New `wm_xi_select_window_motion`; `MapWin` selects XI2 motion on managed clients; `CLIENT_EVENT_MASK` includes PointerMotion fallback. | same native test |
 | `layout/arrange.blood` | Tiled/Maximized arrangement fills slot directly (hints only for snap/floating); `z_order_projection` promotes focused maximized/fullscreen window; new `z_order_sync_effects`; `effective_border` reads `old_border_width` directly. | VM `tiled clients fill their slot even with ICCCM increment and max hints`, `overcommitted minimum size hints never grow a tiled window past its slot`, `z-order sync raises floating above tiled and leads with the focused maximized tile` |
 | `wm/manage.blood` | `manage_client` uses configured border width, honors motif no-decor as borderless; `layout_all` appends projected z-order raises. | VM `manage uses configured border width and motif borderless hints`; full native stacking test |
 | `wm/focus.blood` | `focus_commit` appends z-order raises when focus changes. | VM z-order test + native fullscreen stacking assertion |
 | `core/core_state.blood` | Save geometry on `enter_overview`, restore on exit with `Configure` for floating windows; `exit_overview(ToSelectedWindow)` commits selected card's tag. | VM `overview confirm commits the selected card's tag and focus`, `overview exit restores floating window geometry instead of leaving card position` |
 | `runtime/runtime.blood` | Overview card left press/release (pointer grab + confirm), empty-desktop click exits overview, fullscreen raises via projection, IPC effects intercepted for chooser menus; `intercept_menu_spawns` preserves effects. | VM overview/z-order tests; native `direct menu action spawns are intercepted into the instantmenu chooser`; native fullscreen test extended to assert stacking |
 | `runtime/mouse_runtime.blood`, `runtime/mouse_runtime_tests.blood` | Outward band works for borderless floating windows (not fullscreen); hover offer pointer grab/cursor ownership and release on clear; `clear_hover_offer`/`hover_forget_window` need `Backend`. | Updated `visible border ring geometry...`, `floating border ring hits every side and corner...`; existing native hover drag tests pass |
-| `backend/x11_backend_tests.blood` | Added XI2 motion native test and fullscreen stacking assertion. | above |
+| `backend/x11/x11_backend_tests.blood` | Added XI2 motion native test and fullscreen stacking assertion. | above |
 | `runtime/menu_process_tests.blood` | Added direct menu action spawn interception native test. | above |
 | `wm/qa_regression_tests.blood` | Added 6 VM regression tests for tiling fill/overcommit, border config/motif, overview tag/geometry, z-order sync. | all above |
 
