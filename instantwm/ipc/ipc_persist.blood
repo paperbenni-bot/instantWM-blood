@@ -35,10 +35,10 @@ fn persist_config_dir(path: str) -> str {
 pub fn persist_value_literal(value: str) -> str {
     if value == "true" || value == "false" { return value.clone() }
     let is_number = try {
-        let _ = std.num.parse_f64(value.clone())?
+        let _ = std.num.parse_f64(value)?
         true
     } catch { std.Malformed { .. } => false }
-    if is_number { value.clone() } else { toml_string(value.clone()) }
+    if is_number { value.clone() } else { toml_string(value) }
 }
 
 /// Apply persist edits to a TOML document. `PERSIST_UNSET` removes the key
@@ -47,11 +47,11 @@ pub fn apply_persist_edits(text: str, edits: Vec<(str, str)>) -> Result<str, str
     let out = text.clone()
     for (path, value) in edits.view_of() {
         out = if value == PERSIST_UNSET {
-            try { toml.delete_path_with(out, path.clone(), true, .V1_1)? } catch {
+            try { toml.delete_path_with(out, path, true, .V1_1)? } catch {
                 _ => return Result.Err("invalid TOML edit for '${path}'"),
             }
         } else {
-            try { toml.set_value(out, path.clone(), value.clone())? } catch {
+            try { toml.set_value(out, path, value)? } catch {
                 _ => return Result.Err("invalid TOML edit for '${path}'"),
             }
         }
@@ -63,7 +63,7 @@ pub fn apply_persist_edits(text: str, edits: Vec<(str, str)>) -> Result<str, str
 /// hold `old_text`, then `updated` is written atomically. Shared by the IPC
 /// persist path and the desktop persistence helpers.
 pub fn persist_write_checked(path: str, old_text: str, move updated: str) -> Result<str, str> needs { std.sys.Fs } {
-    let current = try { std.sys.Fs.read_text(path.clone())? } catch {
+    let current = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { .. } => return Result.Err("cannot read configuration: ${path}"),
         std.Malformed { .. } => return Result.Err("configuration is not UTF-8: ${path}"),
     }
@@ -71,7 +71,7 @@ pub fn persist_write_checked(path: str, old_text: str, move updated: str) -> Res
         return Result.Err("configuration changed during edit, retry")
     }
     if updated == current { return Result.Ok(updated) }
-    try { write_atomic(path.clone(), updated.clone())? } catch {
+    try { write_atomic(path, updated)? } catch {
         std.sys.IoError { .. } => return Result.Err("cannot write configuration: ${path}"),
     }
     Result.Ok(updated)
@@ -85,16 +85,16 @@ pub fn persist_edits(edits: Vec<(str, str)>) -> Response needs { std.sys.Fs, std
         .Ok(p) => p,
         .Err(e) => return Response.err(e),
     }
-    let exists = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
     let current = if exists {
-        try { std.sys.Fs.read_text(path.clone())? } catch {
+        try { std.sys.Fs.read_text(path)? } catch {
             std.sys.IoError { .. } => return Response.err("cannot read configuration: ${path}"),
             std.Malformed { .. } => return Response.err("configuration is not UTF-8: ${path}"),
         }
     } else {
         ""
     }
-    let updated = match apply_persist_edits(current.clone(), edits.clone()) {
+    let updated = match apply_persist_edits(current, edits) {
         .Ok(t) => t,
         .Err(e) => return Response.err(e),
     }
@@ -103,11 +103,11 @@ pub fn persist_edits(edits: Vec<(str, str)>) -> Response needs { std.sys.Fs, std
         return Response.err(std.text.join(loaded.errors, "\n"))
     }
     if !exists {
-        let dir = persist_config_dir(path.clone())
+        let dir = persist_config_dir(path)
         if !dir.is_empty() {
-            let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+            let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
         }
-        let written = try { write_atomic(path.clone(), updated)?; true } catch { std.sys.IoError { .. } => false }
+        let written = try { write_atomic(path, updated)?; true } catch { std.sys.IoError { .. } => false }
         return if written { Response.ok() } else { Response.err("cannot write configuration: ${path}") }
     }
     match persist_write_checked(path, current, move updated) {
@@ -132,11 +132,11 @@ pub fn persist_config_edits(cc: ConfigCommand, current: EffectiveConfig) -> Resu
                 let key = head.trim()
                 let value = tail.trim()
                 if key.is_empty() { return Result.Err("invalid assignment: ${assignment}") }
-                edits.push((key.clone(), persist_value_literal(value.clone())))
+                edits.push((key.clone(), persist_value_literal(value)))
             }
             Result.Ok(move edits)
         }
-        .Toggle { key } => match config_get_runtime(current, key.clone()) {
+        .Toggle { key } => match config_get_runtime(current, key) {
             .Some(cur) => Result.Ok([(key.clone(), persist_value_literal(toggle_config_value(cur)))]),
             .None => Result.Err("unknown config key: ${key}"),
         },
@@ -167,8 +167,8 @@ pub fn keyboard_layouts_toml(layouts: Vec<KeyboardLayout>) -> str {
     let rows: Vec<str> = []
     for l in layouts.view_of() {
         match l.variant.clone() {
-            .Some(v) => rows.push("{ name = ${toml_string(l.name.clone())}, variant = ${toml_string(v)} }"),
-            .None => rows.push("{ name = ${toml_string(l.name.clone())} }"),
+            .Some(v) => rows.push("{ name = ${toml_string(l.name)}, variant = ${toml_string(v)} }"),
+            .None => rows.push("{ name = ${toml_string(l.name)} }"),
         }
     }
     "[${std.text.join(rows, ", ")}]"
@@ -178,7 +178,7 @@ pub fn persist_keyboard_edits(kc: KeyboardCommand, current: EffectiveConfig) -> 
     match kc {
         .Set { layouts } => {
             let parsed: Vec<KeyboardLayout> = []
-            for l in layouts.view_of() { parsed.push(parse_layout_arg(l.clone())) }
+            for l in layouts.view_of() { parsed.push(parse_layout_arg(l)) }
             if parsed.is_empty() { return Result.Err("empty layout list") }
             Result.Ok([("keyboard.layouts", keyboard_layouts_toml(parsed))])
         }
@@ -191,7 +191,7 @@ pub fn persist_keyboard_edits(kc: KeyboardCommand, current: EffectiveConfig) -> 
             let want = parse_layout_arg(layout)
             let kept: Vec<KeyboardLayout> = []
             for l in current.keyboard.layouts.view_of() {
-                if !layout_same(l.clone(), want.clone()) { kept.push(l.clone()) }
+                if !layout_same(l, want) { kept.push(l.clone()) }
             }
             if kept.is_empty() { return Result.Err("cannot remove the last keyboard layout") }
             Result.Ok([("keyboard.layouts", keyboard_layouts_toml(kept))])
@@ -210,33 +210,22 @@ fn persist_input_identifier(identifier: Option<str>) -> Result<str, str> {
     }
 }
 
+fn persist_input_key(identifier: Option<str>, field: str, value: str) -> Result<Vec<(str, str)>, str> {
+    match persist_input_identifier(identifier) {
+        .Ok(id) => Result.Ok([("input.${id}.${field}", value.clone())]),
+        .Err(e) => Result.Err(e),
+    }
+}
+
 pub fn persist_input_edits(ic: InputCommand) -> Result<Vec<(str, str)>, str> {
     match ic {
         .List { .. } | .Devices => Result.Err("read-only input command"),
-        .PointerAccel { value, identifier } => match persist_input_identifier(identifier) {
-            .Ok(id) => Result.Ok([("input.${id}.pointer_accel", "${value}")]),
-            .Err(e) => Result.Err(e),
-        },
-        .AccelProfile { profile, identifier } => match persist_input_identifier(identifier) {
-            .Ok(id) => Result.Ok([("input.${id}.accel_profile", toml_string(profile))]),
-            .Err(e) => Result.Err(e),
-        },
-        .Tap { state, identifier } => match persist_input_identifier(identifier) {
-            .Ok(id) => Result.Ok([("input.${id}.tap", if state { "true" } else { "false" })]),
-            .Err(e) => Result.Err(e),
-        },
-        .NaturalScroll { state, identifier } => match persist_input_identifier(identifier) {
-            .Ok(id) => Result.Ok([("input.${id}.natural_scroll", if state { "true" } else { "false" })]),
-            .Err(e) => Result.Err(e),
-        },
-        .ScrollFactor { value, identifier } => match persist_input_identifier(identifier) {
-            .Ok(id) => Result.Ok([("input.${id}.scroll_factor", "${value}")]),
-            .Err(e) => Result.Err(e),
-        },
-        .LeftHanded { state, identifier } => match persist_input_identifier(identifier) {
-            .Ok(id) => Result.Ok([("input.${id}.left_handed", if state { "true" } else { "false" })]),
-            .Err(e) => Result.Err(e),
-        },
+        .PointerAccel { value, identifier } => persist_input_key(identifier, "pointer_accel", "${value}"),
+        .AccelProfile { profile, identifier } => persist_input_key(identifier, "accel_profile", toml_string(profile)),
+        .Tap { state, identifier } => persist_input_key(identifier, "tap", if state { "true" } else { "false" }),
+        .NaturalScroll { state, identifier } => persist_input_key(identifier, "natural_scroll", if state { "true" } else { "false" }),
+        .ScrollFactor { value, identifier } => persist_input_key(identifier, "scroll_factor", "${value}"),
+        .LeftHanded { state, identifier } => persist_input_key(identifier, "left_handed", if state { "true" } else { "false" }),
     }
 }
 
@@ -251,11 +240,11 @@ fn ipc_persist_config_live(mut s: CoreState, cc: ConfigCommand) -> (Response, Ve
     let unset_key = ""
     match cc {
         .Set { key, value } => {
-            match config_set_runtime_field(mut next, key.clone(), value.clone()) {
+            match config_set_runtime_field(mut next, key, value) {
                 .Ok(effect) => { if !effects.contains(effect) { effects.push(effect) } },
                 .Err(e) => return (Response.err(e), []),
             }
-            edits.push((key.clone(), persist_value_literal(value.clone())))
+            edits.push((key.clone(), persist_value_literal(value)))
         }
         .SetMany { assignments } => {
             for assignment in assignments.view_of() {
@@ -265,24 +254,24 @@ fn ipc_persist_config_live(mut s: CoreState, cc: ConfigCommand) -> (Response, Ve
                 let key = assignment[0u64..at].trim()
                 let value = assignment[at + 1u64..].trim()
                 if key.is_empty() { return (Response.err("expected KEY=VALUE"), []) }
-                match config_set_runtime_field(mut next, key.clone(), value.clone()) {
+                match config_set_runtime_field(mut next, key, value) {
                     .Ok(effect) => { if !effects.contains(effect) { effects.push(effect) } },
                     .Err(e) => return (Response.err(e), []),
                 }
-                edits.push((key.clone(), persist_value_literal(value.clone())))
+                edits.push((key.clone(), persist_value_literal(value)))
             }
         }
         .Toggle { key } => {
-            match config_toggle_runtime_field(mut next, key.clone()) {
+            match config_toggle_runtime_field(mut next, key) {
                 .Ok((effect, value)) => {
                     if !effects.contains(effect) { effects.push(effect) }
-                    edits.push((key.clone(), persist_value_literal(value.clone())))
+                    edits.push((key.clone(), persist_value_literal(value)))
                 }
                 .Err(e) => return (Response.err(e), []),
             }
         }
         .Unset { key } => {
-            match config_key_effect_checked(key.clone()) {
+            match config_key_effect_checked(key) {
                 .Ok(effect) => { if !effects.contains(effect) { effects.push(effect) } },
                 .Err(e) => return (Response.err(e), []),
             }
@@ -311,7 +300,8 @@ fn ipc_persist_config_live(mut s: CoreState, cc: ConfigCommand) -> (Response, Ve
     }
     let fx: Vec<Effect> = []
     for effect in effects.view_of() {
-        for e in apply_config_effect_to_state(mut s, effect.clone()).view_of() { fx.push(e.clone()) }
+        let step_fx = apply_config_effect_to_state(mut s, effect)
+        for e in move step_fx { fx.push(e) }
     }
     (Response.ok(), move fx)
 }
