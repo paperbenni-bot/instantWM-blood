@@ -3807,6 +3807,16 @@ int32_t wmwl_test_input_protocols(uint64_t handle) {
     stage = 2;
     if (t.rel_count < 1 || t.rel_dx < 9.0 || t.rel_dx > 11.0 || t.rel_dy < 24.0 || t.rel_dy > 26.0) goto out;
 
+    /* Absolute crossing must not replay the jump as relative motion. */
+    host_pointer_absolute(h, 500, 300);
+    tc_pump(c, 4);
+    t.rel_count = 0;
+    tc_reset_input_trace(c);
+    host_pointer_absolute(h, 110, 125);
+    tc_pump(c, 4);
+    if (t.rel_count || c->ptr_frame_count != 1 ||
+        !wmwl_pointer_location(handle, &pt) || pt.x != 110 || pt.y != 125) goto out;
+
     /* confine: the pointer is clamped into the region (surface at 0,0) */
     cons = tc_bind(c, "zwp_pointer_constraints_v1", &zwp_pointer_constraints_v1_interface, 1);
     stage = 3;

@@ -1972,6 +1972,7 @@ void host_key_at(WmwlHost *h, uint32_t evdev, int pressed, uint32_t time);
 void wmwl_hostwin_key_active(WmwlHost *h, uint32_t evdev, int pressed);
 void wmwl_hostwin_key_active_at(WmwlHost *h, uint32_t evdev, int pressed,
                                 uint32_t time);
+void host_pointer_absolute(WmwlHost *h, double x, double y);
 void host_pointer_motion(WmwlHost *h, double x, double y);
 void host_pointer_motion_full(WmwlHost *h, double x, double y, double dx, double dy,
                               double dx_unaccel, double dy_unaccel, uint64_t time);
