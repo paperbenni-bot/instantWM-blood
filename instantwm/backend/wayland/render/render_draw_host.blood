@@ -1,0 +1,753 @@
+namespace instantwm
+
+// Quad drawing and surface/cursor tree drawing helpers for the Wayland renderer (shared state/helpers live in render_host.blood).
+
+// ---------------------------------------------------------------------------
+// Quad drawing
+
+fn rl_raw_quad_uv_corners(
+    h: u64, p: RenderProjection,
+    x0: f64, y0: f64, x1: f64, y1: f64,
+    tex: u32, mode: i32,
+    r: f32, g: f32, b: f32, a: f32,
+    utl: f32, vtl: f32, utr: f32, vtr: f32,
+    ubr: f32, vbr: f32, ubl: f32, vbl: f32,
+    scissor: i32, scx: i32, scy: i32, scw: i32, sch: i32,
+) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    if hostfield_get_WmwlHost_gl_ready(h).to_u32() == 0u32 { return }
+    if scissor != 0i32 && (scw <= 0i32 || sch <= 0i32) { return }
+    let vp_w_i = if p.active != 0i32 { p.mode_w } else {
+        hostfield_get_WmwlHost_width(h).to_u32().to_i32()
+    }
+    let vp_h_i = if p.active != 0i32 { p.mode_h } else {
+        hostfield_get_WmwlHost_height(h).to_u32().to_i32()
+    }
+    let vp_w = vp_w_i.to_f32()
+    let vp_h = vp_h_i.to_f32()
+    let vx0 = x0.to_f32()
+    let vy0 = y0.to_f32()
+    let vx1 = x1.to_f32()
+    let vy1 = y1.to_f32()
+    let verts = RenderQuadVerts {
+        v0: vx0, v1: vy0, v2: utl, v3: vtl,
+        v4: vx1, v5: vy0, v6: utr, v7: vtr,
+        v8: vx1, v9: vy1, v10: ubr, v11: vbr,
+        v12: vx0, v13: vy0, v14: utl, v15: vtl,
+        v16: vx1, v17: vy1, v18: ubr, v19: vbr,
+        v20: vx0, v21: vy1, v22: ubl, v23: vbl,
+    }
+    let program = hostfield_get_WmwlHost_program(h).to_u32()
+    let uni_size = rl_u64_i32(hostfield_get_WmwlHost_uni_size(h))
+    let uni_color = rl_u64_i32(hostfield_get_WmwlHost_uni_color(h))
+    let uni_mode = rl_u64_i32(hostfield_get_WmwlHost_uni_mode(h))
+    let uni_tex = rl_u64_i32(hostfield_get_WmwlHost_uni_tex(h))
+    let uni_lut = rl_u64_i32(hostfield_get_WmwlHost_uni_lut(h))
+    let uni_gamma = rl_u64_i32(hostfield_get_WmwlHost_uni_gamma(h))
+    let attr_pos = hostfield_get_WmwlHost_attr_pos(h).to_u32()
+    let attr_uv = hostfield_get_WmwlHost_attr_uv(h).to_u32()
+    let vbo = hostfield_get_WmwlHost_vbo(h).to_u32()
+    RenderGl.use_program(program)
+    RenderGl.uniform_2f(uni_size, vp_w, vp_h)
+    RenderGl.uniform_4f(uni_color, r, g, b, a)
+    RenderGl.uniform_1i(uni_mode, mode)
+    RenderGl.uniform_1i(uni_tex, 0i32)
+    let gamma_on = hostfield_get_WmwlHost_gamma_draw_enabled(h).to_u32() != 0u32 &&
+        hostfield_get_WmwlHost_gamma_lut_ready(h).to_u32() != 0u32
+    RenderGl.uniform_1i(uni_gamma, if gamma_on { 1i32 } else { 0i32 })
+    if gamma_on {
+        RenderGl.active_texture(RL_GL_TEXTURE1)
+        RenderGl.bind_texture(
+            RL_GL_TEXTURE_2D, hostfield_get_WmwlHost_gamma_lut_tex(h).to_u32(),
+        )
+        RenderGl.uniform_1i(uni_lut, 1i32)
+    }
+    if mode != 0i32 {
+        RenderGl.active_texture(RL_GL_TEXTURE0)
+        RenderGl.bind_texture(RL_GL_TEXTURE_2D, tex)
+    }
+    if scissor != 0i32 {
+        RenderGl.enable(RL_GL_SCISSOR_TEST)
+        RenderGl.scissor(scx, vp_h_i - (scy + sch), scw, sch)
+    }
+    RenderGl.bind_buffer(RL_GL_ARRAY_BUFFER, vbo)
+    RenderGl.buffer_data(
+        RL_GL_ARRAY_BUFFER, 96i64, mut verts, RL_GL_STREAM_DRAW,
+    )
+    RenderGl.enable_vertex_attrib_array(attr_pos)
+    RenderGl.vertex_attrib_pointer(
+        attr_pos, 2i32, RL_GL_FLOAT, RL_GL_FALSE, 16i32, 0u64,
+    )
+    RenderGl.enable_vertex_attrib_array(attr_uv)
+    RenderGl.vertex_attrib_pointer(
+        attr_uv, 2i32, RL_GL_FLOAT, RL_GL_FALSE, 16i32, 8u64,
+    )
+    RenderGl.draw_arrays(RL_GL_TRIANGLES, 0i32, 6i32)
+    RenderGl.disable_vertex_attrib_array(attr_pos)
+    RenderGl.disable_vertex_attrib_array(attr_uv)
+    if scissor != 0i32 { RenderGl.disable(RL_GL_SCISSOR_TEST) }
+}
+
+fn rl_corner_uv(
+    p: RenderProjection, x: f64, y: f64, w: f64, ht: f64,
+    rx: f64, ry: f64,
+    utl: f64, vtl: f64, utr: f64, vtr: f64,
+    ubr: f64, vbr: f64, ubl: f64, vbl: f64,
+) -> (f64, f64) {
+    let (llx, lly) = render_projection_inverse(p, rx, ry)
+    let nx = (llx - x) / w
+    let ny = (lly - y) / ht
+    let u = (1.0f64 - nx) * (1.0f64 - ny) * utl
+        + nx * (1.0f64 - ny) * utr
+        + (1.0f64 - nx) * ny * ubl
+        + nx * ny * ubr
+    let v = (1.0f64 - nx) * (1.0f64 - ny) * vtl
+        + nx * (1.0f64 - ny) * vtr
+        + (1.0f64 - nx) * ny * vbl
+        + nx * ny * vbr
+    (u, v)
+}
+
+fn rl_scene_quad_uv_corners(
+    h: u64, p: RenderProjection,
+    x: f64, y: f64, w: f64, ht: f64,
+    tex: u32, mode: i32,
+    r: f32, g: f32, b: f32, a: f32,
+    utl: f32, vtl: f32, utr: f32, vtr: f32,
+    ubr: f32, vbr: f32, ubl: f32, vbl: f32,
+    scissor: i32, sx: f64, sy: f64, sw: f64, sh: f64,
+) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    if p.active == 0i32 {
+        rl_raw_quad_uv_corners(
+            h, p, x, y, x + w, y + ht, tex, mode, r, g, b, a,
+            utl, vtl, utr, vtr, ubr, vbr, ubl, vbl,
+            scissor, sx.to_i32(), sy.to_i32(), sw.to_i32(), sh.to_i32(),
+        )
+        return
+    }
+    if w == 0.0f64 || ht == 0.0f64 { return }
+    let rr = render_projection_map_rect(p, x, y, w, ht)
+    if rr.x1 <= rr.x0 || rr.y1 <= rr.y0 { return }
+    let clip = match render_projection_clip(
+        p, scissor != 0i32, sx, sy, sw, sh,
+    ) {
+        .None => return,
+        .Some(v) => v,
+    }
+    let (u0, v0) = rl_corner_uv(
+        p, x, y, w, ht, rr.x0, rr.y0,
+        utl.to_f64(), vtl.to_f64(), utr.to_f64(), vtr.to_f64(),
+        ubr.to_f64(), vbr.to_f64(), ubl.to_f64(), vbl.to_f64(),
+    )
+    let (u1, v1) = rl_corner_uv(
+        p, x, y, w, ht, rr.x1, rr.y0,
+        utl.to_f64(), vtl.to_f64(), utr.to_f64(), vtr.to_f64(),
+        ubr.to_f64(), vbr.to_f64(), ubl.to_f64(), vbl.to_f64(),
+    )
+    let (u2, v2) = rl_corner_uv(
+        p, x, y, w, ht, rr.x1, rr.y1,
+        utl.to_f64(), vtl.to_f64(), utr.to_f64(), vtr.to_f64(),
+        ubr.to_f64(), vbr.to_f64(), ubl.to_f64(), vbl.to_f64(),
+    )
+    let (u3, v3) = rl_corner_uv(
+        p, x, y, w, ht, rr.x0, rr.y1,
+        utl.to_f64(), vtl.to_f64(), utr.to_f64(), vtr.to_f64(),
+        ubr.to_f64(), vbr.to_f64(), ubl.to_f64(), vbl.to_f64(),
+    )
+    rl_raw_quad_uv_corners(
+        h, p, rr.x0, rr.y0, rr.x1, rr.y1, tex, mode, r, g, b, a,
+        u0.to_f32(), v0.to_f32(), u1.to_f32(), v1.to_f32(),
+        u2.to_f32(), v2.to_f32(), u3.to_f32(), v3.to_f32(),
+        1i32, clip.x, clip.y, clip.w, clip.h,
+    )
+}
+
+fn rl_draw_quad_uv_proj(
+    h: u64, p: RenderProjection,
+    x: f32, y: f32, w: f32, ht: f32,
+    tex: u32, mode: i32,
+    r: f32, g: f32, b: f32, a: f32,
+    u0: f32, v0: f32, u1: f32, v1: f32,
+    scissor: i32, scx: i32, scy: i32, scw: i32, sch: i32,
+) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    if hostfield_get_WmwlHost_gl_ready(h).to_u32() == 0u32 { return }
+    if scissor != 0i32 && (scw <= 0i32 || sch <= 0i32) { return }
+    if p.active == 0i32 {
+        rl_raw_quad_uv_corners(
+            h, p, x.to_f64(), y.to_f64(),
+            x.to_f64() + w.to_f64(), y.to_f64() + ht.to_f64(),
+            tex, mode, r, g, b, a,
+            u0, v0, u1, v0, u1, v1, u0, v1,
+            scissor, scx, scy, scw, sch,
+        )
+        return
+    }
+    rl_scene_quad_uv_corners(
+        h, p, x.to_f64(), y.to_f64(), w.to_f64(), ht.to_f64(),
+        tex, mode, r, g, b, a,
+        u0, v0, u1, v0, u1, v1, u0, v1,
+        scissor, scx.to_f64(), scy.to_f64(), scw.to_f64(), sch.to_f64(),
+    )
+}
+
+fn rl_draw_quad_proj(
+    h: u64, p: RenderProjection,
+    x: f32, y: f32, w: f32, ht: f32,
+    tex: u32, mode: i32,
+    r: f32, g: f32, b: f32, a: f32,
+    scissor: i32, scx: i32, scy: i32, scw: i32, sch: i32,
+) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    rl_draw_quad_uv_proj(
+        h, p, x, y, w, ht, tex, mode, r, g, b, a,
+        0.0f32, 0.0f32, 1.0f32, 1.0f32,
+        scissor, scx, scy, scw, sch,
+    )
+}
+
+@c_fn("draw_quad_uv")
+pub fn rl_draw_quad_uv_export(
+    h: u64, x: f32, y: f32, w: f32, ht: f32,
+    tex: u32, mode: i32,
+    r: f32, g: f32, b: f32, a: f32,
+    u0: f32, v0: f32, u1: f32, v1: f32,
+    scissor: i32, scx: i32, scy: i32, scw: i32, sch: i32,
+) {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+        RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        let p = rl_get_proj()
+        rl_draw_quad_uv_proj(
+            h, p, x, y, w, ht, tex, mode, r, g, b, a,
+            u0, v0, u1, v1, scissor, scx, scy, scw, sch,
+        )
+    }
+    }
+}
+
+@c_fn("draw_quad")
+pub fn rl_draw_quad_export(
+    h: u64, x: f32, y: f32, w: f32, ht: f32,
+    tex: u32, mode: i32,
+    r: f32, g: f32, b: f32, a: f32,
+    scissor: i32, scx: i32, scy: i32, scw: i32, sch: i32,
+) {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+        RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        let p = rl_get_proj()
+        rl_draw_quad_proj(
+            h, p, x, y, w, ht, tex, mode, r, g, b, a,
+            scissor, scx, scy, scw, sch,
+        )
+    }
+    }
+}
+
+fn rl_draw_raw_solid(
+    h: u64, p: RenderProjection,
+    x: i32, y: i32, w: i32, ht: i32, argb: u32,
+) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let a = ((argb >> 24u32) & 0xFFu32).to_f32() / 255.0f32
+    let r = ((argb >> 16u32) & 0xFFu32).to_f32() / 255.0f32
+    let g = ((argb >> 8u32) & 0xFFu32).to_f32() / 255.0f32
+    let b = (argb & 0xFFu32).to_f32() / 255.0f32
+    rl_raw_quad_uv_corners(
+        h, p, x.to_f64(), y.to_f64(),
+        x.to_f64() + w.to_f64(), y.to_f64() + ht.to_f64(),
+        0u32, 0i32, r, g, b, a,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32,
+        0i32, 0i32, 0i32, 0i32, 0i32,
+    )
+}
+
+fn rl_draw_solid(
+    h: u64, p: RenderProjection,
+    x: i32, y: i32, w: i32, ht: i32, argb: u32,
+) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let a = ((argb >> 24u32) & 0xFFu32).to_f32() / 255.0f32
+    let r = ((argb >> 16u32) & 0xFFu32).to_f32() / 255.0f32
+    let g = ((argb >> 8u32) & 0xFFu32).to_f32() / 255.0f32
+    let b = (argb & 0xFFu32).to_f32() / 255.0f32
+    rl_draw_quad_proj(
+        h, p, x.to_f32(), y.to_f32(), w.to_f32(), ht.to_f32(),
+        0u32, 0i32, r, g, b, a,
+        0i32, 0i32, 0i32, 0i32, 0i32,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Surface and cursor tree drawing
+
+fn rl_draw_surface_quad_at(
+    h: u64, p: RenderProjection, s: u64,
+    ox: i32, oy: i32,
+    clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32, has_clip: i32,
+) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    if s == 0u64 { return }
+    let buffer = hostfield_get_WmwlSurface_buffer(s)
+    if buffer == 0u64 { return }
+    if RenderBridge.sync_surface_ready(s) == 0i32 {
+        hostfield_set_WmwlHost_sync_blocked(h, 1u64)
+        return
+    }
+    let tex = rl_buffer_texture(buffer)
+    if tex == 0u32 { return }
+    let (w, ht) = rl_surface_render_size(s)
+    let mut_mode = rl_buffer_draw_mode(buffer).to_u32()
+    let alpha_fixed = hostfield_get_WmwlSurface_alpha_modifier(s).to_u32()
+    if alpha_fixed >= 0x10000u32 && rl_surface_opaque_region_covers(s, w, ht) {
+        mut_mode = render_draw_mode_opaque(mut_mode)
+    }
+    let mode = mut_mode.to_i32()
+    // An opaque draw mode with a fully opaque alpha modifier needs no
+    // destination reads: disable blending for the quad like Smithay does for
+    // client opaque regions, and restore the scene blend state afterwards.
+    let no_blend = alpha_fixed >= 0x10000u32 && render_draw_mode_is_opaque(mut_mode)
+    let alpha = render_alpha_modifier(alpha_fixed).to_f32()
+    let (utl, vtl) = rl_surface_uv_at(s, 0.0f64, 0.0f64)
+    let (utr, vtr) = rl_surface_uv_at(s, 1.0f64, 0.0f64)
+    let (ubr, vbr) = rl_surface_uv_at(s, 1.0f64, 1.0f64)
+    let (ubl, vbl) = rl_surface_uv_at(s, 0.0f64, 1.0f64)
+    let scx = clip_x
+    let scy = clip_y
+    let cw = clip_w
+    let ch = clip_h
+    if has_clip == 0i32 {
+        scx = ox
+        scy = oy
+        cw = w
+        ch = ht
+    }
+    if no_blend { RenderGl.disable(RL_GL_BLEND) }
+    rl_scene_quad_uv_corners(
+        h, p, ox.to_f64(), oy.to_f64(), w.to_f64(), ht.to_f64(),
+        tex, mode, 1.0f32, 1.0f32, 1.0f32, alpha,
+        utl.to_f32(), vtl.to_f32(), utr.to_f32(), vtr.to_f32(),
+        ubr.to_f32(), vbr.to_f32(), ubl.to_f32(), vbl.to_f32(),
+        1i32, scx.to_f64(), scy.to_f64(), cw.to_f64(), ch.to_f64(),
+    )
+    if no_blend { RenderGl.enable(RL_GL_BLEND) }
+}
+
+fn rl_draw_surface_quad(
+    h: u64, p: RenderProjection, s: u64, x: i32, y: i32,
+) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let (cw0, ch0) = rl_surface_content_size(s)
+    let cw = cw0
+    let ch = ch0
+    let sw = hostfield_get_WmwlSurface_sw(s).to_u32().to_i32()
+    let sh = hostfield_get_WmwlSurface_sh(s).to_u32().to_i32()
+    if sw > 0i32 { cw = sw }
+    if sh > 0i32 { ch = sh }
+    if cw < 1i32 { cw = 1i32 }
+    if ch < 1i32 { ch = 1i32 }
+    rl_draw_surface_quad_at(
+        h, p, s,
+        x - RenderBridge.surface_geo_x(s),
+        y - RenderBridge.surface_geo_y(s),
+        x, y, cw, ch, 1i32,
+    )
+}
+
+fn rl_draw_surface_stack_at(
+    h: u64, p: RenderProjection, s: u64,
+    ox: i32, oy: i32,
+    clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32,
+) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    if s == 0u64 || hostfield_get_WmwlSurface_buffer(s) == 0u64 { return }
+    let head = hostfield_addr_WmwlSurface_subsurfaces(s)
+    let link_off = hostfield_addr_WmwlSurface_link_sub(0u64)
+    let count = 0i32
+    let link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        count += 1i32
+        link = ffi_list_read(link, 1u64)
+    }
+    let below = render_tree_below(
+        hostfield_get_WmwlSurface_sub_parent_below(s).to_u32().to_i32(),
+        count,
+    )
+    let idx = 0i32
+    link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head && idx < below {
+        let child = link - link_off
+        let next = ffi_list_read(link, 1u64)
+        let sx = hostfield_get_WmwlSurface_sub_x(child).to_u32().to_i32()
+        let sy = hostfield_get_WmwlSurface_sub_y(child).to_u32().to_i32()
+        rl_draw_surface_stack_at(
+            h, p, child, ox + sx, oy + sy, clip_x, clip_y, clip_w, clip_h,
+        )
+        idx += 1i32
+        link = next
+    }
+    rl_draw_surface_quad_at(h, p, s, ox, oy, clip_x, clip_y, clip_w, clip_h, 1i32)
+    idx = 0i32
+    link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = ffi_list_read(link, 1u64)
+        let child = link - link_off
+        if idx >= below {
+            let sx = hostfield_get_WmwlSurface_sub_x(child).to_u32().to_i32()
+            let sy = hostfield_get_WmwlSurface_sub_y(child).to_u32().to_i32()
+            rl_draw_surface_stack_at(
+                h, p, child, ox + sx, oy + sy, clip_x, clip_y, clip_w, clip_h,
+            )
+        }
+        idx += 1i32
+        link = next
+    }
+}
+
+fn rl_draw_surface_tree_impl(
+    h: u64, p: RenderProjection, s: u64,
+) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    if s == 0u64 { return }
+    let wm_mapped = hostfield_get_WmwlSurface_wm_mapped(s).to_u32() != 0u32
+    let layer_mapped = hostfield_get_WmwlSurface_layer_mapped(s).to_u32() != 0u32
+    let role = hostfield_get_WmwlSurface_role(s).to_u32()
+    if !render_surface_draw_visible(wm_mapped, layer_mapped, role) {
+        return
+    }
+    if RenderBridge.sync_surface_ready(s) == 0i32 {
+        hostfield_set_WmwlHost_sync_blocked(h, 1u64)
+        return
+    }
+    let (content_w, content_h) = rl_surface_content_size(s)
+    let frame = core_surface_frame(s)
+    let border_w = hostfield_get_WmwlSurface_border_w(s).to_u32().to_i32()
+    if border_w > 0i32 && wm_mapped {
+        let sw = frame.w
+        let sh = frame.h
+        let outer_w = (if sw > 0i32 { sw } else { content_w }) + 2i32 * border_w
+        let outer_h = (if sh > 0i32 { sh } else { content_h }) + 2i32 * border_w
+        let sx = frame.x
+        let sy = frame.y
+        let outer_x = sx - border_w
+        let outer_y = sy - border_w
+        let border_argb = hostfield_get_WmwlSurface_border_argb(s).to_u32()
+        if outer_w > 0i32 && outer_h > 0i32 {
+            rl_draw_solid(h, p, outer_x, outer_y, outer_w, border_w, border_argb)
+            rl_draw_solid(
+                h, p, outer_x, outer_y + outer_h - border_w,
+                outer_w, border_w, border_argb,
+            )
+            let mid_h = outer_h - 2i32 * border_w
+            if mid_h > 0i32 {
+                rl_draw_solid(
+                    h, p, outer_x, outer_y + border_w, border_w, mid_h,
+                    border_argb,
+                )
+                rl_draw_solid(
+                    h, p, outer_x + outer_w - border_w, outer_y + border_w,
+                    border_w, mid_h, border_argb,
+                )
+            }
+        }
+    }
+    let sx = hostfield_get_WmwlSurface_sx(s).to_u32().to_i32()
+    let sy = hostfield_get_WmwlSurface_sy(s).to_u32().to_i32()
+    let ox = sx - RenderBridge.surface_geo_x(s)
+    let oy = sy - RenderBridge.surface_geo_y(s)
+    let sw = frame.w
+    let sh = frame.h
+    let cw = if sw > 0i32 { sw } else { content_w }
+    let ch = if sh > 0i32 { sh } else { content_h }
+    if hostfield_get_WmwlSurface_buffer(s) == 0u64 { return }
+    RenderBridge.surface_sync_origins(h)
+    let head = hostfield_addr_WmwlSurface_subsurfaces(s)
+    let link_off = hostfield_addr_WmwlSurface_link_sub(0u64)
+    let count = 0i32
+    let link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        count += 1i32
+        link = ffi_list_read(link, 1u64)
+    }
+    let below = render_tree_below(
+        hostfield_get_WmwlSurface_sub_parent_below(s).to_u32().to_i32(),
+        count,
+    )
+    let idx = 0i32
+    link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head && idx < below {
+        let child = link - link_off
+        let next = ffi_list_read(link, 1u64)
+        let csx = hostfield_get_WmwlSurface_sub_x(child).to_u32().to_i32()
+        let csy = hostfield_get_WmwlSurface_sub_y(child).to_u32().to_i32()
+        rl_draw_surface_stack_at(
+            h, p, child, ox + csx, oy + csy, frame.x, frame.y, cw, ch,
+        )
+        idx += 1i32
+        link = next
+    }
+    rl_draw_surface_quad_at(h, p, s, ox, oy, frame.x, frame.y, cw, ch, 1i32)
+    idx = 0i32
+    link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = ffi_list_read(link, 1u64)
+        let child = link - link_off
+        if idx >= below {
+            let csx = hostfield_get_WmwlSurface_sub_x(child).to_u32().to_i32()
+            let csy = hostfield_get_WmwlSurface_sub_y(child).to_u32().to_i32()
+            rl_draw_surface_stack_at(
+                h, p, child, ox + csx, oy + csy, frame.x, frame.y, cw, ch,
+            )
+        }
+        idx += 1i32
+        link = next
+    }
+}
+
+@c_fn("draw_surface_tree")
+pub fn rl_draw_surface_tree_export(h: u64, s: u64) {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+        RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        let p = rl_get_proj()
+        rl_draw_surface_tree_impl(h, p, s)
+    }
+    }
+}
+
+fn rl_cursor_uv_at(
+    s: u64, b: u64, nx: f64, ny: f64,
+) -> (f64, f64) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let bw = if b != 0u64 {
+        hostfield_get_WmwlBuffer_w(b).to_u32().to_i32()
+    } else {
+        0i32
+    }
+    let bh = if b != 0u64 {
+        hostfield_get_WmwlBuffer_h(b).to_u32().to_i32()
+    } else {
+        0i32
+    }
+    let transform = hostfield_get_WmwlSurface_buffer_transform(s).to_u32().to_i32()
+    let scale = RenderBridge.surface_scale(s)
+    let vp_set = hostfield_get_WmwlSurface_vp_src_set(s).to_u32() != 0u32
+    let vx = rl_f64_read(hostfield_addr_WmwlSurface_vp_src_x(s))
+    let vy = rl_f64_read(hostfield_addr_WmwlSurface_vp_src_y(s))
+    let vw = rl_f64_read(hostfield_addr_WmwlSurface_vp_src_w(s))
+    let vh = rl_f64_read(hostfield_addr_WmwlSurface_vp_src_h(s))
+    render_surface_uv_at(nx, ny, bw, bh, transform, scale, vp_set, vx, vy, vw, vh)
+}
+
+fn rl_draw_cursor_quad_at(
+    h: u64, p: RenderProjection, s: u64, ox: f64, oy: f64,
+) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let b = RenderBridge.cursor_surface_committed_buffer(s)
+    if b == 0u64 { return }
+    let tex = rl_buffer_texture(b)
+    if tex == 0u32 { return }
+    let w_box = HostI32Box { value: 1i32 }
+    let h_box = HostI32Box { value: 1i32 }
+    RenderBridge.cursor_surface_logical_size(s, b, mut w_box, mut h_box)
+    let w = w_box.value
+    let ht = h_box.value
+    let (utl, vtl) = rl_cursor_uv_at(s, b, 0.0f64, 0.0f64)
+    let (utr, vtr) = rl_cursor_uv_at(s, b, 1.0f64, 0.0f64)
+    let (ubr, vbr) = rl_cursor_uv_at(s, b, 1.0f64, 1.0f64)
+    let (ubl, vbl) = rl_cursor_uv_at(s, b, 0.0f64, 1.0f64)
+    let alpha = render_alpha_modifier(
+        hostfield_get_WmwlSurface_alpha_modifier(s).to_u32(),
+    ).to_f32()
+    let mode = rl_buffer_draw_mode(b)
+    rl_scene_quad_uv_corners(
+        h, p, ox, oy, w.to_f64(), ht.to_f64(), tex, mode,
+        1.0f32, 1.0f32, 1.0f32, alpha,
+        utl.to_f32(), vtl.to_f32(), utr.to_f32(), vtr.to_f32(),
+        ubr.to_f32(), vbr.to_f32(), ubl.to_f32(), vbl.to_f32(),
+        0i32, 0.0f64, 0.0f64, 0.0f64, 0.0f64,
+    )
+}
+
+fn rl_draw_cursor_surface_tree(
+    h: u64, p: RenderProjection, s: u64, ox: f64, oy: f64,
+) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    if s == 0u64 { return }
+    if RenderBridge.cursor_surface_committed_buffer(s) == 0u64 { return }
+    let head = hostfield_addr_WmwlSurface_subsurfaces(s)
+    let link_off = hostfield_addr_WmwlSurface_link_sub(0u64)
+    let count = 0i32
+    let link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        count += 1i32
+        link = ffi_list_read(link, 1u64)
+    }
+    let below = render_tree_below(
+        hostfield_get_WmwlSurface_sub_parent_below(s).to_u32().to_i32(),
+        count,
+    )
+    let idx = 0i32
+    link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head && idx < below {
+        let child = link - link_off
+        let next = ffi_list_read(link, 1u64)
+        let cx = ox + hostfield_get_WmwlSurface_sub_x(child).to_u32().to_i32().to_f64()
+        let cy = oy + hostfield_get_WmwlSurface_sub_y(child).to_u32().to_i32().to_f64()
+        rl_draw_cursor_surface_tree(h, p, child, cx, cy)
+        idx += 1i32
+        link = next
+    }
+    rl_draw_cursor_quad_at(h, p, s, ox, oy)
+    idx = 0i32
+    link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = ffi_list_read(link, 1u64)
+        let child = link - link_off
+        if idx >= below {
+            let cx = ox + hostfield_get_WmwlSurface_sub_x(child).to_u32().to_i32().to_f64()
+            let cy = oy + hostfield_get_WmwlSurface_sub_y(child).to_u32().to_i32().to_f64()
+            rl_draw_cursor_surface_tree(h, p, child, cx, cy)
+        }
+        idx += 1i32
+        link = next
+    }
+}
+
+fn rl_draw_client_cursor(h: u64, p: RenderProjection) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    if h == 0u64 { return }
+    if RenderBridge.client_cursor_presentation(h) != 1i32 { return }
+    let s = hostfield_get_WmwlHost_client_cursor_surface(h)
+    if s == 0u64 { return }
+    let b = RenderBridge.cursor_surface_committed_buffer(s)
+    if b == 0u64 { return }
+    let w_box = HostI32Box { value: 1i32 }
+    let h_box = HostI32Box { value: 1i32 }
+    RenderBridge.cursor_surface_logical_size(s, b, mut w_box, mut h_box)
+    let w = w_box.value
+    let ht = h_box.value
+    let hot_raw_x = hostfield_get_WmwlHost_client_cursor_hot_x(h).to_u32().to_i32()
+    let hot_raw_y = hostfield_get_WmwlHost_client_cursor_hot_y(h).to_u32().to_i32()
+    let hx = RenderBridge.cursor_clamp_hotspot(hot_raw_x, w)
+    let hy = RenderBridge.cursor_clamp_hotspot(hot_raw_y, ht)
+    let scale = if p.active != 0i32 { p.scale } else { RenderBridge.output_scale_of(h) }
+    let px = rl_f64_read(hostfield_addr_WmwlHost_pointer_x(h))
+    let py = rl_f64_read(hostfield_addr_WmwlHost_pointer_y(h))
+    let (ox, oy) = render_cursor_origin(px, py, hx, hy, scale)
+    RenderBridge.surface_sync_origins(h)
+    RenderGl.blend_func(RL_GL_ONE, RL_GL_ONE_MINUS_SRC_ALPHA)
+    rl_draw_cursor_surface_tree(h, p, s, ox, oy)
+    RenderGl.blend_func(RL_GL_SRC_ALPHA, RL_GL_ONE_MINUS_SRC_ALPHA)
+}
+
+fn rl_draw_scene_cursor(
+    h: u64, p: RenderProjection, cursors: i32,
+) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    if cursors == RL_CURSOR_PASS_NONE { return }
+    if hostfield_get_WmwlHost_touch_cursor_hidden(h).to_u32() != 0u32 { return }
+    if RenderBridge.client_cursor_presentation(h) != 0i32 ||
+        cursors == RL_CURSOR_PASS_CLIENT {
+        rl_draw_client_cursor(h, p)
+        return
+    }
+    let width = HostI32Box { value: 0i32 }
+    let height = HostI32Box { value: 0i32 }
+    let hot_x = HostI32Box { value: 0i32 }
+    let hot_y = HostI32Box { value: 0i32 }
+    if RenderBridge.host_cursor_rgba(
+        h, 0u64, 0u64, mut width, mut height, mut hot_x, mut hot_y,
+    ) == 0i32 {
+        return
+    }
+    let tex = hostfield_get_WmwlHost_cursor_texture(h).to_u32()
+    if hostfield_get_WmwlHost_cursor_texture_valid(h).to_u32() == 0u32 {
+        if tex == 0u32 {
+            let box = HostU32Box { value: 0u32 }
+            RenderGl.gen_textures(1i32, mut box)
+            tex = box.value
+            hostfield_set_WmwlHost_cursor_texture(h, tex.to_u64())
+        }
+        RenderGl.active_texture(RL_GL_TEXTURE0)
+        RenderGl.bind_texture(RL_GL_TEXTURE_2D, tex)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MIN_FILTER, RL_GL_NEAREST)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MAG_FILTER, RL_GL_NEAREST)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_WRAP_S, RL_GL_CLAMP_TO_EDGE)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_WRAP_T, RL_GL_CLAMP_TO_EDGE)
+        RenderGl.tex_image_2d(
+            RL_GL_TEXTURE_2D, 0i32, RL_GL_RGBA.to_i32(),
+            width.value, height.value, 0i32, RL_GL_RGBA, RL_GL_UNSIGNED_BYTE,
+            hostfield_get_WmwlHost_cursor_img_rgba(h),
+        )
+        hostfield_set_WmwlHost_cursor_texture_valid(h, 1u64)
+    }
+    RenderGl.blend_func(RL_GL_ONE, RL_GL_ONE_MINUS_SRC_ALPHA)
+    let px = rl_f64_read(hostfield_addr_WmwlHost_pointer_x(h))
+    let py = rl_f64_read(hostfield_addr_WmwlHost_pointer_y(h))
+    rl_draw_quad_proj(
+        h, p,
+        (px - hot_x.value.to_f64()).to_f32(),
+        (py - hot_y.value.to_f64()).to_f32(),
+        width.value.to_f32(), height.value.to_f32(),
+        tex, RL_WM_DRAW_RGBA.to_i32(), 1.0f32, 1.0f32, 1.0f32, 1.0f32,
+        0i32, 0i32, 0i32, 0i32, 0i32,
+    )
+    RenderGl.blend_func(RL_GL_SRC_ALPHA, RL_GL_ONE_MINUS_SRC_ALPHA)
+}

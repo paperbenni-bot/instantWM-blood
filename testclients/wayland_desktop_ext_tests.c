@@ -1,7 +1,7 @@
 /*
  * wayland_desktop_ext_tests.c - native protocol regression clients for the
  * desktop extension transitions in wayland_desktop_ext.c and
- * backend/wayland/desktop_ext_lifecycle.blood. Test-only; not linked into the WM.
+ * backend/wayland/desktop/desktop_ext_lifecycle.blood. Test-only; not linked into the WM.
  */
 
 #define _GNU_SOURCE

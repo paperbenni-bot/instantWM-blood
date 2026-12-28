@@ -70,7 +70,7 @@ OVERLAY=(
   "instantwm/backend/x11/x11_core_host.blood"
   "instantwm/backend/x11/x11.blood"
   "instantwm/wayland_host.h"
-  "instantwm/backend/wayland/wayland.blood"
+  "instantwm/backend/wayland/core/wayland.blood"
 )
 
 say() { printf '%s\n' "$*"; }

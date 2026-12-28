@@ -1,0 +1,890 @@
+namespace instantwm
+
+// Split modules: `backend/wayland/input/input_constraints_host.blood`, `backend/wayland/input/input_relative_host.blood`, `backend/wayland/input/input_virtual_host.blood`.
+
+// Input protocol extension hosts, owned entirely by Blood through direct
+// libwayland-server/libwayland-client/libc FFI:
+//   - zwp_pointer_constraints_v1 (lock/confine manager + objects)
+//   - zwp_relative_pointer_manager_v1 / zwp_relative_pointer_v1
+//   - wp_pointer_warp_v1
+//   - zwp_keyboard_shortcuts_inhibit_manager_v1 / inhibitor
+//   - zwp_virtual_keyboard_manager_v1 / zwp_virtual_keyboard_v1
+//   - zwlr_virtual_pointer_manager_v1 / zwlr_virtual_pointer_v1
+// plus batched pointer axis forwarding and scroll-factor storage.
+//
+// Policy (constraint lifecycle/activation/region latch/clamping, relative
+// pointer eligibility, warp plan, inhibitor counts, virtual key/button/axis
+// and scroll factor) is shared with backend/wayland/input/pointer_constraints.blood and
+// backend/wayland/input/input_host_policy.blood. This module owns the live wl_resources,
+// records, intrusive lists, xkb/mmap keymap import, wire event arguments and
+// legacy C host field updates through generated field accessors.
+//
+// State and lifetime rules:
+// - BLOOD_SLOT_INPUT_EXT holds one C-heap InputExtState pointer allocated
+//   zeroed through WlHeap. It owns the constraint/inhibitor record lists, the
+//   single host/display pair and all twelve static dispatch tables. All of
+//   them are C-allocated through WlHeap, freed and cleared by
+//   input_ext_teardown after wl_display_destroy_clients/wl_display_destroy.
+// - ConstraintRecord/Pointer `surface`/`resource`/`host` pointers and
+//   WmwlPtr pointers are borrowed from the legacy C host for the duration of
+//   one call. `constraint_surface_gone` detaches the surface pointer while
+//   keeping the client resource alive and inert, matching the protocol.
+// - Relative pointer records are linked into the legacy WmwlHost
+//   `relative_pointers` wl_list via its generated address accessor; their
+//   first two words are the wl_list link so record address == link address.
+//   Inhibitor records are linked from InputExtState and hold a surface id
+//   rather than a surface pointer (the surface may die first).
+// - WmwlHost/WmwlSurface/WmwlPtr scalar and pointer fields are read/written
+//   through generated field accessors. Embedded axis batches are accessed
+//   through hostfield_addr_WmwlHost_{host,vptr}_axis and a MutPtr<AxisBatch>
+//   (layout matched by AxisBatch in backend/wayland/input/input_host_policy.blood). Arrays such as
+//   WmwlSurface.confine_rects use hostfield_addr_WmwlSurface_confine_rects
+//   and element access through MutPtr<ConstraintRect>.
+// - Every raw cast, record read/write, list pointer read/write, array copy
+//   and manual struct allocation is confined to a documented std.Unsafe
+//   helper or block below. Wire argument blocks are stack copies passed
+//   synchronously to wl_resource_post_event_array.
+//
+// Layout checks live in backend/wayland/input/input_ext_host_tests.blood.
+
+const IE_POINTER_AXIS_OPCODE: u32 = 4u32
+const IE_POINTER_AXIS_FRAME_OPCODE: u32 = 5u32
+const IE_POINTER_AXIS_SOURCE_OPCODE: u32 = 6u32
+const IE_POINTER_AXIS_STOP_OPCODE: u32 = 7u32
+const IE_POINTER_AXIS_DISCRETE_OPCODE: u32 = 8u32
+const IE_POINTER_AXIS_VALUE120_OPCODE: u32 = 9u32
+const IE_POINTER_AXIS_RELATIVE_OPCODE: u32 = 10u32
+
+const IE_RELATIVE_MOTION_OPCODE: u32 = 0u32
+const IE_LOCKED_POINTER_UNLOCKED_OPCODE: u32 = 1u32
+const IE_CONFINED_POINTER_UNCONFINED_OPCODE: u32 = 1u32
+const IE_INHIBITOR_ACTIVE_OPCODE: u32 = 0u32
+
+const IE_ERROR_ALREADY_CONSTRAINED: u32 = 1u32
+const IE_ERROR_ALREADY_INHIBITED: u32 = 0u32
+
+const IE_MMAP_FAILED: u64 = 0xFFFFFFFFFFFFFFFFu64
+const IE_PROT_READ: i32 = 1i32
+const IE_MAP_PRIVATE: i32 = 2i32
+const IE_XKB_KEYMAP_FORMAT_TEXT_V1: i32 = 1i32
+const IE_XKB_KEYMAP_COMPILE_NO_FLAGS: i32 = 0i32
+
+const IE_CONSTRAINT_RECT_CAP: i32 = 16i32
+const IE_WL_POINTER_SET_CURSOR: u32 = 0u32
+
+@repr(C) @derive(std.Copy)
+pub struct InputExtState {
+    pub host: u64,
+    pub display: u64,
+    pub constraint_head: u64,
+    pub constraint_tail: u64,
+    pub inhibitor_head: u64,
+    pub inhibitor_tail: u64,
+    pub constraints_impl: u64,
+    pub locked_impl: u64,
+    pub confined_impl: u64,
+    pub relative_manager_impl: u64,
+    pub relative_pointer_impl: u64,
+    pub warp_impl: u64,
+    pub inhibit_manager_impl: u64,
+    pub inhibitor_impl: u64,
+    pub vkbd_manager_impl: u64,
+    pub vkbd_impl: u64,
+    pub vptr_manager_impl: u64,
+    pub vptr_impl: u64,
+    pub ready: u32,
+    pub pad: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ConstraintRecord {
+    pub prev: u64,
+    pub next: u64,
+    pub host: u64,
+    pub surface: u64,
+    pub resource: u64,
+    pub locked: i32,
+    pub lifetime: u32,
+    pub phase: u32,
+    pub hint_x: i32,
+    pub hint_y: i32,
+    pub has_region: i32,
+    pub confine_count: i32,
+    pub region_pending: i32,
+    pub pending_has_region: i32,
+    pub pending_count: i32,
+    pub confine_rects: [ConstraintRect; 16],
+    pub pending_rects: [ConstraintRect; 16],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct RelativePointerRecord {
+    pub link_prev: u64,
+    pub link_next: u64,
+    pub resource: u64,
+    pub ptr: u64,
+    pub last_x: f64,
+    pub last_y: f64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ShortcutInhibitorRecord {
+    pub prev: u64,
+    pub next: u64,
+    pub surface_id: u32,
+    pub active: i32,
+}
+
+// Mirror of WmwlRegion in wayland_host.h: int count, cap; WmwlRegionRect *rects.
+@repr(C) @derive(std.Copy)
+pub struct RegionRecord {
+    pub count: i32,
+    pub cap: i32,
+    pub rects: u64,
+}
+
+// Mirror of WmwlKbd in wayland_host.h:
+//   resource, wl_list link (prev/next), focused.
+@repr(C) @derive(std.Copy)
+pub struct WmwlKbdMirror {
+    pub resource: u64,
+    pub link_prev: u64,
+    pub link_next: u64,
+    pub focused: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct PointerConstraintsImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub lock_pointer: std.ffi.CFn<fn(WireClient, WireResource, u32, u64, u64, u64, u32)>,
+    pub confine_pointer: std.ffi.CFn<fn(WireClient, WireResource, u32, u64, u64, u64, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct LockedPointerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_cursor_position_hint: std.ffi.CFn<fn(WireClient, WireResource, i32, i32)>,
+    pub set_region: std.ffi.CFn<fn(WireClient, WireResource, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ConfinedPointerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_region: std.ffi.CFn<fn(WireClient, WireResource, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct RelativeManagerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub get_relative_pointer: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct RelativePointerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct WarpImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub warp_pointer: std.ffi.CFn<fn(WireClient, WireResource, u64, u64, i32, i32, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct InhibitManagerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub inhibit_shortcuts: std.ffi.CFn<fn(WireClient, WireResource, u32, u64, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct InhibitorImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct VirtualKeyboardManagerImpl {
+    pub create_virtual_keyboard: std.ffi.CFn<fn(WireClient, WireResource, u64, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct VirtualKeyboardImpl {
+    pub keymap: std.ffi.CFn<fn(WireClient, WireResource, u32, i32, u32)>,
+    pub key: std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32)>,
+    pub modifiers: std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32, u32)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct VirtualPointerManagerImpl {
+    pub create_virtual_pointer: std.ffi.CFn<fn(WireClient, WireResource, u64, u32)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub create_virtual_pointer_with_output: std.ffi.CFn<fn(WireClient, WireResource, u64, u64, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct VirtualPointerImpl {
+    pub motion: std.ffi.CFn<fn(WireClient, WireResource, u32, i32, i32)>,
+    pub motion_absolute: std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32, u32, u32)>,
+    pub button: std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32)>,
+    pub axis: std.ffi.CFn<fn(WireClient, WireResource, u32, u32, i32)>,
+    pub frame: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub axis_source: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub axis_stop: std.ffi.CFn<fn(WireClient, WireResource, u32, u32)>,
+    pub axis_discrete: std.ffi.CFn<fn(WireClient, WireResource, u32, u32, i32, i32)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+extern service InputExtLibc {
+    fn mmap(addr: u64, length: u64, prot: i32, flags: i32, fd: i32,
+            offset: i64) -> u64 = "mmap"
+    fn munmap(addr: u64, length: u64) -> i32 = "munmap"
+}
+
+extern service InputExtXkb {
+    fn keymap_new_from_string(ctx: u64, text: u64, format: i32,
+                              flags: i32) -> u64 = "xkb_keymap_new_from_string"
+}
+
+extern service InputExtCHost {
+    fn host_of(handle: u64) -> u64 = "host_of"
+    fn mark_dirty(host: u64) = "mark_dirty"
+    fn now_ms() -> u32 = "now_ms"
+    fn now_ns() -> u64 = "now_ns"
+    fn idle_activity(host: u64) = "idle_activity"
+    fn surface_by_id(host: u64, id: u32) -> u64 = "surface_by_id"
+    fn surface_at(host: u64, x: i32, y: i32) -> u64 = "surface_at"
+    fn window_at(host: u64, x: i32, y: i32) -> u32 = "window_at"
+    fn surface_geo_x(surface: u64) -> i32 = "surface_geo_x"
+    fn surface_geo_y(surface: u64) -> i32 = "surface_geo_y"
+    fn host_ensure_cursor(host: u64) = "host_ensure_cursor"
+    fn host_pointer_motion(host: u64, x: f64, y: f64) = "host_pointer_motion"
+    fn host_pointer_motion_full(host: u64, x: f64, y: f64, dx: f64, dy: f64,
+                                dx_unaccel: f64, dy_unaccel: f64,
+                                time: u64) = "host_pointer_motion_full"
+    fn host_pointer_button(host: u64, button: u32, pressed: i32) = "host_pointer_button"
+    fn pointer_focus_update(host: u64, motion: i32) = "pointer_focus_update"
+    fn keyboard_virtual_create(host: u64) -> u64 = "wmwl_keyboard_virtual_create"
+    fn keyboard_virtual_destroy(host: u64, device: u64) =
+        "wmwl_keyboard_virtual_destroy"
+    fn keyboard_virtual_set_keymap(host: u64, device: u64, keymap: u64) =
+        "wmwl_keyboard_virtual_set_keymap"
+    fn keyboard_virtual_select(host: u64, device: u64) =
+        "wmwl_keyboard_virtual_select"
+    fn keyboard_virtual_modifiers(host: u64, device: u64, depressed: u32,
+                                  latched: u32, locked: u32, group: u32) =
+        "wmwl_keyboard_virtual_modifiers"
+    fn host_key_active(host: u64, evdev: u32, pressed: i32) =
+        "wmwl_hostwin_key_active"
+    fn host_key_active_at(host: u64, evdev: u32, pressed: i32, time: u32) =
+        "wmwl_hostwin_key_active_at"
+    fn x11_mods_of(state: u64) -> u16 = "x11_mods_of"
+    fn push_event_activation(host: u64, move ev: WmwlEvent) = "wmwl_push_event_activation"
+}
+
+extern service InputExtSymbols {
+    @c_symbol("wmwl_resource_release")
+    fn release() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_ie_constraint_destroyed")
+    fn constraint_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_ie_relative_destroyed")
+    fn relative_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_ie_inhibitor_destroyed")
+    fn inhibitor_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_ie_constraints_lock")
+    fn constraints_lock() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64, u64, u64, u32)>
+    @c_symbol("wmwl_ie_constraints_confine")
+    fn constraints_confine() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64, u64, u64, u32)>
+    @c_symbol("wmwl_ie_constraint_hint")
+    fn constraint_hint() -> std.ffi.CFn<fn(WireClient, WireResource, i32, i32)>
+    @c_symbol("wmwl_ie_constraint_set_region")
+    fn constraint_set_region() -> std.ffi.CFn<fn(WireClient, WireResource, u64)>
+    @c_symbol("wmwl_ie_relative_get")
+    fn relative_get() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+    @c_symbol("wmwl_ie_warp_pointer")
+    fn warp_pointer() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u64, i32, i32, u32)>
+    @c_symbol("wmwl_ie_inhibit_shortcuts")
+    fn inhibit_shortcuts() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64, u64)>
+    @c_symbol("wmwl_ie_vkbd_create")
+    fn vkbd_create() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u32)>
+    @c_symbol("wmwl_ie_vkbd_keymap")
+    fn vkbd_keymap() -> std.ffi.CFn<fn(WireClient, WireResource, u32, i32, u32)>
+    @c_symbol("wmwl_ie_vkbd_key")
+    fn vkbd_key() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32)>
+    @c_symbol("wmwl_ie_vkbd_modifiers")
+    fn vkbd_modifiers() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32, u32)>
+    @c_symbol("wmwl_ie_vkbd_destroyed")
+    fn vkbd_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_ie_vptr_create")
+    fn vptr_create() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u32)>
+    @c_symbol("wmwl_ie_vptr_create_output")
+    fn vptr_create_output() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u64, u32)>
+    @c_symbol("wmwl_ie_vptr_motion")
+    fn vptr_motion() -> std.ffi.CFn<fn(WireClient, WireResource, u32, i32, i32)>
+    @c_symbol("wmwl_ie_vptr_motion_absolute")
+    fn vptr_motion_absolute() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32, u32, u32)>
+    @c_symbol("wmwl_ie_vptr_button")
+    fn vptr_button() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32)>
+    @c_symbol("wmwl_ie_vptr_axis")
+    fn vptr_axis() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u32, i32)>
+    @c_symbol("wmwl_ie_vptr_frame")
+    fn vptr_frame() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_ie_vptr_axis_source")
+    fn vptr_axis_source() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_ie_vptr_axis_stop")
+    fn vptr_axis_stop() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u32)>
+    @c_symbol("wmwl_ie_vptr_axis_discrete")
+    fn vptr_axis_discrete() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u32, i32, i32)>
+    @c_symbol("wmwl_ie_bind_constraints")
+    fn bind_constraints() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_ie_bind_relative")
+    fn bind_relative() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_ie_bind_warp")
+    fn bind_warp() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_ie_bind_inhibit")
+    fn bind_inhibit() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_ie_bind_vkbd")
+    fn bind_vkbd() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_ie_bind_vptr")
+    fn bind_vptr() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+}
+
+// --- allocation, state, list and raw memory helpers -------------------------
+
+fn input_alloc<T: std.Copy>(size: u64) -> u64 needs { WlHeap, std.Unsafe } {
+    match wl_alloc_zeroed<T>(size) {
+        .None => 0u64,
+        .Some(p) => p.raw(),
+    }
+}
+
+fn input_ext_state_raw() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_INPUT_EXT)
+}
+
+fn input_ext_state_at(raw: u64) -> InputExtState needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<InputExtState>(raw).read()
+}
+
+fn input_ext_state_put(raw: u64, state: InputExtState) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<InputExtState>(raw).write(state)
+}
+
+fn input_ext_host() -> u64 needs { BloodGlobals, std.Unsafe } {
+    let raw = input_ext_state_raw()
+    if raw == 0u64 { return 0u64 }
+    input_ext_state_at(raw).host
+}
+
+
+
+// Equivalent to wl_list_insert(list, elm): prev at 0, next at 8.
+
+
+fn input_f64_read(addr: u64) -> f64 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<f64>(addr).read()
+}
+
+fn input_f64_write(addr: u64, value: f64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<f64>(addr).write(value)
+}
+
+fn input_wl_fixed_to_int(f: i32) -> i32 {
+    f / 256i32
+}
+
+fn input_post_pair(
+    res_raw: u64, opcode: u32, first: u64, second: u64,
+) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    wl_event_pair_words(wire_resource_of(res_raw), opcode, first, second)
+}
+
+fn input_post_triple(
+    res_raw: u64, opcode: u32, first: u64, second: u64, third: u64,
+) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    wl_event_triple_words(wire_resource_of(res_raw), opcode, first, second, third)
+}
+
+fn input_post_six(
+    res_raw: u64, opcode: u32, w0: u64, w1: u64, w2: u64,
+    w3: u64, w4: u64, w5: u64,
+) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    wl_event_words6(wire_resource_of(res_raw), opcode, w0, w1, w2, w3, w4, w5)
+}
+
+fn input_post_empty(res_raw: u64, opcode: u32) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    wl_event_empty(wire_resource_of(res_raw), opcode)
+}
+
+fn input_post_uint(res_raw: u64, opcode: u32, value: u32) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    wl_event_uint(wire_resource_of(res_raw), opcode, value)
+}
+
+fn input_hide_parent_cursor(host_pointer: u64, serial: u32)
+    needs { WlProxyDirect } {
+    if host_pointer == 0u64 { return }
+    let version = WlProxyDirect.proxy_get_version(host_pointer)
+    let args = WlArgumentQuad {
+        first: WlArgumentWord { word: serial.to_u64() },
+        second: WlArgumentWord { word: 0u64 },
+        third: WlArgumentWord { word: 0u64 },
+        fourth: WlArgumentWord { word: 0u64 },
+    }
+    let _ = WlProxyDirect.proxy_marshal_array_flags(
+        host_pointer, IE_WL_POINTER_SET_CURSOR, 0u64, version, 0u32, mut args,
+    )
+}
+
+// --- host field conversion helpers -----------------------------------------
+
+fn input_host_display(host: u64) -> u64 needs { HostFieldAccessors } {
+    hostfield_get_WmwlHost_display(host)
+}
+
+fn input_host_width(host: u64) -> i32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlHost_width(host).to_u32().to_i32()
+}
+
+fn input_host_height(host: u64) -> i32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlHost_height(host).to_u32().to_i32()
+}
+
+fn input_host_pointer_x(host: u64) -> f64 needs { HostFieldAccessors, std.Unsafe } {
+    input_f64_read(hostfield_addr_WmwlHost_pointer_x(host))
+}
+
+fn input_host_pointer_y(host: u64) -> f64 needs { HostFieldAccessors, std.Unsafe } {
+    input_f64_read(hostfield_addr_WmwlHost_pointer_y(host))
+}
+
+fn input_host_pointer_x_set(host: u64, value: f64)
+    needs { HostFieldAccessors, std.Unsafe } {
+    input_f64_write(hostfield_addr_WmwlHost_pointer_x(host), value)
+}
+
+fn input_host_pointer_y_set(host: u64, value: f64)
+    needs { HostFieldAccessors, std.Unsafe } {
+    input_f64_write(hostfield_addr_WmwlHost_pointer_y(host), value)
+}
+
+fn input_host_scroll_factor(host: u64) -> f64
+    needs { HostFieldAccessors, std.Unsafe } {
+    input_f64_read(hostfield_addr_WmwlHost_scroll_factor(host))
+}
+
+fn input_surface_id(surface: u64) -> u32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlSurface_id(surface).to_u32()
+}
+
+fn input_surface_sx(surface: u64) -> i32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlSurface_sx(surface).to_u32().to_i32()
+}
+
+fn input_surface_sy(surface: u64) -> i32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlSurface_sy(surface).to_u32().to_i32()
+}
+
+fn input_surface_shortcuts(surface: u64) -> i32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlSurface_shortcuts_inhibited(surface).to_u32().to_i32()
+}
+
+fn input_surface_shortcuts_set(surface: u64, value: i32) needs { HostFieldAccessors } {
+    hostfield_set_WmwlSurface_shortcuts_inhibited(surface, host_i32_bits(value))
+}
+
+fn input_surface_confine_count_set(surface: u64, value: i32) needs { HostFieldAccessors } {
+    hostfield_set_WmwlSurface_confine_count(surface, host_i32_bits(value))
+}
+
+fn input_ptr_link_offset() -> u64 needs { HostFieldAccessors } {
+    hostfield_offset_WmwlPtr_link()
+}
+
+fn input_ptr_list_head(host: u64) -> u64 needs { HostFieldAccessors } {
+    hostfield_addr_WmwlHost_pointer_resources(host)
+}
+
+fn input_surface_origin(surface: u64) -> (i32, i32)
+    needs { HostFieldAccessors, InputExtCHost } {
+    let sx = input_surface_sx(surface) - InputExtCHost.surface_geo_x(surface)
+    let sy = input_surface_sy(surface) - InputExtCHost.surface_geo_y(surface)
+    (sx, sy)
+}
+
+fn input_region_of(res_raw: u64) -> u64 needs { WlServerDirect } {
+    if res_raw == 0u64 { return 0u64 }
+    WlServerDirect.resource_get_user_data(wire_resource_of(res_raw))
+}
+
+@c_fn("region_of")
+pub fn region_of_host(res_raw: u64) -> u64 {
+    provide { WlServerDirect } {
+        input_region_of(res_raw)
+    }
+}
+
+// --- globals, register and teardown ---------------------------------------
+
+fn input_ext_bind(
+    client: WireClient, data: u64, version: u32, id: u32, which: u32,
+) needs { WlServerDirect, BloodGlobals, std.Unsafe } {
+    let state_raw = input_ext_state_raw()
+    if state_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let state = input_ext_state_at(state_raw)
+    let iface = match which {
+        0u32 => WlServerDirect.zwp_pointer_constraints_v1_interface().raw(),
+        1u32 => WlServerDirect.zwp_relative_pointer_manager_v1_interface().raw(),
+        2u32 => WlServerDirect.wp_pointer_warp_v1_interface().raw(),
+        3u32 => WlServerDirect.zwp_keyboard_shortcuts_inhibit_manager_v1_interface().raw(),
+        4u32 => WlServerDirect.zwp_virtual_keyboard_manager_v1_interface().raw(),
+        _ => WlServerDirect.zwlr_virtual_pointer_manager_v1_interface().raw(),
+    }
+    let impl = match which {
+        0u32 => state.constraints_impl,
+        1u32 => state.relative_manager_impl,
+        2u32 => state.warp_impl,
+        3u32 => state.inhibit_manager_impl,
+        4u32 => state.vkbd_manager_impl,
+        _ => state.vptr_manager_impl,
+    }
+    let r_raw = WlServerDirect.resource_create(client, iface, version.to_i32(), id)
+    if r_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(r_raw), impl, data, 0u64,
+    )
+}
+
+fn input_ext_bind_which(client: WireClient, data: u64, version: u32, id: u32, which: u32)
+    needs { WlServerDirect, BloodGlobals, std.Unsafe } {
+    input_ext_bind(client, data, version, id, which)
+}
+
+@c_fn("wmwl_ie_bind_constraints")
+pub fn bind_constraints_host(client: WireClient, data: u64, version: u32, id: u32) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        input_ext_bind_which(client, data, version, id, 0u32)
+    }
+}
+
+@c_fn("wmwl_ie_bind_relative")
+pub fn bind_relative_host(client: WireClient, data: u64, version: u32, id: u32) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        input_ext_bind_which(client, data, version, id, 1u32)
+    }
+}
+
+@c_fn("wmwl_ie_bind_warp")
+pub fn bind_warp_host(client: WireClient, data: u64, version: u32, id: u32) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        input_ext_bind_which(client, data, version, id, 2u32)
+    }
+}
+
+@c_fn("wmwl_ie_bind_inhibit")
+pub fn bind_inhibit_host(client: WireClient, data: u64, version: u32, id: u32) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        input_ext_bind_which(client, data, version, id, 3u32)
+    }
+}
+
+@c_fn("wmwl_ie_bind_vkbd")
+pub fn bind_vkbd_host(client: WireClient, data: u64, version: u32, id: u32) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        input_ext_bind_which(client, data, version, id, 4u32)
+    }
+}
+
+@c_fn("wmwl_ie_bind_vptr")
+pub fn bind_vptr_host(client: WireClient, data: u64, version: u32, id: u32) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        input_ext_bind_which(client, data, version, id, 5u32)
+    }
+}
+
+@c_fn("input_ext_register")
+pub fn input_ext_register_host(h: u64) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, InputExtSymbols,
+        BloodGlobals, std.Unsafe,
+    } {
+        if h == 0u64 { return }
+        let display = hostfield_get_WmwlHost_display(h)
+        if display == 0u64 { return }
+        let existing = input_ext_state_raw()
+        if existing != 0u64 {
+            input_ext_teardown_internal()
+        }
+        let state_raw = input_alloc<InputExtState>(std.mem.size_of<InputExtState>())
+        if state_raw == 0u64 { return }
+        let constraints_ptr = input_alloc<PointerConstraintsImpl>(
+            std.mem.size_of<PointerConstraintsImpl>(),
+        )
+        let locked_ptr = input_alloc<LockedPointerImpl>(
+            std.mem.size_of<LockedPointerImpl>(),
+        )
+        let confined_ptr = input_alloc<ConfinedPointerImpl>(
+            std.mem.size_of<ConfinedPointerImpl>(),
+        )
+        let rel_mgr_ptr = input_alloc<RelativeManagerImpl>(
+            std.mem.size_of<RelativeManagerImpl>(),
+        )
+        let rel_ptr = input_alloc<RelativePointerImpl>(
+            std.mem.size_of<RelativePointerImpl>(),
+        )
+        let warp_ptr = input_alloc<WarpImpl>(std.mem.size_of<WarpImpl>())
+        let inh_mgr_ptr = input_alloc<InhibitManagerImpl>(
+            std.mem.size_of<InhibitManagerImpl>(),
+        )
+        let inh_ptr = input_alloc<InhibitorImpl>(std.mem.size_of<InhibitorImpl>())
+        let vkbd_mgr_ptr = input_alloc<VirtualKeyboardManagerImpl>(
+            std.mem.size_of<VirtualKeyboardManagerImpl>(),
+        )
+        let vkbd_ptr = input_alloc<VirtualKeyboardImpl>(
+            std.mem.size_of<VirtualKeyboardImpl>(),
+        )
+        let vptr_mgr_ptr = input_alloc<VirtualPointerManagerImpl>(
+            std.mem.size_of<VirtualPointerManagerImpl>(),
+        )
+        let vptr_ptr = input_alloc<VirtualPointerImpl>(
+            std.mem.size_of<VirtualPointerImpl>(),
+        )
+        if state_raw == 0u64 || constraints_ptr == 0u64 || locked_ptr == 0u64 ||
+            confined_ptr == 0u64 || rel_mgr_ptr == 0u64 || rel_ptr == 0u64 ||
+            warp_ptr == 0u64 || inh_mgr_ptr == 0u64 || inh_ptr == 0u64 ||
+            vkbd_mgr_ptr == 0u64 || vkbd_ptr == 0u64 || vptr_mgr_ptr == 0u64 ||
+            vptr_ptr == 0u64 {
+            wl_free_raw(state_raw)
+            wl_free_raw(constraints_ptr)
+            wl_free_raw(locked_ptr)
+            wl_free_raw(confined_ptr)
+            wl_free_raw(rel_mgr_ptr)
+            wl_free_raw(rel_ptr)
+            wl_free_raw(warp_ptr)
+            wl_free_raw(inh_mgr_ptr)
+            wl_free_raw(inh_ptr)
+            wl_free_raw(vkbd_mgr_ptr)
+            wl_free_raw(vkbd_ptr)
+            wl_free_raw(vptr_mgr_ptr)
+            wl_free_raw(vptr_ptr)
+            return
+        }
+        let release = InputExtSymbols.release()
+        std.ffi.MutPtr.from_raw<PointerConstraintsImpl>(constraints_ptr).write(
+            PointerConstraintsImpl {
+                destroy: release,
+                lock_pointer: InputExtSymbols.constraints_lock(),
+                confine_pointer: InputExtSymbols.constraints_confine(),
+            },
+        )
+        std.ffi.MutPtr.from_raw<LockedPointerImpl>(locked_ptr).write(
+            LockedPointerImpl {
+                destroy: release,
+                set_cursor_position_hint: InputExtSymbols.constraint_hint(),
+                set_region: InputExtSymbols.constraint_set_region(),
+            },
+        )
+        std.ffi.MutPtr.from_raw<ConfinedPointerImpl>(confined_ptr).write(
+            ConfinedPointerImpl {
+                destroy: release,
+                set_region: InputExtSymbols.constraint_set_region(),
+            },
+        )
+        std.ffi.MutPtr.from_raw<RelativeManagerImpl>(rel_mgr_ptr).write(
+            RelativeManagerImpl {
+                destroy: release,
+                get_relative_pointer: InputExtSymbols.relative_get(),
+            },
+        )
+        std.ffi.MutPtr.from_raw<RelativePointerImpl>(rel_ptr).write(
+            RelativePointerImpl { destroy: release },
+        )
+        std.ffi.MutPtr.from_raw<WarpImpl>(warp_ptr).write(WarpImpl {
+            destroy: release,
+            warp_pointer: InputExtSymbols.warp_pointer(),
+        })
+        std.ffi.MutPtr.from_raw<InhibitManagerImpl>(inh_mgr_ptr).write(
+            InhibitManagerImpl {
+                destroy: release,
+                inhibit_shortcuts: InputExtSymbols.inhibit_shortcuts(),
+            },
+        )
+        std.ffi.MutPtr.from_raw<InhibitorImpl>(inh_ptr).write(
+            InhibitorImpl { destroy: release },
+        )
+        std.ffi.MutPtr.from_raw<VirtualKeyboardManagerImpl>(vkbd_mgr_ptr).write(
+            VirtualKeyboardManagerImpl {
+                create_virtual_keyboard: InputExtSymbols.vkbd_create(),
+            },
+        )
+        std.ffi.MutPtr.from_raw<VirtualKeyboardImpl>(vkbd_ptr).write(
+            VirtualKeyboardImpl {
+                keymap: InputExtSymbols.vkbd_keymap(),
+                key: InputExtSymbols.vkbd_key(),
+                modifiers: InputExtSymbols.vkbd_modifiers(),
+                destroy: release,
+            },
+        )
+        std.ffi.MutPtr.from_raw<VirtualPointerManagerImpl>(vptr_mgr_ptr).write(
+            VirtualPointerManagerImpl {
+                create_virtual_pointer: InputExtSymbols.vptr_create(),
+                destroy: release,
+                create_virtual_pointer_with_output:
+                    InputExtSymbols.vptr_create_output(),
+            },
+        )
+        std.ffi.MutPtr.from_raw<VirtualPointerImpl>(vptr_ptr).write(
+            VirtualPointerImpl {
+                motion: InputExtSymbols.vptr_motion(),
+                motion_absolute: InputExtSymbols.vptr_motion_absolute(),
+                button: InputExtSymbols.vptr_button(),
+                axis: InputExtSymbols.vptr_axis(),
+                frame: InputExtSymbols.vptr_frame(),
+                axis_source: InputExtSymbols.vptr_axis_source(),
+                axis_stop: InputExtSymbols.vptr_axis_stop(),
+                axis_discrete: InputExtSymbols.vptr_axis_discrete(),
+                destroy: release,
+            },
+        )
+        input_ext_state_put(state_raw, InputExtState {
+            host: h,
+            display: display,
+            constraint_head: 0u64,
+            constraint_tail: 0u64,
+            inhibitor_head: 0u64,
+            inhibitor_tail: 0u64,
+            constraints_impl: constraints_ptr,
+            locked_impl: locked_ptr,
+            confined_impl: confined_ptr,
+            relative_manager_impl: rel_mgr_ptr,
+            relative_pointer_impl: rel_ptr,
+            warp_impl: warp_ptr,
+            inhibit_manager_impl: inh_mgr_ptr,
+            inhibitor_impl: inh_ptr,
+            vkbd_manager_impl: vkbd_mgr_ptr,
+            vkbd_impl: vkbd_ptr,
+            vptr_manager_impl: vptr_mgr_ptr,
+            vptr_impl: vptr_ptr,
+            ready: 1u32,
+            pad: 0u32,
+        })
+        blood_slot_write(BLOOD_SLOT_INPUT_EXT, state_raw)
+        let _ = WlServerDirect.global_create(
+            display, WlServerDirect.zwp_pointer_constraints_v1_interface().raw(),
+            1i32, h, InputExtSymbols.bind_constraints().raw(),
+        )
+        let _ = WlServerDirect.global_create(
+            display, WlServerDirect.zwp_relative_pointer_manager_v1_interface().raw(),
+            1i32, h, InputExtSymbols.bind_relative().raw(),
+        )
+        let _ = WlServerDirect.global_create(
+            display, WlServerDirect.wp_pointer_warp_v1_interface().raw(),
+            1i32, h, InputExtSymbols.bind_warp().raw(),
+        )
+        let _ = WlServerDirect.global_create(
+            display,
+            WlServerDirect.zwp_keyboard_shortcuts_inhibit_manager_v1_interface().raw(),
+            1i32, h, InputExtSymbols.bind_inhibit().raw(),
+        )
+        let _ = WlServerDirect.global_create(
+            display, WlServerDirect.zwp_virtual_keyboard_manager_v1_interface().raw(),
+            1i32, h, InputExtSymbols.bind_vkbd().raw(),
+        )
+        let _ = WlServerDirect.global_create(
+            display, WlServerDirect.zwlr_virtual_pointer_manager_v1_interface().raw(),
+            1i32, h, InputExtSymbols.bind_vptr().raw(),
+        )
+    }
+}
+
+fn input_ext_teardown_internal() needs {
+    WlHeap, BloodGlobals, HostFieldAccessors, std.Unsafe,
+} {
+    let state_raw = input_ext_state_raw()
+    if state_raw == 0u64 { return }
+    let state = input_ext_state_at(state_raw)
+    let cur = state.constraint_head
+    while cur != 0u64 {
+        let rec = constraint_at(cur)
+        let next = rec.next
+        wl_free_raw(cur)
+        cur = next
+    }
+    if state.host != 0u64 {
+        let head = hostfield_addr_WmwlHost_relative_pointers(state.host)
+        let link = ffi_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let next = ffi_list_read(link, 1u64)
+            ffi_list_remove(link)
+            wl_free_raw(link)
+            link = next
+        }
+    }
+    let inh = state.inhibitor_head
+    while inh != 0u64 {
+        let rec = inhibitor_at(inh)
+        let next = rec.next
+        wl_free_raw(inh)
+        inh = next
+    }
+    wl_free_raw(state.constraints_impl)
+    wl_free_raw(state.locked_impl)
+    wl_free_raw(state.confined_impl)
+    wl_free_raw(state.relative_manager_impl)
+    wl_free_raw(state.relative_pointer_impl)
+    wl_free_raw(state.warp_impl)
+    wl_free_raw(state.inhibit_manager_impl)
+    wl_free_raw(state.inhibitor_impl)
+    wl_free_raw(state.vkbd_manager_impl)
+    wl_free_raw(state.vkbd_impl)
+    wl_free_raw(state.vptr_manager_impl)
+    wl_free_raw(state.vptr_impl)
+    wl_free_raw(state_raw)
+    blood_slot_write(BLOOD_SLOT_INPUT_EXT, 0u64)
+}
+
+@c_fn("input_ext_teardown")
+pub fn input_ext_teardown_host(_h: u64) {
+    provide { WlHeap, BloodGlobals, HostFieldAccessors, std.Unsafe } {
+        input_ext_teardown_internal()
+    }
+}
+
+// Exported region clamp used by the C ABI surface; the constraint engine uses
+// constraint_region_clamp directly on ConstraintRecord arrays.
+@c_fn("region_clamp")
+pub fn region_clamp_host(
+    rects_raw: u64, count: i32, x_ptr: u64, y_ptr: u64,
+) -> i32 {
+    provide { std.Unsafe } {
+        if rects_raw == 0u64 || count <= 0i32 { return 0i32 }
+        if x_ptr == 0u64 || y_ptr == 0u64 { return 0i32 }
+        let xp = std.ffi.MutPtr.from_raw<i32>(x_ptr)
+        let yp = std.ffi.MutPtr.from_raw<i32>(y_ptr)
+        let x = xp.read()
+        let y = yp.read()
+        let src = std.ffi.Ptr.from_raw<ConstraintRect>(rects_raw)
+        let rects: Vec<ConstraintRect> = Vec.with_capacity(count.to_u64())
+        let i: i32 = 0i32
+        while i < count {
+            rects.push(src.read_at(i.to_u64()))
+            i += 1i32
+        }
+        let (pt, clamped) = constraint_region_clamp(
+            rects.view_of(), ConstraintPoint { x: x, y: y },
+        )
+        if !clamped { return 0i32 }
+        xp.write(pt.x)
+        yp.write(pt.y)
+        1i32
+    }
+}

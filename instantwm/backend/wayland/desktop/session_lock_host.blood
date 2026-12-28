@@ -1,0 +1,448 @@
+namespace instantwm
+
+// ext-session-lock-v1 host: manager, lock surface and focus ownership lifecycle (shared state/helpers live in desktop_host.blood).
+
+// --- Session-lock host -----------------------------------------------------
+
+fn dh_lock_surfaces_head(lock: u64) -> u64 needs { HostFieldAccessors } {
+    lock + hostfield_addr_WmwlSessionLock_surfaces(0u64)
+}
+
+fn dh_lock_surface_link_offset() -> u64 needs { HostFieldAccessors } {
+    hostfield_addr_WmwlLockSurface_link(0u64)
+}
+
+fn dh_lock_surface_usable(ls: u64) -> bool needs {
+    HostFieldAccessors,
+} {
+    let surface = hostfield_get_WmwlLockSurface_surface(ls)
+    if surface == 0u64 { return false }
+    let resource = hostfield_get_WmwlSurface_resource(surface)
+    lock_surface_usable(true, resource != 0u64)
+}
+
+fn dh_lock_state_snapshot(host: u64) -> LockState needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    let state = LockState.empty()
+    let lock = hostfield_get_WmwlHost_session_lock(host)
+    if lock == 0u64 { return state }
+    if hostfield_get_WmwlSessionLock_active(lock).to_u32() == 0u32 {
+        return state
+    }
+    state.active = 1u32
+    state.token = lock
+    let head = dh_lock_surfaces_head(lock)
+    let link_offset = dh_lock_surface_link_offset()
+    let cur = dh_list_first(head)
+    while cur != head && cur != 0u64 {
+        let ls = cur - link_offset
+        state.has_surface = 1u32
+        if dh_lock_surface_usable(ls) {
+            let surface = hostfield_get_WmwlLockSurface_surface(ls)
+            let id = dh_surface_id(surface)
+            state.usable_surface = 1u32
+            state.surface_id = id
+            return state
+        }
+        cur = dh_list_next(cur)
+    }
+    state
+}
+
+fn dh_lock_update_focus(host: u64) needs {
+    WlServerDirect, BloodGlobals, HostFieldAccessors,
+    DesktopHostCHost, std.Unsafe,
+} {
+    let candidate: u64 = 0u64
+    let lock = hostfield_get_WmwlHost_session_lock(host)
+    if lock != 0u64 &&
+        hostfield_get_WmwlSessionLock_active(lock).to_u32() != 0u32 {
+        let head = dh_lock_surfaces_head(lock)
+        let link_offset = dh_lock_surface_link_offset()
+        let cur = dh_list_first(head)
+        while cur != head && cur != 0u64 {
+            let ls = cur - link_offset
+            if dh_lock_surface_usable(ls) {
+                candidate = hostfield_get_WmwlLockSurface_surface(ls)
+                break
+            }
+            cur = dh_list_next(cur)
+        }
+    }
+    let state = dh_lock_state_snapshot(host)
+    let (focused, _) = lock_transition(
+        state, DESKTOP_LOCK_EV_FOCUS, 0u64, false, 0u32, 0u32,
+    )
+    let target = focused.focus
+    let want: u64 = 0u64
+    if target != 0u32 {
+        if candidate != 0u64 && dh_surface_id(candidate) == target {
+            want = candidate
+        } else {
+            want = DesktopHostCHost.surface_by_id(host, target)
+        }
+    }
+    hostfield_set_WmwlHost_lock_focus(host, want)
+    DesktopHostCHost.keyboard_focus_update(host)
+    DesktopHostCHost.pointer_focus_update(host, 0i32)
+}
+
+fn dh_touch_cancel_all(host: u64) needs {
+    WlServerDirect, HostFieldAccessors, std.Unsafe,
+} {
+    if host == 0u64 { return }
+    let head = hostfield_addr_WmwlHost_touch_resources(host)
+    let link_offset = hostfield_addr_WmwlTouch_link(0u64)
+    let cur = dh_list_first(head)
+    while cur != head && cur != 0u64 {
+        let touch = cur - link_offset
+        let res = hostfield_get_WmwlTouch_resource(touch)
+        if res != 0u64 {
+            wl_event_empty(wire_resource_of(res), DESKTOP_WL_TOUCH_EV_CANCEL)
+        }
+        cur = dh_list_next(cur)
+    }
+}
+
+fn dh_drag_cancel_for_lock(host: u64) needs {
+    WlServerDirect, HostFieldAccessors, std.Unsafe,
+} {
+    let active = hostfield_get_WmwlHost_drag_active(host).to_u32() != 0u32
+    if !active { return }
+    let src = hostfield_get_WmwlHost_drag_source(host)
+    if src != 0u64 {
+        let res = hostfield_get_WmwlDataSource_resource(src)
+        if res != 0u64 {
+            let primary = hostfield_get_WmwlDataSource_primary(src).to_u32() != 0u32
+            let opcode = if primary {
+                DESKTOP_ZWP_PRIMARY_SOURCE_EV_CANCELLED
+            } else {
+                DESKTOP_WL_DATA_SOURCE_EV_CANCELLED
+            }
+            wl_event_empty(wire_resource_of(res), opcode)
+        }
+    }
+}
+
+fn dh_session_lock_enter(host: u64) needs {
+    WlServerDirect, BloodGlobals, HostFieldAccessors,
+    DesktopHostCHost, std.Unsafe,
+} {
+    pointer_grab_clear(host)
+    xwh_xdnd_reset(hostfield_addr_WmwlHost_xwl(host))
+    DesktopHostCHost.popup_grab_end(host, 1i32)
+    if hostfield_get_WmwlHost_drag_active(host).to_u32() != 0u32 {
+        dh_drag_cancel_for_lock(host)
+        let _ = DesktopHostCHost.drag_offer_end(host, 0i32)
+        hostfield_set_WmwlHost_drag_active(host, 0u64)
+        hostfield_set_WmwlHost_drag_source(host, 0u64)
+        hostfield_set_WmwlHost_drag_focus(host, 0u64)
+    }
+    dh_touch_cancel_all(host)
+    dh_lock_update_focus(host)
+}
+
+fn dh_session_lock_leave(host: u64, lock: u64) needs {
+    WlServerDirect, BloodGlobals, HostFieldAccessors,
+    DesktopHostCHost, std.Unsafe,
+} {
+    if host == 0u64 || lock == 0u64 { return }
+    if hostfield_get_WmwlSessionLock_active(lock).to_u32() == 0u32 { return }
+    let state = dh_lock_state_snapshot(host)
+    let (_, action) = lock_transition(
+        state, DESKTOP_LOCK_EV_RELEASE, lock, false, 0u32, 0u32,
+    )
+    if action != DESKTOP_LOCK_ACT_LEAVE { return }
+    hostfield_set_WmwlSessionLock_active(lock, 0u64)
+    if hostfield_get_WmwlHost_session_lock(host) == lock {
+        hostfield_set_WmwlHost_session_lock(host, 0u64)
+    }
+    let head = dh_lock_surfaces_head(lock)
+    let link_offset = dh_lock_surface_link_offset()
+    let cur = dh_list_first(head)
+    while cur != head && cur != 0u64 {
+        let next = dh_list_next(cur)
+        let ls = cur - link_offset
+        let res = hostfield_get_WmwlLockSurface_resource(ls)
+        if res != 0u64 {
+            WlServerDirect.resource_destroy(wire_resource_of(res))
+        }
+        cur = next
+    }
+    dh_touch_cancel_all(host)
+    dh_lock_update_focus(host)
+}
+
+@c_fn("wmwl_desktop_lock_surface_destroyed")
+pub fn desktop_lock_surface_destroyed(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopHostCHost, std.Unsafe,
+    } {
+        let ls = WlServerDirect.resource_get_user_data(res)
+        if ls == 0u64 { return }
+        let host = dh_host()
+        if host != 0u64 {
+            let state = dh_lock_state_snapshot(host)
+            let surface = hostfield_get_WmwlLockSurface_surface(ls)
+            let surface_id = if surface != 0u64 { dh_surface_id(surface) } else { 0u32 }
+            let (_, _) = lock_transition(
+                state, DESKTOP_LOCK_EV_SURFACE_DESTROY, state.token,
+                true, surface_id, 0u32,
+            )
+        }
+        WlServerDirect.list_remove(ls + dh_lock_surface_link_offset())
+        let surface = hostfield_get_WmwlLockSurface_surface(ls)
+        if surface != 0u64 && dh_surface_role(surface) == DESKTOP_WM_ROLE_LOCK {
+            dh_surface_set_role(surface, DESKTOP_WM_ROLE_NONE)
+        }
+        dh_free(ls)
+        if host != 0u64 {
+            dh_lock_update_focus(host)
+        }
+    }
+}
+
+@c_fn("wmwl_desktop_lock_surface_ack")
+pub fn desktop_lock_surface_ack(
+    _client: WireClient, res: WireResource, serial: u32,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, DesktopHostSymbols, std.Unsafe,
+    } {
+        let ls = WlServerDirect.resource_get_user_data(res)
+        if ls == 0u64 { return }
+        let state = LockSurfaceState.empty()
+        state.serial = hostfield_get_WmwlLockSurface_serial(ls).to_u32()
+        state.configured = if hostfield_get_WmwlLockSurface_configured(ls).to_u32() != 0u32 {
+            1u32
+        } else {
+            0u32
+        }
+        let (next, action) = lock_surface_ack(state, serial)
+        hostfield_set_WmwlLockSurface_configured(
+            ls, dh_bool_u64(next.configured != 0u32),
+        )
+        if action == LOCK_SURFACE_ACT_ERR_INVALID_SERIAL {
+            WlServerDirect.resource_post_error(
+                res, DESKTOP_LOCK_SURFACE_ERROR_INVALID_SERIAL,
+                c"invalid configure serial",
+            )
+            return
+        }
+    }
+}
+
+@c_fn("wmwl_desktop_lock_get_surface")
+pub fn desktop_lock_get_surface(
+    client: WireClient, res: WireResource, id: u32,
+    surface_res: u64, _output_res: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopHostSymbols, DesktopHostCHost, std.Unsafe,
+    } {
+        let host = dh_host()
+        if host == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let lock = WlServerDirect.resource_get_user_data(res)
+        let surface = if surface_res != 0u64 {
+            WlServerDirect.resource_get_user_data(wire_resource_of(surface_res))
+        } else {
+            0u64
+        }
+        let state = dh_lock_state_snapshot(host)
+        let token = lock
+        let role_free = surface == 0u64 ||
+            dh_surface_role(surface) == DESKTOP_WM_ROLE_NONE
+        let next_win = hostfield_get_WmwlHost_next_win(host).to_u32()
+        let (next_state, action) = lock_transition(
+            state, DESKTOP_LOCK_EV_GET_SURFACE, token, role_free,
+            next_win, 0u32,
+        )
+        if action == DESKTOP_LOCK_ACT_ERR_INVALID_UNLOCK {
+            WlServerDirect.resource_post_error(
+                res, DESKTOP_LOCK_ERROR_INVALID_UNLOCK, c"lock is not active",
+            )
+            return
+        }
+        if surface == 0u64 { return }
+        if action == DESKTOP_LOCK_ACT_ERR_ROLE {
+            WlServerDirect.resource_post_error(
+                res, DESKTOP_LOCK_ERROR_ROLE, c"surface already has a role",
+            )
+            return
+        }
+        if action == DESKTOP_LOCK_ACT_ERR_DUPLICATE_OUTPUT {
+            WlServerDirect.resource_post_error(
+                res, DESKTOP_LOCK_ERROR_DUPLICATE_OUTPUT,
+                c"a lock surface already exists for this output",
+            )
+            return
+        }
+        if action != DESKTOP_LOCK_ACT_ADD_SURFACE { return }
+        let version = WlServerDirect.resource_get_version(res)
+        let iface = WlServerDirect.ext_session_lock_surface_v1_interface().raw()
+        let raw = WlServerDirect.resource_create(client, iface, version, id)
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let r = wire_resource_of(raw)
+        let ls_size = hostfield_addr_WmwlLockSurface_configured(0u64) + 4u64
+        let ls = dh_alloc(ls_size)
+        if ls == 0u64 {
+            WlServerDirect.resource_destroy(r)
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        dh_surface_set_role(surface, DESKTOP_WM_ROLE_LOCK)
+        hostfield_set_WmwlSurface_id(surface, next_state.surface_id.to_u64())
+        let _ = dh_host_next_win_inc(host)
+        hostfield_set_WmwlLockSurface_resource(ls, raw)
+        hostfield_set_WmwlLockSurface_surface(ls, surface)
+        let link_offset = dh_lock_surface_link_offset()
+        WlServerDirect.list_insert(
+            dh_lock_surfaces_head(lock), ls + link_offset,
+        )
+        WlServerDirect.resource_set_implementation(
+            r, dh_state_at(dh_state_raw()).session_lock_surface_impl, ls,
+            DesktopHostSymbols.lock_surface_destroyed().raw(),
+        )
+        let display = hostfield_get_WmwlHost_display(host)
+        let serial = WlServerDirect.display_next_serial(display)
+        let ss = LockSurfaceState.empty()
+        ss.serial = serial
+        let configured = lock_surface_configure(ss, serial)
+        hostfield_set_WmwlLockSurface_serial(ls, configured.serial.to_u64())
+        hostfield_set_WmwlLockSurface_configured(
+            ls, if configured.configured != 0u32 { 1u64 } else { 0u64 },
+        )
+        let width = hostfield_get_WmwlHost_width(host).to_u32()
+        let height = hostfield_get_WmwlHost_height(host).to_u32()
+        wl_event_triple_uint(
+            r, DESKTOP_LOCK_SURFACE_EV_CONFIGURE,
+            configured.serial, width, height,
+        )
+        dh_lock_update_focus(host)
+    }
+}
+
+@c_fn("wmwl_desktop_lock_unlock_and_destroy")
+pub fn desktop_lock_unlock_and_destroy(
+    _client: WireClient, res: WireResource,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopHostCHost, std.Unsafe,
+    } {
+        let host = dh_host()
+        let lock = WlServerDirect.resource_get_user_data(res)
+        if host != 0u64 && lock != 0u64 {
+            dh_session_lock_leave(host, lock)
+        }
+        WlServerDirect.resource_destroy(res)
+    }
+}
+
+@c_fn("wmwl_desktop_lock_resource_destroyed")
+pub fn desktop_lock_resource_destroyed(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopHostCHost, std.Unsafe,
+    } {
+        let lock = WlServerDirect.resource_get_user_data(res)
+        if lock == 0u64 { return }
+        let host = dh_host()
+        if host != 0u64 &&
+            hostfield_get_WmwlSessionLock_active(lock).to_u32() != 0u32 {
+            // The host retains the active lock until teardown. Only an
+            // explicit unlock_and_destroy may restore desktop access.
+            hostfield_set_WmwlSessionLock_resource(lock, 0u64)
+            DesktopHostCHost.mark_dirty(host)
+            return
+        }
+        dh_free(lock)
+    }
+}
+
+@c_fn("wmwl_desktop_lock_manager_lock")
+pub fn desktop_lock_manager_lock(
+    client: WireClient, res: WireResource, id: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopHostSymbols, DesktopHostCHost, std.Unsafe,
+    } {
+        let state_raw = dh_state_raw()
+        if state_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let host = dh_state_at(state_raw).host
+        let version = WlServerDirect.resource_get_version(res)
+        let iface = WlServerDirect.ext_session_lock_v1_interface().raw()
+        let raw = WlServerDirect.resource_create(client, iface, version, id)
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let r = wire_resource_of(raw)
+        let lock_size = ((hostfield_addr_WmwlSessionLock_active(0u64) + 4u64 + 7u64) / 8u64) * 8u64
+        let lock = dh_alloc(lock_size)
+        if lock == 0u64 {
+            WlServerDirect.resource_destroy(r)
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        hostfield_set_WmwlSessionLock_resource(lock, raw)
+        let head = dh_lock_surfaces_head(lock)
+        ffi_list_init(head)
+        WlServerDirect.resource_set_implementation(
+            r, dh_state_at(state_raw).session_lock_impl, lock,
+            DesktopHostSymbols.lock_resource_destroyed().raw(),
+        )
+        if host == 0u64 { return }
+        let state = dh_lock_state_snapshot(host)
+        let (_, action) = lock_transition(
+            state, DESKTOP_LOCK_EV_REQUEST, lock, false, 0u32, 0u32,
+        )
+        if action == DESKTOP_LOCK_ACT_REFUSE {
+            wl_event_empty(r, DESKTOP_LOCK_EV_FINISHED)
+            return
+        }
+        if action != DESKTOP_LOCK_ACT_GRANT { return }
+        hostfield_set_WmwlHost_session_lock(host, lock)
+        hostfield_set_WmwlSessionLock_active(lock, 1u64)
+        wl_event_empty(r, DESKTOP_LOCK_EV_LOCKED)
+        dh_session_lock_enter(host)
+    }
+}
+
+@c_fn("session_lock_bind")
+pub fn desktop_session_lock_bind(
+    client: WireClient, _data: u64, version: u32, id: u32,
+) {
+    provide {
+        WlServerDirect, BloodGlobals, std.Unsafe,
+    } {
+        let iface = WlServerDirect.ext_session_lock_manager_v1_interface().raw()
+        let raw = WlServerDirect.resource_create(client, iface, version.to_i32(), id)
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state_raw = dh_state_raw()
+        if state_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state = dh_state_at(state_raw)
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(raw), state.session_lock_manager_impl, 0u64, 0u64,
+        )
+    }
+}

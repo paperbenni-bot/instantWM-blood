@@ -1,7 +1,7 @@
 /*
  * wayland_desktop_host_tests.c - native protocol regressions and moved
  * test-only references for the remaining desktop host policy
- * (backend/wayland/desktop_host_policy.blood).
+ * (backend/wayland/desktop/desktop_host_policy.blood).
  *
  * Hooks open real in-process libwayland clients against the headless host.
  * They return 1 on success, 0 on failure, -1 without a host socket; the Blood

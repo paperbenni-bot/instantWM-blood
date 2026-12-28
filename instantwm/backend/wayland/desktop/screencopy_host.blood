@@ -1,0 +1,322 @@
+namespace instantwm
+
+// wlr-screencopy_manager_v1 host: frame requests, copy/finish paths and event senders (shared state/helpers live in desktop_host.blood).
+
+// --- Screencopy host -------------------------------------------------------
+
+fn dh_capture_size(host: u64) -> (i32, i32) needs { HostFieldAccessors } {
+    let width = dh_host_width(host)
+    let height = dh_host_height(host)
+    let transform = dh_u64_to_i32(hostfield_get_WmwlHost_output_transform(host))
+    render_capture_size(width, height, transform)
+}
+
+fn dh_output_scale(host: u64) -> f64 needs { HostFieldAccessors } {
+    let scale_milli = hostfield_get_WmwlHost_scale_milli(host).to_u32()
+    let scale = dh_u64_to_i32(hostfield_get_WmwlHost_scale(host))
+    render_output_scale(scale_milli, scale)
+}
+
+fn dh_screencopy_frame_cleanup(raw: u64) needs {
+    WlServerDirect, WlHeap, std.Unsafe,
+} {
+    if raw == 0u64 { return }
+    WlServerDirect.list_remove(raw)
+    dh_free(raw)
+}
+
+@c_fn("wmwl_desktop_screencopy_frame_destroyed")
+pub fn desktop_screencopy_frame_destroyed(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, std.Unsafe,
+    } {
+        let rec_raw = WlServerDirect.resource_get_user_data(res)
+        if rec_raw == 0u64 { return }
+        dh_screencopy_frame_cleanup(rec_raw)
+    }
+}
+
+fn dh_screencopy_copy_common(
+    res: WireResource, buffer_raw: u64, with_damage: bool,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+    DesktopHostCHost, std.Unsafe,
+} {
+    let rec_raw = WlServerDirect.resource_get_user_data(res)
+    if rec_raw == 0u64 { return }
+    let host = dh_host()
+    if host == 0u64 { return }
+    let frame = dh_frame_load(rec_raw)
+    let buffer = if buffer_raw != 0u64 {
+        WlServerDirect.resource_get_user_data(wire_resource_of(buffer_raw))
+    } else {
+        0u64
+    }
+    let has_buffer = buffer != 0u64
+    let pool = if has_buffer {
+        hostfield_get_WmwlBuffer_pool(buffer)
+    } else {
+        0u64
+    }
+    let has_pool = pool != 0u64
+    let pool_data = if has_pool {
+        hostfield_get_WmwlShmPool_data(pool)
+    } else {
+        0u64
+    }
+    let has_data = has_pool && pool_data != 0u64
+    let bw = if has_buffer { dh_u64_to_i32(hostfield_get_WmwlBuffer_w(buffer)) } else { 0i32 }
+    let bh = if has_buffer { dh_u64_to_i32(hostfield_get_WmwlBuffer_h(buffer)) } else { 0i32 }
+    let stride = if has_buffer { dh_u64_to_i32(hostfield_get_WmwlBuffer_stride(buffer)) } else { 0i32 }
+    let format = if has_buffer {
+        hostfield_get_WmwlBuffer_format(buffer).to_u32()
+    } else {
+        0u32
+    }
+    let offset = if has_buffer {
+        dh_u64_to_i32(hostfield_get_WmwlBuffer_offset(buffer))
+    } else {
+        0i32
+    }
+    let pool_size = if has_pool {
+        hostfield_get_WmwlShmPool_size(pool).to_i64()
+    } else {
+        0i64
+    }
+    let (next_state, action) = screencopy_copy_request(
+        frame.state, has_buffer, has_pool, has_data,
+        frame.w, frame.h, bw, bh, stride, format, offset, pool_size,
+    )
+    frame.state = next_state
+    dh_frame_put(rec_raw, frame)
+    if action == DESKTOP_SCREENCOPY_ACT_ALREADY_USED {
+        WlServerDirect.resource_post_error(
+            res, DESKTOP_SCREENCOPY_FRAME_ERROR_ALREADY_USED,
+            c"frame already used",
+        )
+        return
+    }
+    if action != DESKTOP_SCREENCOPY_ACT_COPY {
+        wl_event_empty(res, DESKTOP_SCREENCOPY_FRAME_EV_FAILED)
+        return
+    }
+    let len = frame.w.to_u64() * frame.h.to_u64() * 4u64
+    let rgba_raw = match wl_alloc_zeroed<u8>(len) {
+        .None => 0u64,
+        .Some(p) => p.raw(),
+    }
+    if rgba_raw == 0u64 {
+        wl_event_empty(res, DESKTOP_SCREENCOPY_FRAME_EV_FAILED)
+        return
+    }
+    let cursors = if frame.overlay_cursor != 0i32 {
+        DESKTOP_CURSOR_PASS_ALL
+    } else {
+        DESKTOP_CURSOR_PASS_NONE
+    }
+    if DesktopHostCHost.capture_scene_with_cursor(
+        host, frame.x, frame.y, frame.w, frame.h, rgba_raw, cursors,
+    ) == 0i32 {
+        dh_free(rgba_raw)
+        wl_event_empty(res, DESKTOP_SCREENCOPY_FRAME_EV_FAILED)
+        return
+    }
+    let dst_base = if has_pool {
+        pool_data + offset.to_i64().to_u64()
+    } else {
+        0u64
+    }
+    let row: i32 = 0i32
+    while row < frame.h {
+        let src_row = rgba_raw + row.to_u64() * frame.w.to_u64() * 4u64
+        let dst_row = dst_base + row.to_u64() * stride.to_u64()
+        let col: i32 = 0i32
+        while col < frame.w {
+            let s = src_row + col.to_u64() * 4u64
+            let d = dst_row + col.to_u64() * 4u64
+            dh_write_byte(d + 0u64, dh_read_byte(s + 2u64))
+            dh_write_byte(d + 1u64, dh_read_byte(s + 1u64))
+            dh_write_byte(d + 2u64, dh_read_byte(s + 0u64))
+            dh_write_byte(d + 3u64, dh_read_byte(s + 3u64))
+            col += 1i32
+        }
+        row += 1i32
+    }
+    dh_free(rgba_raw)
+    let ns = DesktopHostCHost.now_ns()
+    let sec = ns / 1000000000u64
+    let nsec = ns % 1000000000u64
+    if with_damage {
+        wl_event_quad_uint(
+            res, DESKTOP_SCREENCOPY_FRAME_EV_DAMAGE,
+            0u32, 0u32, frame.w.to_u32(), frame.h.to_u32(),
+        )
+    }
+    wl_event_triple_uint(
+        res, DESKTOP_SCREENCOPY_FRAME_EV_READY,
+        (sec >> 32u64).to_u32(), (sec & 0xFFFFFFFFu64).to_u32(),
+        nsec.to_u32(),
+    )
+}
+
+@c_fn("wmwl_desktop_screencopy_copy")
+pub fn desktop_screencopy_copy(
+    _client: WireClient, res: WireResource, buffer: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopHostCHost, std.Unsafe,
+    } {
+        dh_screencopy_copy_common(res, buffer, false)
+    }
+}
+
+@c_fn("wmwl_desktop_screencopy_copy_with_damage")
+pub fn desktop_screencopy_copy_with_damage(
+    _client: WireClient, res: WireResource, buffer: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopHostCHost, std.Unsafe,
+    } {
+        dh_screencopy_copy_common(res, buffer, true)
+    }
+}
+
+fn dh_screencopy_start(
+    client: WireClient, manager: WireResource, id: u32,
+    overlay_cursor: i32, output_region: bool,
+    x: i32, y: i32, w: i32, h: i32,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+    DesktopHostSymbols, std.Unsafe,
+} {
+    let host = dh_host()
+    if host == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let (capture_w, capture_h) = dh_capture_size(host)
+    let version = WlServerDirect.resource_get_version(manager).to_u32()
+    let scale = dh_output_scale(host)
+    match screencopy_request_plan(
+        capture_w, capture_h, scale, output_region, x, y, w, h,
+        version, overlay_cursor != 0i32,
+    ) {
+        .None => {
+            WlServerDirect.resource_post_error(
+                manager, DESKTOP_WL_DISPLAY_ERROR_INVALID_OBJECT,
+                c"empty capture region",
+            )
+            return
+        },
+        .Some(plan) => {
+            let iface = WlServerDirect.zwlr_screencopy_frame_v1_interface().raw()
+            let raw = WlServerDirect.resource_create(
+                client, iface, version.to_i32(), id,
+            )
+            if raw == 0u64 {
+                WlServerDirect.client_post_no_memory(client)
+                return
+            }
+            let r = wire_resource_of(raw)
+            let rec_raw = dh_alloc(std.mem.size_of<DesktopCopyFrameRecord>())
+            if rec_raw == 0u64 {
+                WlServerDirect.resource_destroy(r)
+                WlServerDirect.client_post_no_memory(client)
+                return
+            }
+            let rec = DesktopCopyFrameRecord {
+                link_prev: 0u64,
+                link_next: 0u64,
+                resource: raw,
+                x: plan.x,
+                y: plan.y,
+                w: plan.w,
+                h: plan.h,
+                state: ScreencopyFrameState.empty(),
+                with_damage: 0i32,
+                overlay_cursor: if plan.overlay_cursor != 0u32 { 1i32 } else { 0i32 },
+            }
+            dh_frame_put(rec_raw, rec)
+            WlServerDirect.list_insert(
+                hostfield_addr_WmwlHost_copy_frames(host), rec_raw,
+            )
+            WlServerDirect.resource_set_implementation(
+                r, dh_state_at(dh_state_raw()).screencopy_frame_impl, rec_raw,
+                DesktopHostSymbols.screencopy_frame_destroyed().raw(),
+            )
+            wl_event_quad_uint(
+                r, DESKTOP_SCREENCOPY_FRAME_EV_BUFFER,
+                plan.format, plan.w.to_u32(), plan.h.to_u32(), plan.stride,
+            )
+            wl_event_uint(r, DESKTOP_SCREENCOPY_FRAME_EV_FLAGS, plan.flags)
+            if plan.buffer_done != 0u32 {
+                wl_event_empty(r, DESKTOP_SCREENCOPY_FRAME_EV_BUFFER_DONE)
+            }
+        },
+    }
+}
+
+@c_fn("wmwl_desktop_screencopy_capture_output")
+pub fn desktop_screencopy_capture_output(
+    client: WireClient, res: WireResource, id: u32,
+    overlay_cursor: i32, _output_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopHostSymbols, std.Unsafe,
+    } {
+        let host = dh_host()
+        if host == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let (capture_w, capture_h) = dh_capture_size(host)
+        dh_screencopy_start(
+            client, res, id, overlay_cursor, false,
+            0i32, 0i32, capture_w, capture_h,
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_screencopy_capture_region")
+pub fn desktop_screencopy_capture_region(
+    client: WireClient, res: WireResource, id: u32,
+    overlay_cursor: i32, _output_raw: u64,
+    x: i32, y: i32, w: i32, h: i32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopHostSymbols, std.Unsafe,
+    } {
+        dh_screencopy_start(
+            client, res, id, overlay_cursor, true, x, y, w, h,
+        )
+    }
+}
+
+@c_fn("screencopy_manager_bind")
+pub fn desktop_screencopy_manager_bind(
+    client: WireClient, _data: u64, version: u32, id: u32,
+) {
+    provide {
+        WlServerDirect, BloodGlobals, std.Unsafe,
+    } {
+        let iface = WlServerDirect.zwlr_screencopy_manager_v1_interface().raw()
+        let raw = WlServerDirect.resource_create(client, iface, version.to_i32(), id)
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state_raw = dh_state_raw()
+        if state_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state = dh_state_at(state_raw)
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(raw), state.screencopy_manager_impl, 0u64, 0u64,
+        )
+    }
+}

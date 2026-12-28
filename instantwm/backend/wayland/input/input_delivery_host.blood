@@ -1,0 +1,714 @@
+namespace instantwm
+
+// Keyboard/pointer/touch focus targets and enter/leave/motion/button/key event delivery (shared state/helpers live in input_host.blood).
+
+// ---------------------------------------------------------------------------
+// Focus targets and enter/leave/motion/button/key senders
+// ---------------------------------------------------------------------------
+
+pub fn pointer_grab_clear(h: u64) needs { HostFieldAccessors, std.Unsafe } {
+    hostfield_set_WmwlHost_implicit_grab(h, 0u64)
+    let buttons = std.ffi.MutPtr.from_raw<u32>(hostfield_addr_WmwlHost_grab_buttons(h))
+    let i = 0u64
+    while i < 32u64 {
+        buttons.write_at(i, 0u32)
+        i += 1u64
+    }
+}
+
+pub fn pointer_grab_button(h: u64, serial: u32) -> u32 needs { HostFieldAccessors, std.Unsafe } {
+    let buttons = std.ffi.MutPtr.from_raw<u32>(hostfield_addr_WmwlHost_grab_buttons(h))
+    let serials = std.ffi.MutPtr.from_raw<u32>(hostfield_addr_WmwlHost_grab_serials(h))
+    let i = 0u64
+    while i < 32u64 {
+        if buttons.read_at(i) != 0u32 && serials.read_at(i) == serial { return buttons.read_at(i) }
+        i += 1u64
+    }
+    0u32
+}
+
+fn pointer_grab_update(h: u64, surface: u64, button: u32, serial: u32, pressed: bool)
+    needs { HostFieldAccessors, std.Unsafe } {
+    let buttons = std.ffi.MutPtr.from_raw<u32>(hostfield_addr_WmwlHost_grab_buttons(h))
+    let serials = std.ffi.MutPtr.from_raw<u32>(hostfield_addr_WmwlHost_grab_serials(h))
+    let i = 0u64
+    let free = 32u64
+    let held = false
+    while i < 32u64 {
+        let code = buttons.read_at(i)
+        if code == button {
+            if pressed { return }
+            buttons.write_at(i, 0u32)
+        } else if code != 0u32 {
+            held = true
+        } else {
+            free = i
+        }
+        i += 1u64
+    }
+    if pressed && free < 32u64 && surface != 0u64 {
+        buttons.write_at(free, button)
+        serials.write_at(free, serial)
+        hostfield_set_WmwlHost_implicit_grab(h, surface)
+    } else if !held {
+        hostfield_set_WmwlHost_implicit_grab(h, 0u64)
+    }
+}
+
+fn input_pointer_target_with_hit(h: u64, over_border: bool, surface: u64) -> u64 needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    if h == 0u64 { return 0u64 }
+    let locked = hostfield_get_WmwlHost_session_lock(h) != 0u64
+    let popup_active = hostfield_get_WmwlHost_popup_grab(h) != 0u64
+    let route = input_pointer_route(locked, popup_active, over_border)
+    if route == INPUT_POINTER_ROUTE_LOCK {
+        return hostfield_get_WmwlHost_lock_focus(h)
+    }
+    if route == INPUT_POINTER_ROUTE_POPUP {
+        return hostfield_get_WmwlHost_popup_grab(h)
+    }
+    let grab = hostfield_get_WmwlHost_implicit_grab(h)
+    if grab != 0u64 { return grab }
+    if route == INPUT_POINTER_ROUTE_NONE { return 0u64 }
+    surface
+}
+
+fn input_pointer_target(h: u64) -> u64 needs {
+    HostFieldAccessors, InputHostCHost, CoreHostBridge, std.Unsafe,
+} {
+    if h == 0u64 { return 0u64 }
+    let locked = hostfield_get_WmwlHost_session_lock(h) != 0u64
+    let popup_active = hostfield_get_WmwlHost_popup_grab(h) != 0u64
+    if locked || popup_active {
+        return input_pointer_target_with_hit(h, false, 0u64)
+    }
+    if hostfield_get_WmwlHost_implicit_grab(h) != 0u64 {
+        return input_pointer_target_with_hit(h, false, 0u64)
+    }
+    let px = input_i32_low_f64(ih_host_pointer_x(h))
+    let py = input_i32_low_f64(ih_host_pointer_y(h))
+    let (ring, surface, _win) = core_pointer_scene_hit(h, px, py)
+    input_pointer_target_with_hit(h, ring != 0u64, surface)
+}
+
+fn input_i32_low_f64(value: f64) -> i32 {
+    if value != value { return 0i32 }
+    if value >= 2147483647.0f64 { return 2147483647i32 }
+    if value <= -2147483648.0f64 { return -2147483648i32 }
+    value.to_i32()
+}
+
+fn input_surface_focus_leave_impl(h: u64, s: u64) needs {
+    WlServerDirect, WlHeap, HostFieldAccessors, InputHostCHost,
+    InputHostSymbols, std.Unsafe,
+} {
+    if h == 0u64 || s == 0u64 { return }
+    if hostfield_get_WmwlHost_implicit_grab(h) == s { pointer_grab_clear(h) }
+    let sres = input_surface_resource(s)
+    if sres == 0u64 { return }
+    InputHostCHost.touch_surface_gone(h, s)
+    InputHostCHost.text_input_surface_gone(h, s)
+    InputHostCHost.tablet_surface_gone(h, s)
+    let serial = input_next_serial(h)
+    let khead = hostfield_addr_WmwlHost_keyboard_resources(h)
+    let koff = hostfield_addr_WmwlKbd_link(0u64)
+    let link = ffi_list_read(khead, 1u64)
+    let mut_kbd_left = false
+    while link != 0u64 && link != khead {
+        let next = ffi_list_read(link, 1u64)
+        let k = link - koff
+        if hostfield_get_WmwlKbd_focused(k) == s {
+            input_send_keyboard_leave(
+                hostfield_get_WmwlKbd_resource(k), serial, sres,
+            )
+            hostfield_set_WmwlKbd_focused(k, 0u64)
+            mut_kbd_left = true
+        }
+        link = next
+    }
+    if mut_kbd_left {
+        hostfield_set_WmwlHost_sent_mods_valid(h, 0u64)
+    }
+    let phead = hostfield_addr_WmwlHost_pointer_resources(h)
+    let poff = hostfield_addr_WmwlPtr_link(0u64)
+    link = ffi_list_read(phead, 1u64)
+    while link != 0u64 && link != phead {
+        let next = ffi_list_read(link, 1u64)
+        let p = link - poff
+        if hostfield_get_WmwlPtr_focused(p) == s {
+            input_send_pointer_leave(
+                hostfield_get_WmwlPtr_resource(p), serial, sres,
+            )
+            let pres = hostfield_get_WmwlPtr_resource(p)
+            if pointer_frame_supported(WlServerDirect.resource_get_version(wire_resource_of(pres)).to_u32()) {
+                input_send_pointer_frame(pres)
+            }
+            hostfield_set_WmwlPtr_focused(p, 0u64)
+        }
+        link = next
+    }
+}
+
+@c_fn("surface_focus_leave")
+pub fn input_host_surface_focus_leave(h: u64, s: u64) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, InputHostCHost,
+        InputHostSymbols, std.Unsafe,
+    } {
+        input_surface_focus_leave_impl(h, s)
+    }
+}
+
+fn input_keyboard_focus_update_impl(h: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+    InputHostCHost, InputHostSymbols,
+    std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let target = input_keyboard_target_for_host(h)
+    InputHostCHost.selection_focus_update(h)
+    let lock = hostfield_get_WmwlHost_session_lock(h)
+    if lock != 0u64 &&
+        hostfield_get_WmwlSessionLock_active(lock).to_u32() != 0u32 {
+        InputHostCHost.touch_lock_reset(h)
+    }
+    let head = hostfield_addr_WmwlHost_keyboard_resources(h)
+    let link_off = hostfield_addr_WmwlKbd_link(0u64)
+    let (mods_depressed, mods_latched, mods_locked, mods_group) =
+        input_modifiers_current(h)
+    let link = ffi_list_read(head, 1u64)
+    let mut_focus_changed = false
+    while link != 0u64 && link != head {
+        let next = ffi_list_read(link, 1u64)
+        let k = link - link_off
+        let kres = hostfield_get_WmwlKbd_resource(k)
+        let cl = WlServerDirect.resource_get_client(wire_resource_of(kres))
+        let want = if target != 0u64 &&
+            InputHostCHost.surface_client(target) == cl {
+            target
+        } else {
+            0u64
+        }
+        let old = hostfield_get_WmwlKbd_focused(k)
+        if old != want {
+            let serial = input_next_serial(h)
+            if old != 0u64 {
+                let old_res = input_surface_resource(old)
+                if old_res != 0u64 {
+                    input_send_keyboard_leave(kres, serial, old_res)
+                } else {
+                    let n = hostfield_get_WmwlHost_leave_null_attempts(h).to_u32()
+                    hostfield_set_WmwlHost_leave_null_attempts(h, (n + 1u32).to_u64())
+                }
+            }
+            if want != 0u64 {
+                let keys_raw = input_host_alloc(std.mem.size_of<WlArray>())
+                if keys_raw != 0u64 {
+                    WlServerDirect.array_init(keys_raw)
+                    input_send_keyboard_enter(
+                        kres, serial, input_surface_resource(want), keys_raw,
+                    )
+                    let mod_serial = input_next_serial(h)
+                    input_send_keyboard_modifiers(
+                        kres, mod_serial,
+                        mods_depressed, mods_latched, mods_locked, mods_group,
+                    )
+                    WlServerDirect.array_release(keys_raw)
+                    wl_free_raw(keys_raw)
+                }
+            }
+            hostfield_set_WmwlKbd_focused(k, want)
+            mut_focus_changed = true
+        }
+        link = next
+    }
+    if mut_focus_changed {
+        if target != 0u64 {
+            input_modifiers_store_sent(
+                h, mods_depressed, mods_latched, mods_locked, mods_group,
+            )
+        } else {
+            hostfield_set_WmwlHost_sent_mods_valid(h, 0u64)
+        }
+    }
+    InputHostCHost.text_input_focus_update(h, target)
+}
+
+@c_fn("keyboard_focus_update")
+pub fn input_host_keyboard_focus_update(h: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        InputHostCHost, InputHostSymbols,
+        std.Unsafe,
+    } {
+        input_keyboard_focus_update_impl(h)
+    }
+}
+
+fn input_pointer_focus_update_impl(h: u64, motion: i32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+    InputHostCHost, InputHostSymbols, CoreHostBridge,
+    std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let target = input_pointer_target(h)
+    input_pointer_focus_update_emit_impl(h, motion, target)
+}
+
+/// Pointer focus update with scene-hit results already resolved by the caller,
+/// so a motion sample scans the scene once instead of repeating the ring and
+/// pointer hit tests.
+pub fn input_pointer_focus_update_at(
+    h: u64, motion: i32, over_border: bool, surface: u64,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+    InputHostCHost, InputHostSymbols,
+    std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let target = input_pointer_target_with_hit(h, over_border, surface)
+    input_pointer_focus_update_emit_impl(h, motion, target)
+}
+
+fn input_pointer_focus_update_emit_impl(h: u64, motion: i32, target: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+    InputHostCHost, InputHostSymbols,
+    std.Unsafe,
+} {
+    let cursor_before = input_client_cursor_presentation_impl(h)
+    let head = hostfield_addr_WmwlHost_pointer_resources(h)
+    let link_off = hostfield_addr_WmwlPtr_link(0u64)
+    let link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = ffi_list_read(link, 1u64)
+        let p = link - link_off
+        let pres = hostfield_get_WmwlPtr_resource(p)
+        let cl = WlServerDirect.resource_get_client(wire_resource_of(pres))
+        let want = if target != 0u64 &&
+            InputHostCHost.surface_client(target) == cl {
+            target
+        } else {
+            0u64
+        }
+        let old = hostfield_get_WmwlPtr_focused(p)
+        if old != want {
+            let serial = input_next_serial(h)
+            if old != 0u64 {
+                let old_res = input_surface_resource(old)
+                if old_res != 0u64 {
+                    input_send_pointer_leave(pres, serial, old_res)
+                } else {
+                    let n = hostfield_get_WmwlHost_leave_null_attempts(h).to_u32()
+                    hostfield_set_WmwlHost_leave_null_attempts(h, (n + 1u32).to_u64())
+                }
+            }
+            if want != 0u64 {
+                let (ox, oy) = ih_surface_origin(want)
+                let sx = ih_host_pointer_x(h) - ox.to_f64()
+                let sy = ih_host_pointer_y(h) - oy.to_f64()
+                input_ptr_sx_set(p, sx)
+                input_ptr_sy_set(p, sy)
+                input_send_pointer_enter(
+                    pres, serial, input_surface_resource(want),
+                    host_wl_fixed_from_double(sx),
+                    host_wl_fixed_from_double(sy),
+                )
+                hostfield_set_WmwlPtr_enter_serial(p, serial.to_u64())
+                hostfield_set_WmwlPtr_has_enter(p, 1u64)
+            }
+            let ver = WlServerDirect.resource_get_version(wire_resource_of(pres)).to_u32()
+            if pointer_frame_supported(ver) { input_send_pointer_frame(pres) }
+            hostfield_set_WmwlPtr_focused(p, want)
+        } else if want != 0u64 && motion != 0i32 {
+            let time = InputHostCHost.now_ms()
+            let (ox, oy) = ih_surface_origin(want)
+            let sx = ih_host_pointer_x(h) - ox.to_f64()
+            let sy = ih_host_pointer_y(h) - oy.to_f64()
+            input_ptr_sx_set(p, sx)
+            input_ptr_sy_set(p, sy)
+            input_send_pointer_motion(
+                pres, time, host_wl_fixed_from_double(sx),
+                host_wl_fixed_from_double(sy),
+            )
+            let ver = WlServerDirect.resource_get_version(wire_resource_of(pres)).to_u32()
+            if pointer_frame_supported(ver) {
+                input_send_pointer_frame(pres)
+            }
+        }
+        link = next
+    }
+    let cursor_after = input_client_cursor_presentation_impl(h)
+    if cursor_before != cursor_after {
+        input_cursor_presentation_changed_impl(h)
+    }
+}
+
+@c_fn("pointer_focus_update")
+pub fn input_host_pointer_focus_update(h: u64, motion: i32) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        InputHostCHost, InputHostSymbols, CoreHostBridge,
+        std.Unsafe,
+    } {
+        input_pointer_focus_update_impl(h, motion)
+    }
+}
+
+@c_fn("pointer_button_send")
+pub fn input_host_pointer_button_send(h: u64, button: u32, pressed: i32) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        InputHostCHost, InputHostSymbols, CoreHostBridge,
+        std.Unsafe,
+    } {
+        if h == 0u64 { return }
+        let px = input_i32_low_f64(ih_host_pointer_x(h))
+        let py = input_i32_low_f64(ih_host_pointer_y(h))
+        let locked = hostfield_get_WmwlHost_session_lock(h) != 0u64
+        let popup = hostfield_get_WmwlHost_popup_grab(h) != 0u64
+        let grab = hostfield_get_WmwlHost_implicit_grab(h)
+        if pressed != 0i32 && !locked && !popup && grab == 0u64 {
+            let hit = InputHostCHost.surface_at(h, px, py)
+            let under = InputHostCHost.surface_root(hit)
+            if under != 0u64 && input_surface_role(under) == WM_ROLE_LAYER {
+                input_layer_focus_user_request_impl(h, under)
+            }
+            let cur_id = hostfield_get_WmwlHost_layer_kbd_id(h).to_u32()
+            let cur = input_layer_kbd_surface(h, cur_id)
+            if cur != 0u64 && cur != under &&
+                hostfield_get_WmwlSurface_kb_interactivity(cur).to_u32() ==
+                    IH_WM_LAYER_KB_ON_DEMAND {
+                hostfield_set_WmwlHost_layer_kbd_id(h, 0u64)
+                input_keyboard_focus_update_impl(h)
+            }
+            let xwl_id = hostfield_get_WmwlHost_xwl_kbd_id(h).to_u32()
+            if xwl_id != 0u32 &&
+                (under == 0u64 || ih_surface_id(under) != xwl_id) {
+                hostfield_set_WmwlHost_xwl_kbd_id(h, 0u64)
+                input_keyboard_focus_update_impl(h)
+            }
+        }
+        if pressed != 0i32 {
+            let drag = hostfield_get_WmwlHost_drag_active(h) != 0u64
+            let over_border = if !locked && !popup && !drag && grab == 0u64 {
+                InputHostCHost.wmwl_border_ring_surface_at(h, px, py) != 0u64
+            } else {
+                false
+            }
+            if border_button_claim_press(locked, popup, drag, over_border) {
+                let _ = input_claimed_button_add(h, button)
+                return
+            }
+        } else if input_claimed_button_take(h, button) {
+            return
+        }
+        let serial = input_next_serial(h)
+        if pressed != 0i32 {
+            hostfield_set_WmwlHost_last_pointer_serial(h, serial.to_u64())
+        }
+        let time = InputHostCHost.now_ms()
+        let state = if pressed != 0i32 {
+            IH_WL_POINTER_BUTTON_STATE_PRESSED
+        } else {
+            IH_WL_POINTER_BUTTON_STATE_RELEASED
+        }
+        let recipient = 0u64
+        let head = hostfield_addr_WmwlHost_pointer_resources(h)
+        let link_off = hostfield_addr_WmwlPtr_link(0u64)
+        let link = ffi_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let next = ffi_list_read(link, 1u64)
+            let p = link - link_off
+            if hostfield_get_WmwlPtr_focused(p) != 0u64 {
+                let pres = hostfield_get_WmwlPtr_resource(p)
+                recipient = hostfield_get_WmwlPtr_focused(p)
+                input_send_pointer_button(pres, serial, time, button, state)
+                let ver = WlServerDirect.resource_get_version(wire_resource_of(pres)).to_u32()
+                if pointer_frame_supported(ver) {
+                    input_send_pointer_frame(pres)
+                }
+            }
+            link = next
+        }
+        if pressed != 0i32 {
+            let target = if recipient != 0u64 {
+                recipient
+            } else {
+                input_pointer_target(h)
+            }
+            if target != 0u64 {
+                let recipient_client = InputHostCHost.surface_client(target)
+                if recipient_client != 0u64 {
+                    input_serial_history_record(
+                        h, serial, INPUT_SERIAL_KIND_POINTER, recipient_client,
+                    )
+                }
+            }
+        }
+        if !locked && !popup && hostfield_get_WmwlHost_drag_active(h) == 0u64 {
+            pointer_grab_update(h, recipient, button, serial, pressed != 0i32)
+            if grab != 0u64 && hostfield_get_WmwlHost_implicit_grab(h) == 0u64 {
+                input_pointer_focus_update_impl(h, 0i32)
+            }
+        }
+    }
+}
+
+fn input_modifiers_current(h: u64) -> (u32, u32, u32, u32) needs {
+    HostFieldAccessors,
+} {
+    (
+        hostfield_get_WmwlHost_mods_depressed(h).to_u32(),
+        hostfield_get_WmwlHost_mods_latched(h).to_u32(),
+        hostfield_get_WmwlHost_mods_locked(h).to_u32(),
+        hostfield_get_WmwlHost_mods_group(h).to_u32(),
+    )
+}
+
+fn input_modifiers_sent_state(h: u64) -> (u32, u32, u32, u32) needs {
+    HostFieldAccessors,
+} {
+    (
+        hostfield_get_WmwlHost_sent_mods_depressed(h).to_u32(),
+        hostfield_get_WmwlHost_sent_mods_latched(h).to_u32(),
+        hostfield_get_WmwlHost_sent_mods_locked(h).to_u32(),
+        hostfield_get_WmwlHost_sent_mods_group(h).to_u32(),
+    )
+}
+
+fn input_modifiers_sent_matches(
+    h: u64, depressed: u32, latched: u32, locked: u32, group: u32,
+) -> bool needs { HostFieldAccessors } {
+    if hostfield_get_WmwlHost_sent_mods_valid(h).to_u32() == 0u32 {
+        return false
+    }
+    let (sd, sl, sk, sg) = input_modifiers_sent_state(h)
+    sd == depressed && sl == latched && sk == locked && sg == group
+}
+
+fn input_modifiers_store_sent(
+    h: u64, depressed: u32, latched: u32, locked: u32, group: u32,
+) needs { HostFieldAccessors } {
+    hostfield_set_WmwlHost_sent_mods_depressed(h, depressed.to_u64())
+    hostfield_set_WmwlHost_sent_mods_latched(h, latched.to_u64())
+    hostfield_set_WmwlHost_sent_mods_locked(h, locked.to_u64())
+    hostfield_set_WmwlHost_sent_mods_group(h, group.to_u64())
+    hostfield_set_WmwlHost_sent_mods_valid(h, 1u64)
+}
+
+// Send one wl_keyboard.modifiers event to every keyboard resource. Used for
+// explicit protocol state resets (keymap layout, virtual keyboard).
+fn input_modifiers_emit_all(
+    h: u64, depressed: u32, latched: u32, locked: u32, group: u32,
+) needs { WlServerDirect, HostFieldAccessors, InputHostCHost, std.Unsafe } {
+    let serial = input_next_serial(h)
+    let head = hostfield_addr_WmwlHost_keyboard_resources(h)
+    let link_off = hostfield_addr_WmwlKbd_link(0u64)
+    let link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = ffi_list_read(link, 1u64)
+        let k = link - link_off
+        input_send_keyboard_modifiers(
+            hostfield_get_WmwlKbd_resource(k), serial,
+            depressed, latched, locked, group,
+        )
+        link = next
+    }
+    InputHostCHost.im_keyboard_grab_modifiers(h)
+}
+
+// Send modifiers only to the keyboard resources of the focused client, the
+// same set that receives the accompanying key event.
+fn input_modifiers_emit_focused(
+    h: u64, cl: u64, depressed: u32, latched: u32, locked: u32, group: u32,
+) needs { WlServerDirect, HostFieldAccessors, std.Unsafe } {
+    let serial = input_next_serial(h)
+    let head = hostfield_addr_WmwlHost_keyboard_resources(h)
+    let link_off = hostfield_addr_WmwlKbd_link(0u64)
+    let link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = ffi_list_read(link, 1u64)
+        let k = link - link_off
+        let kres = hostfield_get_WmwlKbd_resource(k)
+        let kcl = WlServerDirect.resource_get_client(wire_resource_of(kres))
+        if kcl == cl && hostfield_get_WmwlKbd_focused(k) != 0u64 {
+            input_send_keyboard_modifiers(
+                kres, serial, depressed, latched, locked, group,
+            )
+        }
+        link = next
+    }
+}
+
+// Restore the modifier snapshot appropriate for a forwarded key before the
+// key event itself. Skipped when the focused client already has that state.
+fn input_modifiers_sync_focused(
+    h: u64, cl: u64, depressed: u32, latched: u32, locked: u32, group: u32,
+) needs { WlServerDirect, HostFieldAccessors, std.Unsafe } {
+    if input_modifiers_sent_matches(h, depressed, latched, locked, group) {
+        return
+    }
+    input_modifiers_emit_focused(h, cl, depressed, latched, locked, group)
+    input_modifiers_store_sent(h, depressed, latched, locked, group)
+}
+
+fn input_key_send_with_mods_impl(
+    h: u64, evdev_code: u32, pressed: i32, time: u32,
+    depressed: u32, latched: u32, locked: u32, group: u32,
+) needs { WlServerDirect, HostFieldAccessors, InputHostCHost, std.Unsafe } {
+    if h == 0u64 { return }
+    let target = input_keyboard_target_for_host(h)
+    if target == 0u64 { return }
+    let cl = InputHostCHost.surface_client(target)
+    input_modifiers_sync_focused(h, cl, depressed, latched, locked, group)
+    let serial = input_next_serial(h)
+    if pressed != 0i32 {
+        hostfield_set_WmwlHost_last_key_serial(h, serial.to_u64())
+    }
+    let state = if pressed != 0i32 {
+        IH_WL_KEYBOARD_KEY_STATE_PRESSED
+    } else {
+        IH_WL_KEYBOARD_KEY_STATE_RELEASED
+    }
+    let head = hostfield_addr_WmwlHost_keyboard_resources(h)
+    let link_off = hostfield_addr_WmwlKbd_link(0u64)
+    let link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = ffi_list_read(link, 1u64)
+        let k = link - link_off
+        let kres = hostfield_get_WmwlKbd_resource(k)
+        let kcl = WlServerDirect.resource_get_client(wire_resource_of(kres))
+        if kcl == cl && hostfield_get_WmwlKbd_focused(k) != 0u64 {
+            input_send_keyboard_key(kres, serial, time, evdev_code, state)
+        }
+        link = next
+    }
+    if pressed != 0i32 && cl != 0u64 {
+        input_serial_history_record(
+            h, serial, INPUT_SERIAL_KIND_KEY, cl,
+        )
+    }
+}
+
+fn input_key_modifiers_sync_current_focus(
+    h: u64, depressed: u32, latched: u32, locked: u32, group: u32,
+) needs { WlServerDirect, HostFieldAccessors, InputHostCHost, std.Unsafe } {
+    if h == 0u64 { return }
+    let target = input_keyboard_target_for_host(h)
+    if target == 0u64 { return }
+    let cl = InputHostCHost.surface_client(target)
+    input_modifiers_sync_focused(h, cl, depressed, latched, locked, group)
+}
+
+fn input_key_send_to_focus_impl(
+    h: u64, evdev_code: u32, pressed: i32, time: u32,
+) needs {
+    WlServerDirect, HostFieldAccessors, InputHostCHost, std.Unsafe,
+} {
+    let (depressed, latched, locked, group) = input_modifiers_current(h)
+    input_key_send_with_mods_impl(
+        h, evdev_code, pressed, time, depressed, latched, locked, group,
+    )
+}
+
+@c_fn("key_send_to_focus")
+pub fn input_host_key_send_to_focus(h: u64, evdev_code: u32, pressed: i32) {
+    provide { WlServerDirect, HostFieldAccessors, InputHostCHost, std.Unsafe } {
+        input_key_send_to_focus_impl(
+            h, evdev_code, pressed, InputHostCHost.now_ms(),
+        )
+    }
+}
+
+@c_fn("key_send_to_focus_at")
+pub fn input_host_key_send_to_focus_at(
+    h: u64, evdev_code: u32, pressed: i32, time: u32,
+) {
+    provide { WlServerDirect, HostFieldAccessors, InputHostCHost, std.Unsafe } {
+        input_key_send_to_focus_impl(h, evdev_code, pressed, time)
+    }
+}
+
+fn input_pending_key_at(pending_keys: u64, index: u32) -> u64 {
+    pending_keys + index.to_u64() * IH_PENDING_KEY_SIZE
+}
+
+@c_fn("key_policy_defer")
+pub fn input_host_key_policy_defer(h: u64, evdev_code: u32, pressed: i32) -> i32 {
+    provide { WlServerDirect, HostFieldAccessors, InputHostCHost, std.Unsafe } {
+        input_host_key_policy_defer_at_impl(
+            h, evdev_code, pressed, InputHostCHost.now_ms(),
+        )
+    }
+}
+
+@c_fn("key_policy_defer_at")
+pub fn input_host_key_policy_defer_at(
+    h: u64, evdev_code: u32, pressed: i32, time: u32,
+) -> i32 {
+    provide { WlServerDirect, HostFieldAccessors, InputHostCHost, std.Unsafe } {
+        input_host_key_policy_defer_at_impl(h, evdev_code, pressed, time)
+    }
+}
+
+fn input_host_key_policy_defer_at_impl(
+    h: u64, evdev_code: u32, pressed: i32, time: u32,
+) -> i32 needs {
+    std.Unsafe, WlServerDirect, HostFieldAccessors, InputHostCHost,
+} {
+    if h == 0u64 { return 0i32 }
+    if hostfield_get_WmwlHost_key_policy(h).to_u32() == 0u32 { return 0i32 }
+    let target = input_keyboard_target_for_host(h)
+    let pending = hostfield_get_WmwlHost_pending_keys(h)
+    let head = hostfield_get_WmwlHost_pk_head(h).to_u32()
+    let capacity = hostfield_get_WmwlHost_event_capacity(h).to_u32()
+    if pending != 0u64 && capacity != 0u32 {
+        let entry = input_pending_key_at(pending, head)
+        let shortcut_addr = hostfield_addr_WmwlHost_shortcut(h)
+        hostfield_set_WmwlPendingKey_code(entry, evdev_code.to_u64())
+        hostfield_set_WmwlPendingKey_target(
+            entry,
+            if target != 0u64 { ih_surface_id(target).to_u64() } else { 0u64 },
+        )
+        hostfield_set_WmwlPendingKey_pressed(
+            entry, if pressed != 0i32 { 1u64 } else { 0u64 },
+        )
+        hostfield_set_WmwlPendingKey_time(entry, time.to_u64())
+        hostfield_set_WmwlPendingKey_serial(
+            entry, hostfield_get_WmwlEvent_serial(shortcut_addr),
+        )
+        hostfield_set_WmwlPendingKey_mods_depressed(
+            entry, hostfield_get_WmwlHost_mods_depressed(h),
+        )
+        hostfield_set_WmwlPendingKey_mods_latched(
+            entry, hostfield_get_WmwlHost_mods_latched(h),
+        )
+        hostfield_set_WmwlPendingKey_mods_locked(
+            entry, hostfield_get_WmwlHost_mods_locked(h),
+        )
+        hostfield_set_WmwlPendingKey_mods_group(
+            entry, hostfield_get_WmwlHost_mods_group(h),
+        )
+        hostfield_set_WmwlHost_pk_head(h, ((head + 1u32) % capacity).to_u64())
+    }
+    1i32
+}
+
+@c_fn("modifiers_send")
+pub fn input_host_modifiers_send(h: u64) {
+    provide {
+        WlServerDirect, HostFieldAccessors, InputHostCHost, std.Unsafe,
+    } {
+        input_modifiers_send_impl(h)
+    }
+}
+
+fn input_modifiers_send_impl(h: u64) needs {
+    WlServerDirect, HostFieldAccessors, InputHostCHost, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let (depressed, latched, locked, group) = input_modifiers_current(h)
+    input_modifiers_emit_all(h, depressed, latched, locked, group)
+    input_modifiers_store_sent(h, depressed, latched, locked, group)
+}

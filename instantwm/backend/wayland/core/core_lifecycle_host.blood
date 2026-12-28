@@ -1,0 +1,763 @@
+namespace instantwm
+
+// Wayland core host reset, teardown and session lifecycle (shared state/helpers live in core_host.blood).
+
+// ---------------------------------------------------------------------------
+// Host reset, teardown and lifecycle
+// ---------------------------------------------------------------------------
+
+fn core_host_clear_impl(h: u64) needs {
+    HostFieldAccessors, WlHeap, CoreHostLibc, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let events = hostfield_get_WmwlHost_events(h)
+    let keys = hostfield_get_WmwlHost_pending_keys(h)
+    if events != 0u64 { wl_free_raw(events) }
+    if keys != 0u64 { wl_free_raw(keys) }
+    core_zero_bytes(h, hostfield_size_WmwlHost())
+}
+
+fn core_host_reset_impl(h: u64) needs {
+    HostFieldAccessors, WlServerDirect, CoreHostLibc, WlHeap, std.Unsafe,
+} {
+    core_host_clear_impl(h)
+    hostfield_set_WmwlHost_egl_display(h, 0u64)
+    hostfield_set_WmwlHost_egl_context(h, 0u64)
+    hostfield_set_WmwlHost_egl_surface(h, 0u64)
+    hostfield_set_WmwlHost_drm_fd(h, host_i32_bits(-1i32))
+    hostfield_set_WmwlHost_cursor_shape(h, 0u64)
+    hostfield_set_WmwlHost_repeat_rate(h, host_i32_bits(25i32))
+    hostfield_set_WmwlHost_repeat_delay(h, host_i32_bits(600i32))
+    hostfield_set_WmwlHost_next_win(h, 1u64)
+    hostfield_set_WmwlHost_next_bar(h, 0x40000000u64)
+    let xwl = hostfield_addr_WmwlHost_xwl(h)
+    hostfield_set_Xwl_display_number(xwl, host_i32_bits(-1i32))
+    hostfield_set_Xwl_lock_fd(xwl, host_i32_bits(-1i32))
+    hostfield_set_Xwl_pid(xwl, host_i32_bits(-1i32))
+    hostfield_set_Xwl_wm_fd(xwl, host_i32_bits(-1i32))
+    hostfield_set_Xwl_displayfd(xwl, 0xFFFFFFFFFFFFFFFFu64)
+    let list_fields: [u64; 25] = [
+        hostfield_addr_WmwlHost_surfaces(h),
+        hostfield_addr_WmwlHost_stack(h),
+        hostfield_addr_WmwlHost_popups(h),
+        hostfield_addr_WmwlHost_buffers(h),
+        hostfield_addr_WmwlHost_keyboard_resources(h),
+        hostfield_addr_WmwlHost_pointer_resources(h),
+        hostfield_addr_WmwlHost_output_resources(h),
+        hostfield_addr_WmwlHost_host_outputs(h),
+        hostfield_addr_WmwlHost_touch_resources(h),
+        hostfield_addr_WmwlHost_seat_resources(h),
+        hostfield_addr_WmwlHost_relative_pointers(h),
+        hostfield_addr_WmwlHost_data_sources(h),
+        hostfield_addr_WmwlHost_data_devices(h),
+        hostfield_addr_WmwlHost_primary_sources(h),
+        hostfield_addr_WmwlHost_primary_devices(h),
+        hostfield_addr_WmwlHost_offers(h),
+        hostfield_addr_WmwlHost_idle_inhibitors(h),
+        hostfield_addr_WmwlHost_idle_notifications(h),
+        hostfield_addr_WmwlHost_copy_frames(h),
+        hostfield_addr_WmwlHost_xdg_outputs(h),
+        hostfield_addr_WmwlHost_foreign_exports(h),
+        hostfield_addr_WmwlHost_foreign_imports(h),
+        hostfield_addr_WmwlHost_foreign_managers(h),
+        hostfield_addr_WmwlHost_foreign_handles(h),
+        hostfield_addr_WmwlHost_output_heads(h),
+    ]
+    let li: u64 = 0u64
+    while li < 25u64 {
+        WlServerDirect.list_init(list_fields[li])
+        li += 1u64
+    }
+    let layers = hostfield_addr_WmwlHost_layers(h)
+    let li2: u64 = 0u64
+    while li2 < 4u64 {
+        WlServerDirect.list_init(layers + li2 * 16u64)
+        li2 += 1u64
+    }
+    hostfield_set_WmwlHost_output_enabled(h, 1u64)
+    hostfield_set_WmwlHost_output_x(h, host_i32_bits(0i32))
+    hostfield_set_WmwlHost_output_y(h, host_i32_bits(0i32))
+    hostfield_set_WmwlHost_output_transform(h, host_i32_bits(0i32))
+    hostfield_set_WmwlHost_output_refresh(h, 60000u64)
+    hostfield_set_WmwlHost_scale(h, host_i32_bits(1i32))
+    hostfield_set_WmwlHost_scale_milli(h, host_i32_bits(1000i32))
+    hostfield_set_WmwlHost_scroll_factor(h, std.f64.to_bits(1.0f64))
+    hostfield_set_WmwlHost_idle_last_activity(h, core_now_ms_impl().to_u64())
+}
+
+fn core_host_disconnect_impl(h: u64) needs {
+    HostFieldAccessors, WlServerDirect, WlProxyDirect, CoreHostBridge,
+    CoreHostGl, CoreHostEgl, CoreHostLibc, WlHeap, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let host_source = hostfield_get_WmwlHost_host_source(h)
+    if host_source != 0u64 {
+        let _ = WlServerDirect.event_source_remove(host_source)
+        hostfield_set_WmwlHost_host_source(h, 0u64)
+    }
+    if hostfield_get_WmwlHost_gl_ready(h).to_u32() != 0u32 {
+        CoreHostBridge.render_gamma_release(h)
+        let cursor_tex = hostfield_get_WmwlHost_cursor_texture(h).to_u32()
+        if cursor_tex != 0u32 {
+            let box = HostU32Box { value: cursor_tex }
+            CoreHostGl.delete_textures(1i32, mut box)
+        }
+        let bar_count = core_i32(hostfield_get_WmwlHost_bar_count(h))
+        let bars = hostfield_addr_WmwlHost_bars(h)
+        let bar_size = hostfield_size_WmwlBar()
+        let i: i32 = 0i32
+        while i < bar_count {
+            let b = bars + i.to_u64() * bar_size
+            let tex = hostfield_get_WmwlBar_tex(b).to_u32()
+            if tex != 0u32 {
+                let box = HostU32Box { value: tex }
+                CoreHostGl.delete_textures(1i32, mut box)
+            }
+            hostfield_set_WmwlBar_tex(b, 0u64)
+            i += 1i32
+        }
+        let vbo = hostfield_get_WmwlHost_vbo(h).to_u32()
+        if vbo != 0u32 {
+            let box = HostU32Box { value: vbo }
+            CoreHostGl.delete_buffers(1i32, mut box)
+        }
+        let program = hostfield_get_WmwlHost_program(h).to_u32()
+        if program != 0u32 {
+            CoreHostGl.delete_program(program)
+        }
+        hostfield_set_WmwlHost_vbo(h, 0u64)
+        hostfield_set_WmwlHost_program(h, 0u64)
+        hostfield_set_WmwlHost_gl_ready(h, 0u64)
+    }
+    let egl_display = hostfield_get_WmwlHost_egl_display(h)
+    if egl_display != 0u64 {
+        let _ = CoreHostEgl.make_current(egl_display, 0u64, 0u64, 0u64)
+        let egl_context = hostfield_get_WmwlHost_egl_context(h)
+        if egl_context != 0u64 {
+            let _ = CoreHostEgl.destroy_context(egl_display, egl_context)
+        }
+        let egl_surface = hostfield_get_WmwlHost_egl_surface(h)
+        if egl_surface != 0u64 {
+            let _ = CoreHostEgl.destroy_surface(egl_display, egl_surface)
+        }
+        let _ = CoreHostEgl.terminate(egl_display)
+    }
+    hostfield_set_WmwlHost_egl_context(h, 0u64)
+    hostfield_set_WmwlHost_egl_surface(h, 0u64)
+    hostfield_set_WmwlHost_egl_display(h, 0u64)
+    let host_egl_window = hostfield_get_WmwlHost_host_egl_window(h)
+    if host_egl_window != 0u64 {
+        WlProxyDirect.egl_window_destroy(host_egl_window)
+        hostfield_set_WmwlHost_host_egl_window(h, 0u64)
+    }
+    let host_cursor_surface = hostfield_get_WmwlHost_host_cursor_surface(h)
+    if host_cursor_surface != 0u64 {
+        core_proxy_destroy_request(host_cursor_surface, 0u32)
+        hostfield_set_WmwlHost_host_cursor_surface(h, 0u64)
+    }
+    let host_cursor_buffer = hostfield_get_WmwlHost_host_cursor_buffer(h)
+    if host_cursor_buffer != 0u64 &&
+        hostfield_get_WmwlHost_cursor_buffer_owned(h).to_u32() != 0u32 {
+        core_proxy_destroy_request(host_cursor_buffer, 0u32)
+    }
+    hostfield_set_WmwlHost_host_cursor_buffer(h, 0u64)
+    hostfield_set_WmwlHost_cursor_buffer_owned(h, 0u64)
+    hw_cursor_history_clear(h)
+    let cursor_rgba = hostfield_get_WmwlHost_cursor_img_rgba(h)
+    if cursor_rgba != 0u64 { wl_free_raw(cursor_rgba) }
+    hostfield_set_WmwlHost_cursor_img_rgba(h, 0u64)
+    hostfield_set_WmwlHost_cursor_img_valid(h, 0u64)
+    let cursor_theme = hostfield_get_WmwlHost_cursor_theme(h)
+    if cursor_theme != 0u64 {
+        WlProxyDirect.cursor_theme_destroy(cursor_theme)
+        hostfield_set_WmwlHost_cursor_theme(h, 0u64)
+    }
+    let host_toplevel = hostfield_get_WmwlHost_host_toplevel(h)
+    if host_toplevel != 0u64 {
+        core_proxy_destroy_request(host_toplevel, 0u32)
+        hostfield_set_WmwlHost_host_toplevel(h, 0u64)
+    }
+    let host_xdg_surface = hostfield_get_WmwlHost_host_xdg_surface(h)
+    if host_xdg_surface != 0u64 {
+        core_proxy_destroy_request(host_xdg_surface, 0u32)
+        hostfield_set_WmwlHost_host_xdg_surface(h, 0u64)
+    }
+    let host_surface = hostfield_get_WmwlHost_host_surface(h)
+    if host_surface != 0u64 {
+        core_proxy_destroy_request(host_surface, 0u32)
+        hostfield_set_WmwlHost_host_surface(h, 0u64)
+    }
+    CoreHostBridge.gestures_host_disconnect(h)
+    CoreHostBridge.tablet_host_disconnect(h)
+    let host_pointer = hostfield_get_WmwlHost_host_pointer(h)
+    if host_pointer != 0u64 {
+        WlProxyDirect.proxy_destroy(host_pointer)
+        hostfield_set_WmwlHost_host_pointer(h, 0u64)
+    }
+    let host_touch = hostfield_get_WmwlHost_host_touch(h)
+    if host_touch != 0u64 {
+        WlProxyDirect.proxy_destroy(host_touch)
+        hostfield_set_WmwlHost_host_touch(h, 0u64)
+    }
+    let host_keyboard = hostfield_get_WmwlHost_host_keyboard(h)
+    if host_keyboard != 0u64 {
+        WlProxyDirect.proxy_destroy(host_keyboard)
+        hostfield_set_WmwlHost_host_keyboard(h, 0u64)
+    }
+    let host_seat = hostfield_get_WmwlHost_host_seat(h)
+    if host_seat != 0u64 {
+        WlProxyDirect.proxy_destroy(host_seat)
+        hostfield_set_WmwlHost_host_seat(h, 0u64)
+    }
+    CoreHostBridge.host_outputs_disconnect(h)
+    let host_registry = hostfield_get_WmwlHost_host_registry(h)
+    if host_registry != 0u64 {
+        WlProxyDirect.proxy_destroy(host_registry)
+        hostfield_set_WmwlHost_host_registry(h, 0u64)
+    }
+    let host_shm = hostfield_get_WmwlHost_host_shm(h)
+    if host_shm != 0u64 {
+        WlProxyDirect.proxy_destroy(host_shm)
+        hostfield_set_WmwlHost_host_shm(h, 0u64)
+    }
+    let host_xdg_wm_base = hostfield_get_WmwlHost_host_xdg_wm_base(h)
+    if host_xdg_wm_base != 0u64 {
+        core_proxy_destroy_request(host_xdg_wm_base, 0u32)
+        hostfield_set_WmwlHost_host_xdg_wm_base(h, 0u64)
+    }
+    let host_compositor = hostfield_get_WmwlHost_host_compositor(h)
+    if host_compositor != 0u64 {
+        WlProxyDirect.proxy_destroy(host_compositor)
+        hostfield_set_WmwlHost_host_compositor(h, 0u64)
+    }
+    let host_display = hostfield_get_WmwlHost_host_display(h)
+    if host_display != 0u64 {
+        WlProxyDirect.display_disconnect(host_display)
+        hostfield_set_WmwlHost_host_display(h, 0u64)
+    }
+}
+
+fn core_proxy_destroy_request(proxy: u64, opcode: u32) needs {
+    WlProxyDirect, std.Unsafe,
+} {
+    if proxy == 0u64 { return }
+    let version = WlProxyDirect.proxy_get_version(proxy)
+    let args: [WlArgumentWord; 1] = [WlArgumentWord { word: 0u64 }]
+    let _ = WlProxyDirect.proxy_marshal_array_flags_words(
+        proxy, opcode, 0u64, version, CORE_WL_MARSHAL_FLAG_DESTROY, args,
+    )
+}
+
+fn core_display_setup_impl(h: u64, sock_name: u64) -> i32 needs { WlHeap,
+    WlServerDirect, CoreHostSymbols, CoreHostModules, HostFieldAccessors,
+    std.Unsafe,
+} {
+    let display = WlServerDirect.display_create()
+    if display == 0u64 { return 0i32 }
+    hostfield_set_WmwlHost_display(h, display)
+    let event_loop = WlServerDirect.display_get_event_loop(display)
+    hostfield_set_WmwlHost_loop(h, event_loop)
+    let compositor_global = WlServerDirect.global_create(
+        display, WlServerDirect.wl_compositor_interface().raw(), 6i32,
+        h, CoreHostSymbols.compositor_bind().raw(),
+    )
+    hostfield_set_WmwlHost_compositor_global(h, compositor_global)
+    let subcompositor_global = WlServerDirect.global_create(
+        display, WlServerDirect.wl_subcompositor_interface().raw(), 1i32,
+        h, CoreHostSymbols.subcompositor_bind().raw(),
+    )
+    hostfield_set_WmwlHost_subcompositor_global(h, subcompositor_global)
+    let shm_global = WlServerDirect.global_create(
+        display, WlServerDirect.wl_shm_interface().raw(), 1i32,
+        h, CoreHostSymbols.shm_bind().raw(),
+    )
+    hostfield_set_WmwlHost_shm_global(h, shm_global)
+    let seat_global = WlServerDirect.global_create(
+        display, WlServerDirect.wl_seat_interface().raw(), 9i32,
+        h, CoreHostSymbols.seat_bind().raw(),
+    )
+    hostfield_set_WmwlHost_seat_global(h, seat_global)
+    let slots = match wl_alloc_zeroed<u8>(DRM_MAX_OUTPUTS * std.mem.size_of<ConnectorSlot>()) {
+        .None => return 0i32,
+        .Some(ptr) => ptr.raw(),
+    }
+    hostfield_set_WmwlHost_connector_slots(h, slots)
+    std.ffi.MutPtr.from_raw<ConnectorSlot>(slots).write(ConnectorSlot {
+        output: WmDrmOutput.zero(), modes: [WmDrmModeInfo.zero(); 32], host: h, global: 0u64, index: 0u64,
+    })
+    let output_global = WlServerDirect.global_create(
+        display, WlServerDirect.wl_output_interface().raw(), 4i32,
+        slots, CoreHostSymbols.output_bind().raw(),
+    )
+    hostfield_set_WmwlHost_output_global(h, output_global)
+    let xdg_wm_base_global = WlServerDirect.global_create(
+        display, WlServerDirect.xdg_wm_base_interface().raw(), 5i32,
+        h, CoreHostSymbols.xdg_wm_base_bind().raw(),
+    )
+    hostfield_set_WmwlHost_xdg_wm_base_global(h, xdg_wm_base_global)
+    let layer_shell_global = WlServerDirect.global_create(
+        display, WlServerDirect.zwlr_layer_shell_v1_interface().raw(), 4i32,
+        h, CoreHostSymbols.layer_shell_bind().raw(),
+    )
+    hostfield_set_WmwlHost_layer_shell_global(h, layer_shell_global)
+    let data_device_manager_global = WlServerDirect.global_create(
+        display, WlServerDirect.wl_data_device_manager_interface().raw(), 3i32,
+        h, CoreHostSymbols.data_device_manager_bind().raw(),
+    )
+    hostfield_set_WmwlHost_data_device_manager_global(h, data_device_manager_global)
+    let primary_selection_global = WlServerDirect.global_create(
+        display,
+        WlServerDirect.zwp_primary_selection_device_manager_v1_interface().raw(),
+        1i32, h, CoreHostSymbols.primary_manager_bind().raw(),
+    )
+    hostfield_set_WmwlHost_primary_selection_global(h, primary_selection_global)
+    let idle_inhibit_global = WlServerDirect.global_create(
+        display, WlServerDirect.zwp_idle_inhibit_manager_v1_interface().raw(),
+        1i32, h, CoreHostSymbols.idle_inhibit_bind().raw(),
+    )
+    hostfield_set_WmwlHost_idle_inhibit_global(h, idle_inhibit_global)
+    let idle_notify_global = WlServerDirect.global_create(
+        display, WlServerDirect.ext_idle_notifier_v1_interface().raw(),
+        1i32, h, CoreHostSymbols.idle_notifier_bind().raw(),
+    )
+    hostfield_set_WmwlHost_idle_notify_global(h, idle_notify_global)
+    let session_lock_global = WlServerDirect.global_create(
+        display, WlServerDirect.ext_session_lock_manager_v1_interface().raw(),
+        1i32, h, CoreHostSymbols.session_lock_bind().raw(),
+    )
+    hostfield_set_WmwlHost_session_lock_global(h, session_lock_global)
+    let screencopy_global = WlServerDirect.global_create(
+        display, WlServerDirect.zwlr_screencopy_manager_v1_interface().raw(),
+        3i32, h, CoreHostSymbols.screencopy_manager_bind().raw(),
+    )
+    hostfield_set_WmwlHost_screencopy_global(h, screencopy_global)
+    let xwayland_shell_global = WlServerDirect.global_create(
+        display, WlServerDirect.xwayland_shell_v1_interface().raw(),
+        1i32, h, CoreHostSymbols.xwayland_shell_bind().raw(),
+    )
+    hostfield_set_WmwlHost_xwayland_shell_global(h, xwayland_shell_global)
+
+    CoreHostModules.wmwl_extra_register(h, display)
+    CoreHostModules.workspace_register(h, display)
+    CoreHostModules.toplevel_icon_register(h)
+    CoreHostModules.wmwl_transient_seat_register(display)
+    CoreHostModules.input_host_register(h)
+    CoreHostModules.input_ext_register(h)
+    CoreHostModules.gestures_register(h, display)
+    CoreHostModules.tablet_register(h)
+    CoreHostModules.text_input_register(h)
+    CoreHostModules.touch_host_register(h)
+    CoreHostModules.desktop_ext_register(h)
+    CoreHostModules.desktop_host_register(h)
+    CoreHostModules.surface_host_register(h)
+    CoreHostModules.xdg_host_register(h)
+    CoreHostModules.bar_host_register(h)
+    CoreHostModules.data_control_register(h)
+    CoreHostModules.toplevel_ext_register(h)
+    CoreHostModules.output_ext_register(h)
+    CoreHostModules.wmwl_gamma_register(h, display)
+    CoreHostModules.image_capture_register(h)
+    if hostfield_get_WmwlHost_nested(h).to_u32() == 0u32 {
+        CoreHostModules.drm_lease_register(h, display)
+    }
+    CoreHostModules.security_context_register(h, display, event_loop)
+    if hostfield_get_WmwlHost_compositor_global(h) == 0u64 ||
+        hostfield_get_WmwlHost_shm_global(h) == 0u64 ||
+        hostfield_get_WmwlHost_seat_global(h) == 0u64 ||
+        hostfield_get_WmwlHost_output_global(h) == 0u64 ||
+        hostfield_get_WmwlHost_xdg_wm_base_global(h) == 0u64 {
+        return 0i32
+    }
+    let mut_sock: u64 = 0u64
+    let mut_added: i32 = -1i32
+    if sock_name != 0u64 && core_read_byte(sock_name, 0u64) != 0u8 {
+        let added = WlServerDirect.display_add_socket(display, sock_name)
+        mut_added = added
+        if added == 0i32 { mut_sock = sock_name }
+    }
+    if mut_added != 0i32 {
+        mut_sock = WlServerDirect.display_add_socket_auto(display)
+    }
+    let socket_addr = hostfield_addr_WmwlHost_socket(h)
+    if mut_sock != 0u64 {
+        core_copy_cstr_bounded(mut_sock, socket_addr, 108u64)
+    } else {
+        core_write_byte(socket_addr, 0u64, 0u8)
+    }
+    1i32
+}
+
+fn core_display_teardown_impl(h: u64) needs { WlHeap,
+    WlServerDirect, CoreHostModules, CoreHostBridge, HostFieldAccessors,
+    std.Unsafe,
+} {
+    let display = hostfield_get_WmwlHost_display(h)
+    if display == 0u64 { return }
+    WlServerDirect.display_destroy_clients(display)
+    let event_loop = hostfield_get_WmwlHost_loop(h)
+    CoreHostModules.security_context_teardown(h, display, event_loop)
+    CoreHostModules.image_capture_teardown(h)
+    CoreHostModules.drm_lease_teardown(h)
+    CoreHostModules.wmwl_gamma_teardown(h)
+    WlServerDirect.display_destroy(display)
+    let slots = hostfield_get_WmwlHost_connector_slots(h)
+    if slots != 0u64 { wl_free_raw(slots) }
+    hostfield_set_WmwlHost_connector_slots(h, 0u64)
+    CoreHostBridge.render_host_teardown(h)
+    hostfield_set_WmwlHost_display(h, 0u64)
+    hostfield_set_WmwlHost_loop(h, 0u64)
+    CoreHostModules.desktop_host_teardown(h)
+    CoreHostModules.surface_host_teardown(h)
+    CoreHostModules.xdg_host_teardown(h)
+    CoreHostModules.data_host_teardown(h)
+    CoreHostModules.output_ext_teardown(h)
+    CoreHostModules.input_ext_teardown(h)
+    CoreHostModules.desktop_ext_teardown(h)
+    CoreHostModules.gestures_teardown(h)
+    CoreHostModules.tablet_teardown(h)
+    CoreHostModules.text_input_teardown(h)
+    CoreHostBridge.dmabuf_teardown(h)
+    CoreHostModules.input_host_teardown(h)
+    CoreHostModules.touch_host_teardown(h)
+    CoreHostBridge.bar_host_teardown(h)
+}
+
+fn core_open_fail_cleanup(h: u64, restore_env: bool) needs {
+    HostFieldAccessors, CoreHostBridge, CoreHostModules, CoreHostGl,
+    CoreHostEgl, WlServerDirect, WlProxyDirect, CoreHostLibc, WlHeap,
+    BloodGlobals, std.Unsafe,
+} {
+    if restore_env {
+        core_child_env_restore_impl()
+    }
+    CoreHostBridge.xwl_shutdown(h)
+    core_host_disconnect_impl(h)
+    core_display_teardown_impl(h)
+    CoreHostBridge.protocols_extra_teardown(h)
+    CoreHostBridge.xkb_teardown(h)
+    core_host_clear_impl(h)
+    core_state_discard()
+}
+
+fn core_cstr_arg_alloc(name_ptr: u64, name_len: u64) -> u64 needs {
+    WlHeap, CoreHostLibc, std.Unsafe,
+} {
+    if name_ptr == 0u64 || name_len == 0u64 { return 0u64 }
+    let n = if name_len < 255u64 { name_len } else { 255u64 }
+    match wl_alloc_zeroed<u8>(256u64) {
+        .None => 0u64,
+        .Some(buf) => {
+            CoreHostLibc.memcpy_raw(buf.raw(), name_ptr, n)
+            buf.write_at(n, 0u8)
+            buf.raw()
+        },
+    }
+}
+
+fn core_alloc_host_for_open() -> u64 needs {
+    WlHeap, HostFieldAccessors, BloodGlobals, CoreHostBridge,
+    CoreHostModules, CoreHostLibc, CoreHostGl, CoreHostEgl,
+    WlServerDirect, WlProxyDirect, std.Unsafe,
+} {
+    let raw = core_state_ensure()
+    if raw == 0u64 { return 0u64 }
+    let st = core_state_read(raw)
+    if st.host != 0u64 {
+        let h = st.host
+        if hostfield_get_WmwlHost_open(h).to_u32() != 0u32 {
+            core_close_impl(h)
+            let raw2 = core_state_ensure()
+            if raw2 == 0u64 { return 0u64 }
+            return core_host_alloc(raw2)
+        }
+        return h
+    }
+    core_host_alloc(raw)
+}
+
+fn core_close_impl(h: u64) needs {
+    HostFieldAccessors, CoreHostBridge, CoreHostModules, CoreHostGl,
+    CoreHostEgl, WlServerDirect, WlProxyDirect, CoreHostLibc, WlHeap,
+    BloodGlobals, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    if hostfield_get_WmwlHost_open(h).to_u32() == 0u32 { return }
+    hostfield_set_WmwlHost_open(h, 0u64)
+    CoreHostBridge.bar_host_teardown(h)
+    CoreHostBridge.xwl_shutdown(h)
+    core_host_disconnect_impl(h)
+    core_display_teardown_impl(h)
+    CoreHostBridge.protocols_extra_teardown(h)
+    CoreHostBridge.xkb_teardown(h)
+    CoreHostBridge.syncobj_teardown(h)
+    CoreHostBridge.wm_selection_clear(h)
+    core_child_env_restore_impl()
+    core_host_clear_impl(h)
+    core_state_discard()
+}
+
+fn core_open_nested_impl(name_ptr: u64, name_len: u64) -> u64 needs {
+    WlServerDirect, WlProxyDirect, CoreHostBridge, CoreHostSymbols,
+    CoreHostModules, CoreHostGl, CoreHostEgl, CoreHostLibc,
+    HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let h = core_alloc_host_for_open()
+    if h == 0u64 { return 0u64 }
+    core_host_reset_impl(h)
+    CoreHostBridge.wmwl_output_mirror_reset()
+    hostfield_set_WmwlHost_nested(h, 1u64)
+    let sock_name = core_cstr_arg_alloc(name_ptr, name_len)
+    let host_display = WlProxyDirect.display_connect(0u64)
+    if host_display == 0u64 {
+        if sock_name != 0u64 { wl_free_raw(sock_name) }
+        core_host_clear_impl(h)
+        core_state_discard()
+        return 0u64
+    }
+    hostfield_set_WmwlHost_host_display(h, host_display)
+    let setup_ok = core_display_setup_impl(h, sock_name)
+    if sock_name != 0u64 { wl_free_raw(sock_name) }
+    if setup_ok == 0i32 {
+        core_open_fail_cleanup(h, true)
+        return 0u64
+    }
+    CoreHostBridge.xkb_init_default(h)
+    let _ = CoreHostBridge.xwl_init(h)
+    hostfield_set_WmwlHost_width(h, host_i32_bits(1280i32))
+    hostfield_set_WmwlHost_height(h, host_i32_bits(720i32))
+    if CoreHostBridge.host_connect(h) == 0i32 {
+        core_open_fail_cleanup(h, false)
+        return 0u64
+    }
+    CoreHostBridge.dmabuf_register_for_card(h, -1i32, 0u64)
+    core_child_env_apply_impl(h)
+    hostfield_set_WmwlHost_open(h, 1u64)
+    h
+}
+
+fn core_open_headless_internal(
+    name_ptr: u64, name_len: u64, width: i32, height: i32,
+    register_dmabuf: bool,
+) -> u64 needs {
+    WlServerDirect, WlProxyDirect, CoreHostBridge, CoreHostSymbols,
+    CoreHostModules, CoreHostGl, CoreHostEgl, CoreHostLibc,
+    HostFieldAccessors, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let h = core_alloc_host_for_open()
+    if h == 0u64 { return 0u64 }
+    core_host_reset_impl(h)
+    CoreHostBridge.wmwl_output_mirror_reset()
+    hostfield_set_WmwlHost_nested(h, 0u64)
+    let w = if width > 0i32 { width } else { 1280i32 }
+    let ht = if height > 0i32 { height } else { 720i32 }
+    hostfield_set_WmwlHost_width(h, host_i32_bits(w))
+    hostfield_set_WmwlHost_height(h, host_i32_bits(ht))
+    let sock_name = core_cstr_arg_alloc(name_ptr, name_len)
+    let setup_ok = core_display_setup_impl(h, sock_name)
+    if sock_name != 0u64 { wl_free_raw(sock_name) }
+    if setup_ok == 0i32 {
+        core_open_fail_cleanup(h, false)
+        return 0u64
+    }
+    if register_dmabuf { CoreHostBridge.dmabuf_register(h) }
+    CoreHostBridge.xkb_init_default(h)
+    let _ = CoreHostBridge.xwl_init(h)
+    hostfield_set_WmwlHost_open(h, 1u64)
+    h
+}
+
+fn core_host_flush_impl(h: u64, submit: u64) -> i32 needs {
+    HostFieldAccessors, WlServerDirect, WlProxyDirect, CoreHostBridge,
+    CoreHostIndirect, CoreHostPolicy, CoreHostLibc, std.Unsafe,
+} {
+    if h == 0u64 { return 0i32 }
+    let was_dirty = hostfield_get_WmwlHost_dirty(h).to_u32() != 0u32
+    let has_host_display = hostfield_get_WmwlHost_host_display(h) != 0u64
+    let plan = core_flush_plan(was_dirty, has_host_display)
+    if (plan & CORE_FLUSH_ACT_PRUNE) != 0u32 {
+        CoreHostBridge.refresh_inhibitors(h)
+        core_activation_tokens_prune_impl(h)
+    }
+    if (plan & CORE_FLUSH_ACT_SYNC) != 0u32 {
+        CoreHostBridge.sync_pump(h)
+        CoreHostBridge.toplevel_icon_sync(h)
+        CoreHostBridge.toplevel_drag_sync(h)
+        CoreHostBridge.cursor_surface_sync(h, 1i32)
+    }
+    let mut_submitted: i32 = 0i32
+    if (plan & CORE_FLUSH_ACT_SUBMIT) != 0u32 && submit != 0u64 {
+        mut_submitted = CoreHostIndirect.call_submit(submit, h)
+    }
+    let sync_blocked =
+        hostfield_get_WmwlHost_sync_blocked(h).to_u32() != 0u32
+    if (core_flush_after_submit(
+        was_dirty, mut_submitted != 0i32, sync_blocked,
+    ) & CORE_FLUSH_ACT_PRESENT) != 0u32 {
+        CoreHostBridge.frame_presented(h)
+    }
+    if (plan & CORE_FLUSH_ACT_FLUSH_CLIENTS) != 0u32 {
+        let display = hostfield_get_WmwlHost_display(h)
+        if display != 0u64 {
+            WlServerDirect.display_flush_clients(display)
+        }
+    }
+    let host_display = hostfield_get_WmwlHost_host_display(h)
+    if (plan & CORE_FLUSH_ACT_FLUSH_HOST) != 0u32 && host_display != 0u64 {
+        let _ = WlProxyDirect.display_flush(host_display)
+    }
+    1i32
+}
+
+fn core_host_pump_events_impl(h: u64) needs {
+    HostFieldAccessors, WlServerDirect, WlProxyDirect, CoreHostBridge,
+    CoreHostPolicy, CoreHostLibc, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let display = hostfield_get_WmwlHost_display(h)
+    let host_display = hostfield_get_WmwlHost_host_display(h)
+    let plan = core_pump_plan(display != 0u64, host_display != 0u64)
+    if (plan & CORE_PUMP_ACT_DISPLAY) != 0u32 {
+        CoreHostBridge.refresh_inhibitors(h)
+        core_activation_tokens_prune_impl(h)
+        core_rt_tick_impl()
+        let event_loop = hostfield_get_WmwlHost_loop(h)
+        if event_loop != 0u64 {
+            let _ = WlServerDirect.event_loop_dispatch(event_loop, 0i32)
+        }
+        CoreHostBridge.toplevel_icon_sync(h)
+        CoreHostBridge.toplevel_drag_sync(h)
+        CoreHostBridge.layer_focus_reconcile(h)
+        CoreHostBridge.xwl_process_pending(h)
+    }
+    if (plan & CORE_PUMP_ACT_FLUSH_HOST) != 0u32 && host_display != 0u64 {
+        let _ = WlProxyDirect.display_flush(host_display)
+    }
+    if (plan & CORE_PUMP_ACT_FLUSH_CLIENTS) != 0u32 && display != 0u64 {
+        WlServerDirect.display_flush_clients(display)
+    }
+}
+
+fn core_rt_tick_impl() needs { WlHeap, BloodGlobals, std.Unsafe } {
+    let raw = core_state_ensure()
+    if raw == 0u64 { return }
+    let st = core_state_read(raw)
+    st.round_trips += 1u64
+    core_state_write(raw, st)
+}
+
+fn core_round_trips_impl() -> u64 needs { BloodGlobals, std.Unsafe } {
+    let raw = core_slot_raw()
+    if raw == 0u64 { return 0u64 }
+    core_state_read(raw).round_trips
+}
+
+fn core_reset_round_trips_impl() needs { BloodGlobals, std.Unsafe } {
+    let raw = core_slot_raw()
+    if raw == 0u64 { return }
+    let st = core_state_read(raw)
+    st.round_trips = 0u64
+    core_state_write(raw, st)
+}
+
+fn core_wmwl_poll_event_impl(handle: u64, mut ev: WmwlEvent) -> i32 needs {
+    HostFieldAccessors, BloodGlobals, WlServerDirect, WlProxyDirect,
+    CoreHostBridge, CoreHostPolicy, CoreHostLibc, WlHeap, std.Unsafe,
+} {
+    let h = core_host_of_impl(handle)
+    if h == 0u64 { return 0i32 }
+    core_host_pump_events_impl(h)
+    core_pop_event_impl(h, mut ev)
+}
+
+fn core_screen_impl(handle: u64, out: u64) -> i32 needs {
+    BloodGlobals, HostFieldAccessors, std.Unsafe,
+} {
+    let h = core_host_of_impl(handle)
+    if h == 0u64 || out == 0u64 { return 0i32 }
+    let (lw, lh) = core_output_logical_size_values(h)
+    hostfield_set_WmwlScreen_width(out, host_i32_bits(lw))
+    hostfield_set_WmwlScreen_height(out, host_i32_bits(lh))
+    1i32
+}
+
+fn core_outputs_impl(handle: u64, out: u64, out_len: u64) -> u32 needs {
+    BloodGlobals, HostFieldAccessors, CoreHostLibc, std.Unsafe,
+} {
+    let h = core_host_of_impl(handle)
+    if h == 0u64 || out == 0u64 || out_len == 0u64 { return 0u32 }
+    core_zero_bytes(out, hostfield_size_WmwlOutput())
+    let name_addr = hostfield_addr_WmwlOutput_name(out)
+    if hostfield_get_WmwlHost_drm_output_active(h).to_u32() != 0u32 {
+        core_output_copy_name(
+            name_addr, hostfield_addr_WmwlHost_drm_output_name(h), 31u64,
+        )
+    } else {
+        core_copy_bytes(name_addr, std.ffi.CStr.as_ptr(c"WL-1"), 5u64)
+    }
+    hostfield_set_WmwlOutput_x(out, hostfield_get_WmwlHost_output_x(h))
+    hostfield_set_WmwlOutput_y(out, hostfield_get_WmwlHost_output_y(h))
+    hostfield_set_WmwlOutput_w(out, hostfield_get_WmwlHost_width(h))
+    hostfield_set_WmwlOutput_h(out, hostfield_get_WmwlHost_height(h))
+    hostfield_set_WmwlOutput_connected(out, 1u64)
+    let enabled = hostfield_get_WmwlHost_output_enabled(h).to_u32() != 0u32
+    hostfield_set_WmwlOutput_active(out, if enabled { 1u64 } else { 0u64 })
+    hostfield_set_WmwlOutput_primary(out, 1u64)
+    let refresh = output_refresh_wire(
+        core_u32(hostfield_get_WmwlHost_output_refresh(h)),
+    )
+    hostfield_set_WmwlOutput_refresh_milli(out, refresh.to_u64())
+    hostfield_set_WmwlOutput_transform(out, hostfield_get_WmwlHost_output_transform(h))
+    hostfield_set_WmwlOutput_scale_milli(out, core_output_scale_milli_u32(h).to_u64())
+    1u32
+}
+
+fn core_test_child_env_impl(handle: u64) -> i32 needs {
+    BloodGlobals, HostFieldAccessors, CoreHostLibc, std.Unsafe,
+} {
+    let h = core_host_of_impl(handle)
+    if h == 0u64 { return 0i32 }
+    let socket_addr = hostfield_addr_WmwlHost_socket(h)
+    if core_read_byte(socket_addr, 0u64) == 0u8 { return 0i32 }
+    let wl = CoreHostLibc.getenv_raw(std.ffi.CStr.as_ptr(c"WAYLAND_DISPLAY"))
+    if wl == 0u64 || !core_cstr_eq(wl, socket_addr) { return 0i32 }
+    let xd = CoreHostLibc.getenv_raw(std.ffi.CStr.as_ptr(c"DISPLAY"))
+    let xwl = hostfield_addr_WmwlHost_xwl(h)
+    let available = hostfield_get_Xwl_available(xwl).to_u32() != 0u32
+    let disp_num = core_i32(hostfield_get_Xwl_display_number(xwl))
+    if available && disp_num >= 0i32 {
+        let want: [u8; 32] = [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ]
+        let pos: u64 = 0u64
+        want[pos] = 58u8
+        pos += 1u64
+        let v = disp_num.to_u32()
+        if v == 0u32 {
+            want[pos] = 48u8
+            pos += 1u64
+        } else {
+            let digits: [u8; 16] = [0u8; 16]
+            let n: u64 = 0u64
+            let left = v
+            while left > 0u32 && n < 16u64 {
+                digits[n] = 48u8 + (left % 10u32).to_u8()
+                n += 1u64
+                left = left / 10u32
+            }
+            let idx = n
+            while idx > 0u64 {
+                idx -= 1u64
+                want[pos] = digits[idx]
+                pos += 1u64
+            }
+        }
+        want[pos] = 0u8
+        if xd == 0u64 || !core_cstr_eq_bytes(xd, want, pos) { return 0i32 }
+    } else if xd != 0u64 {
+        return 0i32
+    }
+    1i32
+}

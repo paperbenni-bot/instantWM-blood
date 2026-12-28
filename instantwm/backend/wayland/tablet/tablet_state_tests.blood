@@ -1,0 +1,1434 @@
+namespace instantwm
+
+// Verification models and direct tests for backend/wayland/tablet/tablet_state.blood.
+// Model bounds:
+// - TabletLifecycleModel: one generic tablet object with used/announced/
+//   removed bits, init/announce/done/remove and seat-bind duplicate checks;
+//   descriptor plans, version clamps and fixed slot capacities are direct
+//   tested. Live wl_resource/wl_client refs and wl_lists stay in C.
+// - TabletToolModel: one tool with proximity/pending/focus on two client/
+//   surface tokens, down/up/events, focus/resource loss and removal; tablet
+//   index fixed at 0, coordinates/serials and wire sends stay in C.
+// - TabletPadModel: one pad with focus on two tokens, ring/strip source and
+//   active state, dial delta/frame, mode, button, focus/resource loss and
+//   removal; fixed source values and no libinput devices.
+// - TabletCursorModel: one tool's cursor request gating across proximity,
+//   serial, ownership, role, other-tool ownership and pointer-current paths;
+//   live surface role assignment and protocol errors stay in C.
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct TabletLifecycleModelState {
+    pub used: bool,
+    pub announced: bool,
+    pub removed: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum TabletLifecycleModelAction {
+    Init,
+    Announce(bool),
+    Done,
+    Remove,
+    SeatBind(bool, bool),
+}
+
+@derive(std.Copy)
+pub struct TabletLifecycleModel {}
+
+fn lifecycle_model_prod(state: TabletLifecycleModelState) -> TabletLifecycleState {
+    TabletLifecycleState {
+        used: if state.used { 1u32 } else { 0u32 },
+        announced: if state.announced { 1u32 } else { 0u32 },
+        removed: if state.removed { 1u32 } else { 0u32 },
+        pad: 0u32,
+    }
+}
+
+impl verify.Model<TabletLifecycleModelState, TabletLifecycleModelAction> for TabletLifecycleModel {
+    fn init(_model: Self, mut out: Vec<TabletLifecycleModelState>) {
+        out.push(TabletLifecycleModelState {
+            used: false, announced: false, removed: false, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, _state: TabletLifecycleModelState,
+        mut out: Vec<TabletLifecycleModelAction>,
+    ) {
+        out.push(TabletLifecycleModelAction.Init)
+        out.push(TabletLifecycleModelAction.Announce(false))
+        out.push(TabletLifecycleModelAction.Announce(true))
+        out.push(TabletLifecycleModelAction.Done)
+        out.push(TabletLifecycleModelAction.Remove)
+        for bound in [false, true] {
+            for added_only in [false, true] {
+                out.push(TabletLifecycleModelAction.SeatBind(bound, added_only))
+            }
+        }
+    }
+
+    fn step(
+        _model: Self, state: TabletLifecycleModelState,
+        action: TabletLifecycleModelAction,
+    ) -> Option<TabletLifecycleModelState> {
+        let expected = state
+        let expected_actions: u32 = TABLET_OBJ_ACT_NONE
+        let event: u32 = TABLET_OBJ_EV_INIT
+        let added_only: bool = false
+        let direct_bind = false
+        let bound_arg = false
+        let added_arg = false
+        match action {
+            .Init => {
+                expected.used = true
+                expected.announced = false
+                expected.removed = false
+                event = TABLET_OBJ_EV_INIT
+            },
+            .Announce(arg) => {
+                event = TABLET_OBJ_EV_ANNOUNCE
+                added_only = arg
+                if state.used && !state.removed {
+                    expected_actions = TABLET_OBJ_ACT_LIST
+                    if !arg { expected.announced = true }
+                }
+            },
+            .Done => {
+                event = TABLET_OBJ_EV_DONE
+                if state.used && !state.removed {
+                    expected_actions = TABLET_OBJ_ACT_SEND_DONE
+                    if !state.announced {
+                        expected.announced = true
+                        expected_actions |= TABLET_OBJ_ACT_LIST
+                    }
+                }
+            },
+            .Remove => {
+                event = TABLET_OBJ_EV_REMOVE
+                if state.used && !state.removed {
+                    expected.removed = true
+                    expected_actions = TABLET_OBJ_ACT_SEND_REMOVED
+                }
+            },
+            .SeatBind(bound, added) => {
+                direct_bind = true
+                bound_arg = bound
+                added_arg = added
+            },
+        }
+        let prod = lifecycle_model_prod(state)
+        let mismatch = if direct_bind {
+            let got = tablet_seat_bind(prod, bound_arg, added_arg)
+            let want = if !state.used || state.removed || bound_arg
+                || (!added_arg && !state.announced) {
+                TABLET_BIND_ACT_NONE
+            } else if added_arg {
+                TABLET_BIND_ACT_CREATE | TABLET_BIND_ACT_ADDED
+            } else {
+                TABLET_BIND_ACT_CREATE | TABLET_BIND_ACT_ADDED
+                    | TABLET_BIND_ACT_DESCRIPTOR
+            }
+            got != want
+        } else {
+            let (actual, actions) = tablet_lifecycle_transition(prod, event, added_only)
+            actual.used != (if expected.used { 1u32 } else { 0u32 })
+                || actual.announced != (if expected.announced { 1u32 } else { 0u32 })
+                || actual.removed != (if expected.removed { 1u32 } else { 0u32 })
+                || actions != expected_actions
+        }
+        .Some(TabletLifecycleModelState {
+            used: expected.used,
+            announced: expected.announced,
+            removed: expected.removed,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: TabletLifecycleModelState, mut broken: Vec<verify.FailureId>) {
+        let shape_ok = state.used || (!state.announced && !state.removed)
+        if state.invalid || !shape_ok {
+            broken.push(verify.FailureId.invariant(
+                "tablet_lifecycle", verify.FailureKind.Custom("object-lifecycle"),
+            ))
+        }
+    }
+}
+
+test "tablet lifecycle, capacities, versions and descriptors use Blood policy" {
+    let spec = verify.spec<TabletLifecycleModel, TabletLifecycleModelState, TabletLifecycleModelAction>(
+        TabletLifecycleModel {},
+    )
+    let space = spec.explore(.{ name: "tablet_lifecycle" })
+    assert space.is_exhausted() && space.states_len() == 5u64
+
+    // Fixed slot capacities: four tablets, eight tools, four pads, 32 group
+    // buttons.
+    assert tablet_slot_index(0u32, TABLET_MAX_DEVICES) == 0i32
+    assert tablet_slot_index(3u32, TABLET_MAX_DEVICES) == 3i32
+    assert tablet_slot_index(4u32, TABLET_MAX_DEVICES) == -1i32
+    assert tablet_slot_index(7u32, TABLET_MAX_TOOLS) == 7i32
+    assert tablet_slot_index(8u32, TABLET_MAX_TOOLS) == -1i32
+    assert tablet_slot_index(3u32, TABLET_MAX_PADS) == 3i32
+    assert tablet_slot_index(4u32, TABLET_MAX_PADS) == -1i32
+    assert tablet_group_button_slot(0u32) == 0i32
+    assert tablet_group_button_slot(31u32) == 31i32
+    assert tablet_group_button_slot(32u32) == -1i32
+
+    // Version clamps and since-2 event gates.
+    assert tablet_manager_version(0u32) == 0u32
+    assert tablet_manager_version(1u32) == 1u32
+    assert tablet_manager_version(2u32) == 2u32
+    assert tablet_manager_version(9u32) == 2u32
+    assert tablet_parent_version(0u32) == 1u32
+    assert tablet_parent_version(1u32) == 1u32
+    assert tablet_parent_version(7u32) == 2u32
+    assert tablet_child_version(1u32) == 1u32
+    assert tablet_child_version(5u32) == 2u32
+    assert !tablet_bustype_visible(1u32)
+    assert tablet_bustype_visible(2u32)
+    assert !tablet_dial_visible(true, 1u32)
+    assert !tablet_dial_visible(false, 2u32)
+    assert tablet_dial_visible(true, 2u32)
+    assert tablet_button_state(false) == TABLET_BUTTON_RELEASED
+    assert tablet_button_state(true) == TABLET_BUTTON_PRESSED
+    assert TABLET_BUTTON_PRESSED == 1u32
+
+    // Lifecycle transitions: announce added-only leaves announced clear until
+    // done; done announces new seats once; remove is single-shot.
+    let l0 = TabletLifecycleState.empty()
+    let (l1, a1) = tablet_lifecycle_transition(l0, TABLET_OBJ_EV_INIT, false)
+    assert a1 == TABLET_OBJ_ACT_NONE && l1.used == 1u32
+    let (l2, a2) = tablet_lifecycle_transition(l1, TABLET_OBJ_EV_ANNOUNCE, true)
+    assert a2 == TABLET_OBJ_ACT_LIST && l2.announced == 0u32
+    let (l3, a3) = tablet_lifecycle_transition(l2, TABLET_OBJ_EV_DONE, false)
+    assert a3 == (TABLET_OBJ_ACT_SEND_DONE | TABLET_OBJ_ACT_LIST)
+    assert l3.announced == 1u32
+    let (l4, a4) = tablet_lifecycle_transition(l3, TABLET_OBJ_EV_REMOVE, false)
+    assert a4 == TABLET_OBJ_ACT_SEND_REMOVED && l4.removed == 1u32
+    let (l5, a5) = tablet_lifecycle_transition(l4, TABLET_OBJ_EV_REMOVE, false)
+    assert l5 == l4 && a5 == TABLET_OBJ_ACT_NONE
+    let (l6, a6) = tablet_lifecycle_transition(l4, TABLET_OBJ_EV_DONE, false)
+    assert l6 == l4 && a6 == TABLET_OBJ_ACT_NONE
+
+    // Seat bind creates one object per client and skips duplicates/removed.
+    assert tablet_seat_bind(l3, false, false)
+        == (TABLET_BIND_ACT_CREATE | TABLET_BIND_ACT_ADDED | TABLET_BIND_ACT_DESCRIPTOR)
+    assert tablet_seat_bind(l3, false, true)
+        == (TABLET_BIND_ACT_CREATE | TABLET_BIND_ACT_ADDED)
+    assert tablet_seat_bind(l2, false, false) == TABLET_BIND_ACT_NONE
+    assert tablet_seat_bind(l2, false, true)
+        == (TABLET_BIND_ACT_CREATE | TABLET_BIND_ACT_ADDED)
+    assert tablet_seat_bind(l3, true, false) == TABLET_BIND_ACT_NONE
+    assert tablet_seat_bind(l4, false, false) == TABLET_BIND_ACT_NONE
+
+    // Device descriptor gating: bustype appears only on version 2.
+    let dev = TabletDeviceState.empty()
+    dev.obj.used = 1u32
+    dev.has_name = 1u32
+    dev.has_vid = 1u32
+    dev.has_path = 1u32
+    dev.has_bustype = 1u32
+    let dev_v1 = tablet_device_descriptor_plan(dev, 1u32)
+    assert (dev_v1 & TABLET_DEV_DESC_NAME) != 0u32
+    assert (dev_v1 & TABLET_DEV_DESC_ID) != 0u32
+    assert (dev_v1 & TABLET_DEV_DESC_PATH) != 0u32
+    assert (dev_v1 & TABLET_DEV_DESC_BUSTYPE) == 0u32
+    assert (dev_v1 & TABLET_DEV_DESC_DONE) != 0u32
+    let dev_v2 = tablet_device_descriptor_plan(dev, 2u32)
+    assert (dev_v2 & TABLET_DEV_DESC_BUSTYPE) != 0u32
+    dev.obj.removed = 1u32
+    assert tablet_device_descriptor_plan(dev, 2u32) == 0u32
+
+    // Tool descriptor plan reports type/serial/wacom and only protocol
+    // capabilities 1..6 (bits 0 and 7+ in the host mask are not described).
+    let tool = TabletToolState.empty()
+    tool.obj.used = 1u32
+    tool.has_type = 1u32
+    tool.has_serial = 1u32
+    tool.has_wacom = 1u32
+    tool.caps_mask = (1u32 << 1u32) | (1u32 << 6u32)
+        | (1u32 << 0u32) | (1u32 << 7u32)
+    let tp = tablet_tool_descriptor_plan(tool)
+    assert (tp & TABLET_TOOL_DESC_TYPE) != 0u32
+    assert (tp & TABLET_TOOL_DESC_SERIAL) != 0u32
+    assert (tp & TABLET_TOOL_DESC_WACOM) != 0u32
+    assert (tp & TABLET_TOOL_DESC_DONE) != 0u32
+    assert (tp & (1u32 << (TABLET_TOOL_DESC_CAP_SHIFT + 1u32))) != 0u32
+    assert (tp & (1u32 << (TABLET_TOOL_DESC_CAP_SHIFT + 6u32))) != 0u32
+    assert (tp & (1u32 << (TABLET_TOOL_DESC_CAP_SHIFT + 0u32))) == 0u32
+    assert (tp & (1u32 << (TABLET_TOOL_DESC_CAP_SHIFT + 7u32))) == 0u32
+
+    // Pad descriptor plan gates dial on version 2 and pads always announce a
+    // group with done events.
+    let pad = TabletPadState.empty()
+    pad.obj.used = 1u32
+    pad.has_path = 1u32
+    pad.has_buttons = 1u32
+    pad.has_ring = 1u32
+    pad.has_strip = 1u32
+    pad.has_dial = 1u32
+    let pad_v1 = tablet_pad_descriptor_plan(pad, 1u32)
+    assert (pad_v1 & TABLET_PAD_DESC_GROUP) != 0u32
+    assert (pad_v1 & TABLET_PAD_DESC_GROUP_DONE) != 0u32
+    assert (pad_v1 & TABLET_PAD_DESC_PAD_DONE) != 0u32
+    assert (pad_v1 & TABLET_PAD_DESC_PATH) != 0u32
+    assert (pad_v1 & TABLET_PAD_DESC_BUTTONS) != 0u32
+    assert (pad_v1 & TABLET_PAD_DESC_RING) != 0u32
+    assert (pad_v1 & TABLET_PAD_DESC_STRIP) != 0u32
+    assert (pad_v1 & TABLET_PAD_DESC_DIAL) == 0u32
+    let pad_v2 = tablet_pad_descriptor_plan(pad, 2u32)
+    assert (pad_v2 & TABLET_PAD_DESC_DIAL) != 0u32
+    pad.obj.removed = 1u32
+    assert tablet_pad_descriptor_plan(pad, 2u32) == 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Tool proximity/focus model
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct TabletToolModelState {
+    pub removed: bool,
+    pub proximity: bool,
+    pub pending: bool,
+    pub focus: u32,
+    pub tip_down: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum TabletToolModelAction {
+    ProximityIn(u32),
+    Motion(u32),
+    ProximityOut,
+    ParentProximityIn,
+    Down(bool),
+    Up,
+    EventFrame,
+    FocusGone(u32),
+    ResourceGone(u32, bool),
+    Remove,
+}
+
+@derive(std.Copy)
+pub struct TabletToolModel {}
+
+fn tool_model_prod(state: TabletToolModelState) -> TabletToolState {
+    let prod = TabletToolState.empty()
+    let obj = TabletLifecycleState.empty()
+    obj.used = 1u32
+    obj.announced = 1u32
+    obj.removed = if state.removed { 1u32 } else { 0u32 }
+    prod.obj = obj
+    prod.proximity = if state.proximity { 1u32 } else { 0u32 }
+    prod.proximity_pending = if state.pending { 1u32 } else { 0u32 }
+    prod.focus_surface_id = state.focus
+    prod.focus_client = state.focus.to_u64()
+    prod.tip_down = if state.tip_down { 1u32 } else { 0u32 }
+    prod
+}
+
+impl verify.Model<TabletToolModelState, TabletToolModelAction> for TabletToolModel {
+    fn init(_model: Self, mut out: Vec<TabletToolModelState>) {
+        out.push(TabletToolModelState {
+            removed: false, proximity: false, pending: false,
+            focus: 0u32, tip_down: false, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, _state: TabletToolModelState,
+        mut out: Vec<TabletToolModelAction>,
+    ) {
+        for target in 0u32..3u32 {
+            out.push(TabletToolModelAction.ProximityIn(target))
+            out.push(TabletToolModelAction.Motion(target))
+        }
+        out.push(TabletToolModelAction.ProximityOut)
+        out.push(TabletToolModelAction.ParentProximityIn)
+        out.push(TabletToolModelAction.Down(false))
+        out.push(TabletToolModelAction.Down(true))
+        out.push(TabletToolModelAction.Up)
+        out.push(TabletToolModelAction.EventFrame)
+        for surface in 1u32..3u32 {
+            out.push(TabletToolModelAction.FocusGone(surface))
+            for remaining in [false, true] {
+                out.push(TabletToolModelAction.ResourceGone(surface, remaining))
+            }
+        }
+        out.push(TabletToolModelAction.Remove)
+    }
+
+    fn step(
+        _model: Self, state: TabletToolModelState,
+        action: TabletToolModelAction,
+    ) -> Option<TabletToolModelState> {
+        let expected = state
+        let expected_actions: u32 = TABLET_TOOL_ACT_NONE
+        let event: u32 = TABLET_TOOL_EV_PROXIMITY_OUT
+        let arg: u32 = 0u32
+        let target_id: u32 = 0u32
+        let target_client: u64 = 0u64
+        let flags: u32 = 0u32
+        match action {
+            .ProximityIn(target) => {
+                event = TABLET_TOOL_EV_PROXIMITY_IN
+                target_id = target
+                target_client = target.to_u64()
+                if target != 0u32 { flags = 1u32 }
+                if !state.removed {
+                    if target == 0u32 {
+                        if state.proximity {
+                            expected_actions = TABLET_TOOL_ACT_SEND_PROX_OUT
+                        }
+                        expected.proximity = false
+                        expected.pending = true
+                        expected.focus = 0u32
+                        expected.tip_down = false
+                    } else {
+                        let same = state.proximity && state.focus == target
+                        expected_actions = TABLET_TOOL_ACT_SEND_PROX_IN
+                        if state.proximity && !same {
+                            expected_actions |= TABLET_TOOL_ACT_SEND_PROX_OUT
+                        }
+                        expected.proximity = true
+                        expected.pending = false
+                        expected.focus = target
+                        if !same { expected.tip_down = false }
+                    }
+                }
+            },
+            .Motion(target) => {
+                event = TABLET_TOOL_EV_MOTION
+                target_id = target
+                target_client = target.to_u64()
+                if target != 0u32 { flags = 1u32 }
+                if !state.removed {
+                    if state.pending {
+                        if target != 0u32 {
+                            expected_actions = TABLET_TOOL_ACT_SEND_PROX_IN
+                            expected.pending = false
+                            expected.proximity = true
+                            expected.focus = target
+                            expected.tip_down = false
+                        }
+                    } else if state.proximity {
+                        if target == 0u32 {
+                            expected_actions = TABLET_TOOL_ACT_SEND_PROX_OUT
+                            expected.proximity = false
+                            expected.pending = false
+                            expected.focus = 0u32
+                            expected.tip_down = false
+                        } else if state.focus != target {
+                            expected_actions = TABLET_TOOL_ACT_SEND_PROX_OUT
+                                | TABLET_TOOL_ACT_SEND_PROX_IN
+                            expected.proximity = true
+                            expected.focus = target
+                            expected.tip_down = false
+                        } else {
+                            expected_actions = TABLET_TOOL_ACT_SEND_MOTION
+                        }
+                    }
+                }
+            },
+            .ProximityOut => {
+                event = TABLET_TOOL_EV_PROXIMITY_OUT
+                if !state.removed {
+                    if state.proximity {
+                        expected_actions = TABLET_TOOL_ACT_SEND_PROX_OUT
+                        expected.proximity = false
+                        expected.pending = false
+                        expected.focus = 0u32
+                        expected.tip_down = false
+                    } else if state.pending {
+                        expected.pending = false
+                    }
+                }
+            },
+            .ParentProximityIn => {
+                event = TABLET_TOOL_EV_PARENT_PROX_IN
+                if !state.removed {
+                    expected.pending = true
+                    expected.proximity = false
+                    expected.focus = 0u32
+                    expected.tip_down = false
+                    if state.proximity {
+                        expected_actions = TABLET_TOOL_ACT_SEND_PROX_OUT
+                    }
+                }
+            },
+            .Down(unlocked) => {
+                event = TABLET_TOOL_EV_DOWN
+                if unlocked { flags = 1u32 }
+                if !state.removed && state.proximity {
+                    expected.tip_down = true
+                    expected_actions = TABLET_TOOL_ACT_SEND_DOWN
+                    if unlocked {
+                        expected_actions |= TABLET_TOOL_ACT_SEND_ACTIVE_WINDOW
+                    }
+                }
+            },
+            .Up => {
+                event = TABLET_TOOL_EV_UP
+                if !state.removed && state.proximity {
+                    expected.tip_down = false
+                    expected_actions = TABLET_TOOL_ACT_SEND_UP
+                }
+            },
+            .EventFrame => {
+                event = TABLET_TOOL_EV_EVENT
+                arg = 7u32
+                if !state.removed && state.proximity {
+                    expected_actions = TABLET_TOOL_ACT_SEND_EVENT
+                }
+            },
+            .FocusGone(surface) => {
+                event = TABLET_TOOL_EV_FOCUS_GONE
+                arg = surface
+                if !state.removed && state.proximity && state.focus == surface {
+                    expected_actions = TABLET_TOOL_ACT_SEND_PROX_OUT
+                    expected.proximity = false
+                    expected.pending = false
+                    expected.focus = 0u32
+                    expected.tip_down = false
+                }
+            },
+            .ResourceGone(client, remaining) => {
+                event = TABLET_TOOL_EV_RESOURCE_GONE
+                target_client = client.to_u64()
+                if remaining { flags = 1u32 }
+                if !state.removed && state.proximity && state.focus == client
+                    && !remaining {
+                    expected_actions = TABLET_TOOL_ACT_CLEAR_FOCUS
+                    expected.proximity = false
+                    expected.pending = false
+                    expected.focus = 0u32
+                    expected.tip_down = false
+                }
+            },
+            .Remove => {
+                event = TABLET_TOOL_EV_REMOVE
+                if !state.removed {
+                    expected.removed = true
+                    expected_actions = TABLET_TOOL_ACT_SEND_REMOVED
+                    if state.proximity {
+                        expected_actions |= TABLET_TOOL_ACT_SEND_PROX_OUT
+                    }
+                    expected.proximity = false
+                    expected.pending = false
+                    expected.focus = 0u32
+                    expected.tip_down = false
+                }
+            },
+        }
+        let prod = tool_model_prod(state)
+        let (actual, actions) = tablet_tool_transition(
+            prod, event, arg, target_id, target_client, flags,
+        )
+        let mismatch = actions != expected_actions
+            || actual.obj.removed != (if expected.removed { 1u32 } else { 0u32 })
+            || (actual.proximity != 0u32) != expected.proximity
+            || (actual.proximity_pending != 0u32) != expected.pending
+            || actual.focus_surface_id != expected.focus
+            || actual.focus_client != expected.focus.to_u64()
+            || (actual.tip_down != 0u32) != expected.tip_down
+        .Some(TabletToolModelState {
+            removed: expected.removed,
+            proximity: expected.proximity,
+            pending: expected.pending,
+            focus: expected.focus,
+            tip_down: expected.tip_down,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: TabletToolModelState, mut broken: Vec<verify.FailureId>) {
+        let focus_ok = (state.focus != 0u32) == state.proximity
+        let shape_ok = !state.invalid && !(state.proximity && state.pending)
+            && !(state.tip_down && !state.proximity)
+            && !(state.removed && (state.proximity || state.pending || state.focus != 0u32))
+            && focus_ok
+        if !shape_ok {
+            broken.push(verify.FailureId.invariant(
+                "tablet_tool", verify.FailureKind.Custom("proximity-focus"),
+            ))
+        }
+    }
+}
+
+test "tablet tool proximity, focus loss and stale resource transitions" {
+    let spec = verify.spec<TabletToolModel, TabletToolModelState, TabletToolModelAction>(
+        TabletToolModel {},
+    )
+    let space = spec.explore(.{ name: "tablet_tool_proximity" })
+    assert space.is_exhausted() && space.states_len() == 7u64
+
+    // Begin -> update focus -> down/up -> leave; focus loss; resource loss;
+    // and stale events after removal.
+    let s0 = TabletToolState.empty()
+    let obj0 = TabletLifecycleState.empty()
+    obj0.used = 1u32
+    obj0.announced = 1u32
+    s0.obj = obj0
+    let (s1, a1) = tablet_tool_transition(
+        s0, TABLET_TOOL_EV_PROXIMITY_IN, 3u32, 11u32, 101u64, 1u32,
+    )
+    assert a1 == TABLET_TOOL_ACT_SEND_PROX_IN
+    assert s1.proximity == 1u32 && s1.focus_surface_id == 11u32
+    assert s1.focus_client == 101u64
+    assert s1.tablet_idx == 3i32
+    let (s2, a2) = tablet_tool_transition(
+        s1, TABLET_TOOL_EV_SET_SERIAL, 77u32, 0u32, 0u64, 0u32,
+    )
+    assert a2 == TABLET_TOOL_ACT_NONE && s2.proximity_serial == 77u32
+    let (s3, a3) = tablet_tool_transition(
+        s2, TABLET_TOOL_EV_MOTION, 0u32, 11u32, 101u64, 1u32,
+    )
+    assert a3 == TABLET_TOOL_ACT_SEND_MOTION && s3.focus_surface_id == 11u32
+    let (s4, a4) = tablet_tool_transition(
+        s3, TABLET_TOOL_EV_MOTION, 0u32, 22u32, 202u64, 1u32,
+    )
+    assert a4 == (TABLET_TOOL_ACT_SEND_PROX_OUT | TABLET_TOOL_ACT_SEND_PROX_IN)
+    assert s4.focus_surface_id == 22u32 && s4.focus_client == 202u64
+    let (s5, a5) = tablet_tool_transition(
+        s4, TABLET_TOOL_EV_DOWN, 0u32, 0u32, 0u64, 1u32,
+    )
+    assert a5 == (TABLET_TOOL_ACT_SEND_DOWN | TABLET_TOOL_ACT_SEND_ACTIVE_WINDOW)
+    assert s5.tip_down == 1u32
+    let (s6, a6) = tablet_tool_transition(
+        s5, TABLET_TOOL_EV_UP, 0u32, 0u32, 0u64, 0u32,
+    )
+    assert a6 == TABLET_TOOL_ACT_SEND_UP && s6.tip_down == 0u32
+    let (s7, a7) = tablet_tool_transition(
+        s6, TABLET_TOOL_EV_FOCUS_GONE, 22u32, 0u32, 0u64, 0u32,
+    )
+    assert a7 == TABLET_TOOL_ACT_SEND_PROX_OUT
+    assert s7.proximity == 0u32 && s7.focus_surface_id == 0u32
+    let (s8, a8) = tablet_tool_transition(
+        s7, TABLET_TOOL_EV_EVENT, 7u32, 0u32, 0u64, 0u32,
+    )
+    assert a8 == TABLET_TOOL_ACT_NONE
+    let (s9, a9) = tablet_tool_transition(
+        s7, TABLET_TOOL_EV_UP, 0u32, 0u32, 0u64, 0u32,
+    )
+    assert a9 == TABLET_TOOL_ACT_NONE
+
+    // Pending proximity: out sends no bogus prox_out; motion to a target
+    // begins proximity and motion before begin sends nothing.
+    let (p0, _) = tablet_tool_transition(
+        s0, TABLET_TOOL_EV_SET_ATTR, TABLET_TOOL_ATTR_TYPE, 0u32, 0u64, 0u32,
+    )
+    assert p0.has_type == 1u32
+    let (p1, pa1) = tablet_tool_transition(
+        p0, TABLET_TOOL_EV_PROXIMITY_IN, 0u32, 0u32, 0u64, 0u32,
+    )
+    assert pa1 == TABLET_TOOL_ACT_NONE && p1.proximity_pending == 1u32
+    let (p2, pa2) = tablet_tool_transition(
+        p1, TABLET_TOOL_EV_PROXIMITY_OUT, 0u32, 0u32, 0u64, 0u32,
+    )
+    assert pa2 == TABLET_TOOL_ACT_NONE && p2.proximity_pending == 0u32
+    let (p3, pa3) = tablet_tool_transition(
+        p1, TABLET_TOOL_EV_MOTION, 0u32, 0u32, 0u64, 0u32,
+    )
+    assert pa3 == TABLET_TOOL_ACT_NONE && p3.proximity_pending == 1u32
+    let (p4, pa4) = tablet_tool_transition(
+        p1, TABLET_TOOL_EV_MOTION, 0u32, 11u32, 101u64, 1u32,
+    )
+    assert pa4 == TABLET_TOOL_ACT_SEND_PROX_IN
+    assert p4.proximity == 1u32 && p4.focus_surface_id == 11u32
+
+    // Resource loss clears focus only when no tool resource remains for the
+    // focused client; a fresh resource must receive a new proximity_in.
+    let (r1, ra1) = tablet_tool_transition(
+        s2, TABLET_TOOL_EV_RESOURCE_GONE, 0u32, 0u32, 101u64, 1u32,
+    )
+    assert ra1 == TABLET_TOOL_ACT_NONE && r1.proximity == 1u32
+    let (r2, ra2) = tablet_tool_transition(
+        s2, TABLET_TOOL_EV_RESOURCE_GONE, 0u32, 0u32, 101u64, 0u32,
+    )
+    assert ra2 == TABLET_TOOL_ACT_CLEAR_FOCUS && r2.proximity == 0u32
+    let (r3, ra3) = tablet_tool_transition(
+        r2, TABLET_TOOL_EV_MOTION, 0u32, 11u32, 101u64, 1u32,
+    )
+    assert ra3 == TABLET_TOOL_ACT_NONE
+
+    // Remove emits proximity_out before removed once and suppresses later
+    // capabilities, attributes and events.
+    let (d1, da1) = tablet_tool_transition(
+        s2, TABLET_TOOL_EV_REMOVE, 0u32, 0u32, 0u64, 0u32,
+    )
+    assert da1 == (TABLET_TOOL_ACT_SEND_PROX_OUT | TABLET_TOOL_ACT_SEND_REMOVED)
+    assert d1.obj.removed == 1u32 && d1.proximity == 0u32
+    let (d2, da2) = tablet_tool_transition(
+        d1, TABLET_TOOL_EV_ADD_CAP, 1u32, 0u32, 0u64, 0u32,
+    )
+    assert da2 == TABLET_TOOL_ACT_NONE
+    let (d3, da3) = tablet_tool_transition(
+        d1, TABLET_TOOL_EV_REMOVE, 0u32, 0u32, 0u64, 0u32,
+    )
+    assert da3 == TABLET_TOOL_ACT_NONE && d3 == d1
+
+    // Capability add gates cap >= 32.
+    let (c1, ca1) = tablet_tool_transition(
+        s0, TABLET_TOOL_EV_ADD_CAP, 32u32, 0u32, 0u64, 0u32,
+    )
+    assert ca1 == TABLET_TOOL_ACT_NONE && c1.caps_mask == 0u32
+    let (c2, ca2) = tablet_tool_transition(
+        s0, TABLET_TOOL_EV_ADD_CAP, 4u32, 0u32, 0u64, 0u32,
+    )
+    assert ca2 == TABLET_TOOL_ACT_SEND_CAP
+    assert (c2.caps_mask & (1u32 << 4u32)) != 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Pad source/focus model
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct TabletPadModelState {
+    pub focus: u32,
+    pub ring_active: bool,
+    pub ring_source: u32,
+    pub strip_active: bool,
+    pub strip_source: u32,
+    pub dial_active: bool,
+    pub mode: u32,
+    pub removed: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum TabletPadModelAction {
+    Enter(u32, bool),
+    Leave(bool),
+    FocusGone(u32),
+    ResourceGone(u32, bool),
+    Remove,
+    Button,
+    Mode(u32),
+    RingSource(u32),
+    RingPosition,
+    RingStop,
+    RingFrame,
+    StripSource,
+    StripPosition,
+    StripStop,
+    StripFrame,
+    DialDelta(i32),
+    DialFrame,
+}
+
+@derive(std.Copy)
+pub struct TabletPadModel {}
+
+fn pad_model_prod(state: TabletPadModelState) -> TabletPadState {
+    let prod = TabletPadState.empty()
+    let obj = TabletLifecycleState.empty()
+    obj.used = 1u32
+    obj.announced = 1u32
+    obj.removed = if state.removed { 1u32 } else { 0u32 }
+    prod.obj = obj
+    prod.focus_surface_id = state.focus
+    prod.focus_client = state.focus.to_u64()
+    prod.ring_active = if state.ring_active { 1u32 } else { 0u32 }
+    prod.ring_source = state.ring_source
+    prod.strip_active = if state.strip_active { 1u32 } else { 0u32 }
+    prod.strip_source = state.strip_source
+    prod.dial_active = if state.dial_active { 1u32 } else { 0u32 }
+    prod.mode = state.mode
+    prod
+}
+
+impl verify.Model<TabletPadModelState, TabletPadModelAction> for TabletPadModel {
+    fn init(_model: Self, mut out: Vec<TabletPadModelState>) {
+        out.push(TabletPadModelState {
+            focus: 0u32, ring_active: false, ring_source: 0u32,
+            strip_active: false, strip_source: 0u32, dial_active: false,
+            mode: 0u32, removed: false, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, _state: TabletPadModelState,
+        mut out: Vec<TabletPadModelAction>,
+    ) {
+        for target in 0u32..3u32 {
+            for has_tablet in [false, true] {
+                out.push(TabletPadModelAction.Enter(target, has_tablet))
+            }
+            out.push(TabletPadModelAction.FocusGone(target))
+            for remaining in [false, true] {
+                out.push(TabletPadModelAction.ResourceGone(target, remaining))
+            }
+        }
+        out.push(TabletPadModelAction.Leave(false))
+        out.push(TabletPadModelAction.Leave(true))
+        out.push(TabletPadModelAction.Remove)
+        out.push(TabletPadModelAction.Button)
+        out.push(TabletPadModelAction.Mode(0u32))
+        out.push(TabletPadModelAction.Mode(1u32))
+        out.push(TabletPadModelAction.RingSource(1u32))
+        out.push(TabletPadModelAction.RingSource(2u32))
+        out.push(TabletPadModelAction.RingPosition)
+        out.push(TabletPadModelAction.RingStop)
+        out.push(TabletPadModelAction.RingFrame)
+        out.push(TabletPadModelAction.StripSource)
+        out.push(TabletPadModelAction.StripPosition)
+        out.push(TabletPadModelAction.StripStop)
+        out.push(TabletPadModelAction.StripFrame)
+        out.push(TabletPadModelAction.DialDelta(0i32))
+        out.push(TabletPadModelAction.DialDelta(120i32))
+        out.push(TabletPadModelAction.DialDelta(-120i32))
+        out.push(TabletPadModelAction.DialFrame)
+    }
+
+    fn step(
+        _model: Self, state: TabletPadModelState,
+        action: TabletPadModelAction,
+    ) -> Option<TabletPadModelState> {
+        let expected = state
+        let expected_actions: u32 = TABLET_PAD_ACT_NONE
+        let event: u32 = TABLET_PAD_EV_BUTTON
+        let arg: u32 = 0u32
+        let target_id: u32 = 0u32
+        let target_client: u64 = 0u64
+        let flags: u32 = 0u32
+        let axis = 0u32
+        let axis_event = 0u32
+        let axis_value = 0i32
+        let is_axis = false
+        let is_focus = false
+        match action {
+            .Enter(target, has_tablet) => {
+                is_focus = true
+                event = TABLET_PAD_EV_ENTER
+                target_id = target
+                target_client = target.to_u64()
+                if has_tablet { flags = 1u32 }
+                if !state.removed && target != 0u32 && state.focus != target {
+                    if state.focus != 0u32 {
+                        expected_actions = TABLET_PAD_ACT_SEND_LEAVE
+                    }
+                    if has_tablet {
+                        expected_actions |= TABLET_PAD_ACT_SEND_ENTER
+                    }
+                    expected.focus = target
+                }
+            },
+            .Leave(surface_valid) => {
+                is_focus = true
+                event = TABLET_PAD_EV_LEAVE
+                if surface_valid { flags = 1u32 }
+                if !state.removed && state.focus != 0u32 {
+                    expected.focus = 0u32
+                    if surface_valid {
+                        expected_actions = TABLET_PAD_ACT_SEND_LEAVE
+                    }
+                }
+            },
+            .FocusGone(surface) => {
+                is_focus = true
+                event = TABLET_PAD_EV_FOCUS_GONE
+                arg = surface
+                if !state.removed && state.focus != 0u32 && state.focus == surface {
+                    expected.focus = 0u32
+                    expected_actions = TABLET_PAD_ACT_SEND_LEAVE
+                }
+            },
+            .ResourceGone(client, remaining) => {
+                is_focus = true
+                event = TABLET_PAD_EV_RESOURCE_GONE
+                target_client = client.to_u64()
+                if remaining { flags = 1u32 }
+                if !state.removed && state.focus != 0u32 && state.focus == client
+                    && !remaining {
+                    expected.focus = 0u32
+                    expected_actions = TABLET_PAD_ACT_CLEAR_FOCUS
+                }
+            },
+            .Remove => {
+                is_focus = true
+                event = TABLET_PAD_EV_REMOVE
+                if !state.removed {
+                    expected.removed = true
+                    expected.focus = 0u32
+                    expected.ring_active = false
+                    expected.ring_source = 0u32
+                    expected.strip_active = false
+                    expected.strip_source = 0u32
+                    expected.dial_active = false
+                    expected_actions = TABLET_PAD_ACT_SEND_REMOVED
+                }
+            },
+            .Button => {
+                is_focus = true
+                event = TABLET_PAD_EV_BUTTON
+                if !state.removed {
+                    expected_actions = TABLET_PAD_ACT_SEND_BUTTON
+                }
+            },
+            .Mode(mode) => {
+                is_focus = true
+                event = TABLET_PAD_EV_MODE
+                arg = mode
+                if !state.removed {
+                    expected.mode = mode
+                    expected_actions = TABLET_PAD_ACT_SEND_MODE
+                }
+            },
+            .RingSource(source) => {
+                is_axis = true
+                axis = TABLET_PAD_AXIS_RING
+                axis_event = TABLET_PAD_AXIS_EV_SOURCE
+                axis_value = source.to_i32()
+                if !state.removed {
+                    if state.ring_active && state.ring_source == source {
+                        expected_actions = TABLET_PAD_AXIS_ACT_NONE
+                    } else {
+                        expected.ring_active = true
+                        expected.ring_source = source
+                        expected_actions = TABLET_PAD_AXIS_ACT_SOURCE
+                    }
+                }
+            },
+            .RingPosition => {
+                is_axis = true
+                axis = TABLET_PAD_AXIS_RING
+                axis_event = TABLET_PAD_AXIS_EV_POSITION
+                if !state.removed {
+                    expected_actions = TABLET_PAD_AXIS_ACT_POSITION
+                }
+            },
+            .RingStop => {
+                is_axis = true
+                axis = TABLET_PAD_AXIS_RING
+                axis_event = TABLET_PAD_AXIS_EV_STOP
+                if !state.removed && state.ring_active {
+                    expected.ring_active = false
+                    expected.ring_source = 0u32
+                    expected_actions = TABLET_PAD_AXIS_ACT_STOP
+                }
+            },
+            .RingFrame => {
+                is_axis = true
+                axis = TABLET_PAD_AXIS_RING
+                axis_event = TABLET_PAD_AXIS_EV_FRAME
+                if !state.removed {
+                    expected_actions = TABLET_PAD_AXIS_ACT_FRAME
+                }
+            },
+            .StripSource => {
+                is_axis = true
+                axis = TABLET_PAD_AXIS_STRIP
+                axis_event = TABLET_PAD_AXIS_EV_SOURCE
+                axis_value = 1i32
+                if !state.removed {
+                    if state.strip_active && state.strip_source == 1u32 {
+                        expected_actions = TABLET_PAD_AXIS_ACT_NONE
+                    } else {
+                        expected.strip_active = true
+                        expected.strip_source = 1u32
+                        expected_actions = TABLET_PAD_AXIS_ACT_SOURCE
+                    }
+                }
+            },
+            .StripPosition => {
+                is_axis = true
+                axis = TABLET_PAD_AXIS_STRIP
+                axis_event = TABLET_PAD_AXIS_EV_POSITION
+                if !state.removed {
+                    expected_actions = TABLET_PAD_AXIS_ACT_POSITION
+                }
+            },
+            .StripStop => {
+                is_axis = true
+                axis = TABLET_PAD_AXIS_STRIP
+                axis_event = TABLET_PAD_AXIS_EV_STOP
+                if !state.removed && state.strip_active {
+                    expected.strip_active = false
+                    expected.strip_source = 0u32
+                    expected_actions = TABLET_PAD_AXIS_ACT_STOP
+                }
+            },
+            .StripFrame => {
+                is_axis = true
+                axis = TABLET_PAD_AXIS_STRIP
+                axis_event = TABLET_PAD_AXIS_EV_FRAME
+                if !state.removed {
+                    expected_actions = TABLET_PAD_AXIS_ACT_FRAME
+                }
+            },
+            .DialDelta(value) => {
+                is_axis = true
+                axis = TABLET_PAD_AXIS_DIAL
+                axis_event = TABLET_PAD_AXIS_EV_DIAL_DELTA
+                axis_value = value
+                if !state.removed && value != 0i32 {
+                    expected.dial_active = true
+                    expected_actions = TABLET_PAD_AXIS_ACT_DIAL_DELTA
+                }
+            },
+            .DialFrame => {
+                is_axis = true
+                axis = TABLET_PAD_AXIS_DIAL
+                axis_event = TABLET_PAD_AXIS_EV_FRAME
+                if !state.removed {
+                    expected_actions = TABLET_PAD_AXIS_ACT_FRAME
+                }
+            },
+        }
+        let prod = pad_model_prod(state)
+        let (actual, actions) = if is_axis {
+            tablet_pad_axis_transition(prod, axis, axis_event, axis_value)
+        } else {
+            let _ = is_focus
+            tablet_pad_transition(prod, event, arg, target_id, target_client, flags)
+        }
+        let mismatch = actions != expected_actions
+            || actual.focus_surface_id != expected.focus
+            || actual.focus_client != expected.focus.to_u64()
+            || (actual.ring_active != 0u32) != expected.ring_active
+            || actual.ring_source != expected.ring_source
+            || (actual.strip_active != 0u32) != expected.strip_active
+            || actual.strip_source != expected.strip_source
+            || (actual.dial_active != 0u32) != expected.dial_active
+            || actual.mode != expected.mode
+            || actual.obj.removed != (if expected.removed { 1u32 } else { 0u32 })
+        .Some(TabletPadModelState {
+            focus: expected.focus,
+            ring_active: expected.ring_active,
+            ring_source: expected.ring_source,
+            strip_active: expected.strip_active,
+            strip_source: expected.strip_source,
+            dial_active: expected.dial_active,
+            mode: expected.mode,
+            removed: expected.removed,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: TabletPadModelState, mut broken: Vec<verify.FailureId>) {
+        let shape_ok = !state.invalid
+            && ((state.ring_source != 0u32) == state.ring_active)
+            && ((state.strip_source != 0u32) == state.strip_active)
+            && (!state.removed || (state.focus == 0u32 && !state.ring_active
+                && !state.strip_active && !state.dial_active))
+        if !shape_ok {
+            broken.push(verify.FailureId.invariant(
+                "tablet_pad", verify.FailureKind.Custom("source-focus"),
+            ))
+        }
+    }
+}
+
+test "tablet pad focus, duplicate source, dial delta and removal transitions" {
+    let spec = verify.spec<TabletPadModel, TabletPadModelState, TabletPadModelAction>(
+        TabletPadModel {},
+    )
+    let space = spec.explore(.{ name: "tablet_pad_state" })
+    assert space.is_exhausted() && space.states_len() == 74u64
+
+    let p0 = TabletPadState.empty()
+    let obj = TabletLifecycleState.empty()
+    obj.used = 1u32
+    obj.announced = 1u32
+    p0.obj = obj
+    let (p1, a1) = tablet_pad_transition(
+        p0, TABLET_PAD_EV_ENTER, 0u32, 11u32, 101u64, 1u32,
+    )
+    assert a1 == TABLET_PAD_ACT_SEND_ENTER
+    assert p1.focus_surface_id == 11u32 && p1.focus_client == 101u64
+    let (p2, a2) = tablet_pad_transition(
+        p1, TABLET_PAD_EV_ENTER, 0u32, 11u32, 101u64, 1u32,
+    )
+    assert a2 == TABLET_PAD_ACT_NONE && p2.focus_surface_id == 11u32
+    let (p3, a3) = tablet_pad_transition(
+        p2, TABLET_PAD_EV_ENTER, 0u32, 22u32, 202u64, 1u32,
+    )
+    assert a3 == (TABLET_PAD_ACT_SEND_LEAVE | TABLET_PAD_ACT_SEND_ENTER)
+    assert p3.focus_surface_id == 22u32
+    let (p4, a4) = tablet_pad_transition(
+        p3, TABLET_PAD_EV_FOCUS_GONE, 22u32, 0u32, 0u64, 0u32,
+    )
+    assert a4 == TABLET_PAD_ACT_SEND_LEAVE && p4.focus_surface_id == 0u32
+    let (p5, a5) = tablet_pad_transition(
+        p3, TABLET_PAD_EV_RESOURCE_GONE, 0u32, 0u32, 202u64, 1u32,
+    )
+    assert a5 == TABLET_PAD_ACT_NONE && p5.focus_surface_id == 22u32
+    let (p6, a6) = tablet_pad_transition(
+        p3, TABLET_PAD_EV_RESOURCE_GONE, 0u32, 0u32, 202u64, 0u32,
+    )
+    assert a6 == TABLET_PAD_ACT_CLEAR_FOCUS && p6.focus_surface_id == 0u32
+
+    // Ring source: first source emits, duplicate same source is suppressed,
+    // changing source emits, stop emits once and then duplicate stop is
+    // suppressed.
+    let (r1, ra1) = tablet_pad_axis_transition(
+        p0, TABLET_PAD_AXIS_RING, TABLET_PAD_AXIS_EV_SOURCE, 1i32,
+    )
+    assert ra1 == TABLET_PAD_AXIS_ACT_SOURCE && r1.ring_active == 1u32
+    let (r2, ra2) = tablet_pad_axis_transition(
+        r1, TABLET_PAD_AXIS_RING, TABLET_PAD_AXIS_EV_SOURCE, 1i32,
+    )
+    assert ra2 == TABLET_PAD_AXIS_ACT_NONE && r2.ring_source == 1u32
+    let (r3, ra3) = tablet_pad_axis_transition(
+        r1, TABLET_PAD_AXIS_RING, TABLET_PAD_AXIS_EV_SOURCE, 2i32,
+    )
+    assert ra3 == TABLET_PAD_AXIS_ACT_SOURCE && r3.ring_source == 2u32
+    let (r4, ra4) = tablet_pad_axis_transition(
+        r3, TABLET_PAD_AXIS_RING, TABLET_PAD_AXIS_EV_STOP, 0i32,
+    )
+    assert ra4 == TABLET_PAD_AXIS_ACT_STOP && r4.ring_active == 0u32
+    let (r5, ra5) = tablet_pad_axis_transition(
+        r4, TABLET_PAD_AXIS_RING, TABLET_PAD_AXIS_EV_STOP, 0i32,
+    )
+    assert ra5 == TABLET_PAD_AXIS_ACT_NONE && r5.ring_source == 0u32
+    let (r6, ra6) = tablet_pad_axis_transition(
+        r4, TABLET_PAD_AXIS_RING, TABLET_PAD_AXIS_EV_SOURCE, 1i32,
+    )
+    assert ra6 == TABLET_PAD_AXIS_ACT_SOURCE && r6.ring_active == 1u32
+
+    // Strip source duplicate suppression mirrors ring; position waits for no
+    // source requirement (source optional).
+    let (st1, sta1) = tablet_pad_axis_transition(
+        p0, TABLET_PAD_AXIS_STRIP, TABLET_PAD_AXIS_EV_POSITION, 0i32,
+    )
+    assert sta1 == TABLET_PAD_AXIS_ACT_POSITION
+    let (st2, sta2) = tablet_pad_axis_transition(
+        p0, TABLET_PAD_AXIS_STRIP, TABLET_PAD_AXIS_EV_SOURCE, 1i32,
+    )
+    assert sta2 == TABLET_PAD_AXIS_ACT_SOURCE && st2.strip_active == 1u32
+    let (st3, sta3) = tablet_pad_axis_transition(
+        st2, TABLET_PAD_AXIS_STRIP, TABLET_PAD_AXIS_EV_SOURCE, 1i32,
+    )
+    assert sta3 == TABLET_PAD_AXIS_ACT_NONE
+
+    // Dial rejects zero delta but keeps nonzero delta and frame/state.
+    let (d1, da1) = tablet_pad_axis_transition(
+        p0, TABLET_PAD_AXIS_DIAL, TABLET_PAD_AXIS_EV_DIAL_DELTA, 0i32,
+    )
+    assert da1 == TABLET_PAD_AXIS_ACT_NONE && d1.dial_active == 0u32
+    let (d2, da2) = tablet_pad_axis_transition(
+        p0, TABLET_PAD_AXIS_DIAL, TABLET_PAD_AXIS_EV_DIAL_DELTA, -120i32,
+    )
+    assert da2 == TABLET_PAD_AXIS_ACT_DIAL_DELTA && d2.dial_active == 1u32
+    let (d3, da3) = tablet_pad_axis_transition(
+        d2, TABLET_PAD_AXIS_DIAL, TABLET_PAD_AXIS_EV_FRAME, 0i32,
+    )
+    assert da3 == TABLET_PAD_AXIS_ACT_FRAME
+
+    // Removal clears focus/source state and suppresses later events.
+    let (rm1, rma1) = tablet_pad_transition(
+        p3, TABLET_PAD_EV_REMOVE, 0u32, 0u32, 0u64, 0u32,
+    )
+    assert rma1 == TABLET_PAD_ACT_SEND_REMOVED && rm1.obj.removed == 1u32
+    assert rm1.focus_surface_id == 0u32
+    let (rm2, rma2) = tablet_pad_transition(
+        rm1, TABLET_PAD_EV_BUTTON, 0u32, 0u32, 0u64, 0u32,
+    )
+    assert rma2 == TABLET_PAD_ACT_NONE
+    let (rm3, rma3) = tablet_pad_axis_transition(
+        rm1, TABLET_PAD_AXIS_RING, TABLET_PAD_AXIS_EV_SOURCE, 1i32,
+    )
+    assert rma3 == TABLET_PAD_AXIS_ACT_NONE && rm3.ring_active == 0u32
+
+    // Group button capacity and pad descriptor init/setters.
+    let pg = TabletPadState.empty()
+    tablet_pad_init_host(mut pg, 1u32, 1u32, 4u32, 1u32, 1u32, 1u32)
+    assert pg.obj.used == 1u32 && pg.has_path == 1u32
+    assert pg.has_buttons == 1u32 && pg.buttons == 4u32
+    assert pg.has_ring == 1u32 && pg.has_strip == 1u32 && pg.has_dial == 1u32
+    tablet_pad_reset_group_buttons_host(mut pg)
+    let gb = 0u32
+    while gb < 32u32 {
+        let slot = tablet_pad_add_group_button_host(mut pg)
+        assert slot == gb.to_i32()
+        gb += 1u32
+    }
+    assert tablet_pad_add_group_button_host(mut pg) == -1i32
+    assert pg.group_button_count == TABLET_MAX_GROUP_BUTTONS
+    assert tablet_pad_set_modes_host(mut pg, 3u32) == 1u32
+    assert pg.modes_count == 3u32
+}
+
+test "tablet pad setters update descriptor state" {
+    let pg = TabletPadState.empty()
+    let pobj = TabletLifecycleState.empty()
+    pobj.used = 1u32
+    pg.obj = pobj
+    assert tablet_pad_set_buttons_host(mut pg, 9u32) == 1u32
+    assert tablet_pad_set_modes_host(mut pg, 3u32) == 1u32
+    assert tablet_pad_set_attr_host(mut pg, TABLET_PAD_ATTR_PATH) == 1u32
+    assert tablet_pad_set_attr_host(mut pg, TABLET_PAD_ATTR_RING) == 1u32
+    assert tablet_pad_set_attr_host(mut pg, TABLET_PAD_ATTR_STRIP) == 1u32
+    assert tablet_pad_set_attr_host(mut pg, TABLET_PAD_ATTR_DIAL) == 1u32
+    assert pg.has_path == 1u32 && pg.has_ring == 1u32
+    assert pg.has_strip == 1u32 && pg.has_dial == 1u32
+    assert pg.has_buttons == 1u32 && pg.buttons == 9u32
+    assert pg.modes_count == 3u32
+    pg.obj.removed = 1u32
+    assert tablet_pad_set_attr_host(mut pg, TABLET_PAD_ATTR_PATH) == 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Cursor request gating model
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct TabletCursorModelState {
+    pub proximity: bool,
+    pub removed: bool,
+    pub serial: u32,
+    pub cursor_active: bool,
+    pub cursor_surface: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum TabletCursorModelAction {
+    ProximityIn(u32),
+    ProximityOut,
+    SetSerial(u32),
+    Cursor(u32),
+    Remove,
+}
+
+@derive(std.Copy)
+pub struct TabletCursorModel {}
+
+fn cursor_model_prod(state: TabletCursorModelState) -> TabletToolState {
+    let prod = TabletToolState.empty()
+    let obj = TabletLifecycleState.empty()
+    obj.used = 1u32
+    obj.announced = 1u32
+    obj.removed = if state.removed { 1u32 } else { 0u32 }
+    prod.obj = obj
+    if state.proximity {
+        prod.proximity = 1u32
+        prod.focus_surface_id = 1u32
+        prod.focus_client = 1u64
+    }
+    prod.proximity_serial = state.serial
+    if state.cursor_active {
+        prod.cursor_active = 1u32
+        prod.cursor_surface_id = state.cursor_surface
+        prod.cursor_hot_x = 3i32
+        prod.cursor_hot_y = 4i32
+    }
+    prod
+}
+
+// (serial, surface_present, surface_id, owner_ok, role_ok, other_tool,
+// pointer_current)
+fn cursor_model_pattern(pattern: u32) -> (u32, bool, u32, bool, bool, bool, bool) {
+    match pattern {
+        0u32 => (1u32, true, 1u32, true, true, false, false),
+        1u32 => (2u32, true, 1u32, true, true, false, false),
+        2u32 => (1u32, true, 1u32, false, true, false, false),
+        3u32 => (1u32, true, 1u32, true, false, false, false),
+        4u32 => (1u32, true, 1u32, true, true, true, false),
+        5u32 => (1u32, false, 0u32, false, false, false, false),
+        6u32 => (1u32, true, 2u32, true, true, false, true),
+        _ => (1u32, false, 0u32, false, false, false, true),
+    }
+}
+
+impl verify.Model<TabletCursorModelState, TabletCursorModelAction> for TabletCursorModel {
+    fn init(_model: Self, mut out: Vec<TabletCursorModelState>) {
+        out.push(TabletCursorModelState {
+            proximity: false, removed: false, serial: 0u32,
+            cursor_active: false, cursor_surface: 0u32, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, _state: TabletCursorModelState,
+        mut out: Vec<TabletCursorModelAction>,
+    ) {
+        out.push(TabletCursorModelAction.ProximityIn(1u32))
+        out.push(TabletCursorModelAction.ProximityIn(2u32))
+        out.push(TabletCursorModelAction.ProximityOut)
+        out.push(TabletCursorModelAction.SetSerial(0u32))
+        out.push(TabletCursorModelAction.SetSerial(1u32))
+        for pattern in 0u32..8u32 {
+            out.push(TabletCursorModelAction.Cursor(pattern))
+        }
+        out.push(TabletCursorModelAction.Remove)
+    }
+
+    fn step(
+        _model: Self, state: TabletCursorModelState,
+        action: TabletCursorModelAction,
+    ) -> Option<TabletCursorModelState> {
+        let expected = state
+        let expected_actions: u32 = TABLET_CURSOR_ACT_NONE
+        let prod = cursor_model_prod(state)
+        let mismatch = match action {
+            .ProximityIn(new_serial) => {
+                let (next, _) = tablet_tool_transition(
+                    prod, TABLET_TOOL_EV_PROXIMITY_IN, 0u32, 1u32, 1u64, 1u32,
+                )
+                let (next, _) = tablet_tool_transition(
+                    next, TABLET_TOOL_EV_SET_SERIAL, new_serial, 0u32, 0u64, 0u32,
+                )
+                if !state.removed {
+                    expected.proximity = true
+                    expected.serial = new_serial
+                }
+                let diff = (next.proximity != 0u32) != expected.proximity
+                    || next.proximity_serial != expected.serial
+                diff
+            },
+            .ProximityOut => {
+                let (next, _) = tablet_tool_transition(
+                    prod, TABLET_TOOL_EV_PROXIMITY_OUT, 0u32, 0u32, 0u64, 0u32,
+                )
+                if !state.removed && state.proximity {
+                    expected.proximity = false
+                    expected.serial = 0u32
+                }
+                (next.proximity != 0u32) != expected.proximity
+                    || next.proximity_serial != expected.serial
+            },
+            .SetSerial(serial) => {
+                let (next, _) = tablet_tool_transition(
+                    prod, TABLET_TOOL_EV_SET_SERIAL, serial, 0u32, 0u64, 0u32,
+                )
+                if !state.removed {
+                    expected.serial = serial
+                }
+                next.proximity_serial != expected.serial
+            },
+            .Cursor(pattern) => {
+                let (serial, present, sid, owner, role, other, pointer) =
+                    cursor_model_pattern(pattern)
+                let (next, actions) = tablet_tool_cursor_transition(
+                    prod, 1u64, serial, present, sid, owner, role, other,
+                    pointer, 3i32, 4i32,
+                )
+                if !state.removed {
+                    let effective = (state.proximity || pointer)
+                    if effective && serial != 0u32 && serial == state.serial {
+                        if !present {
+                            expected.cursor_active = false
+                            expected.cursor_surface = 0u32
+                            expected_actions = TABLET_CURSOR_ACT_CLEAR
+                        } else if owner {
+                            if !role || other {
+                                expected_actions = TABLET_CURSOR_ACT_ERROR_ROLE
+                            } else {
+                                expected.cursor_active = true
+                                expected.cursor_surface = sid
+                                expected_actions = TABLET_CURSOR_ACT_SET
+                            }
+                        }
+                    }
+                }
+                let diff = actions != expected_actions
+                    || (next.cursor_active != 0u32) != expected.cursor_active
+                    || next.cursor_surface_id != expected.cursor_surface
+                diff
+            },
+            .Remove => {
+                let (next, _) = tablet_tool_transition(
+                    prod, TABLET_TOOL_EV_REMOVE, 0u32, 0u32, 0u64, 0u32,
+                )
+                if !state.removed {
+                    expected.removed = true
+                    expected.proximity = false
+                    expected.serial = 0u32
+                    expected.cursor_active = false
+                    expected.cursor_surface = 0u32
+                }
+                let diff = next.obj.removed != (if expected.removed { 1u32 } else { 0u32 })
+                    || (next.proximity != 0u32) != expected.proximity
+                    || next.proximity_serial != expected.serial
+                    || (next.cursor_active != 0u32) != expected.cursor_active
+                    || next.cursor_surface_id != expected.cursor_surface
+                diff
+            },
+        };
+        .Some(TabletCursorModelState {
+            proximity: expected.proximity,
+            removed: expected.removed,
+            serial: expected.serial,
+            cursor_active: expected.cursor_active,
+            cursor_surface: expected.cursor_surface,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: TabletCursorModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "tablet_cursor", verify.FailureKind.Custom("cursor-mismatch"),
+            ))
+        }
+        if state.cursor_active && state.cursor_surface == 0u32 {
+            broken.push(verify.FailureId.invariant(
+                "tablet_cursor", verify.FailureKind.Custom("cursor-surface"),
+            ))
+        }
+        if state.removed && (state.proximity || state.cursor_active || state.serial != 0u32) {
+            broken.push(verify.FailureId.invariant(
+                "tablet_cursor", verify.FailureKind.Custom("removed-shape"),
+            ))
+        }
+    }
+}
+
+test "tablet cursor requests gate serial, proximity, ownership, role and other tools" {
+    let spec = verify.spec<TabletCursorModel, TabletCursorModelState, TabletCursorModelAction>(
+        TabletCursorModel {},
+    )
+    let space = spec.explore(.{ name: "tablet_cursor_gating" })
+    assert space.is_exhausted() && space.states_len() == 16u64
+
+    let t0 = TabletToolState.empty()
+    let obj = TabletLifecycleState.empty()
+    obj.used = 1u32
+    obj.announced = 1u32
+    t0.obj = obj
+    // Not in proximity: requests are ignored even with a serial.
+    let (t1, a1) = tablet_tool_cursor_transition(
+        t0, 1u64, 5u32, true, 9u32, true, true, false, false, 1i32, 2i32,
+    )
+    assert a1 == TABLET_CURSOR_ACT_NONE && t1.cursor_active == 0u32
+    // Pointer-current path works when serial matches, without proximity.
+    let (t2, _) = tablet_tool_transition(
+        t0, TABLET_TOOL_EV_SET_SERIAL, 5u32, 0u32, 0u64, 0u32,
+    )
+    let (t3, a3) = tablet_tool_cursor_transition(
+        t2, 1u64, 5u32, true, 9u32, true, true, false, true, 1i32, 2i32,
+    )
+    assert a3 == TABLET_CURSOR_ACT_SET && t3.cursor_active == 1u32
+    assert t3.cursor_surface_id == 9u32 && t3.cursor_hot_x == 1i32
+    // Wrong serial, wrong owner, role conflict and other tool ownership.
+    let (t4, a4) = tablet_tool_cursor_transition(
+        t3, 1u64, 6u32, true, 9u32, true, true, false, true, 1i32, 2i32,
+    )
+    assert a4 == TABLET_CURSOR_ACT_NONE && t4.cursor_surface_id == 9u32
+    let (t5, a5) = tablet_tool_cursor_transition(
+        t3, 1u64, 5u32, true, 9u32, false, true, false, true, 1i32, 2i32,
+    )
+    assert a5 == TABLET_CURSOR_ACT_NONE
+    let (t6, a6) = tablet_tool_cursor_transition(
+        t3, 1u64, 5u32, true, 9u32, true, false, false, true, 1i32, 2i32,
+    )
+    assert a6 == TABLET_CURSOR_ACT_ERROR_ROLE && t6 == t3
+    let (t7, a7) = tablet_tool_cursor_transition(
+        t3, 1u64, 5u32, true, 9u32, true, true, true, true, 1i32, 2i32,
+    )
+    assert a7 == TABLET_CURSOR_ACT_ERROR_ROLE && t7 == t3
+    // Hide clears the recorded cursor; destroyed focused surface clears both
+    // focus and cursor state.
+    let (t8, a8) = tablet_tool_cursor_transition(
+        t3, 1u64, 5u32, false, 0u32, false, false, false, true, 0i32, 0i32,
+    )
+    assert a8 == TABLET_CURSOR_ACT_CLEAR && t8.cursor_active == 0u32
+    let (f1, fa1) = tablet_tool_transition(
+        t3, TABLET_TOOL_EV_FOCUS_GONE, 9u32, 0u32, 0u64, 0u32,
+    )
+    assert fa1 == TABLET_TOOL_ACT_NONE && f1.cursor_active == 0u32
+}

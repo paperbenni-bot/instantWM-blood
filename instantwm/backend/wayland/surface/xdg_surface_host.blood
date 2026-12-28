@@ -1,0 +1,271 @@
+namespace instantwm
+
+// xdg_surface request handlers and configure lifecycle (shared state/helpers live in xdg_host.blood).
+
+// ---------------------------------------------------------------------------
+// xdg_surface requests and lifecycle
+// ---------------------------------------------------------------------------
+
+@c_fn("wmwl_xdg_host_surface_get_toplevel")
+pub fn xdh_surface_get_toplevel(
+    client: WireClient, res: WireResource, id: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        XdgSymbols, XdgCHost, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return }
+        let st = xdh_surface_state_load(s)
+        let (next, act) = xdg_surface_role_transition(
+            st, XDG_SURF_EV_GET_TOPLEVEL, false, false, WM_ROLE_NONE,
+        )
+        if (act & XDG_SURF_ACT_ERR_ALREADY) != 0u32 {
+            WlServerDirect.resource_post_error(
+                res, XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED,
+                c"surface already has a role",
+            )
+            return
+        }
+        if next.role != WM_ROLE_TOPLEVEL { return }
+        xdh_surface_state_store(s, next)
+        xdh_role_state_reset(s)
+        let win_id = xdh_next_win_take()
+        hostfield_set_WmwlSurface_id(s, win_id.to_u64())
+        let iface = WlServerDirect.xdg_toplevel_interface().raw()
+        let version = WlServerDirect.resource_get_version(res)
+        let r_raw = WlServerDirect.resource_create(client, iface, version, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let r = wire_resource_of(r_raw)
+        hostfield_set_WmwlSurface_xdg_toplevel(s, r_raw)
+        let impl_ptr = xdh_table_ptr(false, false, false, true, false)
+        WlServerDirect.resource_set_implementation(
+            r, impl_ptr, s, XdgSymbols.toplevel_destroyed().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_xdg_host_surface_get_popup")
+pub fn xdh_surface_get_popup(
+    client: WireClient, res: WireResource, id: u32,
+    parent_raw: u64, positioner_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        XdgSymbols, XdgCHost, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return }
+        let pos = if positioner_raw != 0u64 {
+            WlServerDirect.resource_get_user_data(wire_resource_of(positioner_raw))
+        } else {
+            0u64
+        }
+        let pst = xdh_positioner_state_load(pos)
+        let parent = if parent_raw != 0u64 {
+            WlServerDirect.resource_get_user_data(wire_resource_of(parent_raw))
+        } else {
+            0u64
+        }
+        let parent_role = if parent != 0u64 {
+            hostfield_get_WmwlSurface_role(parent).to_u32()
+        } else {
+            WM_ROLE_NONE
+        }
+        let st = xdh_surface_state_load(s)
+        let pos_valid = xdg_positioner_state_valid(pst)
+        let (next, act) = xdg_surface_role_transition(
+            st, XDG_SURF_EV_GET_POPUP, pos_valid,
+            parent != 0u64, parent_role,
+        )
+        if (act & XDG_SURF_ACT_ERR_ALREADY) != 0u32 {
+            WlServerDirect.resource_post_error(
+                res, XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED,
+                c"surface already has a role",
+            )
+            return
+        }
+        if (act & XDG_SURF_ACT_ERR_POSITIONER) != 0u32 {
+            WlServerDirect.resource_post_error(
+                res, XDG_WM_BASE_ERROR_INVALID_POSITIONER,
+                c"incomplete positioner",
+            )
+            return
+        }
+        if (act & XDG_SURF_ACT_ERR_PARENT) != 0u32 {
+            WlServerDirect.resource_post_error(
+                res, XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT,
+                c"invalid popup parent",
+            )
+            return
+        }
+        if next.role != WM_ROLE_POPUP { return }
+        xdh_surface_state_store(s, next)
+        xdh_role_state_reset(s)
+        let win_id = xdh_next_win_take()
+        hostfield_set_WmwlSurface_id(s, win_id.to_u64())
+        let iface = WlServerDirect.xdg_popup_interface().raw()
+        let version = WlServerDirect.resource_get_version(res)
+        let r_raw = WlServerDirect.resource_create(client, iface, version, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let r = wire_resource_of(r_raw)
+        hostfield_set_WmwlSurface_xdg_popup(s, r_raw)
+        hostfield_set_WmwlSurface_popup_parent(s, parent)
+        xdh_positioner_state_store(
+            hostfield_addr_WmwlSurface_positioner(s), pst,
+        )
+        let impl_ptr = xdh_table_ptr(false, false, false, false, true)
+        WlServerDirect.resource_set_implementation(
+            r, impl_ptr, s, XdgSymbols.popup_destroyed().raw(),
+        )
+        xdh_popup_place_impl(s)
+    }
+}
+
+@c_fn("wmwl_xdg_host_surface_set_window_geometry")
+pub fn xdh_surface_set_window_geometry(
+    _client: WireClient, res: WireResource,
+    x: i32, y: i32, w: i32, h: i32,
+) {
+    provide { WlServerDirect, HostFieldAccessors } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return }
+        let g = xdh_geometry_state_load(s)
+        let (next, act) = xdg_geometry_set(g, x, y, w, h)
+        if act == XDG_GEOMETRY_ACT_INVALID_SIZE {
+            WlServerDirect.resource_post_error(
+                res, XDG_SURFACE_ERROR_INVALID_SIZE,
+                c"invalid window geometry",
+            )
+            return
+        }
+        xdh_geometry_state_store(s, next)
+    }
+}
+
+@c_fn("wmwl_xdg_host_surface_ack_configure")
+pub fn xdh_surface_ack_configure(
+    _client: WireClient, res: WireResource, serial: u32,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, XdgPolicyRaw, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return }
+        let st = xdh_surface_state_load(s)
+        let pending = hostfield_get_WmwlSurface_configure_serials(s)
+        let capacity = xdh_u64_to_i32(
+            hostfield_get_WmwlSurface_configure_serial_capacity(s),
+        )
+        let count = hostfield_get_WmwlSurface_configure_serial_count(s).to_u32()
+        let pending_len = if capacity > 0i32 {
+            capacity.to_u64()
+        } else {
+            0u64
+        }
+        let n = XdgPolicyRaw.ack_configure(
+            mut st, pending, pending_len, count, serial,
+        )
+        if n < 0i32 {
+            WlServerDirect.resource_post_error(
+                res, XDG_SURFACE_ERROR_INVALID_SERIAL,
+                c"invalid configure serial",
+            )
+            return
+        }
+        hostfield_set_WmwlSurface_configure_serial_count(s, n.to_u64())
+        xdh_surface_state_store(s, st)
+    }
+}
+
+@c_fn("wmwl_xdg_host_surface_destroyed")
+pub fn xdh_surface_destroyed(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, XdgCHost,
+        BloodGlobals, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return }
+        hostfield_set_WmwlSurface_xdg_surface(s, 0u64)
+        let was_toplevel =
+            hostfield_get_WmwlSurface_role(s).to_u32() == WM_ROLE_TOPLEVEL
+        let st = xdh_surface_state_load(s)
+        let (next, act) = xdg_surface_role_transition(
+            st, XDG_SURF_EV_DESTROY_SURFACE, false, false, WM_ROLE_NONE,
+        )
+        xdh_surface_state_store(s, next)
+        if (act & XDG_SURF_ACT_CLEAR_GEOMETRY) != 0u32 {
+            xdh_geometry_state_store(s, XdgGeometryState.empty())
+        }
+        if (act & XDG_SURF_ACT_RESET_SERIALS) != 0u32 {
+            xdh_surface_reset_serials(s)
+        }
+        if (act & XDG_SURF_ACT_CLEAR_RUNTIME) != 0u32 {
+            if was_toplevel {
+                XdgCHost.toplevel_drag_surface_unmapped(s)
+            }
+            XdgCHost.surface_emit_destroy(s)
+            XdgCHost.stack_remove(s)
+            XdgCHost.popup_remove(s)
+            hostfield_set_WmwlSurface_wm_mapped(s, 0u64)
+            hostfield_set_WmwlSurface_drawable(s, 0u64)
+            hostfield_set_WmwlSurface_pending_fullscreen(s, 0u64)
+            hostfield_set_WmwlSurface_map_requested(s, 0u64)
+            hostfield_set_WmwlSurface_layout_assigned(s, 0u64)
+            hostfield_set_WmwlSurface_ever_committed(s, 0u64)
+            let host = hostfield_get_WmwlSurface_host(s)
+            XdgCHost.focus_clear_if(host, s)
+        }
+    }
+}
+
+@c_fn("wmwl_xdg_host_wm_base_get_xdg_surface")
+pub fn xdh_wm_base_get_xdg_surface(
+    client: WireClient, res: WireResource, id: u32, surface_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        XdgSymbols, std.Unsafe,
+    } {
+        if surface_raw == 0u64 { return }
+        let s = WlServerDirect.resource_get_user_data(wire_resource_of(surface_raw))
+        if s == 0u64 { return }
+        let st = xdh_surface_state_load(s)
+        let (next, act) = xdg_surface_role_transition(
+            st, XDG_SURF_EV_GET_SURFACE, false, false, WM_ROLE_NONE,
+        )
+        if (act & XDG_SURF_ACT_ERR_ROLE) != 0u32 {
+            WlServerDirect.resource_post_error(
+                res, XDG_WM_BASE_ERROR_ROLE, c"surface already has a role",
+            )
+            return
+        }
+        let iface = WlServerDirect.xdg_surface_interface().raw()
+        let version = WlServerDirect.resource_get_version(res)
+        let r_raw = WlServerDirect.resource_create(client, iface, version, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let r = wire_resource_of(r_raw)
+        xdh_surface_state_store(s, next)
+        xdh_role_state_reset(s)
+        hostfield_set_WmwlSurface_xdg_surface(s, r_raw)
+        if (act & XDG_SURF_ACT_CLEAR_GEOMETRY) != 0u32 {
+            xdh_geometry_state_store(s, XdgGeometryState.empty())
+        }
+        if (act & XDG_SURF_ACT_RESET_SERIALS) != 0u32 {
+            xdh_surface_reset_serials(s)
+        }
+        let impl_ptr = xdh_table_ptr(false, false, true, false, false)
+        WlServerDirect.resource_set_implementation(
+            r, impl_ptr, s, XdgSymbols.surface_destroyed().raw(),
+        )
+    }
+}

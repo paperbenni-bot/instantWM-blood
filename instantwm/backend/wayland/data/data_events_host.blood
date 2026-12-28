@@ -1,0 +1,849 @@
+namespace instantwm
+
+// Data-device wire event senders, selection ownership/focus/broadcast and drag-and-drop delivery (shared state/helpers live in data_host.blood).
+
+// ---------------------------------------------------------------------------
+// MIME list and offer/source/device event senders
+// ---------------------------------------------------------------------------
+
+fn data_mime_offered(src_raw: u64, mime_ptr: u64) -> bool needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, DataHookIndirect, std.Unsafe,
+} {
+    if src_raw == 0u64 || mime_ptr == 0u64 { return false }
+    let src = data_source_load(src_raw)
+    let requested_len = data_cstr_len(mime_ptr)
+    let i: i32 = 0i32
+    while i < src.mime_count {
+        let offered = data_read_u64(src.mimes, i.to_u64())
+        if offered != 0u64 {
+            let offered_len = data_cstr_len(offered)
+            if data_hook_mime_match(
+                offered, offered_len, mime_ptr, requested_len,
+            ) != 0i32 {
+                return true
+            }
+        }
+        i += 1i32
+    }
+    false
+}
+
+fn data_mime_add(src_raw: u64, mime_ptr: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    if src_raw == 0u64 || mime_ptr == 0u64 { return }
+    let src = data_source_load(src_raw)
+    if src.mime_count == src.mime_cap {
+        let cap: i32 = if src.mime_cap == 0i32 { 8i32 } else { src.mime_cap * 2i32 }
+        let new_size = cap.to_u64() * 8u64
+        match DataHostLibc.realloc(src.mimes, new_size) {
+            .None => return,
+            .Some(grown) => {
+                src.mimes = grown.raw()
+                src.mime_cap = cap
+            },
+        }
+    }
+    let dup = data_cstr_dup(mime_ptr)
+    if dup == 0u64 {
+        data_source_store(src_raw, src)
+        return
+    }
+    data_write_u64(src.mimes, src.mime_count.to_u64(), dup)
+    src.mime_count = src.mime_count + 1i32
+    data_source_store(src_raw, src)
+}
+
+fn data_source_kind_send_opcode(kind: i32) -> u32 {
+    if kind.to_u32() == WM_DATA_PRIMARY ||
+        kind.to_u32() == WM_DATA_EXT_CONTROL ||
+        kind.to_u32() == WM_DATA_WLR_CONTROL {
+        DATA_WL_PRIMARY_SOURCE_EV_SEND
+    } else {
+        DATA_WL_DATA_SOURCE_EV_SEND
+    }
+}
+
+fn data_source_kind_cancel_opcode(kind: i32) -> u32 {
+    if kind.to_u32() == WM_DATA_PRIMARY ||
+        kind.to_u32() == WM_DATA_EXT_CONTROL ||
+        kind.to_u32() == WM_DATA_WLR_CONTROL {
+        DATA_WL_PRIMARY_SOURCE_EV_CANCELLED
+    } else {
+        DATA_WL_DATA_SOURCE_EV_CANCELLED
+    }
+}
+
+fn data_source_send(src_raw: u64, mime_ptr: u64, fd: i32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    if src_raw == 0u64 {
+        DataHostLibc.close(fd)
+        return
+    }
+    let src = data_source_load(src_raw)
+    if src.resource == 0u64 {
+        DataHostLibc.close(fd)
+        return
+    }
+    data_event_string_fd(
+        src.resource, data_source_kind_send_opcode(src.kind), mime_ptr, fd,
+    )
+}
+
+fn data_source_cancel_send(src_raw: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    if src_raw == 0u64 { return }
+    let src = data_source_load(src_raw)
+    if src.resource == 0u64 { return }
+    data_event_empty(src.resource, data_source_kind_cancel_opcode(src.kind))
+}
+
+fn data_offer_send_mime(off: DataOfferRec, mime_ptr: u64) needs { WlServerDirect } {
+    if off.resource == 0u64 { return }
+    data_event_string(off.resource, DATA_WL_DATA_OFFER_EV_OFFER, mime_ptr)
+}
+
+fn data_device_send_data_offer(dev: DataDeviceRec, offer_raw: u64) needs { WlServerDirect } {
+    if dev.resource == 0u64 { return }
+    data_event_object(dev.resource, DATA_WL_DATA_DEVICE_EV_DATA_OFFER, offer_raw)
+}
+
+fn data_device_send_selection(dev: DataDeviceRec, offer_raw: u64) needs { WlServerDirect } {
+    if dev.resource == 0u64 { return }
+    let opcode = if dev.kind.to_u32() == WM_DATA_WL {
+        DATA_WL_DATA_DEVICE_EV_SELECTION
+    } else {
+        DATA_WL_DC_DEVICE_EV_SELECTION
+    }
+    data_event_object(dev.resource, opcode, offer_raw)
+}
+
+fn data_device_send_primary(dev: DataDeviceRec, offer_raw: u64) needs { WlServerDirect } {
+    if dev.resource == 0u64 { return }
+    if dev.kind.to_u32() == WM_DATA_EXT_CONTROL ||
+        dev.kind.to_u32() == WM_DATA_WLR_CONTROL {
+        data_event_object(
+            dev.resource, DATA_WL_DC_DEVICE_EV_PRIMARY_SELECTION, offer_raw,
+        )
+    }
+}
+
+fn data_offer_interface_of(kind: i32) -> u64 needs { WlServerDirect } {
+    if kind.to_u32() == WM_DATA_PRIMARY {
+        WlServerDirect.zwp_primary_selection_offer_v1_interface().raw()
+    } else if kind.to_u32() == WM_DATA_EXT_CONTROL {
+        WlServerDirect.ext_data_control_offer_v1_interface().raw()
+    } else if kind.to_u32() == WM_DATA_WLR_CONTROL {
+        WlServerDirect.zwlr_data_control_offer_v1_interface().raw()
+    } else {
+        WlServerDirect.wl_data_offer_interface().raw()
+    }
+}
+
+fn data_offer_events(
+    h: u64, off: DataOfferRec, src_raw: u64, wm_owned: i32,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    if src_raw != 0u64 {
+        let src = data_source_load(src_raw)
+        let i: i32 = 0i32
+        while i < src.mime_count {
+            let mime_ptr = data_read_u64(src.mimes, i.to_u64())
+            data_offer_send_mime(off, mime_ptr)
+            i += 1i32
+        }
+    } else if wm_owned != 0i32 {
+        let mime_ptr = hostfield_get_WmwlHost_wm_clip_mime(h)
+        if mime_ptr != 0u64 {
+            data_offer_send_mime(off, mime_ptr)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Selection ownership, focus and broadcast
+// ---------------------------------------------------------------------------
+
+fn data_selection_owner_code_of(h: u64, primary: bool) -> u32 needs { HostFieldAccessors } {
+    let src = if primary {
+        hostfield_get_WmwlHost_primary_source(h)
+    } else {
+        hostfield_get_WmwlHost_selection_source(h)
+    }
+    let has_source = src != 0u64
+    let wm_owned = hostfield_get_WmwlHost_wm_clip_owned(h) != 0u64
+    data_selection_owner_code(has_source, wm_owned, primary)
+}
+
+fn data_wm_selection_clear_impl(h: u64) needs { HostFieldAccessors, WlHeap } {
+    if h == 0u64 { return }
+    let mime = hostfield_get_WmwlHost_wm_clip_mime(h)
+    if mime != 0u64 { data_free_raw(mime) }
+    hostfield_set_WmwlHost_wm_clip_mime(h, 0u64)
+    let data = hostfield_get_WmwlHost_wm_clip_data(h)
+    if data != 0u64 { data_free_raw(data) }
+    hostfield_set_WmwlHost_wm_clip_data(h, 0u64)
+    hostfield_set_WmwlHost_wm_clip_len(h, 0u64)
+    hostfield_set_WmwlHost_wm_clip_owned(h, 0u64)
+}
+
+fn data_offer_transition(off_raw: u64, event: u32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let off = data_offer_load(off_raw)
+    let (next, clear) = data_offer_event_step(off.drag_phase, event)
+    off.drag_phase = next
+    if clear { off.source = 0u64 }
+    data_offer_store(off_raw, off)
+}
+
+fn data_offer_impl_install(off_raw: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    if off_raw == 0u64 { return }
+    let state_raw = data_tables_ensure()
+    if state_raw == 0u64 { return }
+    let state = data_state_load(state_raw)
+    let off = data_offer_load(off_raw)
+    let table = if off.kind.to_u32() == WM_DATA_PRIMARY {
+        state.primary_offer_impl
+    } else if off.kind.to_u32() == WM_DATA_EXT_CONTROL {
+        state.ext_offer_impl
+    } else if off.kind.to_u32() == WM_DATA_WLR_CONTROL {
+        state.wlr_offer_impl
+    } else {
+        state.data_offer_impl
+    }
+    data_resource_set_impl_raw(
+        off.resource, table, off_raw, DataHostSymbols.offer_destroyed().raw(),
+    )
+}
+
+fn data_clipboard_send_to(
+    h: u64, dev_raw: u64, refresh: bool, excluded: bool,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let dev = data_device_load(dev_raw)
+    let target = DataHostCHost.input_keyboard_target(h)
+    let client = data_resource_client_raw(dev.resource)
+    let focused = target != 0u64 && DataHostCHost.surface_client(target) == client
+    let step = data_selection_device_step(
+        false,
+        dev.kind.to_u32(),
+        data_resource_version_raw(dev.resource).to_u32(),
+        excluded,
+        focused,
+        dev.focused != 0i32,
+        refresh,
+        hostfield_get_WmwlHost_selection_source(h) != 0u64,
+        hostfield_get_WmwlHost_wm_clip_owned(h) != 0u64,
+    )
+    if (step & DATA_DELIVERY_UPDATE_FOCUS) != 0u32 {
+        dev.focused = if focused { 1i32 } else { 0i32 }
+        data_device_store(dev_raw, dev)
+    }
+    if (step & (DATA_DELIVERY_NULL | DATA_DELIVERY_OFFER_CLIENT |
+                DATA_DELIVERY_OFFER_WM)) == 0u32 {
+        return
+    }
+    if (step & DATA_DELIVERY_NULL) != 0u32 {
+        data_device_send_selection(dev, 0u64)
+        return
+    }
+    let cl = data_resource_client_raw(dev.resource)
+    let offer_res = data_resource_create_raw(
+        cl, data_offer_interface_of(dev.kind),
+        data_resource_version_raw(dev.resource), 0u32,
+    )
+    if offer_res == 0u64 {
+        data_post_no_memory_raw(cl)
+        return
+    }
+    let off_raw = data_alloc_zeroed_bytes(std.mem.size_of<DataOfferRec>())
+    if off_raw == 0u64 {
+        data_resource_destroy_raw(offer_res)
+        data_post_no_memory_raw(cl)
+        return
+    }
+    let off = DataOfferRec {
+        resource: offer_res,
+        link_prev: 0u64,
+        link_next: 0u64,
+        source: if (step & DATA_DELIVERY_OFFER_CLIENT) != 0u32 {
+            hostfield_get_WmwlHost_selection_source(h)
+        } else {
+            0u64
+        },
+        wm_owned: if (step & DATA_DELIVERY_OFFER_WM) != 0u32 { 1i32 } else { 0i32 },
+        primary: 0i32,
+        action: 0u32,
+        accepted: 0i32,
+        drag_phase: 0u32,
+        kind: dev.kind,
+    }
+    data_offer_store(off_raw, off)
+    let head = hostfield_addr_WmwlHost_offers(h)
+    WlServerDirect.list_insert(head, data_lock_from_record(off_raw))
+    data_offer_impl_install(off_raw)
+    data_device_send_data_offer(dev, offer_res)
+    data_offer_events(h, off, off.source, off.wm_owned)
+    data_device_send_selection(dev, offer_res)
+}
+
+fn data_primary_send_to(
+    h: u64, dev_raw: u64, refresh: bool, excluded: bool,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let imported = hostfield_get_Xwl_primary_data(hostfield_addr_WmwlHost_xwl(h)) != 0u64
+    let dev = data_device_load(dev_raw)
+    let target = DataHostCHost.input_keyboard_target(h)
+    let client = data_resource_client_raw(dev.resource)
+    let focused = target != 0u64 && DataHostCHost.surface_client(target) == client
+    let step = data_selection_device_step(
+        true,
+        dev.kind.to_u32(),
+        data_resource_version_raw(dev.resource).to_u32(),
+        excluded,
+        focused,
+        dev.focused != 0i32,
+        refresh,
+        hostfield_get_WmwlHost_primary_source(h) != 0u64 || imported,
+        false,
+    )
+    if (step & DATA_DELIVERY_UPDATE_FOCUS) != 0u32 {
+        dev.focused = if focused { 1i32 } else { 0i32 }
+        data_device_store(dev_raw, dev)
+    }
+    if (step & (DATA_DELIVERY_NULL | DATA_DELIVERY_OFFER_CLIENT)) == 0u32 {
+        return
+    }
+    if (step & DATA_DELIVERY_NULL) != 0u32 {
+        if dev.kind.to_u32() == WM_DATA_PRIMARY {
+            data_device_send_selection(dev, 0u64)
+        } else {
+            data_device_send_primary(dev, 0u64)
+        }
+        return
+    }
+    let cl = data_resource_client_raw(dev.resource)
+    let offer_res = data_resource_create_raw(
+        cl, data_offer_interface_of(dev.kind),
+        data_resource_version_raw(dev.resource), 0u32,
+    )
+    if offer_res == 0u64 {
+        data_post_no_memory_raw(cl)
+        return
+    }
+    let off_raw = data_alloc_zeroed_bytes(std.mem.size_of<DataOfferRec>())
+    if off_raw == 0u64 {
+        data_resource_destroy_raw(offer_res)
+        data_post_no_memory_raw(cl)
+        return
+    }
+    let src_raw = hostfield_get_WmwlHost_primary_source(h)
+    let off = DataOfferRec {
+        resource: offer_res,
+        link_prev: 0u64,
+        link_next: 0u64,
+        source: src_raw,
+        wm_owned: if src_raw == 0u64 { 1i32 } else { 0i32 },
+        primary: 1i32,
+        action: 0u32,
+        accepted: 0i32,
+        drag_phase: 0u32,
+        kind: dev.kind,
+    }
+    data_offer_store(off_raw, off)
+    let head = hostfield_addr_WmwlHost_offers(h)
+    WlServerDirect.list_insert(head, data_lock_from_record(off_raw))
+    data_offer_impl_install(off_raw)
+    data_device_send_data_offer(dev, offer_res)
+    if src_raw == 0u64 {
+        data_offer_send_mime(off, hostfield_get_Xwl_primary_mime(hostfield_addr_WmwlHost_xwl(h)))
+    } else {
+        data_offer_events(h, off, src_raw, 0i32)
+    }
+    if dev.kind.to_u32() == WM_DATA_PRIMARY {
+        data_event_object(
+            dev.resource, DATA_WL_PRIMARY_DEVICE_EV_SELECTION, offer_res,
+        )
+    } else {
+        data_device_send_primary(dev, offer_res)
+    }
+}
+
+fn data_selection_focus_update_impl(h: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let target = DataHostCHost.input_keyboard_target(h)
+    let offers_head = hostfield_addr_WmwlHost_offers(h)
+    let cur_link = data_list_head_link(offers_head)
+    while cur_link != offers_head && cur_link != 0u64 {
+        let next_link = data_list_next_link(cur_link)
+        let off_raw = data_record_from_link(cur_link)
+        let off = data_offer_load(off_raw)
+        let same_client = target != 0u64 &&
+            DataHostCHost.surface_client(target) ==
+                data_resource_client_raw(off.resource)
+        if data_focus_revoke(
+            off.drag_phase, off.kind.to_u32(), same_client,
+        ) {
+            off.source = 0u64
+            off.wm_owned = 0i32
+            data_offer_store(off_raw, off)
+        }
+        cur_link = next_link
+    }
+    let devices_head = hostfield_addr_WmwlHost_data_devices(h)
+    let cur_dev_link = data_list_head_link(devices_head)
+    while cur_dev_link != devices_head && cur_dev_link != 0u64 {
+        let next_link = data_list_next_link(cur_dev_link)
+        data_clipboard_send_to(h, data_record_from_link(cur_dev_link), true, false)
+        cur_dev_link = next_link
+    }
+    let primary_head = hostfield_addr_WmwlHost_primary_devices(h)
+    let cur_pdev_link = data_list_head_link(primary_head)
+    while cur_pdev_link != primary_head && cur_pdev_link != 0u64 {
+        let next_link = data_list_next_link(cur_pdev_link)
+        data_primary_send_to(
+            h, data_record_from_link(cur_pdev_link), true, false,
+        )
+        cur_pdev_link = next_link
+    }
+}
+
+fn data_selection_broadcast_impl(
+    h: u64, primary: bool, except_client: u64,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let lists = selection_broadcast_lists(primary)
+    if (lists & DATA_LIST_PRIMARY_DEVICES) != 0u32 {
+        let head = hostfield_addr_WmwlHost_primary_devices(h)
+        let cur_link = data_list_head_link(head)
+        while cur_link != head && cur_link != 0u64 {
+            let next_link = data_list_next_link(cur_link)
+            let dev_raw = data_record_from_link(cur_link)
+            let dev = data_device_load(dev_raw)
+            let excluded = except_client != 0u64 &&
+                data_resource_client_raw(dev.resource) == except_client
+            data_primary_send_to(h, dev_raw, false, excluded)
+            cur_link = next_link
+        }
+    }
+    if (lists & DATA_LIST_DATA_DEVICES) != 0u32 {
+        let head = hostfield_addr_WmwlHost_data_devices(h)
+        let cur_link = data_list_head_link(head)
+        while cur_link != head && cur_link != 0u64 {
+            let next_link = data_list_next_link(cur_link)
+            let dev_raw = data_record_from_link(cur_link)
+            let dev = data_device_load(dev_raw)
+            let excluded = except_client != 0u64 &&
+                data_resource_client_raw(dev.resource) == except_client
+            if primary {
+                data_primary_send_to(h, dev_raw, false, excluded)
+            } else {
+                data_clipboard_send_to(h, dev_raw, false, excluded)
+            }
+            cur_link = next_link
+        }
+    }
+}
+
+fn data_source_cancelled_if_alive(src_raw: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    if src_raw == 0u64 { return }
+    let src = data_source_load(src_raw)
+    if src.alive == 0i32 { return }
+    data_source_cancel_send(src_raw)
+}
+
+fn data_selection_client_set(
+    h: u64, source_res: u64, client_raw: u64, data_control: bool,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let src = if source_res != 0u64 {
+        data_resource_user_data_raw(source_res)
+    } else {
+        0u64
+    }
+    let old = hostfield_get_WmwlHost_selection_source(h)
+    let flags = data_selection_set_step(
+        false,
+        data_selection_owner_code_of(h, false),
+        src != 0u64,
+        src != 0u64 && src == old,
+    )
+    if (flags & WLSEL_ACT_CLEAR_WM) != 0u32 {
+        data_wm_selection_clear_impl(h)
+    }
+    if (flags & WLSEL_ACT_CANCEL_OLD) != 0u32 && old != 0u64 && old != src {
+        data_source_cancelled_if_alive(old)
+    }
+    if (flags & WLSEL_ACT_PUSH_XWL) != 0u32 {
+        data_set_xwl_push(h)
+    }
+    hostfield_set_WmwlHost_selection_source(h, src)
+    if (flags & WLSEL_ACT_BROADCAST) != 0u32 {
+        let except = if data_selection_set_excludes(src != 0u64, data_control) {
+            client_raw
+        } else {
+            0u64
+        }
+        data_selection_broadcast_impl(h, false, except)
+    }
+    DataHostCHost.xwl_selection_notify_wayland(
+        h, if src == 0u64 { 1i32 } else { 0i32 },
+    )
+}
+
+fn data_selection_client_set_primary(
+    h: u64, source_res: u64, client_raw: u64, data_control: bool,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let src = if source_res != 0u64 {
+        data_resource_user_data_raw(source_res)
+    } else {
+        0u64
+    }
+    let old = hostfield_get_WmwlHost_primary_source(h)
+    let flags = data_selection_set_step(
+        true,
+        data_selection_owner_code_of(h, true),
+        src != 0u64,
+        src != 0u64 && src == old,
+    )
+    if (flags & WLSEL_ACT_CANCEL_OLD) != 0u32 && old != 0u64 && old != src {
+        data_source_cancelled_if_alive(old)
+    }
+    let xwl = hostfield_addr_WmwlHost_xwl(h)
+    data_clear_imported_primary(xwl)
+    hostfield_set_Xwl_primary_pending(xwl, 1u64)
+    hostfield_set_WmwlHost_primary_source(h, src)
+    if (flags & WLSEL_ACT_BROADCAST) != 0u32 {
+        let except = if data_selection_set_excludes(src != 0u64, data_control) {
+            client_raw
+        } else {
+            0u64
+        }
+        data_selection_broadcast_impl(h, true, except)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Offer/device lookup and drag-and-drop delivery
+// ---------------------------------------------------------------------------
+
+fn data_device_for_client(h: u64, client_raw: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    if client_raw == 0u64 { return 0u64 }
+    let head = hostfield_addr_WmwlHost_data_devices(h)
+    let cur_link = data_list_head_link(head)
+    while cur_link != head && cur_link != 0u64 {
+        let next_link = data_list_next_link(cur_link)
+        let dev_raw = data_record_from_link(cur_link)
+        let dev = data_device_load(dev_raw)
+        if dev.kind.to_u32() == WM_DATA_WL &&
+            data_resource_client_raw(dev.resource) == client_raw {
+            return dev_raw
+        }
+        cur_link = next_link
+    }
+    0u64
+}
+
+fn data_drag_offer_end_impl(h: u64, dropped: bool) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    if h == 0u64 { return 0i32 }
+    let await_finish = 0i32
+    let head = hostfield_addr_WmwlHost_offers(h)
+    let cur_link = data_list_head_link(head)
+    while cur_link != head && cur_link != 0u64 {
+        let next_link = data_list_next_link(cur_link)
+        let off_raw = data_record_from_link(cur_link)
+        let off = data_offer_load(off_raw)
+        let (next, clear, await) = drag_offer_end_step(
+            off.drag_phase,
+            data_resource_version_raw(off.resource).to_u32(),
+            dropped,
+        )
+        off.drag_phase = next
+        if clear { off.source = 0u64 }
+        data_offer_store(off_raw, off)
+        if await { await_finish = 1i32 }
+        cur_link = next_link
+    }
+    await_finish
+}
+
+fn data_drag_offer_create(h: u64, dev_raw: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let dev = data_device_load(dev_raw)
+    let cl = data_resource_client_raw(dev.resource)
+    let offer_res = data_resource_create_raw(
+        cl, WlServerDirect.wl_data_offer_interface().raw(),
+        data_resource_version_raw(dev.resource), 0u32,
+    )
+    if offer_res == 0u64 {
+        data_post_no_memory_raw(cl)
+        return 0u64
+    }
+    let off_raw = data_alloc_zeroed_bytes(std.mem.size_of<DataOfferRec>())
+    if off_raw == 0u64 {
+        data_resource_destroy_raw(offer_res)
+        data_post_no_memory_raw(cl)
+        return 0u64
+    }
+    let src_raw = hostfield_get_WmwlHost_drag_source(h)
+    let off = DataOfferRec {
+        resource: offer_res,
+        link_prev: 0u64,
+        link_next: 0u64,
+        source: src_raw,
+        wm_owned: 0i32,
+        primary: 0i32,
+        action: 0u32,
+        accepted: 0i32,
+        drag_phase: DATA_OFFER_PHASE_HOVER,
+        kind: WM_DATA_WL.to_i32(),
+    }
+    data_offer_store(off_raw, off)
+    let head = hostfield_addr_WmwlHost_offers(h)
+    WlServerDirect.list_insert(head, data_lock_from_record(off_raw))
+    data_offer_impl_install(off_raw)
+    data_device_send_data_offer(dev, offer_res)
+    if src_raw != 0u64 {
+        let src = data_source_load(src_raw)
+        let i: i32 = 0i32
+        while i < src.mime_count {
+            let mime_ptr = data_read_u64(src.mimes, i.to_u64())
+            data_event_string(
+                offer_res, DATA_WL_DATA_OFFER_EV_OFFER, mime_ptr,
+            )
+            i += 1i32
+        }
+        if data_resource_version_raw(offer_res) >= 3i32 {
+            let source_actions = if src.resource != 0u64 {
+                drag_offer_source_actions(
+                    data_resource_version_raw(src.resource).to_u32(),
+                    src.actions,
+                )
+            } else {
+                1u32
+            }
+            data_event_uint(
+                offer_res, DATA_WL_DATA_OFFER_EV_SOURCE_ACTIONS, source_actions,
+            )
+        }
+    }
+    offer_res
+}
+
+fn data_drag_motion_impl(h: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    DataHostCHost.toplevel_drag_sync(h)
+    let px = data_host_pointer_x(h)
+    let py = data_host_pointer_y(h)
+    let under = DataHostCHost.drag_target_surface_at(
+        h, px.to_i32(), py.to_i32(),
+    )
+    if DataHostCHost.xdnd_motion(h, under, px.to_i32(), py.to_i32(), DataHostCHost.now_ms()) != 0i32 {
+        // Leave the native offer as we enter the X11 target.
+        under = 0u64
+    }
+    let focus = hostfield_get_WmwlHost_drag_focus(h)
+    let cur_id = if focus != 0u64 { data_surface_id(focus) } else { 0u32 }
+    let target_id = if under != 0u64 { data_surface_id(under) } else { 0u32 }
+    let old_dev = if focus != 0u64 {
+        data_device_for_client(h, DataHostCHost.surface_client(focus))
+    } else {
+        0u64
+    }
+    let target_dev = if under != 0u64 {
+        data_device_for_client(h, DataHostCHost.surface_client(under))
+    } else {
+        0u64
+    }
+    let (next_id, flags) = drag_motion_step(
+        cur_id, target_id, under != 0u64, old_dev != 0u64,
+        target_dev != 0u64,
+    )
+    if (flags & DATA_DRAG_ACT_MOTION) != 0u32 {
+        if (flags & DATA_DRAG_ACT_SEND_MOTION) != 0u32 &&
+            target_dev != 0u64 && under != 0u64 {
+            let dev = data_device_load(target_dev)
+            let fx = host_wl_fixed_from_double(px - data_surface_sx(under).to_f64())
+            let fy = host_wl_fixed_from_double(py - data_surface_sy(under).to_f64())
+            data_event_motion(dev.resource, DataHostCHost.now_ms(), fx, fy)
+        }
+        return
+    }
+    if (flags & DATA_DRAG_ACT_END_OFFERS) != 0u32 {
+        let _ = data_drag_offer_end_impl(h, false)
+    }
+    if (flags & DATA_DRAG_ACT_SEND_LEAVE) != 0u32 && old_dev != 0u64 {
+        let dev = data_device_load(old_dev)
+        data_event_empty(dev.resource, DATA_WL_DATA_DEVICE_EV_LEAVE)
+    }
+    if (flags & DATA_DRAG_ACT_UPDATE_FOCUS) != 0u32 {
+        hostfield_set_WmwlHost_drag_focus(
+            h,
+            if next_id != 0u32 {
+                DataHostCHost.surface_by_id(h, next_id)
+            } else {
+                0u64
+            },
+        )
+    }
+    if (flags & DATA_DRAG_ACT_SEND_ENTER) == 0u32 { return }
+    let target = hostfield_get_WmwlHost_drag_focus(h)
+    if target == 0u64 { return }
+    if (flags & DATA_DRAG_ACT_CREATE_OFFER) == 0u32 || target_dev == 0u64 {
+        return
+    }
+    let offer = data_drag_offer_create(h, target_dev)
+    if offer == 0u64 { return }
+    let dev = data_device_load(target_dev)
+    let display = hostfield_get_WmwlHost_display(h)
+    let serial = WlServerDirect.display_next_serial(display)
+    let target_res = data_surface_resource(target)
+    let fx = host_wl_fixed_from_double(px - data_surface_sx(target).to_f64())
+    let fy = host_wl_fixed_from_double(py - data_surface_sy(target).to_f64())
+    data_event_enter(dev.resource, serial, target_res, fx, fy, offer)
+}
+
+fn data_drag_drop_impl(h: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let focus = hostfield_get_WmwlHost_drag_focus(h)
+    let dev_raw = if focus != 0u64 {
+        data_device_for_client(h, DataHostCHost.surface_client(focus))
+    } else {
+        0u64
+    }
+    let drag_source = hostfield_get_WmwlHost_drag_source(h)
+    let src_raw = if drag_source != 0u64 {
+        let s = data_source_load(drag_source)
+        if s.resource != 0u64 { drag_source } else { 0u64 }
+    } else {
+        0u64
+    }
+    if src_raw != 0u64 && DataHostCHost.xdnd_drop(h, DataHostCHost.now_ms()) != 0i32 {
+        let src = data_source_load(src_raw)
+        if data_resource_version_raw(src.resource) >= 3i32 {
+            data_event_empty(src.resource, DATA_WL_DATA_SOURCE_EV_DND_DROP_PERFORMED)
+        }
+        DataHostCHost.toplevel_drag_drag_ended(h, src_raw)
+        hostfield_set_WmwlHost_drag_active(h, 0u64)
+        hostfield_set_WmwlHost_drag_source(h, 0u64)
+        hostfield_set_WmwlHost_drag_focus(h, 0u64)
+        return
+    }
+    let phase = 0u32
+    let action = 0u32
+    let accepted = 0i32
+    let offers_head = hostfield_addr_WmwlHost_offers(h)
+    let cur_link = data_list_head_link(offers_head)
+    let found = false
+    while cur_link != offers_head && cur_link != 0u64 {
+        let next_link = data_list_next_link(cur_link)
+        let off_raw = data_record_from_link(cur_link)
+        let off = data_offer_load(off_raw)
+        if off.drag_phase == DATA_OFFER_PHASE_HOVER {
+            phase = off.drag_phase
+            action = off.action
+            accepted = off.accepted
+            found = true
+            break
+        }
+        cur_link = next_link
+    }
+    let _ = found
+    let dev_version = if dev_raw != 0u64 {
+        data_device_load(dev_raw).resource
+    } else {
+        0u64
+    }
+    let target_version = if dev_version != 0u64 {
+        data_resource_version_raw(dev_version).to_u32()
+    } else {
+        0u32
+    }
+    let acts = drag_drop_step(
+        dev_raw != 0u64, target_version, src_raw != 0u64,
+        phase, accepted != 0i32, action,
+    )
+    let await_finish = data_drag_offer_end_impl(
+        h, (acts & DND_DROP_SEND_DROP) != 0u32,
+    )
+    if (acts & DND_DROP_SEND_DROP) != 0u32 && dev_raw != 0u64 {
+        let dev = data_device_load(dev_raw)
+        data_event_empty(dev.resource, DATA_WL_DATA_DEVICE_EV_DROP)
+    }
+    if src_raw != 0u64 {
+        let src = data_source_load(src_raw)
+        let events = drag_source_event_step(
+            true,
+            data_resource_version_raw(src.resource).to_u32(),
+            acts, await_finish != 0i32,
+        )
+        if (events & DATA_SRC_EV_PERFORMED) != 0u32 {
+            data_event_empty(
+                src.resource, DATA_WL_DATA_SOURCE_EV_DND_DROP_PERFORMED,
+            )
+        }
+        if (events & DATA_SRC_EV_FINISHED) != 0u32 {
+            data_event_empty(
+                src.resource, DATA_WL_DATA_SOURCE_EV_DND_FINISHED,
+            )
+        }
+        if (events & DATA_SRC_EV_CANCELLED) != 0u32 {
+            data_event_empty(
+                src.resource, DATA_WL_DATA_SOURCE_EV_CANCELLED,
+            )
+        }
+    }
+    if (acts & DND_DROP_LEAVE) != 0u32 && dev_raw != 0u64 {
+        let dev = data_device_load(dev_raw)
+        data_event_empty(dev.resource, DATA_WL_DATA_DEVICE_EV_LEAVE)
+    }
+    DataHostCHost.toplevel_drag_drag_ended(h, src_raw)
+    hostfield_set_WmwlHost_drag_active(h, 0u64)
+    hostfield_set_WmwlHost_drag_source(h, 0u64)
+    hostfield_set_WmwlHost_drag_focus(h, 0u64)
+}

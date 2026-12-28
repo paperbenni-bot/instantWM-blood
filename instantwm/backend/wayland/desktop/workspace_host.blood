@@ -1,0 +1,1446 @@
+namespace instantwm
+
+// ext-workspace-v1 protocol host, owned entirely by Blood through direct
+// libwayland-server/libc FFI. Request queueing, commit ordering, active/urgent
+// state and create/remove decisions stay in backend/wayland/desktop/workspace_protocol.blood;
+// this module owns the manager/group/handle resources, intrusive lists,
+// custom-name slots and string storage, wire event sends and activation
+// client-message emission.
+//
+// State lifetime and pointer boundaries:
+// - BLOOD_SLOT_WORKSPACE holds one C-allocated WorkspaceHostState pointer
+//   (WlHeap.calloc, zeroed), freed and cleared by workspace_host_protocols_teardown
+//   after wl_display_destroy_clients has run. The state owns the three static
+//   dispatch tables (manager_impl/group_impl/handle_impl) and the fixed
+//   WorkspaceNameSlots, custom_names and action_names storage embedded in the
+//   single allocation.
+// - Manager records live in a heap-allocated intrusive list owned by the state;
+//   each manager owns heap-allocated group and handle records in intrusive
+//   lists. Records are zeroed through WlHeap.calloc and freed by their resource
+//   destroy callbacks (after unlinking) or by teardown for leftovers.
+// - host (WmwlHost*) and display (wl_display*) are borrowed from the C host and
+//   outlive the state; wl_resource pointers in records are borrowed and cleared
+//   when libwayland invokes the registered destroy callbacks.
+// - All WorkspaceHostState/record reads, writes and pointer casts are confined
+//   to documented std.Unsafe blocks. Fixed protocol structs keep the exact
+//   @repr(C) layout pinned by backend/wayland/desktop/workspace_protocol.blood and the layout test.
+//
+// Protocol event arguments: every ext-workspace-v1 event carries at most one
+// wl_argument word. Object/new_id arguments are raw struct wl_resource*
+// pointers, string arguments NUL-terminated char* pointers, uint arguments the
+// value in the low 32 bits, and coordinates an array pointer to a WlArray
+// (`struct wl_array`) whose data holds one u32 index. String buffers are
+// temporary NUL-terminated copies; wl_resource_post_event_array marshals them
+// synchronously so they are freed immediately after the call.
+
+pub const WORKSPACE_HOST_NAME_MAX: u32 = 64u32
+pub const WORKSPACE_HOST_ID_MAX: u32 = 32u32
+pub const WORKSPACE_HOST_ACTION_MAX: u32 = 32u32
+
+const WORKSPACE_HOST_MANAGER_EV_WORKSPACE_GROUP: u32 = 0u32
+const WORKSPACE_HOST_MANAGER_EV_WORKSPACE: u32 = 1u32
+const WORKSPACE_HOST_MANAGER_EV_DONE: u32 = 2u32
+const WORKSPACE_HOST_MANAGER_EV_FINISHED: u32 = 3u32
+
+const WORKSPACE_HOST_GROUP_EV_CAPABILITIES: u32 = 0u32
+const WORKSPACE_HOST_GROUP_EV_OUTPUT_ENTER: u32 = 1u32
+const WORKSPACE_HOST_GROUP_EV_WORKSPACE_ENTER: u32 = 3u32
+const WORKSPACE_HOST_GROUP_EV_WORKSPACE_LEAVE: u32 = 4u32
+
+const WORKSPACE_HOST_HANDLE_EV_ID: u32 = 0u32
+const WORKSPACE_HOST_HANDLE_EV_NAME: u32 = 1u32
+const WORKSPACE_HOST_HANDLE_EV_COORDINATES: u32 = 2u32
+const WORKSPACE_HOST_HANDLE_EV_STATE: u32 = 3u32
+const WORKSPACE_HOST_HANDLE_EV_CAPABILITIES: u32 = 4u32
+const WORKSPACE_HOST_HANDLE_EV_REMOVED: u32 = 5u32
+
+const WORKSPACE_HOST_HANDLE_CAPABILITIES: u32 = 7u32
+
+@repr(C) @derive(std.Copy)
+pub struct WorkspaceHostState {
+    pub host: u64,
+    pub display: u64,
+    pub manager_impl: u64,
+    pub group_impl: u64,
+    pub handle_impl: u64,
+    pub managers_head: u64,
+    pub managers_tail: u64,
+    pub ready: u32,
+    pub pad: u32,
+    pub name_slots: WorkspaceNameSlots,
+    pub core: WorkspaceProtocolState,
+    pub custom_names: [u8; 2048],
+    pub action_names: [u8; 2048],
+}
+
+pub fn WorkspaceHostState.empty() -> WorkspaceHostState {
+    WorkspaceHostState {
+        host: 0u64,
+        display: 0u64,
+        manager_impl: 0u64,
+        group_impl: 0u64,
+        handle_impl: 0u64,
+        managers_head: 0u64,
+        managers_tail: 0u64,
+        ready: 0u32,
+        pad: 0u32,
+        name_slots: WorkspaceNameSlots.empty(),
+        core: WorkspaceProtocolState.empty(),
+        custom_names: [0u8; 2048],
+        action_names: [0u8; 2048],
+    }
+}
+
+@repr(C) @derive(std.Copy)
+pub struct WorkspaceManagerRecord {
+    pub prev: u64,
+    pub next: u64,
+    pub resource: u64,
+    pub groups_head: u64,
+    pub groups_tail: u64,
+    pub handles_head: u64,
+    pub handles_tail: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct WorkspaceGroupRecord {
+    pub manager: u64,
+    pub prev: u64,
+    pub next: u64,
+    pub resource: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct WorkspaceHandleRecord {
+    pub manager: u64,
+    pub prev: u64,
+    pub next: u64,
+    pub resource: u64,
+    pub seq: u32,
+    pub removed: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct WorkspaceManagerImpl {
+    pub commit: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub stop: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct WorkspaceGroupImpl {
+    pub create_workspace: std.ffi.CFn<fn(WireClient, WireResource, u64)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct WorkspaceHandleImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub activate: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub deactivate: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub assign: std.ffi.CFn<fn(WireClient, WireResource, u64)>,
+    pub remove: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+extern service WorkspaceHostSymbols {
+    @c_symbol("wmwl_workspace_manager_commit")
+    fn manager_commit() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_workspace_manager_stop")
+    fn manager_stop() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_workspace_group_create")
+    fn group_create() -> std.ffi.CFn<fn(WireClient, WireResource, u64)>
+    @c_symbol("wmwl_workspace_handle_activate")
+    fn handle_activate() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_workspace_handle_deactivate")
+    fn handle_deactivate() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_workspace_handle_assign")
+    fn handle_assign() -> std.ffi.CFn<fn(WireClient, WireResource, u64)>
+    @c_symbol("wmwl_workspace_handle_remove")
+    fn handle_remove() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_resource_release")
+    fn release() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_workspace_manager_destroyed")
+    fn manager_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_workspace_group_destroyed")
+    fn group_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_workspace_handle_destroyed")
+    fn handle_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_workspace_bind")
+    fn bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+}
+
+extern service WorkspaceHostCHost {
+    fn host_of(handle: u64) -> u64 = "host_of"
+    fn output_res_for_client(host: u64, client: u64) -> u64 = "output_res_for_client"
+    fn push_event_activation(host: u64, move ev: WmwlEvent) = "wmwl_push_event_activation"
+    fn toplevel_icon_teardown(host: u64) = "toplevel_icon_teardown"
+}
+
+// --- state and record pointer helpers (all C-allocated heap memory) --------
+
+fn workspace_host_state_raw() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_WORKSPACE)
+}
+
+fn workspace_host_state_load(raw: u64) -> WorkspaceHostState needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<WorkspaceHostState>(raw).read()
+}
+
+fn workspace_host_state_store(raw: u64, state: WorkspaceHostState) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<WorkspaceHostState>(raw).write(state)
+}
+
+fn workspace_host_manager_at(raw: u64) -> WorkspaceManagerRecord needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<WorkspaceManagerRecord>(raw).read()
+}
+
+fn workspace_host_manager_put(raw: u64, rec: WorkspaceManagerRecord) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<WorkspaceManagerRecord>(raw).write(rec)
+}
+
+fn workspace_host_group_at(raw: u64) -> WorkspaceGroupRecord needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<WorkspaceGroupRecord>(raw).read()
+}
+
+fn workspace_host_group_put(raw: u64, rec: WorkspaceGroupRecord) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<WorkspaceGroupRecord>(raw).write(rec)
+}
+
+fn workspace_host_handle_at(raw: u64) -> WorkspaceHandleRecord needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<WorkspaceHandleRecord>(raw).read()
+}
+
+fn workspace_host_handle_put(raw: u64, rec: WorkspaceHandleRecord) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<WorkspaceHandleRecord>(raw).write(rec)
+}
+
+fn workspace_host_alloc(size: u64) -> u64 needs { WlHeap, std.Unsafe } {
+    match wl_alloc_zeroed<u8>(size) {
+        .None => 0u64,
+        .Some(p) => p.raw(),
+    }
+}
+
+fn workspace_host_read_byte(ptr: u64, index: u64) -> u8 needs { std.Unsafe } {
+    if ptr == 0u64 { return 0u8; }
+    std.ffi.MutPtr.from_raw<u8>(ptr).read_at(index)
+}
+
+fn workspace_host_write_byte(ptr: u64, index: u64, value: u8) needs { std.Unsafe } {
+    if ptr == 0u64 { return; }
+    std.ffi.MutPtr.from_raw<u8>(ptr).write_at(index, value)
+}
+
+// Copy a NUL-terminated C string like snprintf(dst, 64, "%s", src): at most
+// WORKSPACE_HOST_NAME_MAX-1 bytes are copied and the result is always NUL
+// terminated. A null pointer becomes the empty string.
+fn workspace_host_copy_cstr_into(
+    mut dst: [u8], base: u64, source_ptr: u64,
+) needs { std.Unsafe } {
+    let i: u64 = 0u64;
+    let stopped = false;
+    while i + 1u64 < dst.len() && i < WORKSPACE_HOST_NAME_MAX.to_u64() - 1u64 && !stopped {
+        let byte = workspace_host_read_byte(source_ptr, i);
+        if byte == 0u8 {
+            stopped = true;
+        } else {
+            dst[base + i] = byte;
+            i += 1u64;
+        }
+    }
+    dst[base + i] = 0u8;
+}
+
+// Copy a formatted id/number text with the shared formatter's truncation
+// rule: when the text does not fit (len >= cap) the emitted value is empty.
+fn workspace_host_copy_text_to_buf(text: str, cap: u64, buf_ptr: u64) needs { std.Unsafe } {
+    let dst = std.ffi.MutPtr.from_raw<u8>(buf_ptr);
+    if text.len() >= cap {
+        dst.write_at(0u64, 0u8);
+        return;
+    }
+    let i: u64 = 0u64;
+    while i < text.len() {
+        dst.write_at(i, text.byte(i));
+        i += 1u64;
+    }
+    dst.write_at(text.len(), 0u8);
+}
+
+// --- wire event helpers ----------------------------------------------------
+
+fn workspace_host_post_word(res_raw: u64, opcode: u32, word: u64) needs { WlServerDirect } {
+    if res_raw == 0u64 { return; }
+    WlServerDirect.resource_post_event(
+        wire_resource_of(res_raw), opcode, WlArgumentWord { word: word },
+    )
+}
+
+fn workspace_host_post_object(res_raw: u64, opcode: u32, object_raw: u64) needs { WlServerDirect } {
+    workspace_host_post_word(res_raw, opcode, object_raw)
+}
+
+fn workspace_host_post_string(res_raw: u64, opcode: u32, string_ptr: u64) needs { WlServerDirect } {
+    workspace_host_post_word(res_raw, opcode, string_ptr)
+}
+
+fn workspace_host_post_array(res_raw: u64, opcode: u32, array_ptr: u64) needs { WlServerDirect } {
+    workspace_host_post_word(res_raw, opcode, array_ptr)
+}
+
+fn workspace_host_post_uint(res_raw: u64, opcode: u32, value: u32) needs { WlServerDirect } {
+    workspace_host_post_word(res_raw, opcode, value.to_u64())
+}
+
+fn workspace_host_post_zero(res_raw: u64, opcode: u32) needs { WlServerDirect } {
+    // libwayland ignores the argument pointer for zero-argument events; pass a
+    // valid one-word argument block so the FFI struct pointer is non-null.
+    workspace_host_post_word(res_raw, opcode, 0u64)
+}
+
+fn workspace_host_send_done(manager_res: WireResource) needs { WlServerDirect } {
+    workspace_host_post_zero(
+        wire_resource_identity(manager_res), WORKSPACE_HOST_MANAGER_EV_DONE,
+    )
+}
+
+fn workspace_host_send_finished(manager_res: WireResource) needs { WlServerDirect } {
+    workspace_host_post_zero(
+        wire_resource_identity(manager_res), WORKSPACE_HOST_MANAGER_EV_FINISHED,
+    )
+}
+
+// --- list helpers ----------------------------------------------------------
+
+fn workspace_host_list_append_manager(manager_raw: u64) needs { BloodGlobals, std.Unsafe } {
+    let state_raw = workspace_host_state_raw();
+    if state_raw == 0u64 { return; }
+    let state = workspace_host_state_load(state_raw);
+    let tail = state.managers_tail;
+    let rec = workspace_host_manager_at(manager_raw);
+    rec.prev = tail;
+    rec.next = 0u64;
+    workspace_host_manager_put(manager_raw, rec);
+    if tail != 0u64 {
+        let tail_rec = workspace_host_manager_at(tail);
+        tail_rec.next = manager_raw;
+        workspace_host_manager_put(tail, tail_rec);
+    } else {
+        state.managers_head = manager_raw;
+    }
+    state.managers_tail = manager_raw;
+    workspace_host_state_store(state_raw, state);
+}
+
+fn workspace_host_list_remove_manager(manager_raw: u64) needs { BloodGlobals, std.Unsafe } {
+    let state_raw = workspace_host_state_raw();
+    if state_raw == 0u64 { return; }
+    let state = workspace_host_state_load(state_raw);
+    let rec = workspace_host_manager_at(manager_raw);
+    let prev = rec.prev;
+    let next = rec.next;
+    if prev != 0u64 {
+        let prev_rec = workspace_host_manager_at(prev);
+        prev_rec.next = next;
+        workspace_host_manager_put(prev, prev_rec);
+    } else {
+        state.managers_head = next;
+    }
+    if next != 0u64 {
+        let next_rec = workspace_host_manager_at(next);
+        next_rec.prev = prev;
+        workspace_host_manager_put(next, next_rec);
+    } else {
+        state.managers_tail = prev;
+    }
+    rec.prev = 0u64;
+    rec.next = 0u64;
+    workspace_host_manager_put(manager_raw, rec);
+    workspace_host_state_store(state_raw, state);
+}
+
+fn workspace_host_manager_add_group(manager_raw: u64, group_raw: u64) needs { std.Unsafe } {
+    let manager = workspace_host_manager_at(manager_raw);
+    let tail = manager.groups_tail;
+    let group = workspace_host_group_at(group_raw);
+    group.manager = manager_raw;
+    group.prev = tail;
+    group.next = 0u64;
+    workspace_host_group_put(group_raw, group);
+    if tail != 0u64 {
+        let tail_rec = workspace_host_group_at(tail);
+        tail_rec.next = group_raw;
+        workspace_host_group_put(tail, tail_rec);
+    } else {
+        manager.groups_head = group_raw;
+    }
+    manager.groups_tail = group_raw;
+    workspace_host_manager_put(manager_raw, manager);
+}
+
+fn workspace_host_manager_unlink_group(group_raw: u64) needs { std.Unsafe } {
+    let group = workspace_host_group_at(group_raw);
+    let manager_raw = group.manager;
+    if manager_raw != 0u64 {
+        let manager = workspace_host_manager_at(manager_raw);
+        let prev = group.prev;
+        let next = group.next;
+        if prev != 0u64 {
+            let prev_rec = workspace_host_group_at(prev);
+            prev_rec.next = next;
+            workspace_host_group_put(prev, prev_rec);
+        } else {
+            manager.groups_head = next;
+        }
+        if next != 0u64 {
+            let next_rec = workspace_host_group_at(next);
+            next_rec.prev = prev;
+            workspace_host_group_put(next, next_rec);
+        } else {
+            manager.groups_tail = prev;
+        }
+        workspace_host_manager_put(manager_raw, manager);
+        group.manager = 0u64;
+        group.prev = 0u64;
+        group.next = 0u64;
+        workspace_host_group_put(group_raw, group);
+    }
+}
+
+fn workspace_host_manager_add_handle(manager_raw: u64, handle_raw: u64) needs { std.Unsafe } {
+    let manager = workspace_host_manager_at(manager_raw);
+    let tail = manager.handles_tail;
+    let handle = workspace_host_handle_at(handle_raw);
+    handle.manager = manager_raw;
+    handle.prev = tail;
+    handle.next = 0u64;
+    workspace_host_handle_put(handle_raw, handle);
+    if tail != 0u64 {
+        let tail_rec = workspace_host_handle_at(tail);
+        tail_rec.next = handle_raw;
+        workspace_host_handle_put(tail, tail_rec);
+    } else {
+        manager.handles_head = handle_raw;
+    }
+    manager.handles_tail = handle_raw;
+    workspace_host_manager_put(manager_raw, manager);
+}
+
+fn workspace_host_manager_unlink_handle(handle_raw: u64) needs { std.Unsafe } {
+    let handle = workspace_host_handle_at(handle_raw);
+    let manager_raw = handle.manager;
+    if manager_raw != 0u64 {
+        let manager = workspace_host_manager_at(manager_raw);
+        let prev = handle.prev;
+        let next = handle.next;
+        if prev != 0u64 {
+            let prev_rec = workspace_host_handle_at(prev);
+            prev_rec.next = next;
+            workspace_host_handle_put(prev, prev_rec);
+        } else {
+            manager.handles_head = next;
+        }
+        if next != 0u64 {
+            let next_rec = workspace_host_handle_at(next);
+            next_rec.prev = prev;
+            workspace_host_handle_put(next, next_rec);
+        } else {
+            manager.handles_tail = prev;
+        }
+        workspace_host_manager_put(manager_raw, manager);
+        handle.manager = 0u64;
+        handle.prev = 0u64;
+        handle.next = 0u64;
+        workspace_host_handle_put(handle_raw, handle);
+    }
+}
+
+fn workspace_host_first_group(manager_raw: u64) -> u64 needs { std.Unsafe } {
+    if manager_raw == 0u64 { return 0u64; }
+    workspace_host_manager_at(manager_raw).groups_head
+}
+
+fn workspace_host_find_handle(manager_raw: u64, seq: u32) -> u64 needs { std.Unsafe } {
+    if manager_raw == 0u64 { return 0u64; }
+    let manager = workspace_host_manager_at(manager_raw);
+    let cur = manager.handles_head;
+    while cur != 0u64 {
+        let handle = workspace_host_handle_at(cur);
+        if handle.seq == seq { return cur; }
+        cur = handle.next;
+    }
+    0u64
+}
+
+// --- custom name storage (shared WorkspaceNameSlots policy) -----------------
+
+fn workspace_host_custom_set_from_ptr_with_state(
+    mut state: WorkspaceHostState, seq: u32, name_ptr: u64,
+) needs { std.Unsafe } {
+    let (next_slots, slot) = workspace_name_set(state.name_slots, WORKSPACE_MAX, seq);
+    if slot < 0i32 || slot >= WORKSPACE_MAX.to_i32() { return; }
+    state.name_slots = next_slots;
+    let base = slot.to_u32().to_u64() * WORKSPACE_HOST_NAME_MAX.to_u64();
+    let i: u64 = 0u64;
+    let stopped = false;
+    while i + 1u64 < WORKSPACE_HOST_NAME_MAX.to_u64() && !stopped {
+        let byte = workspace_host_read_byte(name_ptr, i);
+        if byte == 0u8 {
+            stopped = true;
+        } else {
+            state.custom_names[base + i] = byte;
+            i += 1u64;
+        }
+    }
+    state.custom_names[base + i] = 0u8;
+}
+
+fn workspace_host_custom_set_ptr(seq: u32, name_ptr: u64) needs { BloodGlobals, std.Unsafe } {
+    let state_raw = workspace_host_state_raw();
+    if state_raw == 0u64 { return; }
+    let state = workspace_host_state_load(state_raw);
+    workspace_host_custom_set_from_ptr_with_state(mut state, seq, name_ptr);
+    workspace_host_state_store(state_raw, state);
+}
+
+fn workspace_host_custom_set_action(seq: u32, action_slot: u32) needs { BloodGlobals, std.Unsafe } {
+    let state_raw = workspace_host_state_raw();
+    if state_raw == 0u64 { return; }
+    let state = workspace_host_state_load(state_raw);
+    let (next_slots, slot) = workspace_name_set(state.name_slots, WORKSPACE_MAX, seq);
+    if slot < 0i32 || slot >= WORKSPACE_MAX.to_i32() { return; }
+    state.name_slots = next_slots;
+    let dst_base = slot.to_u32().to_u64() * WORKSPACE_HOST_NAME_MAX.to_u64();
+    let src_base = action_slot.to_u64() * WORKSPACE_HOST_NAME_MAX.to_u64();
+    let i: u64 = 0u64;
+    let stopped = false;
+    while i + 1u64 < WORKSPACE_HOST_NAME_MAX.to_u64() && !stopped {
+        let byte = state.action_names[src_base + i];
+        if byte == 0u8 {
+            stopped = true;
+        } else {
+            state.custom_names[dst_base + i] = byte;
+            i += 1u64;
+        }
+    }
+    state.custom_names[dst_base + i] = 0u8;
+    workspace_host_state_store(state_raw, state);
+}
+
+fn workspace_host_custom_set_empty(seq: u32) needs { BloodGlobals, std.Unsafe } {
+    let state_raw = workspace_host_state_raw();
+    if state_raw == 0u64 { return; }
+    let state = workspace_host_state_load(state_raw);
+    let (next_slots, slot) = workspace_name_set(state.name_slots, WORKSPACE_MAX, seq);
+    if slot < 0i32 || slot >= WORKSPACE_MAX.to_i32() { return; }
+    state.name_slots = next_slots;
+    let base = slot.to_u32().to_u64() * WORKSPACE_HOST_NAME_MAX.to_u64();
+    state.custom_names[base] = 0u8;
+    workspace_host_state_store(state_raw, state);
+}
+
+fn workspace_host_custom_clear(seq: u32) needs { BloodGlobals, std.Unsafe } {
+    let state_raw = workspace_host_state_raw();
+    if state_raw == 0u64 { return; }
+    let state = workspace_host_state_load(state_raw);
+    let (next_slots, slot) = workspace_name_clear(state.name_slots, WORKSPACE_MAX, seq);
+    if slot < 0i32 || slot >= WORKSPACE_MAX.to_i32() { return; }
+    state.name_slots = next_slots;
+    let base = slot.to_u32().to_u64() * WORKSPACE_HOST_NAME_MAX.to_u64();
+    state.custom_names[base] = 0u8;
+    workspace_host_state_store(state_raw, state);
+}
+
+fn workspace_host_fill_custom_name(
+    state: WorkspaceHostState, seq: u32, buf_ptr: u64,
+) needs { std.Unsafe } {
+    let dst = std.ffi.MutPtr.from_raw<u8>(buf_ptr);
+    let slot = workspace_name_find(state.name_slots, WORKSPACE_MAX, seq);
+    if slot < 0i32 || slot >= WORKSPACE_MAX.to_i32() {
+        dst.write_at(0u64, 0u8);
+        return;
+    }
+    let base = slot.to_u32().to_u64() * WORKSPACE_HOST_NAME_MAX.to_u64();
+    let i: u64 = 0u64;
+    let found_nul = false;
+    while i + 1u64 < WORKSPACE_HOST_NAME_MAX.to_u64() && !found_nul {
+        let byte = state.custom_names[base + i];
+        dst.write_at(i, byte);
+        if byte == 0u8 {
+            found_nul = true;
+        } else {
+            i += 1u64;
+        }
+    }
+    if !found_nul { dst.write_at(i, 0u8); }
+}
+
+fn workspace_host_fill_id_text(
+    seq: u32, desktop: u32, dynamic: u32, buf_ptr: u64,
+) needs { std.Unsafe } {
+    let text = workspace_item_id_text(dynamic, seq, desktop);
+    workspace_host_copy_text_to_buf(text, WORKSPACE_HOST_ID_MAX.to_u64(), buf_ptr);
+}
+
+fn workspace_host_fill_name_text(
+    state: WorkspaceHostState, seq: u32, name_kind: u32, name_number: u32, buf_ptr: u64,
+) needs { std.Unsafe } {
+    if name_kind == WORKSPACE_NAME_CUSTOM {
+        workspace_host_fill_custom_name(state, seq, buf_ptr);
+    } else {
+        let text = workspace_item_number_text(name_number);
+        workspace_host_copy_text_to_buf(text, WORKSPACE_HOST_NAME_MAX.to_u64(), buf_ptr);
+    }
+}
+
+// --- handle property events -------------------------------------------------
+
+fn workspace_host_handle_send_props_values(
+    handle_raw: u64, seq: u32, desktop: u32, dynamic: u32,
+    name_kind: u32, name_number: u32, idx: u32, bits: u32, initial: bool,
+) needs { WlServerDirect, WlHeap, BloodGlobals, std.Unsafe } {
+    if handle_raw == 0u64 { return; }
+    let handle = workspace_host_handle_at(handle_raw);
+    if handle.resource == 0u64 || handle.removed != 0u32 { return; }
+    if handle.seq != seq { return; }
+    let state_raw = workspace_host_state_raw();
+    if state_raw == 0u64 { return; }
+    let state = workspace_host_state_load(state_raw);
+    if initial {
+        let id_buf = workspace_host_alloc(WORKSPACE_HOST_ID_MAX.to_u64());
+        if id_buf != 0u64 {
+            workspace_host_fill_id_text(seq, desktop, dynamic, id_buf);
+            workspace_host_post_string(handle.resource, WORKSPACE_HOST_HANDLE_EV_ID, id_buf);
+            wl_free_raw(id_buf);
+        }
+    }
+    let name_buf = workspace_host_alloc(WORKSPACE_HOST_NAME_MAX.to_u64());
+    if name_buf != 0u64 {
+        workspace_host_fill_name_text(state, seq, name_kind, name_number, name_buf);
+        workspace_host_post_string(handle.resource, WORKSPACE_HOST_HANDLE_EV_NAME, name_buf);
+        wl_free_raw(name_buf);
+    }
+    let array_raw = workspace_host_alloc(std.mem.size_of<WlArray>());
+    let data_raw = workspace_host_alloc(4u64);
+    if array_raw != 0u64 && data_raw != 0u64 {
+        std.ffi.MutPtr.from_raw<u32>(data_raw).write(idx);
+        std.ffi.MutPtr.from_raw<WlArray>(array_raw).write(WlArray {
+            size: 4u64,
+            alloc: 4u64,
+            data: data_raw,
+        });
+        workspace_host_post_array(
+            handle.resource, WORKSPACE_HOST_HANDLE_EV_COORDINATES, array_raw,
+        );
+    }
+    wl_free_raw(data_raw);
+    wl_free_raw(array_raw);
+    workspace_host_post_uint(handle.resource, WORKSPACE_HOST_HANDLE_EV_STATE, bits);
+    if initial {
+        workspace_host_post_uint(
+            handle.resource, WORKSPACE_HOST_HANDLE_EV_CAPABILITIES,
+            WORKSPACE_HOST_HANDLE_CAPABILITIES,
+        );
+    }
+}
+
+fn workspace_host_handle_send_props(
+    handle_raw: u64, idx: i32, initial: bool,
+) needs { WlServerDirect, WlHeap, BloodGlobals, std.Unsafe } {
+    if handle_raw == 0u64 { return; }
+    let handle = workspace_host_handle_at(handle_raw);
+    if handle.resource == 0u64 || handle.removed != 0u32 { return; }
+    let state_raw = workspace_host_state_raw();
+    if state_raw == 0u64 { return; }
+    let state = workspace_host_state_load(state_raw);
+    if idx < 0i32 || idx.to_u32() >= state.core.count { return; }
+    let at = idx.to_u32();
+    let item = state.core.items[at.to_u64()];
+    if handle.seq != item.seq { return; }
+    let bits = workspace_state_bits(
+        state.core.active_mask, state.core.urgent_mask, item.desktop,
+    );
+    workspace_host_handle_send_props_values(
+        handle_raw, item.seq, item.desktop, item.dynamic, item.name_kind,
+        item.name_number, at, bits, initial,
+    );
+}
+
+// --- manager/group/handle lifecycle ----------------------------------------
+
+fn workspace_host_handle_create_values(
+    manager_raw: u64, seq: u32, desktop: u32, dynamic: u32,
+    name_kind: u32, name_number: u32, idx: u32, bits: u32, announce: bool,
+) needs { WlServerDirect, WlHeap, BloodGlobals, WorkspaceHostSymbols, std.Unsafe } {
+    if manager_raw == 0u64 { return; }
+    let manager = workspace_host_manager_at(manager_raw);
+    if manager.resource == 0u64 { return; }
+    let state_raw = workspace_host_state_raw();
+    if state_raw == 0u64 { return; }
+    let state = workspace_host_state_load(state_raw);
+    let client_raw = WlServerDirect.resource_get_client(wire_resource_of(manager.resource));
+    if client_raw == 0u64 { return; }
+    let version = WlServerDirect.resource_get_version(wire_resource_of(manager.resource));
+    let res_raw = WlServerDirect.resource_create(
+        wire_client_of(client_raw),
+        WlServerDirect.ext_workspace_handle_v1_interface().raw(),
+        version, 0u32,
+    );
+    if res_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(wire_client_of(client_raw));
+        return;
+    }
+    let handle_raw = workspace_host_alloc(std.mem.size_of<WorkspaceHandleRecord>());
+    if handle_raw == 0u64 {
+        WlServerDirect.resource_destroy(wire_resource_of(res_raw));
+        WlServerDirect.client_post_no_memory(wire_client_of(client_raw));
+        return;
+    }
+    workspace_host_handle_put(handle_raw, WorkspaceHandleRecord {
+        manager: manager_raw,
+        prev: 0u64,
+        next: 0u64,
+        resource: res_raw,
+        seq: seq,
+        removed: 0u32,
+    });
+    workspace_host_manager_add_handle(manager_raw, handle_raw);
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(res_raw), state.handle_impl, handle_raw,
+        WorkspaceHostSymbols.handle_destroyed().raw(),
+    );
+    if announce {
+        workspace_host_post_object(
+            manager.resource, WORKSPACE_HOST_MANAGER_EV_WORKSPACE, res_raw,
+        );
+        workspace_host_handle_send_props_values(
+            handle_raw, seq, desktop, dynamic, name_kind, name_number, idx, bits, true,
+        );
+        let group_raw = workspace_host_first_group(manager_raw);
+        if group_raw != 0u64 {
+            let group = workspace_host_group_at(group_raw);
+            if group.resource != 0u64 {
+                workspace_host_post_object(
+                    group.resource, WORKSPACE_HOST_GROUP_EV_WORKSPACE_ENTER, res_raw,
+                );
+            }
+        }
+    }
+}
+
+fn workspace_host_notify_removed(seq: u32) needs { WlServerDirect, BloodGlobals, std.Unsafe } {
+    let state_raw = workspace_host_state_raw();
+    if state_raw == 0u64 { return; }
+    let state = workspace_host_state_load(state_raw);
+    let manager_raw = state.managers_head;
+    while manager_raw != 0u64 {
+        let manager = workspace_host_manager_at(manager_raw);
+        let next_manager = manager.next;
+        let handle_raw = manager.handles_head;
+        while handle_raw != 0u64 {
+            let handle = workspace_host_handle_at(handle_raw);
+            let next_handle = handle.next;
+            if handle.seq == seq && handle.removed == 0u32 && handle.resource != 0u64 {
+                let group_raw = workspace_host_first_group(manager_raw);
+                if group_raw != 0u64 {
+                    let group = workspace_host_group_at(group_raw);
+                    if group.resource != 0u64 {
+                        workspace_host_post_object(
+                            group.resource, WORKSPACE_HOST_GROUP_EV_WORKSPACE_LEAVE,
+                            handle.resource,
+                        );
+                    }
+                }
+                workspace_host_post_zero(
+                    handle.resource, WORKSPACE_HOST_HANDLE_EV_REMOVED,
+                );
+                handle.removed = 1u32;
+                workspace_host_handle_put(handle_raw, handle);
+            }
+            handle_raw = next_handle;
+        }
+        manager_raw = next_manager;
+    }
+}
+
+fn workspace_host_broadcast_done() needs { WlServerDirect, BloodGlobals, std.Unsafe } {
+    let state_raw = workspace_host_state_raw();
+    if state_raw == 0u64 { return; }
+    let state = workspace_host_state_load(state_raw);
+    let manager_raw = state.managers_head;
+    while manager_raw != 0u64 {
+        let manager = workspace_host_manager_at(manager_raw);
+        let next_manager = manager.next;
+        if manager.resource != 0u64 {
+            workspace_host_send_done(wire_resource_of(manager.resource));
+        }
+        manager_raw = next_manager;
+    }
+}
+
+fn workspace_host_emit_activate(desktop: u32) needs { BloodGlobals, WorkspaceHostCHost, std.Unsafe } {
+    let state_raw = workspace_host_state_raw();
+    if state_raw == 0u64 { return; }
+    let state = workspace_host_state_load(state_raw);
+    if state.host == 0u64 { return; }
+    let ev = WmwlEvent {
+        kind: WLEV_CLIENT_MESSAGE,
+        win: 0u32,
+        x: 0i32,
+        y: 0i32,
+        w: 0i32,
+        h: 0i32,
+        keysym: 0u32,
+        code: 0u32,
+        button: 0u32,
+        mods: 0u32,
+        mode: 0u32,
+        serial: 0u64,
+        data: [
+            WM_CLIENT_MSG_WORKSPACE_ACTIVATE.to_i64(),
+            desktop.to_i64(),
+            0i64,
+            0i64,
+        ],
+    };
+    WorkspaceHostCHost.push_event_activation(state.host, move ev);
+}
+
+fn workspace_host_item_index(seq: u32) -> i32 needs { BloodGlobals, std.Unsafe } {
+    let state_raw = workspace_host_state_raw();
+    if state_raw == 0u64 { return -1i32; }
+    let state = workspace_host_state_load(state_raw);
+    let limit = state.core.count;
+    if limit > WORKSPACE_MAX { limit = WORKSPACE_MAX; }
+    let i: u32 = 0u32;
+    while i < limit {
+        if state.core.items[i.to_u64()].seq == seq { return i.to_i32(); }
+        i += 1u32;
+    }
+    -1i32
+}
+
+fn workspace_host_refresh_handles() needs { WlServerDirect, WlHeap, BloodGlobals, std.Unsafe } {
+    let state_raw = workspace_host_state_raw();
+    if state_raw == 0u64 { return; }
+    let state = workspace_host_state_load(state_raw);
+    let manager_raw = state.managers_head;
+    while manager_raw != 0u64 {
+        let manager = workspace_host_manager_at(manager_raw);
+        let next_manager = manager.next;
+        let handle_raw = manager.handles_head;
+        while handle_raw != 0u64 {
+            let handle = workspace_host_handle_at(handle_raw);
+            let next_handle = handle.next;
+            if handle.removed == 0u32 {
+                let idx = workspace_host_item_index(handle.seq);
+                if idx >= 0i32 {
+                    workspace_host_handle_send_props(handle_raw, idx, false);
+                }
+            }
+            handle_raw = next_handle;
+        }
+        manager_raw = next_manager;
+    }
+}
+
+fn workspace_host_action_apply(effect: WorkspaceProtocolEffect) needs {
+    WlServerDirect, WlHeap, BloodGlobals, WorkspaceHostCHost,
+    WorkspaceHostSymbols, std.Unsafe,
+} {
+    if effect.kind == WORKSPACE_EFFECT_REMOVE {
+        workspace_host_notify_removed(effect.seq);
+        workspace_host_custom_clear(effect.seq);
+    } else if effect.kind == WORKSPACE_EFFECT_CREATE {
+        if effect.name_kind == WORKSPACE_NAME_CUSTOM {
+            if effect.name_slot < WORKSPACE_HOST_ACTION_MAX {
+                workspace_host_custom_set_action(effect.seq, effect.name_slot);
+            } else {
+                workspace_host_custom_set_empty(effect.seq);
+            }
+        }
+        let state_raw = workspace_host_state_raw();
+        if state_raw == 0u64 { return; }
+        let state = workspace_host_state_load(state_raw);
+        let manager_raw = state.managers_head;
+        while manager_raw != 0u64 {
+            let manager = workspace_host_manager_at(manager_raw);
+            let next_manager = manager.next;
+            if workspace_host_find_handle(manager_raw, effect.seq) == 0u64 {
+                workspace_host_handle_create_values(
+                    manager_raw, effect.seq, effect.desktop, effect.dynamic,
+                    effect.name_kind, effect.name_number, effect.index,
+                    effect.state_bits, true,
+                );
+            }
+            manager_raw = next_manager;
+        }
+    } else if effect.kind == WORKSPACE_EFFECT_ACTIVATE {
+        workspace_host_emit_activate(effect.desktop);
+    }
+}
+
+fn workspace_host_apply_outcome(out: WorkspaceProtocolEffects) needs {
+    WlServerDirect, WlHeap, BloodGlobals, WorkspaceHostCHost,
+    WorkspaceHostSymbols, std.Unsafe,
+} {
+    let i: u32 = 0u32;
+    while i < out.count && i < WORKSPACE_EFFECT_MAX {
+        workspace_host_action_apply(out.items[i.to_u64()]);
+        i += 1u32;
+    }
+    if out.refresh != 0u32 { workspace_host_refresh_handles(); }
+    if out.done != 0u32 { workspace_host_broadcast_done(); }
+}
+
+fn workspace_host_queue_request(
+    kind: u32, seq: u32, name_ptr: u64,
+) needs { BloodGlobals, std.Unsafe } {
+    let state_raw = workspace_host_state_raw();
+    if state_raw == 0u64 { return; }
+    let state = workspace_host_state_load(state_raw);
+    let has_name = kind == WORKSPACE_REQ_CREATE && name_ptr != 0u64 &&
+        workspace_host_read_byte(name_ptr, 0u64) != 0u8;
+    let out = WorkspaceProtocolEffects.empty();
+    let core = state.core;
+    workspace_transition(
+        mut core, WorkspaceEvent.Request(kind, seq, has_name),
+        WORKSPACE_MAX, WORKSPACE_MAX, mut out,
+    );
+    state.core = core;
+    if out.ok == 0u32 { return; }
+    if kind == WORKSPACE_REQ_CREATE && out.slot < WORKSPACE_HOST_ACTION_MAX {
+        let base = out.slot.to_u64() * WORKSPACE_HOST_NAME_MAX.to_u64();
+        workspace_host_copy_cstr_into(mut state.action_names, base, name_ptr);
+    }
+    workspace_host_state_store(state_raw, state);
+}
+
+fn workspace_host_send_name_to_handles(seq: u32, name_ptr: u64) needs {
+    WlServerDirect, BloodGlobals, std.Unsafe,
+} {
+    let state_raw = workspace_host_state_raw();
+    if state_raw == 0u64 { return; }
+    let state = workspace_host_state_load(state_raw);
+    let manager_raw = state.managers_head;
+    while manager_raw != 0u64 {
+        let manager = workspace_host_manager_at(manager_raw);
+        let next_manager = manager.next;
+        let handle_raw = workspace_host_find_handle(manager_raw, seq);
+        if handle_raw != 0u64 {
+            let handle = workspace_host_handle_at(handle_raw);
+            if handle.removed == 0u32 && handle.resource != 0u64 {
+                workspace_host_post_string(
+                    handle.resource, WORKSPACE_HOST_HANDLE_EV_NAME, name_ptr,
+                );
+            }
+        }
+        manager_raw = next_manager;
+    }
+}
+
+// --- protocol requests ------------------------------------------------------
+
+@c_fn("wmwl_workspace_manager_commit")
+pub fn workspace_host_manager_commit(_client: WireClient, _resource: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, WorkspaceHostCHost,
+        WorkspaceHostSymbols, std.Unsafe,
+    } {
+        let state_raw = workspace_host_state_raw();
+        if state_raw == 0u64 { return; }
+        let state = workspace_host_state_load(state_raw);
+        let out = WorkspaceProtocolEffects.empty();
+        let core = state.core;
+        workspace_transition(
+            mut core, WorkspaceEvent.Commit, WORKSPACE_MAX, WORKSPACE_MAX, mut out,
+        );
+        state.core = core;
+        workspace_host_state_store(state_raw, state);
+        workspace_host_apply_outcome(out);
+    }
+}
+
+@c_fn("wmwl_workspace_manager_stop")
+pub fn workspace_host_manager_stop(_client: WireClient, resource: WireResource) {
+    provide { WlServerDirect } {
+        workspace_host_send_finished(resource);
+        WlServerDirect.resource_destroy(resource);
+    }
+}
+
+@c_fn("wmwl_workspace_group_create")
+pub fn workspace_host_group_create(
+    _client: WireClient, _resource: WireResource, workspace_ptr: u64,
+) {
+    provide { BloodGlobals, std.Unsafe } {
+        workspace_host_queue_request(WORKSPACE_REQ_CREATE, 0u32, workspace_ptr);
+    }
+}
+
+@c_fn("wmwl_workspace_handle_activate")
+pub fn workspace_host_handle_activate(_client: WireClient, resource: WireResource) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let handle_raw = WlServerDirect.resource_get_user_data(resource);
+        if handle_raw == 0u64 { return; }
+        let handle = workspace_host_handle_at(handle_raw);
+        if handle.removed != 0u32 { return; }
+        workspace_host_queue_request(WORKSPACE_REQ_ACTIVATE, handle.seq, 0u64);
+    }
+}
+
+@c_fn("wmwl_workspace_handle_deactivate")
+pub fn workspace_host_handle_deactivate(_client: WireClient, resource: WireResource) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let handle_raw = WlServerDirect.resource_get_user_data(resource);
+        if handle_raw == 0u64 { return; }
+        let handle = workspace_host_handle_at(handle_raw);
+        if handle.removed != 0u32 { return; }
+        workspace_host_queue_request(WORKSPACE_REQ_DEACTIVATE, handle.seq, 0u64);
+    }
+}
+
+@c_fn("wmwl_workspace_handle_assign")
+pub fn workspace_host_handle_assign(
+    _client: WireClient, _resource: WireResource, _group_raw: u64,
+) {
+    // Single group already owns every workspace; assign is not advertised.
+}
+
+@c_fn("wmwl_workspace_handle_remove")
+pub fn workspace_host_handle_remove(_client: WireClient, resource: WireResource) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let handle_raw = WlServerDirect.resource_get_user_data(resource);
+        if handle_raw == 0u64 { return; }
+        let handle = workspace_host_handle_at(handle_raw);
+        if handle.removed != 0u32 { return; }
+        workspace_host_queue_request(WORKSPACE_REQ_REMOVE, handle.seq, 0u64);
+    }
+}
+
+// --- resource destroy callbacks --------------------------------------------
+
+@c_fn("wmwl_workspace_manager_destroyed")
+pub fn workspace_host_manager_destroyed(resource: WireResource) {
+    provide { WlServerDirect, WlHeap, BloodGlobals, std.Unsafe } {
+        let manager_raw = WlServerDirect.resource_get_user_data(resource);
+        if manager_raw == 0u64 { return; }
+        while workspace_host_manager_at(manager_raw).groups_head != 0u64 {
+            let group_raw = workspace_host_manager_at(manager_raw).groups_head;
+            let group = workspace_host_group_at(group_raw);
+            if group.resource != 0u64 {
+                WlServerDirect.resource_destroy(wire_resource_of(group.resource));
+            } else {
+                workspace_host_manager_unlink_group(group_raw);
+                wl_free_raw(group_raw);
+            }
+        }
+        while workspace_host_manager_at(manager_raw).handles_head != 0u64 {
+            let handle_raw = workspace_host_manager_at(manager_raw).handles_head;
+            let handle = workspace_host_handle_at(handle_raw);
+            if handle.resource != 0u64 {
+                WlServerDirect.resource_destroy(wire_resource_of(handle.resource));
+            } else {
+                workspace_host_manager_unlink_handle(handle_raw);
+                wl_free_raw(handle_raw);
+            }
+        }
+        workspace_host_list_remove_manager(manager_raw);
+        wl_free_raw(manager_raw);
+    }
+}
+
+@c_fn("wmwl_workspace_group_destroyed")
+pub fn workspace_host_group_destroyed(resource: WireResource) {
+    provide { WlServerDirect, WlHeap, std.Unsafe } {
+        let group_raw = WlServerDirect.resource_get_user_data(resource);
+        if group_raw == 0u64 { return; }
+        workspace_host_manager_unlink_group(group_raw);
+        wl_free_raw(group_raw);
+    }
+}
+
+@c_fn("wmwl_workspace_handle_destroyed")
+pub fn workspace_host_handle_destroyed(resource: WireResource) {
+    provide { WlServerDirect, WlHeap, std.Unsafe } {
+        let handle_raw = WlServerDirect.resource_get_user_data(resource);
+        if handle_raw == 0u64 { return; }
+        workspace_host_manager_unlink_handle(handle_raw);
+        wl_free_raw(handle_raw);
+    }
+}
+
+// --- manager bind and output group events ----------------------------------
+
+fn workspace_host_group_create_for_manager(
+    client: WireClient, manager_raw: u64, host: u64,
+) needs { WlServerDirect, WlHeap, WorkspaceHostSymbols, WorkspaceHostCHost, BloodGlobals, std.Unsafe } {
+    let manager = workspace_host_manager_at(manager_raw);
+    if manager.resource == 0u64 { return; }
+    let state_raw = workspace_host_state_raw();
+    if state_raw == 0u64 { return; }
+    let state = workspace_host_state_load(state_raw);
+    let version = WlServerDirect.resource_get_version(wire_resource_of(manager.resource));
+    let group_res_raw = WlServerDirect.resource_create(
+        client, WlServerDirect.ext_workspace_group_handle_v1_interface().raw(),
+        version, 0u32,
+    );
+    if group_res_raw == 0u64 { return; }
+    let group_raw = workspace_host_alloc(std.mem.size_of<WorkspaceGroupRecord>());
+    if group_raw == 0u64 {
+        WlServerDirect.resource_destroy(wire_resource_of(group_res_raw));
+        return;
+    }
+    workspace_host_group_put(group_raw, WorkspaceGroupRecord {
+        manager: manager_raw,
+        prev: 0u64,
+        next: 0u64,
+        resource: group_res_raw,
+    });
+    workspace_host_manager_add_group(manager_raw, group_raw);
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(group_res_raw), state.group_impl, group_raw,
+        WorkspaceHostSymbols.group_destroyed().raw(),
+    );
+    workspace_host_post_object(
+        manager.resource, WORKSPACE_HOST_MANAGER_EV_WORKSPACE_GROUP, group_res_raw,
+    );
+    workspace_host_post_uint(
+        group_res_raw, WORKSPACE_HOST_GROUP_EV_CAPABILITIES, WORKSPACE_GROUP_CAP_CREATE,
+    );
+    let output_raw = WorkspaceHostCHost.output_res_for_client(
+        host, wire_client_identity(client),
+    );
+    if output_raw != 0u64 {
+        workspace_host_post_object(
+            group_res_raw, WORKSPACE_HOST_GROUP_EV_OUTPUT_ENTER, output_raw,
+        );
+    }
+}
+
+fn workspace_host_bind_impl(
+    client: WireClient, data: u64, version: u32, id: u32,
+) needs { WlServerDirect, WlHeap, WorkspaceHostSymbols, WorkspaceHostCHost, BloodGlobals, std.Unsafe } {
+    if data == 0u64 { return; }
+    let state_raw = workspace_host_state_raw();
+    if state_raw == 0u64 { return; }
+    let state = workspace_host_state_load(state_raw);
+    if state.ready == 0u32 { return; }
+    let bind_version = extension_bind_version(
+        version, extension_protocol_version(EXT_PROTO_WORKSPACE),
+    );
+    if bind_version == 0u32 { return; }
+    let manager_res_raw = WlServerDirect.resource_create(
+        client, WlServerDirect.ext_workspace_manager_v1_interface().raw(),
+        bind_version.to_i32(), id,
+    );
+    if manager_res_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client);
+        return;
+    }
+    let manager_raw = workspace_host_alloc(std.mem.size_of<WorkspaceManagerRecord>());
+    if manager_raw == 0u64 {
+        WlServerDirect.resource_destroy(wire_resource_of(manager_res_raw));
+        WlServerDirect.client_post_no_memory(client);
+        return;
+    }
+    workspace_host_manager_put(manager_raw, WorkspaceManagerRecord {
+        prev: 0u64,
+        next: 0u64,
+        resource: manager_res_raw,
+        groups_head: 0u64,
+        groups_tail: 0u64,
+        handles_head: 0u64,
+        handles_tail: 0u64,
+    });
+    workspace_host_list_append_manager(manager_raw);
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(manager_res_raw), state.manager_impl, manager_raw,
+        WorkspaceHostSymbols.manager_destroyed().raw(),
+    );
+    workspace_host_group_create_for_manager(client, manager_raw, data);
+
+    let fresh = workspace_host_state_load(state_raw);
+    let limit = fresh.core.count;
+    if limit > WORKSPACE_MAX { limit = WORKSPACE_MAX; }
+    let i: u32 = 0u32;
+    while i < limit {
+        let item = fresh.core.items[i.to_u64()];
+        let bits = workspace_state_bits(
+            fresh.core.active_mask, fresh.core.urgent_mask, item.desktop,
+        );
+        workspace_host_handle_create_values(
+            manager_raw, item.seq, item.desktop, item.dynamic, item.name_kind,
+            item.name_number, i, bits, true,
+        );
+        i += 1u32;
+    }
+    workspace_host_send_done(wire_resource_of(manager_res_raw));
+}
+
+@c_fn("wmwl_workspace_bind")
+pub fn workspace_host_bind(client: WireClient, data: u64, version: u32, id: u32) {
+    provide { WlServerDirect, WlHeap, WorkspaceHostSymbols, WorkspaceHostCHost, BloodGlobals, std.Unsafe } {
+        workspace_host_bind_impl(client, data, version, id);
+    }
+}
+
+// --- host API ---------------------------------------------------------------
+
+fn workspace_host_register_impl(host: u64, display: u64) needs {
+    WlServerDirect, WlHeap, WorkspaceHostSymbols, BloodGlobals, std.Unsafe,
+} {
+    if display == 0u64 { return; }
+    if workspace_host_state_raw() != 0u64 { workspace_host_teardown_impl(); }
+    let state_ptr = match wl_alloc_zeroed<WorkspaceHostState>(std.mem.size_of<WorkspaceHostState>()) {
+        .None => return,
+        .Some(p) => p,
+    };
+    let manager_impl_ptr = match wl_alloc_zeroed<WorkspaceManagerImpl>(
+        std.mem.size_of<WorkspaceManagerImpl>(),
+    ) {
+        .None => {
+            wl_free_raw(state_ptr.raw());
+            return;
+        },
+        .Some(p) => p,
+    };
+    let group_impl_ptr = match wl_alloc_zeroed<WorkspaceGroupImpl>(
+        std.mem.size_of<WorkspaceGroupImpl>(),
+    ) {
+        .None => {
+            wl_free_raw(manager_impl_ptr.raw());
+            wl_free_raw(state_ptr.raw());
+            return;
+        },
+        .Some(p) => p,
+    };
+    let handle_impl_ptr = match wl_alloc_zeroed<WorkspaceHandleImpl>(
+        std.mem.size_of<WorkspaceHandleImpl>(),
+    ) {
+        .None => {
+            wl_free_raw(group_impl_ptr.raw());
+            wl_free_raw(manager_impl_ptr.raw());
+            wl_free_raw(state_ptr.raw());
+            return;
+        },
+        .Some(p) => p,
+    };
+    manager_impl_ptr.write(WorkspaceManagerImpl {
+        commit: WorkspaceHostSymbols.manager_commit(),
+        stop: WorkspaceHostSymbols.manager_stop(),
+    });
+    group_impl_ptr.write(WorkspaceGroupImpl {
+        create_workspace: WorkspaceHostSymbols.group_create(),
+        destroy: WorkspaceHostSymbols.release(),
+    });
+    handle_impl_ptr.write(WorkspaceHandleImpl {
+        destroy: WorkspaceHostSymbols.release(),
+        activate: WorkspaceHostSymbols.handle_activate(),
+        deactivate: WorkspaceHostSymbols.handle_deactivate(),
+        assign: WorkspaceHostSymbols.handle_assign(),
+        remove: WorkspaceHostSymbols.handle_remove(),
+    });
+    state_ptr.write(WorkspaceHostState {
+        host: host,
+        display: display,
+        manager_impl: manager_impl_ptr.raw(),
+        group_impl: group_impl_ptr.raw(),
+        handle_impl: handle_impl_ptr.raw(),
+        managers_head: 0u64,
+        managers_tail: 0u64,
+        ready: 1u32,
+        pad: 0u32,
+        name_slots: WorkspaceNameSlots.empty(),
+        core: workspace_state_init(WORKSPACE_DEFAULT_COUNT, WORKSPACE_MAX),
+        custom_names: [0u8; 2048],
+        action_names: [0u8; 2048],
+    });
+    blood_slot_write(BLOOD_SLOT_WORKSPACE, state_ptr.raw());
+    let version = extension_protocol_version(EXT_PROTO_WORKSPACE);
+    if version == 0u32 { version = 1u32; }
+    let interface = WlServerDirect.ext_workspace_manager_v1_interface().raw();
+    let _ = WlServerDirect.global_create(
+        display, interface, version.to_i32(), host,
+        WorkspaceHostSymbols.bind().raw(),
+    );
+}
+
+fn workspace_host_teardown_impl() needs { BloodGlobals, WlHeap, std.Unsafe } {
+    let state_raw = workspace_host_state_raw();
+    if state_raw == 0u64 { return; }
+    let state = workspace_host_state_load(state_raw);
+    let manager_raw = state.managers_head;
+    while manager_raw != 0u64 {
+        let manager = workspace_host_manager_at(manager_raw);
+        let next_manager = manager.next;
+        let group_raw = manager.groups_head;
+        while group_raw != 0u64 {
+            let group = workspace_host_group_at(group_raw);
+            let next_group = group.next;
+            wl_free_raw(group_raw);
+            group_raw = next_group;
+        }
+        let handle_raw = manager.handles_head;
+        while handle_raw != 0u64 {
+            let handle = workspace_host_handle_at(handle_raw);
+            let next_handle = handle.next;
+            wl_free_raw(handle_raw);
+            handle_raw = next_handle;
+        }
+        wl_free_raw(manager_raw);
+        manager_raw = next_manager;
+    }
+    wl_free_raw(state.manager_impl);
+    wl_free_raw(state.group_impl);
+    wl_free_raw(state.handle_impl);
+    wl_free_raw(state_raw);
+    blood_slot_write(BLOOD_SLOT_WORKSPACE, 0u64);
+}
+
+@c_fn("workspace_register")
+pub fn workspace_host_register(host: u64, display: u64) {
+    provide { WlServerDirect, WlHeap, WorkspaceHostSymbols, BloodGlobals, std.Unsafe } {
+        workspace_host_register_impl(host, display);
+    }
+}
+
+@c_fn("workspace_teardown")
+pub fn workspace_host_teardown(_host: u64) {
+    provide { BloodGlobals, WlHeap, std.Unsafe } {
+        workspace_host_teardown_impl();
+    }
+}
+
+@c_fn("workspace_output_bound")
+pub fn workspace_host_output_bound(host: u64, client_raw: u64, output_raw: u64) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        if host == 0u64 || client_raw == 0u64 || output_raw == 0u64 { return; }
+        let state_raw = workspace_host_state_raw();
+        if state_raw == 0u64 { return; }
+        let state = workspace_host_state_load(state_raw);
+        if state.ready == 0u32 { return; }
+        let manager_raw = state.managers_head;
+        while manager_raw != 0u64 {
+            let manager = workspace_host_manager_at(manager_raw);
+            let next_manager = manager.next;
+            if manager.resource != 0u64 &&
+                WlServerDirect.resource_get_client(wire_resource_of(manager.resource)) == client_raw {
+                let group_raw = workspace_host_first_group(manager_raw);
+                if group_raw != 0u64 {
+                    let group = workspace_host_group_at(group_raw);
+                    if group.resource != 0u64 {
+                        workspace_host_post_object(
+                            group.resource, WORKSPACE_HOST_GROUP_EV_OUTPUT_ENTER, output_raw,
+                        );
+                    }
+                }
+            }
+            manager_raw = next_manager;
+        }
+    }
+}
+
+fn workspace_host_query_raw(handle: u64) -> u64 needs {
+    WorkspaceHostCHost, BloodGlobals, std.Unsafe,
+} {
+    let h = WorkspaceHostCHost.host_of(handle);
+    if h == 0u64 { return 0u64; }
+    let state_raw = workspace_host_state_raw();
+    if state_raw == 0u64 { return 0u64; }
+    let state = workspace_host_state_load(state_raw);
+    if state.ready == 0u32 || state.host != h { return 0u64; }
+    state_raw
+}
+
+@c_fn("wmwl_workspaces_count")
+pub fn workspace_host_count(handle: u64) -> u32 {
+    provide { WorkspaceHostCHost, BloodGlobals, std.Unsafe } {
+        let state_raw = workspace_host_query_raw(handle);
+        if state_raw == 0u64 { return 0u32; }
+        workspace_host_state_load(state_raw).core.count
+    }
+}
+
+@c_fn("wmwl_workspaces_state")
+pub fn workspace_host_state_query(handle: u64) -> u32 {
+    provide { WorkspaceHostCHost, BloodGlobals, std.Unsafe } {
+        let state_raw = workspace_host_query_raw(handle);
+        if state_raw == 0u64 { return 0u32; }
+        workspace_host_state_load(state_raw).core.active_mask
+    }
+}
+
+@c_fn("wmwl_workspaces_sync")
+pub fn workspace_host_sync(
+    handle: u64, count: u32, active_mask: u32, urgent_mask: u32,
+) -> i32 {
+    provide {
+        WlServerDirect, WlHeap, WorkspaceHostCHost, BloodGlobals,
+        WorkspaceHostSymbols, std.Unsafe,
+    } {
+        let state_raw = workspace_host_query_raw(handle);
+        if state_raw == 0u64 { return 0i32; }
+        let state = workspace_host_state_load(state_raw);
+        let out = WorkspaceProtocolEffects.empty();
+        let core = state.core;
+        workspace_transition(
+            mut core, WorkspaceEvent.Sync(count, active_mask, urgent_mask),
+            WORKSPACE_MAX, WORKSPACE_MAX, mut out,
+        );
+        if out.ok == 0u32 { return 0i32; }
+        state.core = core;
+        workspace_host_state_store(state_raw, state);
+        workspace_host_apply_outcome(out);
+        1i32
+    }
+}
+
+@c_fn("wmwl_workspace_set_name")
+pub fn workspace_host_set_name(handle: u64, index: u32, name: [u8]) -> i32 {
+    provide {
+        WlServerDirect, WlHeap, WorkspaceHostCHost, BloodGlobals,
+        WorkspaceHostSymbols, std.Unsafe,
+    } {
+        let state_raw = workspace_host_query_raw(handle);
+        if state_raw == 0u64 { return 0i32; }
+        let buf = workspace_host_alloc(WORKSPACE_HOST_NAME_MAX.to_u64());
+        if buf == 0u64 { return 0i32; }
+        let n = extension_text_copy_len(name, WORKSPACE_HOST_NAME_MAX).to_u64();
+        let i: u64 = 0u64;
+        while i < n {
+            workspace_host_write_byte(buf, i, name[i]);
+            i += 1u64;
+        }
+        workspace_host_write_byte(buf, n, 0u8);
+        let state = workspace_host_state_load(state_raw);
+        let out = WorkspaceProtocolEffects.empty();
+        let core = state.core;
+        workspace_transition(
+            mut core, WorkspaceEvent.SetName(index), WORKSPACE_MAX, WORKSPACE_MAX, mut out,
+        );
+        if out.ok == 0u32 {
+            wl_free_raw(buf);
+            return 0i32;
+        }
+        state.core = core;
+        workspace_host_state_store(state_raw, state);
+        workspace_host_custom_set_ptr(out.seq, buf);
+        workspace_host_send_name_to_handles(out.seq, buf);
+        workspace_host_apply_outcome(out);
+        wl_free_raw(buf);
+        1i32
+    }
+}
+
+@c_fn("protocols_extra_teardown")
+pub fn workspace_host_protocols_teardown(host: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        WorkspaceHostCHost, std.Unsafe,
+    } {
+        workspace_host_teardown_impl();
+        WorkspaceHostCHost.toplevel_icon_teardown(host);
+        extra_host_teardown_impl();
+        toplevel_ext_host_teardown(host);
+    }
+}

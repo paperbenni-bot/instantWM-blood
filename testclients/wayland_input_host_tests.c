@@ -1,6 +1,6 @@
 /*
  * wayland_input_host_tests.c - test-only native protocol regression clients
- * for backend/wayland/input_host_policy.blood and the keyboard layout apply path.
+ * for backend/wayland/input/input_host_policy.blood and the keyboard layout apply path.
  *
  * These clients compile only into the test source list (package.blood
  * c_sources); production wayland_input.c/wayland_input_ext.c hold no client

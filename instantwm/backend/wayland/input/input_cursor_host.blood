@@ -1,0 +1,390 @@
+namespace instantwm
+
+// Client cursor state, cursor surface lifecycle, cursor exports/presentation and teardown helpers (shared state/helpers live in input_host.blood).
+
+// ---------------------------------------------------------------------------
+// Client cursor state and cursor surface lifecycle
+// ---------------------------------------------------------------------------
+
+fn input_cursor_committed_buffer_impl(s: u64) -> u64 needs { HostFieldAccessors } {
+    if s == 0u64 { return 0u64 }
+    if hostfield_get_WmwlSurface_attach_pending(s).to_u32() != 0u32 {
+        return hostfield_get_WmwlSurface_held_prev(s)
+    }
+    hostfield_get_WmwlSurface_buffer(s)
+}
+
+@c_fn("cursor_surface_committed_buffer")
+pub fn input_host_cursor_committed_buffer(s: u64) -> u64 {
+    provide { HostFieldAccessors } {
+        input_cursor_committed_buffer_impl(s)
+    }
+}
+
+fn input_cursor_tree_signature(s: u64) -> u32 needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    if s == 0u64 { return 0u32 }
+    let commit_gen = hostfield_get_WmwlSurface_commit_gen(s).to_u32()
+    let sig = commit_gen.wrapping_mul(2654435761u32) ^ s.to_u32()
+    let head = hostfield_addr_WmwlSurface_subsurfaces(s)
+    let off = hostfield_addr_WmwlSurface_link_sub(0u64)
+    let link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let child = link - off
+        let cs = input_cursor_tree_signature(child)
+        let mixed = cs.wrapping_add(0x9e3779b9u32)
+            .wrapping_add(sig << 6u32)
+            .wrapping_add(sig >> 2u32)
+        sig = sig ^ mixed
+        link = ffi_list_read(link, 1u64)
+    }
+    if sig != 0u32 { sig } else { 1u32 }
+}
+
+fn input_cursor_tree_invalidate(s: u64) needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    if s == 0u64 { return }
+    let b = input_cursor_committed_buffer_impl(s)
+    if b != 0u64 && hostfield_get_WmwlBuffer_tex_valid(b).to_u32() != 0u32 {
+        hostfield_set_WmwlBuffer_tex_valid(b, 0u64)
+    }
+    let head = hostfield_addr_WmwlSurface_subsurfaces(s)
+    let off = hostfield_addr_WmwlSurface_link_sub(0u64)
+    let link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = ffi_list_read(link, 1u64)
+        input_cursor_tree_invalidate(link - off)
+        link = next
+    }
+}
+
+fn input_cursor_surface_sync_impl(h: u64, notify_capture: i32) needs {
+    HostFieldAccessors, InputHostCHost, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    if hostfield_get_WmwlHost_client_cursor_mode(h).to_u32().to_i32() != 1i32 {
+        return
+    }
+    let s = hostfield_get_WmwlHost_client_cursor_surface(h)
+    if s == 0u64 { return }
+    let sig = input_cursor_tree_signature(s)
+    if hostfield_get_WmwlHost_client_cursor_commit_gen(h).to_u32() == sig {
+        return
+    }
+    hostfield_set_WmwlHost_client_cursor_commit_gen(h, sig.to_u64())
+    input_cursor_tree_invalidate(s)
+    InputHostCHost.mark_dirty(h)
+    if notify_capture != 0i32 {
+        InputHostCHost.image_capture_cursor_changed(h)
+    }
+}
+
+@c_fn("cursor_surface_sync")
+pub fn input_host_cursor_surface_sync(h: u64, notify_capture: i32) {
+    provide { HostFieldAccessors, InputHostCHost, std.Unsafe } {
+        input_cursor_surface_sync_impl(h, notify_capture)
+    }
+}
+
+fn input_cursor_remove_listener(h: u64) needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    if hostfield_get_WmwlHost_client_cursor_listener_added(h).to_u32() != 0u32 {
+        let addr = hostfield_addr_WmwlHost_client_cursor_destroy_listener(h)
+        ffi_list_remove(addr)
+        hostfield_set_WmwlHost_client_cursor_listener_added(h, 0u64)
+    }
+}
+
+fn input_cursor_clear_surface_impl(h: u64) needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    input_cursor_remove_listener(h)
+    hostfield_set_WmwlHost_client_cursor_surface(h, 0u64)
+}
+
+@c_fn("wmwl_ih_cursor_surface_destroyed")
+pub fn input_host_cursor_surface_destroyed(listener: u64, _data: u64) {
+    provide { HostFieldAccessors, InputHostCHost, std.Unsafe } {
+        if listener == 0u64 { return }
+        let off = hostfield_addr_WmwlHost_client_cursor_destroy_listener(0u64)
+        let h = listener - off
+        hostfield_set_WmwlHost_client_cursor_listener_added(h, 0u64)
+        hostfield_set_WmwlHost_client_cursor_surface(h, 0u64)
+        let mode = hostfield_get_WmwlHost_client_cursor_mode(h).to_u32()
+        if cursor_surface_destroy_resets(mode) {
+            hostfield_set_WmwlHost_client_cursor_mode(h, 0u64)
+            hostfield_set_WmwlHost_client_cursor_client(h, 0u64)
+            hostfield_set_WmwlHost_client_cursor_hot_x(h, 0u64)
+            hostfield_set_WmwlHost_client_cursor_hot_y(h, 0u64)
+            hostfield_set_WmwlHost_client_cursor_commit_gen(h, 0u64)
+            input_cursor_presentation_changed_impl_needs(h)
+        }
+    }
+}
+
+fn input_cursor_presentation_changed_impl_needs(h: u64) needs {
+    HostFieldAccessors, InputHostCHost, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    if hostfield_get_WmwlHost_open(h).to_u32() != 0u32 {
+        InputHostCHost.mark_dirty(h)
+        InputHostCHost.host_ensure_cursor(h)
+    }
+}
+
+fn input_cursor_set_surface_listener(h: u64, s: u64) needs {
+    WlServerDirect, HostFieldAccessors, InputHostSymbols, std.Unsafe,
+} {
+    input_cursor_remove_listener(h)
+    hostfield_set_WmwlHost_client_cursor_surface(h, s)
+    if s != 0u64 {
+        let res = input_surface_resource(s)
+        if res != 0u64 {
+            let addr = hostfield_addr_WmwlHost_client_cursor_destroy_listener(h)
+            let notify = InputHostSymbols.cursor_surface_destroyed().raw()
+            std.ffi.MutPtr.from_raw<u64>(addr).write_at(2u64, notify)
+            WlServerDirect.resource_add_destroy_listener(res, addr)
+            hostfield_set_WmwlHost_client_cursor_listener_added(h, 1u64)
+        }
+    }
+}
+
+fn input_cursor_apply_plan(
+    h: u64, client_raw: u64, s: u64, hot_x: i32, hot_y: i32,
+    plan: CursorSetPlan,
+) needs {
+    WlServerDirect, HostFieldAccessors, InputHostCHost, InputHostSymbols,
+    std.Unsafe,
+} {
+    if plan.action == INPUT_CURSOR_ACT_IGNORE { return }
+    if plan.clear_surface != 0u32 { input_cursor_clear_surface_impl(h) }
+    hostfield_set_WmwlHost_client_cursor_mode(h, plan.next_mode.to_u64())
+    hostfield_set_WmwlHost_client_cursor_client(h, client_raw)
+    if plan.reset_hot != 0u32 {
+        hostfield_set_WmwlHost_client_cursor_hot_x(h, 0u64)
+        hostfield_set_WmwlHost_client_cursor_hot_y(h, 0u64)
+    }
+    if plan.set_hot != 0u32 {
+        hostfield_set_WmwlHost_client_cursor_hot_x(h, host_i32_bits(hot_x))
+        hostfield_set_WmwlHost_client_cursor_hot_y(h, host_i32_bits(hot_y))
+    }
+    if plan.set_listener != 0u32 && s != 0u64 {
+        input_cursor_set_surface_listener(h, s)
+    }
+    if plan.reset_commit_gen != 0u32 {
+        let gen = if s != 0u64 { input_cursor_tree_signature(s) } else { 0u32 }
+        hostfield_set_WmwlHost_client_cursor_commit_gen(h, gen.to_u64())
+    }
+    if plan.notify != 0u32 {
+        input_cursor_presentation_changed_impl(h)
+    }
+}
+
+@c_fn("wmwl_ih_pointer_set_cursor")
+pub fn input_host_pointer_set_cursor(
+    client: WireClient, res: WireResource, serial: u32,
+    surface_raw: u64, hot_x: i32, hot_y: i32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        InputHostCHost, InputHostSymbols, std.Unsafe,
+    } {
+        let p = WlServerDirect.resource_get_user_data(res)
+        if p == 0u64 { return }
+        let h = hostfield_get_WmwlPtr_host(p)
+        if h == 0u64 { return }
+        let has_enter = hostfield_get_WmwlPtr_has_enter(p).to_u32() != 0u32
+        let serial_matches =
+            serial == hostfield_get_WmwlPtr_enter_serial(p).to_u32()
+        if !cursor_serial_ok(has_enter, serial_matches) { return }
+        let focused = hostfield_get_WmwlPtr_focused(p) != 0u64
+        let client_raw = wire_client_identity(client)
+        let mode = hostfield_get_WmwlHost_client_cursor_mode(h).to_u32()
+        let cursor_client = hostfield_get_WmwlHost_client_cursor_client(h)
+        let cursor_surface = hostfield_get_WmwlHost_client_cursor_surface(h)
+        if surface_raw == 0u64 {
+            let plan = cursor_set_plan(
+                focused, true, mode,
+                cursor_client != 0u64,
+                cursor_client == client_raw,
+                cursor_surface != 0u64,
+                false,
+            )
+            input_cursor_apply_plan(h, client_raw, 0u64, 0i32, 0i32, plan)
+            return
+        }
+        let s = WlServerDirect.resource_get_user_data(
+            wire_resource_of(surface_raw),
+        )
+        if s == 0u64 || hostfield_get_WmwlSurface_host(s) != h ||
+            input_surface_resource(s) == 0u64 {
+            return
+        }
+        if InputHostCHost.surface_client(s) != client_raw { return }
+        let associated: u32 = 0u32
+        if hostfield_get_WmwlSurface_xdg_surface(s) != 0u64 {
+            associated |= SURFACE_CURSOR_HAS_XDG_SURFACE
+        }
+        if hostfield_get_WmwlSurface_layer_surface(s) != 0u64 {
+            associated |= SURFACE_CURSOR_HAS_LAYER_SURFACE
+        }
+        if hostfield_get_WmwlSurface_subsurface_res(s) != 0u64 {
+            associated |= SURFACE_CURSOR_HAS_SUBSURFACE
+        }
+        if hostfield_get_WmwlSurface_input_popup_role(s).to_u32() != 0u32 {
+            associated |= SURFACE_CURSOR_HAS_INPUT_POPUP
+        }
+        if hostfield_get_WmwlSurface_xdg_toplevel(s) != 0u64 {
+            associated |= SURFACE_CURSOR_HAS_XDG_TOPLEVEL
+        }
+        if hostfield_get_WmwlSurface_xdg_popup(s) != 0u64 {
+            associated |= SURFACE_CURSOR_HAS_XDG_POPUP
+        }
+        let (next_role, role_action) = surface_role_transition(
+            input_surface_role(s), false, false, false, .Cursor(associated),
+        )
+        if role_action != SURFACE_ROLE_OK {
+            WlServerDirect.resource_post_error(
+                res, IH_WL_POINTER_ERROR_ROLE,
+                c"surface already has another role",
+            )
+            return
+        }
+        hostfield_set_WmwlSurface_role(s, next_role.to_u64())
+        let plan = cursor_set_plan(
+            focused, false, mode,
+            cursor_client != 0u64,
+            cursor_client == client_raw,
+            cursor_surface != 0u64,
+            cursor_surface == s,
+        )
+        input_cursor_apply_plan(h, client_raw, s, hot_x, hot_y, plan)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cursor exports, presentation and teardown helpers
+// ---------------------------------------------------------------------------
+
+@c_fn("cursor_surface_logical_size")
+pub fn input_host_cursor_surface_logical_size(
+    s: u64, b: u64, logical_w: u64, logical_h: u64,
+) {
+    provide { HostFieldAccessors, InputHostCHost, std.Unsafe } {
+        let valid = s != 0u64 && b != 0u64
+        let vp_dst_set = s != 0u64 &&
+            hostfield_get_WmwlSurface_vp_dst_set(s).to_u32() != 0u32
+        let vp_dst_w = if s != 0u64 {
+            hostfield_get_WmwlSurface_vp_dst_w(s).to_u32().to_i32()
+        } else {
+            0i32
+        }
+        let vp_dst_h = if s != 0u64 {
+            hostfield_get_WmwlSurface_vp_dst_h(s).to_u32().to_i32()
+        } else {
+            0i32
+        }
+        let transform = if s != 0u64 {
+            hostfield_get_WmwlSurface_buffer_transform(s).to_u32().to_i32()
+        } else {
+            0i32
+        }
+        let bw = if b != 0u64 {
+            hostfield_get_WmwlBuffer_w(b).to_u32().to_i32()
+        } else {
+            0i32
+        }
+        let bh = if b != 0u64 {
+            hostfield_get_WmwlBuffer_h(b).to_u32().to_i32()
+        } else {
+            0i32
+        }
+        let scale = if s != 0u64 { InputHostCHost.surface_scale(s) } else { 1i32 }
+        let (lw, lh) = cursor_logical_size(
+            valid, vp_dst_set, vp_dst_w, vp_dst_h, transform, bw, bh, scale,
+        )
+        if logical_w != 0u64 {
+            std.ffi.MutPtr.from_raw<i32>(logical_w).write(lw)
+        }
+        if logical_h != 0u64 {
+            std.ffi.MutPtr.from_raw<i32>(logical_h).write(lh)
+        }
+    }
+}
+
+@c_fn("cursor_clamp_hotspot")
+pub fn input_host_cursor_clamp_hotspot(hotspot: i32, logical_extent: i32) -> i32 {
+    cursor_clamp_hotspot(hotspot, logical_extent)
+}
+
+fn input_client_cursor_presentation_impl(h: u64) -> i32 needs {
+    WlServerDirect, HostFieldAccessors, InputHostCHost, std.Unsafe,
+} {
+    if h == 0u64 { return 0i32 }
+    let focused = false
+    let client_raw = hostfield_get_WmwlHost_client_cursor_client(h)
+    let mode = hostfield_get_WmwlHost_client_cursor_mode(h).to_u32()
+    let wm_active = hostfield_get_WmwlHost_wm_cursor_active(h).to_u32() != 0u32
+    if client_raw != 0u64 && mode != 0u32 && !wm_active {
+        let head = hostfield_addr_WmwlHost_pointer_resources(h)
+        let off = hostfield_addr_WmwlPtr_link(0u64)
+        let link = ffi_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let p = link - off
+            let pres = hostfield_get_WmwlPtr_resource(p)
+            let cl = WlServerDirect.resource_get_client(wire_resource_of(pres))
+            if cl == client_raw && hostfield_get_WmwlPtr_focused(p) != 0u64 {
+                focused = true
+                break
+            }
+            link = ffi_list_read(link, 1u64)
+        }
+    }
+    let surface = hostfield_get_WmwlHost_client_cursor_surface(h)
+    let surface_live = surface != 0u64
+    let surface_same = surface_live && client_raw != 0u64 &&
+        InputHostCHost.surface_client(surface) == client_raw
+    client_cursor_presentation(
+        wm_active, mode, client_raw != 0u64, focused, surface_live,
+        surface_same,
+    ).to_i32()
+}
+
+@c_fn("client_cursor_presentation")
+pub fn input_host_client_cursor_presentation(h: u64) -> i32 {
+    provide { WlServerDirect, HostFieldAccessors, InputHostCHost, std.Unsafe } {
+        input_client_cursor_presentation_impl(h)
+    }
+}
+
+@c_fn("cursor_presentation_changed")
+pub fn input_host_cursor_presentation_changed(h: u64) {
+    provide { InputHostCHost } {
+        input_cursor_presentation_changed_impl(h)
+    }
+}
+
+@c_fn("cursor_apply_app_shape")
+pub fn input_host_cursor_apply_app_shape(h: u64, shape: u32, kind: u32) {
+    provide {
+        WlServerDirect, HostFieldAccessors, InputHostSymbols, InputHostCHost,
+        std.Unsafe,
+    } {
+        if h == 0u64 { return }
+        input_cursor_clear_surface_impl(h)
+        hostfield_set_WmwlHost_client_cursor_mode(h, 0u64)
+        hostfield_set_WmwlHost_client_cursor_client(h, 0u64)
+        hostfield_set_WmwlHost_app_cursor_shape(h, shape.to_u64())
+        hostfield_set_WmwlHost_app_cursor_kind(h, kind.to_u64())
+        if cursor_app_shape_visible(
+            hostfield_get_WmwlHost_wm_cursor_active(h).to_u32() != 0u32,
+        ) {
+            hostfield_set_WmwlHost_cursor_shape(h, shape.to_u64())
+            hostfield_set_WmwlHost_cursor_kind(h, kind.to_u64())
+            input_cursor_presentation_changed_impl(h)
+        }
+    }
+}

@@ -1,0 +1,727 @@
+namespace instantwm
+
+// xdg-toplevel-drag-v1 host integration and drag lifecycle (shared state/register/teardown live in desktop_ext_host.blood).
+
+// ---------------------------------------------------------------------------
+// xdg-toplevel-drag-v1 and host integration
+
+fn desktop_ext_toplevel_drags_ensure() needs { WlHeap, BloodGlobals, std.Unsafe } {
+    let state_raw = desktop_ext_state_raw()
+    if state_raw == 0u64 { return; }
+    let state = desktop_ext_state_load(state_raw)
+    if state.drags_ready != 0u32 && state.drag_list != 0u64 { return; }
+    let head = desktop_ext_alloc(std.mem.size_of<DesktopExtWlListHead>())
+    if head == 0u64 { return; }
+    ffi_list_init(head)
+    state.drag_list = head
+    state.drags_ready = 1u32
+    desktop_ext_state_store(state_raw, state)
+}
+
+fn desktop_ext_toplevel_drag_list_head() -> u64 needs { BloodGlobals, std.Unsafe } {
+    let state_raw = desktop_ext_state_raw()
+    if state_raw == 0u64 { return 0u64; }
+    let state = desktop_ext_state_load(state_raw)
+    if state.drags_ready == 0u32 { return 0u64; }
+    state.drag_list
+}
+
+fn desktop_ext_toplevel_drag_push_move_event(
+    h: u64, win: u32, x: i32, y: i32,
+) needs { HostFieldAccessors, DesktopExtCHost, std.Unsafe } {
+    if h == 0u64 { return; }
+    let ev = WmwlEvent {
+        kind: WLEV_CLIENT_MESSAGE,
+        win: win,
+        x: x,
+        y: y,
+        w: 0i32,
+        h: 0i32,
+        keysym: 0u32,
+        code: 0u32,
+        button: 0u32,
+        mods: 0u32,
+        mode: 0u32,
+        serial: 0u64,
+        data: [
+            WM_CLIENT_MSG_NET_WM_MOVERESIZE.to_i64(),
+            DE_WM_XDG_DRAG_START_DIRECTION,
+            1i64,
+            0i64,
+        ],
+    }
+    DesktopExtCHost.push_event_activation(h, move ev)
+}
+
+fn desktop_ext_toplevel_drag_push_release(
+    h: u64, win: u32, code: u32,
+) needs {
+    WlServerDirect, HostFieldAccessors, DesktopExtCHost, std.Unsafe,
+} {
+    if h == 0u64 { return; }
+    let px = desktop_ext_double_bits(hostfield_get_WmwlHost_pointer_x(h)).to_i32()
+    let py = desktop_ext_double_bits(hostfield_get_WmwlHost_pointer_y(h)).to_i32()
+    let mods = DesktopExtCHost.x11_mods_of(
+        hostfield_get_WmwlHost_xkb_state(h),
+    ).to_u32()
+    let serial = WlServerDirect.display_next_serial(
+        hostfield_get_WmwlHost_display(h),
+    ).to_u64()
+    let ev = WmwlEvent {
+        kind: WLEV_BUTTON_RELEASE,
+        win: win,
+        x: px,
+        y: py,
+        w: 0i32,
+        h: 0i32,
+        keysym: 0u32,
+        code: code,
+        button: 0u32,
+        mods: mods,
+        mode: 0u32,
+        serial: serial,
+        data: [0i64, 0i64, 0i64, 0i64],
+    }
+    DesktopExtCHost.push_event_activation(h, move ev)
+}
+
+fn desktop_ext_toplevel_drag_apply_actions(
+    drag_raw: u64, h: u64, actions: u32,
+) needs {
+    WlServerDirect, HostFieldAccessors, DesktopExtCHost, std.Unsafe,
+} {
+    if drag_raw == 0u64 { return; }
+    let drag = desktop_ext_drag_load(drag_raw)
+    let host = if h != 0u64 {
+        h
+    } else if drag.toplevel != 0u64 {
+        hostfield_get_WmwlSurface_host(drag.toplevel)
+    } else {
+        0u64
+    }
+    if (actions & DRAG_ACT_CANCEL) != 0u32 &&
+        drag.toplevel != 0u64 && host != 0u64 {
+        let win = hostfield_get_WmwlSurface_id(drag.toplevel).to_u32()
+        desktop_ext_toplevel_drag_push_release(
+            host, win, DE_WM_XDG_DRAG_CANCEL_CODE,
+        )
+    }
+    if (actions & DRAG_ACT_DROP) != 0u32 &&
+        drag.toplevel != 0u64 && host != 0u64 {
+        let win = hostfield_get_WmwlSurface_id(drag.toplevel).to_u32()
+        desktop_ext_toplevel_drag_push_release(
+            host, win, DE_WM_XDG_DRAG_DROP_CODE,
+        )
+    }
+    if (actions & DRAG_ACT_CLEARED) != 0u32 {
+        let next = DesktopExtToplevelDrag {
+            link_prev: drag.link_prev,
+            link_next: drag.link_next,
+            resource: drag.resource,
+            manager_res: drag.manager_res,
+            source: drag.source,
+            toplevel: 0u64,
+            state: drag.state,
+        }
+        desktop_ext_drag_store(drag_raw, next)
+    }
+}
+
+fn desktop_ext_toplevel_drag_for_source(src: u64) -> u64 needs {
+    BloodGlobals, std.Unsafe,
+} {
+    if src == 0u64 { return 0u64; }
+    let head = desktop_ext_toplevel_drag_list_head()
+    if head == 0u64 { return 0u64; }
+    let link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let drag = desktop_ext_drag_load(link)
+        if drag.source == src { return link; }
+        link = ffi_list_read(link, 1u64)
+    }
+    0u64
+}
+
+@c_fn("wmwl_desktop_ext_toplevel_drag_resource_destroy")
+pub fn desktop_ext_toplevel_drag_resource_destroy(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, std.Unsafe,
+    } {
+        let drag_raw = WlServerDirect.resource_get_user_data(res)
+        if drag_raw == 0u64 { return; }
+        let drag = desktop_ext_drag_load(drag_raw)
+        let (_next_state, actions) = toplevel_drag_transition(
+            drag.state, DRAG_EV_RESOURCE_DESTROY, 0i32, 0i32, 0i32,
+        )
+        if (actions & DRAG_ACT_UNRESERVE) != 0u32 && drag.source != 0u64 {
+            hostfield_set_WmwlDataSource_drag_reserved(drag.source, 0u64)
+        }
+        ffi_list_remove(drag_raw)
+        desktop_ext_free(drag_raw)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_toplevel_drag_destroy_req")
+pub fn desktop_ext_toplevel_drag_destroy_req(
+    _client: WireClient, res: WireResource,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopExtCHost, std.Unsafe,
+    } {
+        let drag_raw = WlServerDirect.resource_get_user_data(res)
+        if drag_raw == 0u64 {
+            WlServerDirect.resource_destroy(res)
+            return
+        }
+        let drag = desktop_ext_drag_load(drag_raw)
+        let h = desktop_ext_root_host()
+        let active_match: i32 = if h != 0u64 &&
+            hostfield_get_WmwlHost_drag_active(h).to_u32() != 0u32 &&
+            hostfield_get_WmwlHost_drag_source(h) == drag.source {
+            1i32
+        } else {
+            0i32
+        }
+        let (next_state, actions) = toplevel_drag_transition(
+            drag.state, DRAG_EV_DESTROY, active_match, 0i32, 0i32,
+        )
+        let next_drag = DesktopExtToplevelDrag {
+            link_prev: drag.link_prev,
+            link_next: drag.link_next,
+            resource: drag.resource,
+            manager_res: drag.manager_res,
+            source: drag.source,
+            toplevel: drag.toplevel,
+            state: next_state,
+        }
+        desktop_ext_drag_store(drag_raw, next_drag)
+        if (actions & DRAG_ACT_ERR_ONGOING) != 0u32 {
+            desktop_ext_post_error_res(
+                res, DE_DRAG_ERR_ONGOING_DRAG, c"drag has not ended",
+            )
+            return
+        }
+        desktop_ext_toplevel_drag_apply_actions(drag_raw, h, actions)
+        WlServerDirect.resource_destroy(res)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_toplevel_drag_attach")
+pub fn desktop_ext_toplevel_drag_attach(
+    _client: WireClient, res: WireResource, toplevel_raw: u64,
+    x_offset: i32, y_offset: i32,
+) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors,
+        DesktopExtCHost, std.Unsafe,
+    } {
+        let drag_raw = WlServerDirect.resource_get_user_data(res)
+        if drag_raw == 0u64 { return; }
+        let s = desktop_ext_surface_user_data(toplevel_raw)
+        let target_valid: i32 = if s != 0u64 &&
+            hostfield_get_WmwlSurface_xdg_toplevel(s) == toplevel_raw &&
+            hostfield_get_WmwlSurface_role(s).to_u32() == WM_ROLE_TOPLEVEL {
+            1i32
+        } else {
+            0i32
+        }
+        let drag = desktop_ext_drag_load(drag_raw)
+        let (next_state, actions) = toplevel_drag_transition(
+            drag.state, DRAG_EV_ATTACH, target_valid, x_offset, y_offset,
+        )
+        let mut_toplevel = drag.toplevel
+        let next_drag = DesktopExtToplevelDrag {
+            link_prev: drag.link_prev,
+            link_next: drag.link_next,
+            resource: drag.resource,
+            manager_res: drag.manager_res,
+            source: drag.source,
+            toplevel: mut_toplevel,
+            state: next_state,
+        }
+        desktop_ext_drag_store(drag_raw, next_drag)
+        if (actions & DRAG_ACT_ERR_ATTACHED) != 0u32 {
+            desktop_ext_post_error_res(
+                res, DE_DRAG_ERR_TOPLEVEL_ATTACHED,
+                c"valid toplevel already attached",
+            )
+            return
+        }
+        if (actions & DRAG_ACT_ATTACHED) != 0u32 {
+            let attached = DesktopExtToplevelDrag {
+                link_prev: drag.link_prev,
+                link_next: drag.link_next,
+                resource: drag.resource,
+                manager_res: drag.manager_res,
+                source: drag.source,
+                toplevel: s,
+                state: next_state,
+            }
+            desktop_ext_drag_store(drag_raw, attached)
+            toplevel_drag_sync_host(desktop_ext_root_host())
+        }
+    }
+}
+
+@c_fn("wmwl_desktop_ext_toplevel_drag_manager_destroyed")
+pub fn desktop_ext_toplevel_drag_manager_destroyed(res: WireResource) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors, std.Unsafe,
+    } {
+        let res_id = wire_resource_identity(res)
+        let head = desktop_ext_toplevel_drag_list_head()
+        if head == 0u64 { return; }
+        let link = ffi_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let drag = desktop_ext_drag_load(link)
+            let next = drag.link_next
+            if drag.manager_res == res_id {
+                let updated = DesktopExtToplevelDrag {
+                    link_prev: drag.link_prev,
+                    link_next: drag.link_next,
+                    resource: drag.resource,
+                    manager_res: 0u64,
+                    source: drag.source,
+                    toplevel: drag.toplevel,
+                    state: drag.state,
+                }
+                desktop_ext_drag_store(link, updated)
+            }
+            link = next
+        }
+    }
+}
+
+@c_fn("wmwl_desktop_ext_toplevel_drag_manager_get")
+pub fn desktop_ext_toplevel_drag_manager_get(
+    client: WireClient, res: WireResource, id: u32, data_source_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopExtSymbols, DesktopExtCHost, std.Unsafe,
+    } {
+        let h = desktop_ext_root_host()
+        desktop_ext_toplevel_drags_ensure()
+        let state_raw = desktop_ext_state_raw()
+        if state_raw == 0u64 || h == 0u64 { return; }
+        let state = desktop_ext_state_load(state_raw)
+        let src = if data_source_raw != 0u64 {
+            WlServerDirect.resource_get_user_data(
+                wire_resource_of(data_source_raw),
+            )
+        } else {
+            0u64
+        }
+        let src_present = src != 0u64
+        let src_resource_present = src_present &&
+            hostfield_get_WmwlDataSource_resource(src) != 0u64
+        let src_primary = src_present &&
+            hostfield_get_WmwlDataSource_primary(src).to_u32() != 0u32
+        let src_kind_wl = src_present &&
+            hostfield_get_WmwlDataSource_kind(src).to_u32() == WM_DATA_WL
+        let src_reserved = src_present &&
+            hostfield_get_WmwlDataSource_drag_reserved(src).to_u32() != 0u32
+        let is_selection = src_present &&
+            hostfield_get_WmwlHost_selection_source(h) == src
+        let is_primary = src_present &&
+            hostfield_get_WmwlHost_primary_source(h) == src
+        let active_match = src_present &&
+            hostfield_get_WmwlHost_drag_active(h).to_u32() != 0u32 &&
+            hostfield_get_WmwlHost_drag_source(h) == src
+        let valid = toplevel_drag_source_valid(
+            src_present, src_resource_present, src_primary, src_kind_wl,
+            src_reserved, is_selection, is_primary, active_match,
+        )
+        if !valid {
+            desktop_ext_post_error_res(
+                res, DE_DRAG_MGR_ERR_INVALID_SOURCE,
+                c"data_source cannot be used for a toplevel drag",
+            )
+            return
+        }
+        let version = WlServerDirect.resource_get_version(res)
+        let iface = WlServerDirect.xdg_toplevel_drag_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(client, iface, version, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let drag_raw = desktop_ext_alloc(std.mem.size_of<DesktopExtToplevelDrag>())
+        if drag_raw == 0u64 {
+            WlServerDirect.resource_destroy(wire_resource_of(r_raw))
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        desktop_ext_drag_store(drag_raw, DesktopExtToplevelDrag {
+            link_prev: 0u64,
+            link_next: 0u64,
+            resource: r_raw,
+            manager_res: wire_resource_identity(res),
+            source: src,
+            toplevel: 0u64,
+            state: toplevel_drag_created(),
+        })
+        hostfield_set_WmwlDataSource_drag_reserved(src, 1u64)
+        if state.drag_list != 0u64 {
+            ffi_list_append(state.drag_list, drag_raw)
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            state.toplevel_drag_impl, drag_raw,
+            DesktopExtSymbols.toplevel_drag_resource_destroy().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_ext_toplevel_drag_bind")
+pub fn desktop_ext_toplevel_drag_bind(
+    client: WireClient, data: u64, version: u32, id: u32,
+) {
+    provide {
+        WlServerDirect, BloodGlobals, DesktopExtSymbols, std.Unsafe,
+    } {
+        let _ = data
+        let iface = WlServerDirect.xdg_toplevel_drag_manager_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("toplevel_drag_manager_impl"),
+            0u64,
+            DesktopExtSymbols.toplevel_drag_manager_destroyed().raw(),
+        )
+    }
+}
+
+@c_fn("toplevel_drag_source_reserved")
+pub fn toplevel_drag_source_reserved_host(src: u64) -> i32 {
+    provide { HostFieldAccessors, std.Unsafe } {
+        if src == 0u64 { return 0i32; }
+        if hostfield_get_WmwlDataSource_drag_reserved(src).to_u32() != 0u32 {
+            1i32
+        } else {
+            0i32
+        }
+    }
+}
+
+@c_fn("toplevel_drag_reject_selection")
+pub fn toplevel_drag_reject_selection_host(src: u64) {
+    provide {
+        WlServerDirect, BloodGlobals, std.Unsafe,
+    } {
+        let drag_raw = desktop_ext_toplevel_drag_for_source(src)
+        if drag_raw == 0u64 { return; }
+        let drag = desktop_ext_drag_load(drag_raw)
+        let target = if drag.manager_res != 0u64 {
+            drag.manager_res
+        } else {
+            drag.resource
+        }
+        if target != 0u64 {
+            desktop_ext_post_error_raw(
+                target, DE_DRAG_MGR_ERR_INVALID_SOURCE,
+                c"data_source is reserved for a toplevel drag",
+            )
+        }
+    }
+}
+
+@c_fn("toplevel_drag_surface_unmapped")
+pub fn toplevel_drag_surface_unmapped_host(s: u64) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors, DesktopExtCHost,
+        std.Unsafe,
+    } {
+        if s == 0u64 { return; }
+        let head = desktop_ext_toplevel_drag_list_head()
+        if head == 0u64 { return; }
+        let link = ffi_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let drag = desktop_ext_drag_load(link)
+            let next = drag.link_next
+            if drag.toplevel == s {
+                let (next_state, actions) = toplevel_drag_transition(
+                    drag.state, DRAG_EV_SURFACE_UNMAPPED, 0i32, 0i32, 0i32,
+                )
+                let updated = DesktopExtToplevelDrag {
+                    link_prev: drag.link_prev,
+                    link_next: drag.link_next,
+                    resource: drag.resource,
+                    manager_res: drag.manager_res,
+                    source: drag.source,
+                    toplevel: drag.toplevel,
+                    state: next_state,
+                }
+                desktop_ext_drag_store(link, updated)
+                desktop_ext_toplevel_drag_apply_actions(
+                    link, hostfield_get_WmwlSurface_host(s), actions,
+                )
+            }
+            link = next
+        }
+    }
+}
+
+@c_fn("toplevel_drag_source_gone")
+pub fn toplevel_drag_source_gone_host(src: u64) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors, DesktopExtCHost,
+        std.Unsafe,
+    } {
+        if src == 0u64 { return; }
+        let head = desktop_ext_toplevel_drag_list_head()
+        if head == 0u64 { return; }
+        let link = ffi_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let drag = desktop_ext_drag_load(link)
+            let next = drag.link_next
+            if drag.source == src {
+                let (next_state, actions) = toplevel_drag_transition(
+                    drag.state, DRAG_EV_SOURCE_GONE, 0i32, 0i32, 0i32,
+                )
+                let updated = DesktopExtToplevelDrag {
+                    link_prev: drag.link_prev,
+                    link_next: drag.link_next,
+                    resource: drag.resource,
+                    manager_res: drag.manager_res,
+                    source: drag.source,
+                    toplevel: drag.toplevel,
+                    state: next_state,
+                }
+                desktop_ext_drag_store(link, updated)
+                desktop_ext_toplevel_drag_apply_actions(link, 0u64, actions)
+                let after = desktop_ext_drag_load(link)
+                let cleared = DesktopExtToplevelDrag {
+                    link_prev: after.link_prev,
+                    link_next: after.link_next,
+                    resource: after.resource,
+                    manager_res: after.manager_res,
+                    source: 0u64,
+                    toplevel: after.toplevel,
+                    state: after.state,
+                }
+                desktop_ext_drag_store(link, cleared)
+            }
+            link = next
+        }
+    }
+}
+
+@c_fn("toplevel_drag_drag_started")
+pub fn toplevel_drag_drag_started_host(h: u64, src: u64) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors,
+        DesktopExtCHost, std.Unsafe,
+    } {
+        let drag_raw = desktop_ext_toplevel_drag_for_source(src)
+        if drag_raw == 0u64 { return; }
+        let drag = desktop_ext_drag_load(drag_raw)
+        let (next_state, _actions) = toplevel_drag_transition(
+            drag.state, DRAG_EV_STARTED, 0i32, 0i32, 0i32,
+        )
+        let updated = DesktopExtToplevelDrag {
+            link_prev: drag.link_prev,
+            link_next: drag.link_next,
+            resource: drag.resource,
+            manager_res: drag.manager_res,
+            source: drag.source,
+            toplevel: drag.toplevel,
+            state: next_state,
+        }
+        desktop_ext_drag_store(drag_raw, updated)
+        toplevel_drag_sync_host(h)
+    }
+}
+
+@c_fn("toplevel_drag_drag_ended")
+pub fn toplevel_drag_drag_ended_host(h: u64, src: u64) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors, DesktopExtCHost,
+        std.Unsafe,
+    } {
+        let drag_raw = desktop_ext_toplevel_drag_for_source(src)
+        if drag_raw == 0u64 { return; }
+        let drag = desktop_ext_drag_load(drag_raw)
+        let (next_state, actions) = toplevel_drag_transition(
+            drag.state, DRAG_EV_ENDED, 0i32, 0i32, 0i32,
+        )
+        let updated = DesktopExtToplevelDrag {
+            link_prev: drag.link_prev,
+            link_next: drag.link_next,
+            resource: drag.resource,
+            manager_res: drag.manager_res,
+            source: drag.source,
+            toplevel: drag.toplevel,
+            state: next_state,
+        }
+        desktop_ext_drag_store(drag_raw, updated)
+        desktop_ext_toplevel_drag_apply_actions(drag_raw, h, actions)
+    }
+}
+
+fn toplevel_drag_sync_impl(h: u64) needs {
+    WlServerDirect, BloodGlobals, HostFieldAccessors, DesktopExtCHost,
+    std.Unsafe,
+} {
+    if h == 0u64 { return; }
+    let head = desktop_ext_toplevel_drag_list_head()
+    if head == 0u64 { return; }
+    let link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let drag = desktop_ext_drag_load(link)
+        let next = drag.link_next
+        if drag.source != 0u64 {
+            let active = hostfield_get_WmwlHost_drag_active(h).to_u32() != 0u32 &&
+                hostfield_get_WmwlHost_drag_source(h) == drag.source
+            let s = drag.toplevel
+            let ready = s != 0u64 &&
+                hostfield_get_WmwlSurface_wm_mapped(s).to_u32() != 0u32 &&
+                hostfield_get_WmwlSurface_xdg_toplevel(s) != 0u64 &&
+                hostfield_get_WmwlSurface_role(s).to_u32() == WM_ROLE_TOPLEVEL
+            let (next_state, actions) = toplevel_drag_transition(
+                drag.state, DRAG_EV_SYNC,
+                if active { 1i32 } else { 0i32 },
+                if hostfield_get_WmwlHost_toplevel_drag_wm_enabled(h).to_u32() != 0u32 {
+                    1i32
+                } else {
+                    0i32
+                },
+                if ready { 1i32 } else { 0i32 },
+            )
+            let updated = DesktopExtToplevelDrag {
+                link_prev: drag.link_prev,
+                link_next: drag.link_next,
+                resource: drag.resource,
+                manager_res: drag.manager_res,
+                source: drag.source,
+                toplevel: drag.toplevel,
+                state: next_state,
+            }
+            desktop_ext_drag_store(link, updated)
+            desktop_ext_toplevel_drag_apply_actions(link, h, actions)
+            if (actions & DRAG_ACT_NOTIFY) != 0u32 && s != 0u64 {
+                let win = hostfield_get_WmwlSurface_id(s).to_u32()
+                desktop_ext_toplevel_drag_push_move_event(
+                    h, win, next_state.offset_x, next_state.offset_y,
+                )
+            } else if (actions & DRAG_ACT_MOVE) != 0u32 && s != 0u64 {
+                let px = desktop_ext_double_bits(
+                    hostfield_get_WmwlHost_pointer_x(h),
+                ).to_i32()
+                let py = desktop_ext_double_bits(
+                    hostfield_get_WmwlHost_pointer_y(h),
+                ).to_i32()
+                let (nx, ny) = toplevel_drag_target_position(
+                    next_state.offset_x, next_state.offset_y, px, py,
+                )
+                let sx = hostfield_get_WmwlSurface_sx(s).to_u32().to_i32()
+                let sy = hostfield_get_WmwlSurface_sy(s).to_u32().to_i32()
+                if sx != nx || sy != ny {
+                    hostfield_set_WmwlSurface_sx(s, host_i32_bits(nx))
+                    hostfield_set_WmwlSurface_sy(s, host_i32_bits(ny))
+                    desktop_ext_mark_dirty(h)
+                }
+            }
+        }
+        link = next
+    }
+}
+
+@c_fn("toplevel_drag_sync")
+pub fn toplevel_drag_sync_host(h: u64) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors, DesktopExtCHost,
+        std.Unsafe,
+    } {
+        toplevel_drag_sync_impl(h)
+    }
+}
+
+@c_fn("wmwl_toplevel_drag_enable")
+pub fn toplevel_drag_enable_host(handle: u64, on: i32) -> i32 {
+    provide { DesktopExtCHost, HostFieldAccessors, std.Unsafe } {
+        let h = DesktopExtCHost.host_of(handle)
+        if h == 0u64 { return 0i32; }
+        hostfield_set_WmwlHost_toplevel_drag_wm_enabled(
+            h, if on != 0i32 { 1u64 } else { 0u64 },
+        )
+        1i32
+    }
+}
+
+@c_fn("wmwl_toplevel_drag_ack")
+pub fn toplevel_drag_ack_host(handle: u64, mode: i32) -> i32 {
+    provide {
+        WlServerDirect, DesktopExtCHost, BloodGlobals, HostFieldAccessors,
+        std.Unsafe,
+    } {
+        let h = DesktopExtCHost.host_of(handle)
+        if h == 0u64 { return 0i32; }
+        let head = desktop_ext_toplevel_drag_list_head()
+        if head == 0u64 { return 0i32; }
+        let found: i32 = 0i32
+        let link = ffi_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let drag = desktop_ext_drag_load(link)
+            let next = drag.link_next
+            let (next_state, actions) = toplevel_drag_transition(
+                drag.state, DRAG_EV_ACK, mode, 0i32, 0i32,
+            )
+            let updated = DesktopExtToplevelDrag {
+                link_prev: drag.link_prev,
+                link_next: drag.link_next,
+                resource: drag.resource,
+                manager_res: drag.manager_res,
+                source: drag.source,
+                toplevel: drag.toplevel,
+                state: next_state,
+            }
+            desktop_ext_drag_store(link, updated)
+            if (actions & DRAG_ACT_ACK_FOUND) != 0u32 { found = 1i32 }
+            link = next
+        }
+        if found != 0i32 && mode == 0i32 {
+            toplevel_drag_sync_impl(h)
+        }
+        found
+    }
+}
+
+@c_fn("toplevel_drag_surface_excluded")
+pub fn toplevel_drag_surface_excluded_host(h: u64, s: u64) -> i32 {
+    provide {
+        BloodGlobals, HostFieldAccessors, std.Unsafe,
+    } {
+        if h == 0u64 || s == 0u64 { return 0i32; }
+        let head = desktop_ext_toplevel_drag_list_head()
+        if head == 0u64 { return 0i32; }
+        let target = s
+        let walking = true
+        while walking &&
+            hostfield_get_WmwlSurface_role(target).to_u32() == WM_ROLE_SUBSURFACE &&
+            hostfield_get_WmwlSurface_parent(target) != 0u64 {
+            target = hostfield_get_WmwlSurface_parent(target)
+        }
+        let link = ffi_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let drag = desktop_ext_drag_load(link)
+            let next = drag.link_next
+            if drag.toplevel == target {
+                let active = hostfield_get_WmwlHost_drag_active(h).to_u32() != 0u32 &&
+                    hostfield_get_WmwlHost_drag_source(h) == drag.source
+                if toplevel_drag_excluded(drag.state, active) {
+                    return 1i32
+                }
+            }
+            link = next
+        }
+        0i32
+    }
+}

@@ -1,7 +1,7 @@
 /*
  * wayland_tablet_tests.c - native protocol regression clients for the
  * tablet-v2 state transitions in wayland_tablet.c and
- * backend/wayland/tablet_state.blood. Test-only; not linked into the WM.
+ * backend/wayland/tablet/tablet_state.blood. Test-only; not linked into the WM.
  */
 
 #define _GNU_SOURCE

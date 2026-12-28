@@ -1,0 +1,1104 @@
+namespace instantwm
+
+// ext-foreign-toplevel-list-v1 / zwlr-foreign-toplevel-management-v1 protocol
+// host, owned entirely by Blood through direct libwayland-server/libc FFI.
+// The shared handle lifecycle, announce/state filters and props plan live in
+// backend/wayland/desktop/toplevel_ext.blood and backend/wayland/desktop/desktop_host_policy.blood; this file
+// owns the live managers/handles, wire event sends, surface field reads,
+// request actions and teardown.
+//
+// State and ownership:
+// - BLOOD_SLOT_TOPLEVEL_EXT holds one C-heap ToplevelExtHostState pointer
+//   (WlHeap.calloc, zeroed) with the host/display handles, the process-local
+//   identifier counter and the four static dispatch table pointers. Teardown
+//   frees leftover records and all four tables, then clears the slot.
+// - Manager and handle records are C-heap allocations linked into the legacy
+//   C-owned WmwlHost wl_lists (`foreign_managers`, `foreign_handles`). The
+//   record's first two u64 fields mirror `struct wl_list { prev, next }`, so
+//   the record address is also its link address; list insert/remove call
+//   libwayland directly and C callers (including wl_list_empty checks) see the
+//   exact same intrusive list layout as the former C host.
+// - The host stack/surfaces lists are traversed over their raw generated field
+//   addresses. `struct wl_list` is `{ prev, next }`; the generated addr_*
+//   shim returns `(uintptr_t)&p->field`, so calling it with a zero base yields
+//   the field offset for converting a link pointer back to a WmwlSurface*.
+//   All WmwlHost/WmwlSurface fields are read/written through the generated
+//   accessors in generated/wayland_host_fields_generated.blood.
+// - Surface title/app_id pointers are copied into temporary NUL-terminated
+//   WlHeap buffers through byte reads, then freed after the synchronous
+//   wl_resource_post_event_array call. The state array uses a WlHeap WlArray
+//   built with libwayland wl_array_add and released with wl_array_release.
+// - Every raw pointer cast, list read, temporary buffer byte access and
+//   C-allocated record read/write is confined to a documented std.Unsafe block
+//   or helper below.
+//
+// Protocol event opcodes mirror the generated server headers:
+// - ext_foreign_toplevel_list_v1: toplevel 0, finished 1.
+// - ext_foreign_toplevel_handle_v1: closed 0, done 1, title 2, app_id 3,
+//   identifier 4.
+// - zwlr_foreign_toplevel_manager_v1: toplevel 0, finished 1.
+// - zwlr_foreign_toplevel_handle_v1: title 0, app_id 1, output_enter 2,
+//   output_leave 3, state 4, done 5, closed 6, parent 7.
+// wlr state enum values: maximized 0, minimized 1, activated 2, fullscreen 3.
+
+const TL_EXT_LIST_EV_TOPLEVEL: u32 = 0u32
+
+const TL_EXT_HANDLE_EV_CLOSED: u32 = 0u32
+const TL_EXT_HANDLE_EV_DONE: u32 = 1u32
+const TL_EXT_HANDLE_EV_TITLE: u32 = 2u32
+const TL_EXT_HANDLE_EV_APP_ID: u32 = 3u32
+const TL_EXT_HANDLE_EV_IDENTIFIER: u32 = 4u32
+
+const TL_WLR_MANAGER_EV_TOPLEVEL: u32 = 0u32
+
+const TL_WLR_HANDLE_EV_TITLE: u32 = 0u32
+const TL_WLR_HANDLE_EV_APP_ID: u32 = 1u32
+const TL_WLR_HANDLE_EV_OUTPUT_ENTER: u32 = 2u32
+const TL_WLR_HANDLE_EV_STATE: u32 = 4u32
+const TL_WLR_HANDLE_EV_DONE: u32 = 5u32
+const TL_WLR_HANDLE_EV_CLOSED: u32 = 6u32
+
+const TL_WLR_STATE_MAXIMIZED: u32 = 0u32
+const TL_WLR_STATE_MINIMIZED: u32 = 1u32
+const TL_WLR_STATE_ACTIVATED: u32 = 2u32
+const TL_WLR_STATE_FULLSCREEN: u32 = 3u32
+
+@repr(C) @derive(std.Copy)
+pub struct ToplevelExtHostState {
+    pub host: u64,
+    pub display: u64,
+    pub identifier_counter: u32,
+    pub ready: u32,
+    pub ext_list_impl: u64,
+    pub ext_handle_impl: u64,
+    pub wlr_manager_impl: u64,
+    pub wlr_handle_impl: u64,
+}
+
+// First two fields are `struct wl_list` for host->foreign_managers.
+@repr(C) @derive(std.Copy)
+pub struct ToplevelExtManagerRecord {
+    pub link_prev: u64,
+    pub link_next: u64,
+    pub resource: u64,
+    pub host: u64,
+    pub wlr: i32,
+    pub pad: u32,
+}
+
+// First two fields are `struct wl_list` for host->foreign_handles.
+@repr(C) @derive(std.Copy)
+pub struct ToplevelExtHandleRecord {
+    pub link_prev: u64,
+    pub link_next: u64,
+    pub resource: u64,
+    pub manager_res: u64,
+    pub host: u64,
+    pub surface_id: u32,
+    pub identifier: u32,
+    pub wlr: i32,
+    pub phase: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ExtToplevelListImpl {
+    pub stop: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ExtToplevelHandleImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct WlrToplevelManagerImpl {
+    pub stop: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct WlrToplevelHandleImpl {
+    pub set_maximized: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub unset_maximized: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_minimized: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub unset_minimized: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub activate: std.ffi.CFn<fn(WireClient, WireResource, u64)>,
+    pub close: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_rectangle: std.ffi.CFn<fn(WireClient, WireResource, u64, i32, i32, i32, i32)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_fullscreen: std.ffi.CFn<fn(WireClient, WireResource, u64)>,
+    pub unset_fullscreen: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+extern service ToplevelExtSymbols {
+    @c_symbol("wmwl_toplevel_ext_ext_bind")
+    fn ext_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_toplevel_ext_wlr_bind")
+    fn wlr_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_toplevel_ext_ext_list_stop")
+    fn ext_list_stop() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_toplevel_ext_wlr_manager_stop")
+    fn wlr_manager_stop() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_toplevel_ext_manager_destroyed")
+    fn manager_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_toplevel_ext_handle_destroyed")
+    fn handle_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_toplevel_ext_wlr_set_maximized")
+    fn wlr_set_maximized() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_toplevel_ext_wlr_unset_maximized")
+    fn wlr_unset_maximized() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_toplevel_ext_wlr_set_minimized")
+    fn wlr_set_minimized() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_toplevel_ext_wlr_unset_minimized")
+    fn wlr_unset_minimized() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_toplevel_ext_wlr_activate")
+    fn wlr_activate() -> std.ffi.CFn<fn(WireClient, WireResource, u64)>
+    @c_symbol("wmwl_toplevel_ext_wlr_close")
+    fn wlr_close() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_toplevel_ext_wlr_set_rectangle")
+    fn wlr_set_rectangle() -> std.ffi.CFn<fn(WireClient, WireResource, u64, i32, i32, i32, i32)>
+    @c_symbol("wmwl_toplevel_ext_wlr_set_fullscreen")
+    fn wlr_set_fullscreen() -> std.ffi.CFn<fn(WireClient, WireResource, u64)>
+    @c_symbol("wmwl_toplevel_ext_wlr_unset_fullscreen")
+    fn wlr_unset_fullscreen() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_resource_release")
+    fn release() -> std.ffi.CFn<fn(WireClient, WireResource)>
+}
+
+extern service ToplevelExtCHost {
+    fn output_res_for_client(host: u64, client: u64) -> u64 = "output_res_for_client"
+    fn push_event_activation(host: u64, move ev: WmwlEvent) = "wmwl_push_event_activation"
+    fn close_win(handle: u64, win: u32) -> i32 = "wmwl_close_win"
+    fn set_maximized(handle: u64, win: u32, vert: i32, horz: i32) -> i32 = "wmwl_set_maximized"
+    fn set_fullscreen(handle: u64, win: u32, on: i32) -> i32 = "wmwl_set_fullscreen"
+    fn drag_surface_unmapped(surface: u64) = "toplevel_drag_surface_unmapped"
+    fn image_capture_toplevel_gone(host: u64, surface_id: u32) = "image_capture_toplevel_gone"
+}
+
+// --- C-heap record helpers -------------------------------------------------
+
+fn tl_state_at(raw: u64) -> ToplevelExtHostState needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ToplevelExtHostState>(raw).read()
+}
+
+fn tl_state_put(raw: u64, state: ToplevelExtHostState) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ToplevelExtHostState>(raw).write(state)
+}
+
+fn tl_manager_at(raw: u64) -> ToplevelExtManagerRecord needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ToplevelExtManagerRecord>(raw).read()
+}
+
+fn tl_manager_put(raw: u64, rec: ToplevelExtManagerRecord) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ToplevelExtManagerRecord>(raw).write(rec)
+}
+
+fn tl_handle_at(raw: u64) -> ToplevelExtHandleRecord needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ToplevelExtHandleRecord>(raw).read()
+}
+
+fn tl_handle_put(raw: u64, rec: ToplevelExtHandleRecord) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ToplevelExtHandleRecord>(raw).write(rec)
+}
+
+fn tl_alloc(size: u64) -> u64 needs { WlHeap, std.Unsafe } {
+    match wl_alloc_zeroed<u8>(size) {
+        .None => 0u64,
+        .Some(p) => p.raw(),
+    }
+}
+
+fn tl_read_u64(addr: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(addr).read()
+}
+
+// Temporary NUL-terminated C-string copy. The source pointer comes from the
+// legacy WmwlSurface title/app_id fields; NULL maps to an empty string.
+fn tl_cstr_len(ptr: u64) -> u64 needs { std.Unsafe } {
+    if ptr == 0u64 { return 0u64; }
+    let src = std.ffi.Ptr.from_raw<u8>(ptr)
+    let n: u64 = 0u64
+    while src.read_at(n) != 0u8 { n += 1u64; }
+    n
+}
+
+fn tl_dup_cstr(ptr: u64) -> u64 needs { WlHeap, std.Unsafe } {
+    let n = tl_cstr_len(ptr)
+    match wl_alloc_zeroed<u8>(n + 1u64) {
+        .None => 0u64,
+        .Some(buf) => {
+            if ptr != 0u64 && n > 0u64 {
+                let src = std.ffi.Ptr.from_raw<u8>(ptr)
+                let i: u64 = 0u64
+                while i < n {
+                    buf.write_at(i, src.read_at(i))
+                    i += 1u64
+                }
+            }
+            buf.raw()
+        },
+    }
+}
+
+fn tl_write_decimal(dst: std.ffi.MutPtr<u8>, value: u32, start: u64) -> u64 needs { std.Unsafe } {
+    let digits: [u8; 10] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    if value == 0u32 {
+        dst.write_at(start, 48u8)
+        return start + 1u64
+    }
+    let left = value
+    let n: u64 = 0u64
+    while left > 0u32 {
+        digits[n] = 48u8 + (left % 10u32).to_u8()
+        n += 1u64
+        left = left / 10u32
+    }
+    let pos = start
+    let idx = n
+    while idx > 0u64 {
+        idx -= 1u64
+        dst.write_at(pos, digits[idx])
+        pos += 1u64
+    }
+    pos
+}
+
+// --- wire event helpers ----------------------------------------------------
+
+fn tl_send_cstr_event(
+    res_raw: u64, opcode: u32, str_ptr: u64,
+) needs { WlServerDirect, WlHeap, std.Unsafe } {
+    if res_raw == 0u64 { return; }
+    if str_ptr == 0u64 {
+        wl_event_string(
+            wire_resource_of(res_raw), opcode,
+            std.ffi.CStr.as_ptr(c""),
+        )
+        return
+    }
+    let buf = tl_dup_cstr(str_ptr)
+    let raw = if buf != 0u64 {
+        buf
+    } else {
+        std.ffi.CStr.as_ptr(c"")
+    }
+    wl_event_string(wire_resource_of(res_raw), opcode, raw)
+    if buf != 0u64 { wl_free_raw(buf) }
+}
+
+fn tl_send_identifier(
+    res_raw: u64, identifier: u32,
+) needs { WlServerDirect, WlHeap, std.Unsafe } {
+    if res_raw == 0u64 { return; }
+    match wl_alloc_zeroed<u8>(32u64) {
+        .None => {},
+        .Some(buf) => {
+            let prefix = b"instantwm-"
+            let i: u64 = 0u64
+            while i < prefix.len() {
+                buf.write_at(i, prefix[i])
+                i += 1u64
+            }
+            let end = tl_write_decimal(buf, identifier, prefix.len())
+            buf.write_at(end, 0u8)
+            wl_event_string(
+                wire_resource_of(res_raw), TL_EXT_HANDLE_EV_IDENTIFIER, buf.raw(),
+            )
+            wl_free_raw(buf.raw())
+        },
+    }
+}
+
+fn tl_append_state(array_raw: u64, value: u32) needs { WlServerDirect, std.Unsafe } {
+    let elem = WlServerDirect.array_add(array_raw, 4u64)
+    if elem != 0u64 {
+        std.ffi.MutPtr.from_raw<u32>(elem).write(value)
+    }
+}
+
+fn tl_send_wlr_state(
+    res_raw: u64, surface: u64,
+) needs { WlServerDirect, WlHeap, HostFieldAccessors, std.Unsafe } {
+    if res_raw == 0u64 { return; }
+    let array_raw = tl_alloc(std.mem.size_of<WlArray>())
+    if array_raw == 0u64 { return; }
+    std.ffi.MutPtr.from_raw<WlArray>(array_raw).write(WlArray {
+        size: 0u64,
+        alloc: 0u64,
+        data: 0u64,
+    })
+    let bits = foreign_state_bits(
+        hostfield_get_WmwlSurface_wm_minimized(surface) != 0u64,
+        hostfield_get_WmwlSurface_state_activated(surface) != 0u64,
+        hostfield_get_WmwlSurface_state_maximized_v(surface) != 0u64,
+        hostfield_get_WmwlSurface_state_maximized_h(surface) != 0u64,
+        hostfield_get_WmwlSurface_state_fullscreen(surface) != 0u64,
+    )
+    if (bits & 1u32) != 0u32 { tl_append_state(array_raw, TL_WLR_STATE_MINIMIZED) }
+    if (bits & 2u32) != 0u32 { tl_append_state(array_raw, TL_WLR_STATE_ACTIVATED) }
+    if (bits & 4u32) != 0u32 { tl_append_state(array_raw, TL_WLR_STATE_MAXIMIZED) }
+    if (bits & 8u32) != 0u32 { tl_append_state(array_raw, TL_WLR_STATE_FULLSCREEN) }
+    wl_event_array(
+        wire_resource_of(res_raw), TL_WLR_HANDLE_EV_STATE, array_raw,
+    )
+    WlServerDirect.array_release(array_raw)
+    wl_free_raw(array_raw)
+}
+
+fn tl_send_props(
+    rec: ToplevelExtHandleRecord, surface: u64, initial: bool,
+) needs { WlServerDirect, WlHeap, HostFieldAccessors, std.Unsafe } {
+    if rec.resource == 0u64 { return; }
+    let plan = foreign_props_plan(rec.wlr != 0i32, initial)
+    if (plan & FOREIGN_PLAN_ACT_TITLE) != 0u32 {
+        let opcode = if rec.wlr != 0i32 {
+            TL_WLR_HANDLE_EV_TITLE
+        } else {
+            TL_EXT_HANDLE_EV_TITLE
+        }
+        tl_send_cstr_event(
+            rec.resource, opcode, hostfield_get_WmwlSurface_title(surface),
+        )
+    }
+    if (plan & FOREIGN_PLAN_ACT_APP_ID) != 0u32 {
+        let opcode = if rec.wlr != 0i32 {
+            TL_WLR_HANDLE_EV_APP_ID
+        } else {
+            TL_EXT_HANDLE_EV_APP_ID
+        }
+        tl_send_cstr_event(
+            rec.resource, opcode, hostfield_get_WmwlSurface_app_id(surface),
+        )
+    }
+    if (plan & FOREIGN_PLAN_ACT_STATE) != 0u32 {
+        tl_send_wlr_state(rec.resource, surface)
+    }
+    if (plan & FOREIGN_PLAN_ACT_IDENTIFIER) != 0u32 {
+        tl_send_identifier(rec.resource, rec.identifier)
+    }
+    if (plan & FOREIGN_PLAN_ACT_DONE) != 0u32 {
+        let opcode = if rec.wlr != 0i32 {
+            TL_WLR_HANDLE_EV_DONE
+        } else {
+            TL_EXT_HANDLE_EV_DONE
+        }
+        wl_event_empty(wire_resource_of(rec.resource), opcode)
+    }
+}
+
+// --- list traversal and handle lookup --------------------------------------
+
+fn tl_host_for_surface(surface: u64) -> u64
+    needs { HostFieldAccessors, BloodGlobals, std.Unsafe } {
+    let host = hostfield_get_WmwlSurface_host(surface)
+    if host != 0u64 { return host; }
+    let state_raw = blood_slot_read(BLOOD_SLOT_TOPLEVEL_EXT)
+    if state_raw == 0u64 { return 0u64; }
+    tl_state_at(state_raw).host
+}
+
+fn tl_handle_for(host: u64, manager_res: u64, surface_id: u32) -> u64
+    needs { HostFieldAccessors, std.Unsafe } {
+    if host == 0u64 { return 0u64; }
+    let head = hostfield_addr_WmwlHost_foreign_handles(host)
+    let cur = tl_read_u64(head + 8u64)
+    while cur != head && cur != 0u64 {
+        let rec = tl_handle_at(cur)
+        if rec.manager_res == manager_res && rec.surface_id == surface_id {
+            return cur
+        }
+        cur = tl_read_u64(cur + 8u64)
+    }
+    0u64
+}
+
+fn tl_step_record(hd_raw: u64, event: u32) -> (ToplevelExtHandleRecord, u32)
+    needs { std.Unsafe } {
+    let rec = tl_handle_at(hd_raw)
+    let (next, actions) = foreign_handle_event(rec.wlr != 0i32, rec.phase, event)
+    rec.phase = next
+    tl_handle_put(hd_raw, rec)
+    (rec, actions)
+}
+
+// --- announce / create -----------------------------------------------------
+
+fn tl_handle_create(
+    host: u64, manager_raw: u64, surface: u64,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+    ToplevelExtSymbols, ToplevelExtCHost, std.Unsafe,
+} {
+    let state_raw = blood_slot_read(BLOOD_SLOT_TOPLEVEL_EXT)
+    if state_raw == 0u64 { return; }
+    let state = tl_state_at(state_raw)
+    let manager = tl_manager_at(manager_raw)
+    let surface_id = hostfield_get_WmwlSurface_id(surface).to_u32()
+    if !foreign_announce_allowed(
+        tl_handle_for(host, manager.resource, surface_id) != 0u64,
+    ) {
+        return
+    }
+    let client_raw = WlServerDirect.resource_get_client(
+        wire_resource_of(manager.resource),
+    )
+    let client = wire_client_of(client_raw)
+    let iface = if manager.wlr != 0i32 {
+        WlServerDirect.zwlr_foreign_toplevel_handle_v1_interface().raw()
+    } else {
+        WlServerDirect.ext_foreign_toplevel_handle_v1_interface().raw()
+    }
+    let version = WlServerDirect.resource_get_version(
+        wire_resource_of(manager.resource),
+    )
+    let res_raw = WlServerDirect.resource_create(client, iface, version, 0u32)
+    if res_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let hd_raw = tl_alloc(std.mem.size_of<ToplevelExtHandleRecord>())
+    if hd_raw == 0u64 {
+        WlServerDirect.resource_destroy(wire_resource_of(res_raw))
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let identifier = foreign_identifier_next(state.identifier_counter)
+    let next_state = ToplevelExtHostState {
+        host: state.host,
+        display: state.display,
+        identifier_counter: identifier,
+        ready: state.ready,
+        ext_list_impl: state.ext_list_impl,
+        ext_handle_impl: state.ext_handle_impl,
+        wlr_manager_impl: state.wlr_manager_impl,
+        wlr_handle_impl: state.wlr_handle_impl,
+    }
+    tl_state_put(state_raw, next_state)
+    tl_handle_put(hd_raw, ToplevelExtHandleRecord {
+        link_prev: 0u64,
+        link_next: 0u64,
+        resource: res_raw,
+        manager_res: manager.resource,
+        host: host,
+        surface_id: surface_id,
+        identifier: identifier,
+        wlr: manager.wlr,
+        phase: FOREIGN_PHASE_ABSENT,
+    })
+    WlServerDirect.list_insert(
+        hostfield_addr_WmwlHost_foreign_handles(host), hd_raw,
+    )
+    let impl_table = if manager.wlr != 0i32 {
+        next_state.wlr_handle_impl
+    } else {
+        next_state.ext_handle_impl
+    }
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(res_raw), impl_table, hd_raw,
+        ToplevelExtSymbols.handle_destroyed().raw(),
+    )
+    let (rec, actions) = tl_step_record(hd_raw, FOREIGN_EV_ANNOUNCE)
+    if (actions & FOREIGN_ACT_CREATE) == 0u32 {
+        WlServerDirect.resource_destroy(wire_resource_of(res_raw))
+        return
+    }
+    let manager_opcode = if manager.wlr != 0i32 {
+        TL_WLR_MANAGER_EV_TOPLEVEL
+    } else {
+        TL_EXT_LIST_EV_TOPLEVEL
+    }
+    wl_event_object(
+        wire_resource_of(manager.resource), manager_opcode, res_raw,
+    )
+    if (actions & FOREIGN_ACT_PROPS) != 0u32 {
+        tl_send_props(rec, surface, true)
+    }
+    if foreign_announce_output(manager.wlr != 0i32, actions) {
+        let out = ToplevelExtCHost.output_res_for_client(host, client_raw)
+        if out != 0u64 {
+            wl_event_object(
+                wire_resource_of(res_raw), TL_WLR_HANDLE_EV_OUTPUT_ENTER, out,
+            )
+        }
+    }
+}
+
+fn tl_bind_announce(
+    host: u64, manager_raw: u64, stack_loop: bool,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+    ToplevelExtSymbols, ToplevelExtCHost, std.Unsafe,
+} {
+    let head = if stack_loop {
+        hostfield_addr_WmwlHost_stack(host)
+    } else {
+        hostfield_addr_WmwlHost_surfaces(host)
+    }
+    // addr_* returns &p->field, so a zero base exposes the field offset.
+    let link_offset = if stack_loop {
+        hostfield_addr_WmwlSurface_link_stack(0u64)
+    } else {
+        hostfield_addr_WmwlSurface_link(0u64)
+    }
+    let cur = tl_read_u64(head + 8u64)
+    while cur != head && cur != 0u64 {
+        let next = tl_read_u64(cur + 8u64)
+        let surface = cur - link_offset
+        let minimized = hostfield_get_WmwlSurface_wm_minimized(surface) != 0u64
+        let role = hostfield_get_WmwlSurface_role(surface).to_u32()
+        if foreign_bind_announces(stack_loop, minimized, role) {
+            tl_handle_create(host, manager_raw, surface)
+        }
+        cur = next
+    }
+}
+
+fn tl_bind_manager(
+    client: WireClient, data: u64, version: u32, id: u32, wlr: bool,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+    ToplevelExtSymbols, ToplevelExtCHost, std.Unsafe,
+} {
+    let state_raw = blood_slot_read(BLOOD_SLOT_TOPLEVEL_EXT)
+    if state_raw == 0u64 || data == 0u64 { return; }
+    let state = tl_state_at(state_raw)
+    let iface = if wlr {
+        WlServerDirect.zwlr_foreign_toplevel_manager_v1_interface().raw()
+    } else {
+        WlServerDirect.ext_foreign_toplevel_list_v1_interface().raw()
+    }
+    let res_raw = WlServerDirect.resource_create(
+        client, iface, version.to_i32(), id,
+    )
+    if res_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let manager_raw = tl_alloc(std.mem.size_of<ToplevelExtManagerRecord>())
+    if manager_raw == 0u64 {
+        WlServerDirect.resource_destroy(wire_resource_of(res_raw))
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let wlr_flag = if wlr { 1i32 } else { 0i32 }
+    tl_manager_put(manager_raw, ToplevelExtManagerRecord {
+        link_prev: 0u64,
+        link_next: 0u64,
+        resource: res_raw,
+        host: data,
+        wlr: wlr_flag,
+        pad: 0u32,
+    })
+    WlServerDirect.list_insert(
+        hostfield_addr_WmwlHost_foreign_managers(data), manager_raw,
+    )
+    let impl_table = if wlr {
+        state.wlr_manager_impl
+    } else {
+        state.ext_list_impl
+    }
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(res_raw), impl_table, manager_raw,
+        ToplevelExtSymbols.manager_destroyed().raw(),
+    )
+    tl_bind_announce(data, manager_raw, true)
+    tl_bind_announce(data, manager_raw, false)
+}
+
+// --- bind callbacks --------------------------------------------------------
+
+@c_fn("wmwl_toplevel_ext_ext_bind")
+pub fn tl_ext_bind(client: WireClient, data: u64, version: u32, id: u32) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        ToplevelExtSymbols, ToplevelExtCHost, std.Unsafe,
+    } {
+        tl_bind_manager(client, data, version, id, false)
+    }
+}
+
+@c_fn("wmwl_toplevel_ext_wlr_bind")
+pub fn tl_wlr_bind(client: WireClient, data: u64, version: u32, id: u32) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        ToplevelExtSymbols, ToplevelExtCHost, std.Unsafe,
+    } {
+        tl_bind_manager(client, data, version, id, true)
+    }
+}
+
+@c_fn("wmwl_toplevel_ext_ext_list_stop")
+pub fn tl_ext_list_stop(_client: WireClient, _resource: WireResource) {
+}
+
+@c_fn("wmwl_toplevel_ext_wlr_manager_stop")
+pub fn tl_wlr_manager_stop(_client: WireClient, _resource: WireResource) {
+}
+
+// --- wlr control requests --------------------------------------------------
+
+@c_fn("wmwl_toplevel_ext_wlr_set_maximized")
+pub fn tl_wlr_set_maximized(_client: WireClient, resource: WireResource) {
+    provide { WlServerDirect, ToplevelExtCHost, std.Unsafe } {
+        let hd_raw = WlServerDirect.resource_get_user_data(resource)
+        if hd_raw == 0u64 { return; }
+        let hd = tl_handle_at(hd_raw)
+        let _ = ToplevelExtCHost.set_maximized(hd.host, hd.surface_id, 1i32, 1i32)
+    }
+}
+
+@c_fn("wmwl_toplevel_ext_wlr_unset_maximized")
+pub fn tl_wlr_unset_maximized(_client: WireClient, resource: WireResource) {
+    provide { WlServerDirect, ToplevelExtCHost, std.Unsafe } {
+        let hd_raw = WlServerDirect.resource_get_user_data(resource)
+        if hd_raw == 0u64 { return; }
+        let hd = tl_handle_at(hd_raw)
+        let _ = ToplevelExtCHost.set_maximized(hd.host, hd.surface_id, 0i32, 0i32)
+    }
+}
+
+fn tl_request_minimize(resource: WireResource, minimized: i32)
+    needs { WlServerDirect, ToplevelExtCHost, std.Unsafe } {
+    let hd_raw = WlServerDirect.resource_get_user_data(resource)
+    if hd_raw == 0u64 { return; }
+    let hd = tl_handle_at(hd_raw)
+    let ev = WmwlEvent {
+        kind: WLEV_CONFIGURE_REQUEST,
+        win: hd.surface_id,
+        x: 0i32,
+        y: 0i32,
+        w: 0i32,
+        h: 0i32,
+        keysym: 0u32,
+        code: 0u32,
+        button: 0u32,
+        mods: 0u32,
+        mode: WM_CONFIGURE_MINIMIZE,
+        serial: 0u64,
+        data: [minimized.to_i64(), 0i64, 0i64, 0i64],
+    }
+    ToplevelExtCHost.push_event_activation(hd.host, move ev)
+}
+
+@c_fn("wmwl_toplevel_ext_wlr_set_minimized")
+pub fn tl_wlr_set_minimized(_client: WireClient, resource: WireResource) {
+    provide { WlServerDirect, ToplevelExtCHost, std.Unsafe } {
+        tl_request_minimize(resource, 1i32)
+    }
+}
+
+@c_fn("wmwl_toplevel_ext_wlr_unset_minimized")
+pub fn tl_wlr_unset_minimized(_client: WireClient, resource: WireResource) {
+    provide { WlServerDirect, ToplevelExtCHost, std.Unsafe } {
+        tl_request_minimize(resource, 0i32)
+    }
+}
+
+@c_fn("wmwl_toplevel_ext_wlr_activate")
+pub fn tl_wlr_activate(
+    _client: WireClient, resource: WireResource, _seat: u64,
+) {
+    provide { WlServerDirect, ToplevelExtCHost, std.Unsafe } {
+        let hd_raw = WlServerDirect.resource_get_user_data(resource)
+        if hd_raw == 0u64 { return; }
+        let hd = tl_handle_at(hd_raw)
+        let ev = WmwlEvent {
+            kind: WLEV_CLIENT_MESSAGE,
+            win: hd.surface_id,
+            x: 0i32,
+            y: 0i32,
+            w: 0i32,
+            h: 0i32,
+            keysym: 0u32,
+            code: 0u32,
+            button: 0u32,
+            mods: 0u32,
+            mode: 0u32,
+            serial: 0u64,
+            data: [
+                WM_CLIENT_MSG_NET_ACTIVE_WINDOW.to_i64(),
+                hd.surface_id.to_i64(),
+                0i64,
+                0i64,
+            ],
+        }
+        ToplevelExtCHost.push_event_activation(hd.host, move ev)
+    }
+}
+
+@c_fn("wmwl_toplevel_ext_wlr_close")
+pub fn tl_wlr_close(_client: WireClient, resource: WireResource) {
+    provide { WlServerDirect, ToplevelExtCHost, std.Unsafe } {
+        let hd_raw = WlServerDirect.resource_get_user_data(resource)
+        if hd_raw == 0u64 { return; }
+        let hd = tl_handle_at(hd_raw)
+        let _ = ToplevelExtCHost.close_win(hd.host, hd.surface_id)
+    }
+}
+
+@c_fn("wmwl_toplevel_ext_wlr_set_rectangle")
+pub fn tl_wlr_set_rectangle(
+    _client: WireClient, _resource: WireResource, _surface: u64,
+    _x: i32, _y: i32, _width: i32, _height: i32,
+) {
+}
+
+@c_fn("wmwl_toplevel_ext_wlr_set_fullscreen")
+pub fn tl_wlr_set_fullscreen(
+    _client: WireClient, resource: WireResource, _output: u64,
+) {
+    provide { WlServerDirect, ToplevelExtCHost, std.Unsafe } {
+        let hd_raw = WlServerDirect.resource_get_user_data(resource)
+        if hd_raw == 0u64 { return; }
+        let hd = tl_handle_at(hd_raw)
+        let _ = ToplevelExtCHost.set_fullscreen(hd.host, hd.surface_id, 1i32)
+    }
+}
+
+@c_fn("wmwl_toplevel_ext_wlr_unset_fullscreen")
+pub fn tl_wlr_unset_fullscreen(_client: WireClient, resource: WireResource) {
+    provide { WlServerDirect, ToplevelExtCHost, std.Unsafe } {
+        let hd_raw = WlServerDirect.resource_get_user_data(resource)
+        if hd_raw == 0u64 { return; }
+        let hd = tl_handle_at(hd_raw)
+        let _ = ToplevelExtCHost.set_fullscreen(hd.host, hd.surface_id, 0i32)
+    }
+}
+
+// --- resource destroy callbacks --------------------------------------------
+
+@c_fn("wmwl_toplevel_ext_handle_destroyed")
+pub fn tl_handle_destroyed(resource: WireResource) {
+    provide { WlServerDirect, WlHeap, std.Unsafe } {
+        let hd_raw = WlServerDirect.resource_get_user_data(resource)
+        if hd_raw == 0u64 { return; }
+        let rec = tl_handle_at(hd_raw)
+        let (next, _actions) = foreign_handle_event(
+            rec.wlr != 0i32, rec.phase, FOREIGN_EV_DESTROYED,
+        )
+        rec.phase = next
+        tl_handle_put(hd_raw, rec)
+        WlServerDirect.list_remove(hd_raw)
+        wl_free_raw(hd_raw)
+    }
+}
+
+@c_fn("wmwl_toplevel_ext_manager_destroyed")
+pub fn tl_manager_destroyed(resource: WireResource) {
+    provide { WlServerDirect, WlHeap, HostFieldAccessors, std.Unsafe } {
+        let manager_raw = WlServerDirect.resource_get_user_data(resource)
+        if manager_raw == 0u64 { return; }
+        let manager = tl_manager_at(manager_raw)
+        let host = manager.host
+        let res_raw = wire_resource_identity(resource)
+        if host != 0u64 {
+            let head = hostfield_addr_WmwlHost_foreign_handles(host)
+            let cur = tl_read_u64(head + 8u64)
+            while cur != head && cur != 0u64 {
+                let next = tl_read_u64(cur + 8u64)
+                let rec = tl_handle_at(cur)
+                if rec.manager_res == res_raw {
+                    let (updated, actions) = tl_step_record(
+                        cur, FOREIGN_EV_MANAGER_GONE,
+                    )
+                    if (actions & FOREIGN_ACT_DESTROY) != 0u32 {
+                        WlServerDirect.resource_destroy(
+                            wire_resource_of(updated.resource),
+                        )
+                    }
+                }
+                cur = next
+            }
+        }
+        WlServerDirect.list_remove(manager_raw)
+        wl_free_raw(manager_raw)
+    }
+}
+
+// --- toplevel map / update / unmap host API -------------------------------
+
+@c_fn("toplevel_ext_map")
+pub fn toplevel_ext_map(surface: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        ToplevelExtSymbols, ToplevelExtCHost, std.Unsafe,
+    } {
+        if surface == 0u64 { return; }
+        let role = hostfield_get_WmwlSurface_role(surface).to_u32()
+        if !foreign_map_announces(role) { return; }
+        let host = tl_host_for_surface(surface)
+        if host == 0u64 { return; }
+        let head = hostfield_addr_WmwlHost_foreign_managers(host)
+        let cur = tl_read_u64(head + 8u64)
+        while cur != head && cur != 0u64 {
+            let next = tl_read_u64(cur + 8u64)
+            tl_handle_create(host, cur, surface)
+            cur = next
+        }
+    }
+}
+
+@c_fn("toplevel_ext_props")
+pub fn toplevel_ext_props(surface: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        ToplevelExtSymbols, ToplevelExtCHost, std.Unsafe,
+    } {
+        if surface == 0u64 { return; }
+        let surface_id = hostfield_get_WmwlSurface_id(surface).to_u32()
+        let host = tl_host_for_surface(surface)
+        if host == 0u64 { return; }
+        let head = hostfield_addr_WmwlHost_foreign_handles(host)
+        let cur = tl_read_u64(head + 8u64)
+        while cur != head && cur != 0u64 {
+            let next = tl_read_u64(cur + 8u64)
+            let rec = tl_handle_at(cur)
+            if rec.surface_id == surface_id {
+                let (updated, actions) = tl_step_record(cur, FOREIGN_EV_PROPS)
+                if (actions & FOREIGN_ACT_PROPS) != 0u32 {
+                    tl_send_props(updated, surface, false)
+                }
+            }
+            cur = next
+        }
+    }
+}
+
+@c_fn("toplevel_ext_state")
+pub fn toplevel_ext_state(surface: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        ToplevelExtSymbols, ToplevelExtCHost, std.Unsafe,
+    } {
+        if surface == 0u64 { return; }
+        let surface_id = hostfield_get_WmwlSurface_id(surface).to_u32()
+        let host = tl_host_for_surface(surface)
+        if host == 0u64 { return; }
+        let head = hostfield_addr_WmwlHost_foreign_handles(host)
+        let cur = tl_read_u64(head + 8u64)
+        while cur != head && cur != 0u64 {
+            let next = tl_read_u64(cur + 8u64)
+            let rec = tl_handle_at(cur)
+            if rec.surface_id == surface_id {
+                let (updated, actions) = tl_step_record(cur, FOREIGN_EV_STATE)
+                if (actions & FOREIGN_ACT_STATE) != 0u32 {
+                    tl_send_props(updated, surface, false)
+                }
+            }
+            cur = next
+        }
+    }
+}
+
+@c_fn("toplevel_ext_unmap")
+pub fn toplevel_ext_unmap(surface: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        ToplevelExtSymbols, ToplevelExtCHost, std.Unsafe,
+    } {
+        if surface == 0u64 { return; }
+        hostfield_set_WmwlSurface_wm_minimized(surface, 0u64)
+        ToplevelExtCHost.drag_surface_unmapped(surface)
+        let surface_id = hostfield_get_WmwlSurface_id(surface).to_u32()
+        let host = tl_host_for_surface(surface)
+        if host == 0u64 { return; }
+        ToplevelExtCHost.image_capture_toplevel_gone(host, surface_id)
+        let head = hostfield_addr_WmwlHost_foreign_handles(host)
+        let cur = tl_read_u64(head + 8u64)
+        while cur != head && cur != 0u64 {
+            let next = tl_read_u64(cur + 8u64)
+            let rec = tl_handle_at(cur)
+            if rec.surface_id == surface_id {
+                let (updated, actions) = tl_step_record(cur, FOREIGN_EV_UNMAP)
+                if (actions & FOREIGN_ACT_CLOSED) != 0u32 {
+                    let opcode = if updated.wlr != 0i32 {
+                        TL_WLR_HANDLE_EV_CLOSED
+                    } else {
+                        TL_EXT_HANDLE_EV_CLOSED
+                    }
+                    wl_event_empty(
+                        wire_resource_of(updated.resource), opcode,
+                    )
+                }
+                if (actions & FOREIGN_ACT_DESTROY) != 0u32 {
+                    WlServerDirect.resource_destroy(
+                        wire_resource_of(updated.resource),
+                    )
+                }
+            }
+            cur = next
+        }
+    }
+}
+
+@c_fn("toplevel_ext_surface_for_handle")
+pub fn toplevel_ext_surface_for_handle(handle_res: u64) -> u32 {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        if handle_res == 0u64 { return 0u32; }
+        let state_raw = blood_slot_read(BLOOD_SLOT_TOPLEVEL_EXT)
+        if state_raw == 0u64 { return 0u32; }
+        let state = tl_state_at(state_raw)
+        if state.ext_handle_impl == 0u64 { return 0u32; }
+        let iface = WlServerDirect.ext_foreign_toplevel_handle_v1_interface().raw()
+        if WlServerDirect.resource_instance_of(
+            wire_resource_of(handle_res), iface, state.ext_handle_impl,
+        ) == 0i32 {
+            return 0u32
+        }
+        let hd_raw = WlServerDirect.resource_get_user_data(
+            wire_resource_of(handle_res),
+        )
+        if hd_raw == 0u64 { return 0u32; }
+        tl_handle_at(hd_raw).surface_id
+    }
+}
+
+// --- registration and teardown ---------------------------------------------
+
+fn tl_free_list(head: u64) needs { WlServerDirect, WlHeap, std.Unsafe } {
+    if head == 0u64 { return; }
+    let cur = tl_read_u64(head + 8u64)
+    while cur != head && cur != 0u64 {
+        let next = tl_read_u64(cur + 8u64)
+        WlServerDirect.list_remove(cur)
+        wl_free_raw(cur)
+        cur = next
+    }
+}
+
+fn tl_teardown_internal(host_arg: u64)
+    needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, std.Unsafe } {
+    let state_raw = blood_slot_read(BLOOD_SLOT_TOPLEVEL_EXT)
+    if state_raw == 0u64 { return; }
+    let state = tl_state_at(state_raw)
+    let host = if state.host != 0u64 { state.host } else { host_arg }
+    if host != 0u64 {
+        tl_free_list(hostfield_addr_WmwlHost_foreign_handles(host))
+        tl_free_list(hostfield_addr_WmwlHost_foreign_managers(host))
+    }
+    wl_free_raw(state.ext_list_impl)
+    wl_free_raw(state.ext_handle_impl)
+    wl_free_raw(state.wlr_manager_impl)
+    wl_free_raw(state.wlr_handle_impl)
+    wl_free_raw(state_raw)
+    blood_slot_write(BLOOD_SLOT_TOPLEVEL_EXT, 0u64)
+}
+
+pub fn toplevel_ext_host_teardown(host: u64)
+    needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, std.Unsafe } {
+    tl_teardown_internal(host)
+}
+
+fn tl_register_impl(host: u64)
+    needs {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        ToplevelExtSymbols, std.Unsafe,
+    } {
+    if host == 0u64 { return; }
+    if blood_slot_read(BLOOD_SLOT_TOPLEVEL_EXT) != 0u64 {
+        tl_teardown_internal(host)
+    }
+    let display = hostfield_get_WmwlHost_display(host)
+    if display == 0u64 { return; }
+    let state_ptr = match wl_alloc_zeroed<ToplevelExtHostState>(
+        std.mem.size_of<ToplevelExtHostState>(),
+    ) {
+        .None => return,
+        .Some(p) => p,
+    }
+    let ext_list_ptr = match wl_alloc_zeroed<ExtToplevelListImpl>(
+        std.mem.size_of<ExtToplevelListImpl>(),
+    ) {
+        .None => {
+            wl_free_raw(state_ptr.raw())
+            return
+        },
+        .Some(p) => p,
+    }
+    let ext_handle_ptr = match wl_alloc_zeroed<ExtToplevelHandleImpl>(
+        std.mem.size_of<ExtToplevelHandleImpl>(),
+    ) {
+        .None => {
+            wl_free_raw(ext_list_ptr.raw())
+            wl_free_raw(state_ptr.raw())
+            return
+        },
+        .Some(p) => p,
+    }
+    let wlr_manager_ptr = match wl_alloc_zeroed<WlrToplevelManagerImpl>(
+        std.mem.size_of<WlrToplevelManagerImpl>(),
+    ) {
+        .None => {
+            wl_free_raw(ext_handle_ptr.raw())
+            wl_free_raw(ext_list_ptr.raw())
+            wl_free_raw(state_ptr.raw())
+            return
+        },
+        .Some(p) => p,
+    }
+    let wlr_handle_ptr = match wl_alloc_zeroed<WlrToplevelHandleImpl>(
+        std.mem.size_of<WlrToplevelHandleImpl>(),
+    ) {
+        .None => {
+            wl_free_raw(wlr_manager_ptr.raw())
+            wl_free_raw(ext_handle_ptr.raw())
+            wl_free_raw(ext_list_ptr.raw())
+            wl_free_raw(state_ptr.raw())
+            return
+        },
+        .Some(p) => p,
+    }
+    ext_list_ptr.write(ExtToplevelListImpl {
+        stop: ToplevelExtSymbols.ext_list_stop(),
+        destroy: ToplevelExtSymbols.release(),
+    })
+    ext_handle_ptr.write(ExtToplevelHandleImpl {
+        destroy: ToplevelExtSymbols.release(),
+    })
+    wlr_manager_ptr.write(WlrToplevelManagerImpl {
+        stop: ToplevelExtSymbols.wlr_manager_stop(),
+    })
+    wlr_handle_ptr.write(WlrToplevelHandleImpl {
+        set_maximized: ToplevelExtSymbols.wlr_set_maximized(),
+        unset_maximized: ToplevelExtSymbols.wlr_unset_maximized(),
+        set_minimized: ToplevelExtSymbols.wlr_set_minimized(),
+        unset_minimized: ToplevelExtSymbols.wlr_unset_minimized(),
+        activate: ToplevelExtSymbols.wlr_activate(),
+        close: ToplevelExtSymbols.wlr_close(),
+        set_rectangle: ToplevelExtSymbols.wlr_set_rectangle(),
+        destroy: ToplevelExtSymbols.release(),
+        set_fullscreen: ToplevelExtSymbols.wlr_set_fullscreen(),
+        unset_fullscreen: ToplevelExtSymbols.wlr_unset_fullscreen(),
+    })
+    state_ptr.write(ToplevelExtHostState {
+        host: host,
+        display: display,
+        identifier_counter: 0u32,
+        ready: 1u32,
+        ext_list_impl: ext_list_ptr.raw(),
+        ext_handle_impl: ext_handle_ptr.raw(),
+        wlr_manager_impl: wlr_manager_ptr.raw(),
+        wlr_handle_impl: wlr_handle_ptr.raw(),
+    })
+    blood_slot_write(BLOOD_SLOT_TOPLEVEL_EXT, state_ptr.raw())
+    let ext_iface = WlServerDirect.ext_foreign_toplevel_list_v1_interface().raw()
+    let wlr_iface = WlServerDirect.zwlr_foreign_toplevel_manager_v1_interface().raw()
+    let _ = WlServerDirect.global_create(
+        display, ext_iface, 1i32, host,
+        ToplevelExtSymbols.ext_bind().raw(),
+    )
+    let _ = WlServerDirect.global_create(
+        display, wlr_iface, 3i32, host,
+        ToplevelExtSymbols.wlr_bind().raw(),
+    )
+}
+
+@c_fn("toplevel_ext_register")
+pub fn toplevel_ext_register(host: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        ToplevelExtSymbols, std.Unsafe,
+    } {
+        tl_register_impl(host)
+    }
+}

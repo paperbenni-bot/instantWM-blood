@@ -1,0 +1,1290 @@
+namespace instantwm
+
+// xdg-toplevel-icon-v1 protocol host, owned entirely by Blood through direct
+// libwayland-server/libc FFI. Icon policy (mutability, buffer validation and
+// slots, pending/applied state, commit generation synchronization and
+// destruction decisions) lives in backend/wayland/desktop/toplevel_icon.blood and is shared
+// with its verification model; manager size advertisement and applied-buffer
+// selection live in backend/wayland/protocol/extension_host_policy.blood. This module owns the
+// live manager/icon resources, shm pixel copies, snapshots, destroy listeners,
+// wire events and host query hooks.
+//
+// State lifetime and pointer boundaries:
+// - BLOOD_SLOT_TOPLEVEL_ICON holds one C-allocated ToplevelIconHostState
+//   pointer (WlHeap.calloc, zeroed), freed and cleared by
+//   toplevel_icon_teardown after wl_display_destroy_clients has run.
+// - Icon objects and per-surface entries are individually C-allocated through
+//   WlHeap.calloc and freed by their resource destroy callbacks or by teardown
+//   for leftovers. Each icon object owns up to eight separately allocated
+//   IconBufferRecord pixel slots; each record starts with a libwayland
+//   `struct wl_listener` (prev, next, notify) so the destroy callback receives
+//   the record address directly. Snapshots own their allocated RGBA copies.
+// - Surface entries embed their `surface_destroy` wl_listener prefix and store
+//   pending/applied snapshots. The intrusive entries list uses Blood-owned
+//   link_prev/link_next fields in ToplevelIconHostState.
+// - Legacy C host fields (WmwlHost.display/toplevel_icon_global,
+//   WmwlSurface.resource/id/commit_gen, WmwlBuffer.* and WmwlShmPool.data/size)
+//   are read or written only through generated hostfield_* ABI accessors.
+//   WmwlHost/WmwlSurface/WmwlBuffer/WmwlShmPool pointers are borrowed; surface
+//   lookup uses C surface_by_id and property notifications use the C
+//   wmwl_push_event_activation path with the documented @repr(C) WmwlEvent
+//   mirror from backend/wayland/core/wayland.blood (88 bytes, layout checked by tests).
+// - All record reads, writes, raw pointer casts and pixel copies are confined
+//   to documented std.Unsafe blocks. Resource/global handles are borrowed for
+//   one synchronous libwayland call.
+
+const ICON_HOST_MGR_EV_ICON_SIZE: u32 = 0u32
+const ICON_HOST_MGR_EV_DONE: u32 = 1u32
+
+const ICON_HOST_ERROR_INVALID_BUFFER: u32 = 1u32
+const ICON_HOST_ERROR_IMMUTABLE: u32 = 2u32
+const ICON_HOST_ERROR_NO_BUFFER: u32 = 3u32
+
+@repr(C) @derive(std.Copy)
+pub struct IconSnapBufMirror {
+    pub w: i32,
+    pub h: i32,
+    pub scale: i32,
+    pub pad: i32,
+    pub rgba: u64,
+}
+
+pub fn IconSnapBufMirror.empty() -> IconSnapBufMirror {
+    IconSnapBufMirror {
+        w: 0i32, h: 0i32, scale: 0i32, pad: 0i32, rgba: 0u64,
+    }
+}
+
+@repr(C) @derive(std.Copy)
+pub struct IconSnapMirror {
+    pub has_name: i32,
+    pub name: [u8; 128],
+    pub buf_count: i32,
+    pub bufs: [IconSnapBufMirror; 8],
+}
+
+pub fn IconSnapMirror.empty() -> IconSnapMirror {
+    IconSnapMirror {
+        has_name: 0i32,
+        name: [0u8; 128],
+        buf_count: 0i32,
+        bufs: [IconSnapBufMirror.empty(); 8],
+    }
+}
+
+// Icon object record; bufs holds pointers to IconBufferRecord slots.
+@repr(C) @derive(std.Copy)
+pub struct IconObjectRecord {
+    pub next: u64,
+    pub resource: u64,
+    pub has_name: i32,
+    pub assigned: i32,
+    pub buf_count: i32,
+    pub pad: i32,
+    pub name: [u8; 128],
+    pub bufs: [u64; 8],
+}
+
+pub fn IconObjectRecord.empty() -> IconObjectRecord {
+    IconObjectRecord {
+        next: 0u64,
+        resource: 0u64,
+        has_name: 0i32,
+        assigned: 0i32,
+        buf_count: 0i32,
+        pad: 0i32,
+        name: [0u8; 128],
+        bufs: [0u64; 8],
+    }
+}
+
+// Pixel slot record. The first 24 bytes are libwayland `struct wl_listener`
+// { prev, next, notify }; the destroy callback receives this record address.
+@repr(C) @derive(std.Copy)
+pub struct IconBufferRecord {
+    pub listener_prev: u64,
+    pub listener_next: u64,
+    pub listener_notify: std.ffi.CFn<fn(u64, u64)>,
+    pub owner: u64,
+    pub slot: i32,
+    pub w: i32,
+    pub h: i32,
+    pub scale: i32,
+    pub rgba: u64,
+    pub buf_res: u64,
+}
+
+// Per-surface pending/applied icon record. The first 24 bytes are the
+// wl_listener registered on the wl_surface resource.
+@repr(C) @derive(std.Copy)
+pub struct IconSurfaceRecord {
+    pub listener_prev: u64,
+    pub listener_next: u64,
+    pub listener_notify: std.ffi.CFn<fn(u64, u64)>,
+    pub link_prev: u64,
+    pub link_next: u64,
+    pub surface_id: u32,
+    pub pad: u32,
+    pub surface_res: u64,
+    pub has_pending: i32,
+    pub pending_clear: i32,
+    pub baseline_gen: i32,
+    pub pad2: i32,
+    pub pending: IconSnapMirror,
+    pub applied: IconSnapMirror,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ToplevelIconHostState {
+    pub host: u64,
+    pub display: u64,
+    pub ready: u32,
+    pub pad: u32,
+    pub entries_head: u64,
+    pub entries_tail: u64,
+    pub objects_head: u64,
+    pub manager_impl: u64,
+    pub icon_impl: u64,
+}
+
+pub fn ToplevelIconHostState.empty() -> ToplevelIconHostState {
+    ToplevelIconHostState {
+        host: 0u64,
+        display: 0u64,
+        ready: 0u32,
+        pad: 0u32,
+        entries_head: 0u64,
+        entries_tail: 0u64,
+        objects_head: 0u64,
+        manager_impl: 0u64,
+        icon_impl: 0u64,
+    }
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ToplevelIconManagerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub create_icon: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub set_icon: std.ffi.CFn<fn(WireClient, WireResource, u64, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ToplevelIconImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_name: std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>)>,
+    pub add_buffer: std.ffi.CFn<fn(WireClient, WireResource, u64, i32)>,
+}
+
+extern service ToplevelIconSymbols {
+    @c_symbol("wmwl_resource_release")
+    fn release() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_toplevel_icon_bind")
+    fn bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_toplevel_icon_create_icon")
+    fn create_icon() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_toplevel_icon_manager_set_icon")
+    fn manager_set_icon() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u64)>
+    @c_symbol("wmwl_toplevel_icon_obj_set_name")
+    fn obj_set_name() -> std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>)>
+    @c_symbol("wmwl_toplevel_icon_obj_add_buffer")
+    fn obj_add_buffer() -> std.ffi.CFn<fn(WireClient, WireResource, u64, i32)>
+    @c_symbol("wmwl_toplevel_icon_obj_destroyed")
+    fn obj_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_toplevel_icon_buf_destroyed")
+    fn buf_destroyed() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("wmwl_toplevel_icon_surf_destroyed")
+    fn surf_destroyed() -> std.ffi.CFn<fn(u64, u64)>
+}
+
+extern service ToplevelIconCHost {
+    fn host_of(handle: u64) -> u64 = "host_of"
+    fn surface_by_id(host: u64, id: u32) -> u64 = "surface_by_id"
+    fn push_event_activation(host: u64, move ev: WmwlEvent) = "wmwl_push_event_activation"
+}
+
+// --- state/record accessors (all C-allocated heap memory) ------------------
+
+fn icon_host_state_raw() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_TOPLEVEL_ICON)
+}
+
+fn icon_host_state_read(raw: u64) -> ToplevelIconHostState needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ToplevelIconHostState>(raw).read()
+}
+
+fn icon_host_state_write(raw: u64, value: ToplevelIconHostState) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ToplevelIconHostState>(raw).write(value)
+}
+
+fn icon_host_object_read(raw: u64) -> IconObjectRecord needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<IconObjectRecord>(raw).read()
+}
+
+fn icon_host_object_write(raw: u64, value: IconObjectRecord) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<IconObjectRecord>(raw).write(value)
+}
+
+fn icon_host_buf_read(raw: u64) -> IconBufferRecord needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<IconBufferRecord>(raw).read()
+}
+
+fn icon_host_buf_write(raw: u64, value: IconBufferRecord) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<IconBufferRecord>(raw).write(value)
+}
+
+fn icon_host_entry_read(raw: u64) -> IconSurfaceRecord needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<IconSurfaceRecord>(raw).read()
+}
+
+fn icon_host_entry_write(raw: u64, value: IconSurfaceRecord) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<IconSurfaceRecord>(raw).write(value)
+}
+
+fn icon_host_alloc<T: std.Copy>(size: u64) -> u64 needs { WlHeap, std.Unsafe } {
+    match wl_alloc_zeroed<T>(size) {
+        .None => 0u64,
+        .Some(p) => p.raw(),
+    }
+}
+
+fn icon_host_read_byte(ptr: u64, index: u64) -> u8 needs { std.Unsafe } {
+    if ptr == 0u64 { return 0u8 }
+    std.ffi.Ptr.from_raw<u8>(ptr).read_at(index)
+}
+
+// --- snapshot helpers -------------------------------------------------------
+
+fn icon_host_snap_free(snap: IconSnapMirror) needs { WlHeap } {
+    let i: i32 = 0i32
+    while i < snap.buf_count && i < 8i32 {
+        wl_free_raw(snap.bufs[i.to_u64()].rgba)
+        i += 1i32
+    }
+}
+
+// Free dst and move src into dst, zeroing src like the former C snap_move.
+fn icon_host_snap_moved(
+    dst: IconSnapMirror, src: IconSnapMirror,
+) -> (IconSnapMirror, IconSnapMirror) needs { WlHeap } {
+    icon_host_snap_free(dst)
+    (src, IconSnapMirror.empty())
+}
+
+// Free dst, then clone the icon object's name and pixel data into a fresh
+// snapshot. A failed pixel allocation frees every partial copy and returns an
+// empty snapshot (matching the former snap_copy_obj failure contract).
+fn icon_host_snap_copy_obj(
+    dst: IconSnapMirror, obj_raw: u64,
+) -> (bool, IconSnapMirror) needs { WlHeap, std.Unsafe } {
+    icon_host_snap_free(dst)
+    if obj_raw == 0u64 { return (true, IconSnapMirror.empty()) }
+    let obj = icon_host_object_read(obj_raw)
+    let out = IconSnapMirror.empty()
+    out.has_name = if obj.has_name != 0i32 { 1i32 } else { 0i32 }
+    if obj.has_name != 0i32 {
+        let i: u64 = 0u64
+        let stopped = false
+        while i + 1u64 < 128u64 && !stopped {
+            let byte = obj.name[i]
+            if byte == 0u8 {
+                stopped = true
+            } else {
+                out.name[i] = byte
+                i += 1u64
+            }
+        }
+        out.name[i] = 0u8
+    }
+    out.buf_count = 0i32
+    let limit = if obj.buf_count < 0i32 {
+        0i32
+    } else if obj.buf_count > 8i32 {
+        8i32
+    } else {
+        obj.buf_count
+    }
+    let i: i32 = 0i32
+    while i < limit {
+        let rec_raw = obj.bufs[i.to_u64()]
+        if rec_raw != 0u64 {
+            let rec = icon_host_buf_read(rec_raw)
+            if rec.w > 0i32 && rec.h > 0i32 && rec.rgba != 0u64 {
+                let len = rec.w.to_u64() * rec.h.to_u64() * 4u64
+                let copy = match wl_alloc_zeroed<u8>(len) {
+                    .None => {
+                        icon_host_snap_free(out)
+                        return (false, IconSnapMirror.empty())
+                    },
+                    .Some(p) => p,
+                }
+                let j: u64 = 0u64
+                while j < len {
+                    let byte = icon_host_read_byte(rec.rgba, j)
+                    copy.write_at(j, byte)
+                    j += 1u64
+                }
+                let slot = out.buf_count.to_u64()
+                let d = IconSnapBufMirror.empty()
+                d.w = rec.w
+                d.h = rec.h
+                d.scale = rec.scale
+                d.rgba = copy.raw()
+                out.bufs[slot] = d
+                out.buf_count += 1i32
+            }
+        }
+        i += 1i32
+    }
+    (true, out)
+}
+
+// --- host <-> shared policy state mirrors ----------------------------------
+
+fn icon_host_state_fill(obj_raw: u64, entry_raw: u64) -> ToplevelIconState
+    needs { std.Unsafe } {
+    let st = ToplevelIconState.empty()
+    if obj_raw != 0u64 {
+        let obj = icon_host_object_read(obj_raw)
+        st.icon.alive = if obj.resource != 0u64 { 1u32 } else { 0u32 }
+        st.icon.assigned = if obj.assigned != 0i32 { 1u32 } else { 0u32 }
+        st.icon.has_name = if obj.has_name != 0i32 { 1u32 } else { 0u32 }
+        let n = if obj.buf_count < 0i32 {
+            0i32
+        } else if obj.buf_count > 8i32 {
+            8i32
+        } else {
+            obj.buf_count
+        }
+        st.icon.buffer_count = n.to_u32()
+        let i: i32 = 0i32
+        while i < n {
+            let rec_raw = obj.bufs[i.to_u64()]
+            if rec_raw != 0u64 {
+                let rec = icon_host_buf_read(rec_raw)
+                st.icon.slots[i.to_u64()].width = rec.w
+                st.icon.slots[i.to_u64()].height = rec.h
+                st.icon.slots[i.to_u64()].scale = rec.scale
+                st.icon.slots[i.to_u64()].live =
+                    if rec.buf_res != 0u64 { 1u32 } else { 0u32 }
+            }
+            i += 1i32
+        }
+    }
+    if entry_raw != 0u64 {
+        let e = icon_host_entry_read(entry_raw)
+        st.surface.live = 1u32
+        st.surface.has_pending = if e.has_pending != 0i32 { 1u32 } else { 0u32 }
+        st.surface.pending_clear = if e.pending_clear != 0i32 { 1u32 } else { 0u32 }
+        st.surface.baseline_gen = e.baseline_gen.to_u32()
+        st.surface.pending_has_name =
+            if e.pending.has_name != 0i32 { 1u32 } else { 0u32 }
+        st.surface.pending_buffer_count = e.pending.buf_count.to_u32()
+        st.surface.applied_has_name =
+            if e.applied.has_name != 0i32 { 1u32 } else { 0u32 }
+        st.surface.applied_buffer_count = e.applied.buf_count.to_u32()
+    }
+    st
+}
+
+fn icon_host_object_store(obj_raw: u64, st: ToplevelIconState) needs { std.Unsafe } {
+    if obj_raw == 0u64 { return }
+    let obj = icon_host_object_read(obj_raw)
+    obj.assigned = if st.icon.assigned != 0u32 { 1i32 } else { 0i32 }
+    obj.has_name = if st.icon.has_name != 0u32 { 1i32 } else { 0i32 }
+    let n = if st.icon.buffer_count > 8u32 {
+        8i32
+    } else {
+        st.icon.buffer_count.to_i32()
+    }
+    obj.buf_count = n
+    let i: i32 = 0i32
+    while i < n {
+        let rec_raw = obj.bufs[i.to_u64()]
+        if rec_raw != 0u64 {
+            let rec = icon_host_buf_read(rec_raw)
+            rec.w = st.icon.slots[i.to_u64()].width
+            rec.h = st.icon.slots[i.to_u64()].height
+            rec.scale = st.icon.slots[i.to_u64()].scale
+            icon_host_buf_write(rec_raw, rec)
+        }
+        i += 1i32
+    }
+    icon_host_object_write(obj_raw, obj)
+}
+
+fn icon_host_surface_flags(
+    rec: IconSurfaceRecord, st: ToplevelIconState,
+) -> IconSurfaceRecord {
+    let out = rec
+    out.has_pending = if st.surface.has_pending != 0u32 { 1i32 } else { 0i32 }
+    out.pending_clear = if st.surface.pending_clear != 0u32 { 1i32 } else { 0i32 }
+    out.baseline_gen = st.surface.baseline_gen.to_i32()
+    out
+}
+
+// --- intrusive list helpers ------------------------------------------------
+
+fn icon_host_entry_append(entry_raw: u64) needs { BloodGlobals, std.Unsafe } {
+    let state_raw = icon_host_state_raw()
+    if state_raw == 0u64 || entry_raw == 0u64 { return }
+    let st = icon_host_state_read(state_raw)
+    let rec = icon_host_entry_read(entry_raw)
+    rec.link_prev = st.entries_tail
+    rec.link_next = 0u64
+    if st.entries_tail != 0u64 {
+        let tail = icon_host_entry_read(st.entries_tail)
+        tail.link_next = entry_raw
+        icon_host_entry_write(st.entries_tail, tail)
+    } else {
+        st.entries_head = entry_raw
+    }
+    st.entries_tail = entry_raw
+    icon_host_entry_write(entry_raw, rec)
+    icon_host_state_write(state_raw, st)
+}
+
+fn icon_host_entry_unlink(entry_raw: u64) needs { BloodGlobals, std.Unsafe } {
+    let state_raw = icon_host_state_raw()
+    if state_raw == 0u64 || entry_raw == 0u64 { return }
+    let st = icon_host_state_read(state_raw)
+    let rec = icon_host_entry_read(entry_raw)
+    let prev = rec.link_prev
+    let next = rec.link_next
+    if prev != 0u64 {
+        let p = icon_host_entry_read(prev)
+        p.link_next = next
+        icon_host_entry_write(prev, p)
+    } else if st.entries_head == entry_raw {
+        st.entries_head = next
+    }
+    if next != 0u64 {
+        let n = icon_host_entry_read(next)
+        n.link_prev = prev
+        icon_host_entry_write(next, n)
+    } else if st.entries_tail == entry_raw {
+        st.entries_tail = prev
+    }
+    rec.link_prev = 0u64
+    rec.link_next = 0u64
+    icon_host_entry_write(entry_raw, rec)
+    icon_host_state_write(state_raw, st)
+}
+
+fn icon_host_entry_find(surface_id: u32) -> u64 needs { BloodGlobals, std.Unsafe } {
+    let state_raw = icon_host_state_raw()
+    if state_raw == 0u64 { return 0u64 }
+    let st = icon_host_state_read(state_raw)
+    let cur = st.entries_head
+    while cur != 0u64 {
+        let rec = icon_host_entry_read(cur)
+        if rec.surface_id == surface_id { return cur }
+        cur = rec.link_next
+    }
+    0u64
+}
+
+fn icon_host_object_link(obj_raw: u64) needs { BloodGlobals, std.Unsafe } {
+    let state_raw = icon_host_state_raw()
+    if state_raw == 0u64 || obj_raw == 0u64 { return }
+    let st = icon_host_state_read(state_raw)
+    let obj = icon_host_object_read(obj_raw)
+    obj.next = st.objects_head
+    icon_host_object_write(obj_raw, obj)
+    st.objects_head = obj_raw
+    icon_host_state_write(state_raw, st)
+}
+
+fn icon_host_object_unlink(obj_raw: u64) needs { BloodGlobals, std.Unsafe } {
+    let state_raw = icon_host_state_raw()
+    if state_raw == 0u64 || obj_raw == 0u64 { return }
+    let st = icon_host_state_read(state_raw)
+    let obj = icon_host_object_read(obj_raw)
+    if st.objects_head == obj_raw {
+        st.objects_head = obj.next
+        icon_host_state_write(state_raw, st)
+        return
+    }
+    let cur = st.objects_head
+    while cur != 0u64 {
+        let rec = icon_host_object_read(cur)
+        if rec.next == obj_raw {
+            rec.next = obj.next
+            icon_host_object_write(cur, rec)
+            return
+        }
+        cur = rec.next
+    }
+}
+
+// --- resource/entry lifetime -----------------------------------------------
+
+fn icon_host_entry_dispose(entry_raw: u64) needs { WlHeap, std.Unsafe } {
+    if entry_raw == 0u64 { return }
+    let rec = icon_host_entry_read(entry_raw)
+    let st = icon_host_state_fill(0u64, entry_raw)
+    let _ = toplevel_icon_apply_surface_destroyed(mut st)
+    icon_host_snap_free(rec.pending)
+    icon_host_snap_free(rec.applied)
+    wl_free_raw(entry_raw)
+}
+
+fn icon_host_object_free(obj_raw: u64) needs {
+    WlServerDirect, WlHeap, std.Unsafe,
+} {
+    if obj_raw == 0u64 { return }
+    let obj = icon_host_object_read(obj_raw)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let rec_raw = obj.bufs[i]
+        if rec_raw != 0u64 {
+            let rec = icon_host_buf_read(rec_raw)
+            if rec.buf_res != 0u64 {
+                WlServerDirect.list_remove(rec_raw)
+            }
+            wl_free_raw(rec.rgba)
+            wl_free_raw(rec_raw)
+        }
+        i += 1u64
+    }
+    wl_free_raw(obj_raw)
+}
+
+fn icon_host_entry_for(s_raw: u64) -> u64 needs {
+    BloodGlobals, WlHeap, WlServerDirect, HostFieldAccessors,
+    ToplevelIconSymbols, std.Unsafe,
+} {
+    let surface_id = hostfield_get_WmwlSurface_id(s_raw).to_u32()
+    let existing = icon_host_entry_find(surface_id)
+    if existing != 0u64 { return existing }
+    let rec_raw = icon_host_alloc<IconSurfaceRecord>(
+        std.mem.size_of<IconSurfaceRecord>(),
+    )
+    if rec_raw == 0u64 { return 0u64 }
+    let surface_res = hostfield_get_WmwlSurface_resource(s_raw)
+    let rec = IconSurfaceRecord {
+        listener_prev: 0u64,
+        listener_next: 0u64,
+        listener_notify: ToplevelIconSymbols.surf_destroyed(),
+        link_prev: 0u64,
+        link_next: 0u64,
+        surface_id: surface_id,
+        pad: 0u32,
+        surface_res: surface_res,
+        has_pending: 0i32,
+        pending_clear: 0i32,
+        baseline_gen: 0i32,
+        pad2: 0i32,
+        pending: IconSnapMirror.empty(),
+        applied: IconSnapMirror.empty(),
+    }
+    icon_host_entry_write(rec_raw, rec)
+    icon_host_entry_append(rec_raw)
+    if surface_res != 0u64 {
+        WlServerDirect.resource_add_destroy_listener(surface_res, rec_raw)
+    }
+    rec_raw
+}
+
+fn icon_host_applied_buffer_index(snap: IconSnapMirror) -> i32 {
+    if snap.buf_count <= 0i32 { return -1i32 }
+    let n = if snap.buf_count > 8i32 { 8i32 } else { snap.buf_count }
+    let scales: [i32; 8] = [0i32; 8]
+    let i: u64 = 0u64
+    while i < n.to_u64() {
+        scales[i] = snap.bufs[i].scale
+        i += 1u64
+    }
+    let pick = toplevel_icon_pick_buffer(scales[0u64..n.to_u64()])
+    if pick < 0i32 || pick >= n { return -1i32 }
+    pick
+}
+
+// --- destroy listener callbacks --------------------------------------------
+
+@c_fn("wmwl_toplevel_icon_buf_destroyed")
+pub fn icon_host_buf_destroyed(listener: u64, _data: u64) {
+    provide { WlServerDirect, std.Unsafe } {
+        if listener == 0u64 { return }
+        let rec = icon_host_buf_read(listener)
+        let owner_raw = rec.owner
+        let slot = rec.slot
+        let action: u32 = if owner_raw != 0u64 {
+            let st = icon_host_state_fill(owner_raw, 0u64)
+            toplevel_icon_apply_buffer_destroyed(mut st, slot.to_u32())
+        } else {
+            ICON_ACT_NONE
+        }
+        rec.buf_res = 0u64
+        icon_host_buf_write(listener, rec)
+        if owner_raw != 0u64 && (action & ICON_ACT_NO_BUFFER) != 0u32 {
+            let owner = icon_host_object_read(owner_raw)
+            if owner.resource != 0u64 {
+                WlServerDirect.resource_post_error(
+                    wire_resource_of(owner.resource),
+                    ICON_HOST_ERROR_NO_BUFFER,
+                    c"wl_buffer destroyed before its toplevel icon",
+                )
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_toplevel_icon_surf_destroyed")
+pub fn icon_host_surf_destroyed(listener: u64, _data: u64) {
+    provide { BloodGlobals, WlHeap, std.Unsafe } {
+        if listener == 0u64 { return }
+        let rec = icon_host_entry_read(listener)
+        rec.surface_res = 0u64
+        icon_host_entry_write(listener, rec)
+        icon_host_entry_unlink(listener)
+        icon_host_entry_dispose(listener)
+    }
+}
+
+@c_fn("wmwl_toplevel_icon_obj_destroyed")
+pub fn icon_host_obj_destroyed(resource: WireResource) {
+    provide { WlServerDirect, WlHeap, BloodGlobals, std.Unsafe } {
+        let obj_raw = WlServerDirect.resource_get_user_data(resource)
+        if obj_raw == 0u64 { return }
+        let st = icon_host_state_fill(obj_raw, 0u64)
+        let _ = toplevel_icon_apply_destroyed(mut st)
+        let obj = icon_host_object_read(obj_raw)
+        obj.resource = 0u64
+        icon_host_object_write(obj_raw, obj)
+        icon_host_object_unlink(obj_raw)
+        icon_host_object_free(obj_raw)
+    }
+}
+
+// --- xdg_toplevel_icon_v1 requests -----------------------------------------
+
+@c_fn("wmwl_toplevel_icon_obj_set_name")
+pub fn icon_host_obj_set_name(
+    _client: WireClient, resource: WireResource, name: Option<std.ffi.CStr>,
+) {
+    provide { WlServerDirect, std.Unsafe } {
+        let obj_raw = WlServerDirect.resource_get_user_data(resource)
+        if obj_raw == 0u64 { return }
+        let name_len: u64 = match name {
+            .Some(v) => std.ffi.CStr.len(v),
+            .None => 0u64,
+        }
+        let copy_len: u32 = if name_len > 127u64 {
+            127u32
+        } else {
+            name_len.to_u32()
+        }
+        let has_text = copy_len > 0u32
+        let st = icon_host_state_fill(obj_raw, 0u64)
+        let action = toplevel_icon_apply_set_name(
+            mut st, if has_text { 1u32 } else { 0u32 },
+        )
+        if (action & ICON_ACT_IMMUTABLE) != 0u32 {
+            WlServerDirect.resource_post_error(
+                resource, ICON_HOST_ERROR_IMMUTABLE,
+                c"icon already assigned to a toplevel",
+            )
+            return
+        }
+        if (action & ICON_ACT_SET_NAME) != 0u32 {
+            icon_host_object_store(obj_raw, st)
+            let obj = icon_host_object_read(obj_raw)
+            if obj.has_name != 0i32 {
+                match name {
+                    .Some(v) => {
+                        let src = std.ffi.CStr.as_ptr(v)
+                        let i: u64 = 0u64
+                        while i < copy_len.to_u64() {
+                            obj.name[i] = icon_host_read_byte(src, i)
+                            i += 1u64
+                        }
+                        obj.name[copy_len.to_u64()] = 0u8
+                    },
+                    .None => {
+                        obj.name[0] = 0u8
+                    },
+                }
+            } else {
+                obj.name[0] = 0u8
+            }
+            icon_host_object_write(obj_raw, obj)
+        }
+    }
+}
+
+@c_fn("wmwl_toplevel_icon_obj_add_buffer")
+pub fn icon_host_obj_add_buffer(
+    client: WireClient, resource: WireResource, buffer_raw: u64, scale: i32,
+) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, ToplevelIconSymbols,
+        std.Unsafe,
+    } {
+        let obj_raw = WlServerDirect.resource_get_user_data(resource)
+        if obj_raw == 0u64 { return }
+        let b_raw: u64 = if buffer_raw != 0u64 {
+            WlServerDirect.resource_get_user_data(wire_resource_of(buffer_raw))
+        } else {
+            0u64
+        }
+        let present: u32 = if b_raw != 0u64 { 1u32 } else { 0u32 }
+        let kind: u32 = if b_raw != 0u64 {
+            hostfield_get_WmwlBuffer_kind(b_raw).to_u32()
+        } else {
+            0u32
+        }
+        let width: i32 = if b_raw != 0u64 {
+            hostfield_get_WmwlBuffer_w(b_raw).to_i32()
+        } else {
+            0i32
+        }
+        let height: i32 = if b_raw != 0u64 {
+            hostfield_get_WmwlBuffer_h(b_raw).to_i32()
+        } else {
+            0i32
+        }
+        let format: u32 = if b_raw != 0u64 {
+            hostfield_get_WmwlBuffer_format(b_raw).to_u32()
+        } else {
+            0u32
+        }
+        let offset: i32 = if b_raw != 0u64 {
+            hostfield_get_WmwlBuffer_offset(b_raw).to_i32()
+        } else {
+            0i32
+        }
+        let stride: i32 = if b_raw != 0u64 {
+            hostfield_get_WmwlBuffer_stride(b_raw).to_i32()
+        } else {
+            0i32
+        }
+        let pool_raw: u64 = if b_raw != 0u64 {
+            hostfield_get_WmwlBuffer_pool(b_raw)
+        } else {
+            0u64
+        }
+        let pool_data: u64 = if pool_raw != 0u64 {
+            hostfield_get_WmwlShmPool_data(pool_raw)
+        } else {
+            0u64
+        }
+        let pool_size: i64 = if pool_raw != 0u64 {
+            hostfield_get_WmwlShmPool_size(pool_raw).to_i64()
+        } else {
+            0i64
+        }
+        let has_pool_data: u32 =
+            if pool_raw != 0u64 && pool_data != 0u64 { 1u32 } else { 0u32 }
+
+        let st = icon_host_state_fill(obj_raw, 0u64)
+        let packed = toplevel_icon_apply_add_buffer(
+            mut st, present, kind, has_pool_data,
+            width, height, scale, format, pool_size, offset, stride,
+        )
+        let action = packed.to_u32()
+        let slot = (packed >> 32u64).to_u32()
+        if (action & ICON_ACT_IMMUTABLE) != 0u32 {
+            WlServerDirect.resource_post_error(
+                resource, ICON_HOST_ERROR_IMMUTABLE,
+                c"icon already assigned to a toplevel",
+            )
+            return
+        }
+        if (action & ICON_ACT_INVALID_BUFFER) != 0u32 {
+            WlServerDirect.resource_post_error(
+                resource, ICON_HOST_ERROR_INVALID_BUFFER,
+                c"icon buffer must be a square wl_shm buffer",
+            )
+            return
+        }
+        if (action & ICON_ACT_NO_MEMORY) != 0u32 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        if (action & ICON_ACT_BUFFER_STORE) == 0u32 { return }
+
+        let len = width.to_u64() * height.to_u64() * 4u64
+        let rgba = match wl_alloc_zeroed<u8>(len) {
+            .None => {
+                WlServerDirect.client_post_no_memory(client)
+                return
+            },
+            .Some(p) => p,
+        }
+        let base_off = offset.to_u64()
+        let stride_u = stride.to_u64()
+        let width_u = width.to_u64()
+        let y: i32 = 0i32
+        while y < height {
+            let row_off = base_off + y.to_u64() * stride_u
+            let x: i32 = 0i32
+            while x < width {
+                let px_off = row_off + x.to_u64() * 4u64
+                let p0 = icon_host_read_byte(pool_data, px_off)
+                let p1 = icon_host_read_byte(pool_data, px_off + 1u64)
+                let p2 = icon_host_read_byte(pool_data, px_off + 2u64)
+                let p3 = icon_host_read_byte(pool_data, px_off + 3u64)
+                let dst_off =
+                    (y.to_u64() * width_u + x.to_u64()) * 4u64
+                rgba.write_at(dst_off, p2)
+                rgba.write_at(dst_off + 1u64, p1)
+                rgba.write_at(dst_off + 2u64, p0)
+                rgba.write_at(
+                    dst_off + 3u64,
+                    if format == TOPLEVEL_ICON_FORMAT_ARGB8888 { p3 } else { 0xFFu8 },
+                )
+                x += 1i32
+            }
+            y += 1i32
+        }
+
+        if slot >= TOPLEVEL_ICON_MAX_BUFS {
+            wl_free_raw(rgba.raw())
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let replace = (action & ICON_ACT_BUFFER_REPLACE) != 0u32
+        let obj = icon_host_object_read(obj_raw)
+        if !replace && slot.to_i32() != obj.buf_count {
+            wl_free_raw(rgba.raw())
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let existing = obj.bufs[slot.to_u64()]
+        let rec_raw: u64 = if existing != 0u64 {
+            let old = icon_host_buf_read(existing)
+            if old.buf_res != 0u64 {
+                WlServerDirect.list_remove(existing)
+            }
+            wl_free_raw(old.rgba)
+            existing
+        } else {
+            let allocated = icon_host_alloc<IconBufferRecord>(
+                std.mem.size_of<IconBufferRecord>(),
+            )
+            if allocated == 0u64 {
+                wl_free_raw(rgba.raw())
+                WlServerDirect.client_post_no_memory(client)
+                return
+            }
+            allocated
+        }
+        if existing == 0u64 {
+            obj.bufs[slot.to_u64()] = rec_raw
+            icon_host_object_write(obj_raw, obj)
+        }
+        let rec = IconBufferRecord {
+            listener_prev: 0u64,
+            listener_next: 0u64,
+            listener_notify: ToplevelIconSymbols.buf_destroyed(),
+            owner: obj_raw,
+            slot: slot.to_i32(),
+            w: width,
+            h: height,
+            scale: scale,
+            rgba: rgba.raw(),
+            buf_res: buffer_raw,
+        }
+        icon_host_buf_write(rec_raw, rec)
+        WlServerDirect.resource_add_destroy_listener(buffer_raw, rec_raw)
+        icon_host_object_store(obj_raw, st)
+    }
+}
+
+// --- manager requests and bind ---------------------------------------------
+
+@c_fn("wmwl_toplevel_icon_create_icon")
+pub fn icon_host_create_icon(client: WireClient, manager: WireResource, id: u32) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, ToplevelIconSymbols, std.Unsafe,
+    } {
+        let state_raw = icon_host_state_raw()
+        if state_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let st = icon_host_state_read(state_raw)
+        if st.ready == 0u32 || st.icon_impl == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let version = WlServerDirect.resource_get_version(manager)
+        let raw = WlServerDirect.resource_create(
+            client, WlServerDirect.xdg_toplevel_icon_v1_interface().raw(),
+            version, id,
+        )
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let obj_raw = icon_host_alloc<IconObjectRecord>(
+            std.mem.size_of<IconObjectRecord>(),
+        )
+        if obj_raw == 0u64 {
+            WlServerDirect.resource_destroy(wire_resource_of(raw))
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let obj = IconObjectRecord.empty()
+        obj.resource = raw
+        icon_host_object_write(obj_raw, obj)
+        icon_host_object_link(obj_raw)
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(raw), st.icon_impl, obj_raw,
+            ToplevelIconSymbols.obj_destroyed().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_toplevel_icon_manager_set_icon")
+pub fn icon_host_manager_set_icon(
+    client: WireClient, _manager: WireResource, toplevel_raw: u64, icon_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, BloodGlobals,
+        ToplevelIconSymbols, std.Unsafe,
+    } {
+        let s_raw: u64 = if toplevel_raw != 0u64 {
+            WlServerDirect.resource_get_user_data(wire_resource_of(toplevel_raw))
+        } else {
+            0u64
+        }
+        if s_raw == 0u64 { return }
+        let obj_raw: u64 = if icon_raw != 0u64 {
+            WlServerDirect.resource_get_user_data(wire_resource_of(icon_raw))
+        } else {
+            0u64
+        }
+        if icon_raw != 0u64 && obj_raw == 0u64 { return }
+        let entry_raw = icon_host_entry_for(s_raw)
+        if entry_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let st = icon_host_state_fill(obj_raw, entry_raw)
+        let commit_gen = hostfield_get_WmwlSurface_commit_gen(s_raw).to_u32()
+        let action = toplevel_icon_apply_set_icon(
+            mut st, if obj_raw != 0u64 { 1u32 } else { 0u32 }, commit_gen,
+        )
+        let rec = icon_host_entry_read(entry_raw)
+        if (action & ICON_ACT_SET_PENDING) != 0u32 {
+            if obj_raw == 0u64 {
+                let old = rec.pending
+                rec.pending = IconSnapMirror.empty()
+                icon_host_snap_free(old)
+                rec.pending_clear = 1i32
+                icon_host_entry_write(entry_raw, rec)
+                WlServerDirect.client_post_no_memory(client)
+                return
+            }
+            let (ok, next_pending) =
+                icon_host_snap_copy_obj(rec.pending, obj_raw)
+            rec.pending = next_pending
+            if !ok {
+                rec.pending_clear = 1i32
+                icon_host_entry_write(entry_raw, rec)
+                icon_host_object_store(obj_raw, st)
+                WlServerDirect.client_post_no_memory(client)
+                return
+            }
+            let updated = icon_host_surface_flags(rec, st)
+            icon_host_entry_write(entry_raw, updated)
+            icon_host_object_store(obj_raw, st)
+            return
+        }
+        if (action & ICON_ACT_CLEAR_PENDING) != 0u32 {
+            let old = rec.pending
+            rec.pending = IconSnapMirror.empty()
+            icon_host_snap_free(old)
+            let updated = icon_host_surface_flags(rec, st)
+            icon_host_entry_write(entry_raw, updated)
+            if obj_raw != 0u64 {
+                icon_host_object_store(obj_raw, st)
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_toplevel_icon_bind")
+pub fn icon_host_bind(client: WireClient, _data: u64, version: u32, id: u32) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let state_raw = icon_host_state_raw()
+        if state_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let st = icon_host_state_read(state_raw)
+        if st.ready == 0u32 || st.manager_impl == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let bind_version = extension_bind_version(
+            version, extension_protocol_version(EXT_PROTO_TOPLEVEL_ICON),
+        )
+        if bind_version == 0u32 { return }
+        let raw = WlServerDirect.resource_create(
+            client, WlServerDirect.xdg_toplevel_icon_manager_v1_interface().raw(),
+            bind_version.to_i32(), id,
+        )
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let r = wire_resource_of(raw)
+        WlServerDirect.resource_set_implementation(
+            r, st.manager_impl, 0u64, 0u64,
+        )
+        let sizes: [i32; 2] = [0i32; 2]
+        let count = toplevel_icon_manager_sizes(mut sizes)
+        let i: u32 = 0u32
+        while i < count && i < 2u32 {
+            WlServerDirect.resource_post_event(
+                r, ICON_HOST_MGR_EV_ICON_SIZE,
+                WlArgumentWord { word: sizes[i.to_u64()].to_u64() },
+            )
+            i += 1u32
+        }
+        WlServerDirect.resource_post_event(
+            r, ICON_HOST_MGR_EV_DONE, WlArgumentWord { word: 0u64 },
+        )
+    }
+}
+
+// --- host integration ------------------------------------------------------
+
+fn icon_host_query_state(handle: u64) -> u64 needs {
+    ToplevelIconCHost, BloodGlobals, std.Unsafe,
+} {
+    let h = ToplevelIconCHost.host_of(handle)
+    if h == 0u64 { return 0u64 }
+    let state_raw = icon_host_state_raw()
+    if state_raw == 0u64 { return 0u64 }
+    let st = icon_host_state_read(state_raw)
+    if st.ready == 0u32 || st.host != h { return 0u64 }
+    state_raw
+}
+
+@c_fn("toplevel_icon_sync")
+pub fn icon_host_sync(h: u64) {
+    provide {
+        BloodGlobals, WlHeap, HostFieldAccessors, ToplevelIconCHost, std.Unsafe,
+    } {
+        if h == 0u64 { return }
+        let state_raw = icon_host_state_raw()
+        if state_raw == 0u64 { return }
+        let st = icon_host_state_read(state_raw)
+        if st.ready == 0u32 || st.host != h { return }
+        let cur = st.entries_head
+        while cur != 0u64 {
+            let rec = icon_host_entry_read(cur)
+            let next = rec.link_next
+            let s_raw = ToplevelIconCHost.surface_by_id(h, rec.surface_id)
+            if s_raw != 0u64 {
+                let pol = icon_host_state_fill(0u64, cur)
+                let commit_gen =
+                    hostfield_get_WmwlSurface_commit_gen(s_raw).to_u32()
+                let action = toplevel_icon_apply_sync(mut pol, commit_gen)
+                if action != ICON_ACT_NONE {
+                    let updated = rec
+                    if (action & ICON_ACT_APPLY_PENDING) != 0u32 {
+                        let (new_applied, new_pending) =
+                            icon_host_snap_moved(updated.applied, updated.pending)
+                        updated.applied = new_applied
+                        updated.pending = new_pending
+                    } else if (action & ICON_ACT_CLEAR_APPLIED) != 0u32 {
+                        let old = updated.applied
+                        updated.applied = IconSnapMirror.empty()
+                        icon_host_snap_free(old)
+                    }
+                    let flagged = icon_host_surface_flags(updated, pol)
+                    icon_host_entry_write(cur, flagged)
+                    if (action & ICON_ACT_NOTIFY) != 0u32 {
+                        let ev = WmwlEvent.zero()
+                        ev.kind = WLEV_PROPERTY_NOTIFY
+                        ev.win = hostfield_get_WmwlSurface_id(s_raw).to_u32()
+                        ev.mode = WM_PROP_ID_ICON
+                        ToplevelIconCHost.push_event_activation(h, move ev)
+                    }
+                }
+            }
+            cur = next
+        }
+    }
+}
+
+fn icon_host_teardown_impl() needs {
+    BloodGlobals, WlHeap, WlServerDirect, std.Unsafe,
+} {
+    let state_raw = icon_host_state_raw()
+    if state_raw == 0u64 { return }
+    let st = icon_host_state_read(state_raw)
+    let cur = st.entries_head
+    while cur != 0u64 {
+        let rec = icon_host_entry_read(cur)
+        let next = rec.link_next
+        if rec.surface_res != 0u64 {
+            WlServerDirect.list_remove(cur)
+            rec.surface_res = 0u64
+            icon_host_entry_write(cur, rec)
+        }
+        icon_host_entry_dispose(cur)
+        cur = next
+    }
+    let obj_raw = st.objects_head
+    while obj_raw != 0u64 {
+        let obj = icon_host_object_read(obj_raw)
+        let next = obj.next
+        icon_host_object_free(obj_raw)
+        obj_raw = next
+    }
+    wl_free_raw(st.manager_impl)
+    wl_free_raw(st.icon_impl)
+    wl_free_raw(state_raw)
+    blood_slot_write(BLOOD_SLOT_TOPLEVEL_ICON, 0u64)
+}
+
+@c_fn("toplevel_icon_register")
+pub fn icon_host_register(h: u64) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, ToplevelIconSymbols,
+        BloodGlobals, std.Unsafe,
+    } {
+        if h == 0u64 { return }
+        if icon_host_state_raw() != 0u64 { icon_host_teardown_impl() }
+        let display = hostfield_get_WmwlHost_display(h)
+        if display == 0u64 { return }
+        let state_ptr = match wl_alloc_zeroed<ToplevelIconHostState>(
+            std.mem.size_of<ToplevelIconHostState>(),
+        ) {
+            .None => return,
+            .Some(p) => p,
+        }
+        let manager_ptr = match wl_alloc_zeroed<ToplevelIconManagerImpl>(
+            std.mem.size_of<ToplevelIconManagerImpl>(),
+        ) {
+            .None => {
+                wl_free_raw(state_ptr.raw())
+                return
+            },
+            .Some(p) => p,
+        }
+        let icon_ptr = match wl_alloc_zeroed<ToplevelIconImpl>(
+            std.mem.size_of<ToplevelIconImpl>(),
+        ) {
+            .None => {
+                wl_free_raw(manager_ptr.raw())
+                wl_free_raw(state_ptr.raw())
+                return
+            },
+            .Some(p) => p,
+        }
+        manager_ptr.write(ToplevelIconManagerImpl {
+            destroy: ToplevelIconSymbols.release(),
+            create_icon: ToplevelIconSymbols.create_icon(),
+            set_icon: ToplevelIconSymbols.manager_set_icon(),
+        })
+        icon_ptr.write(ToplevelIconImpl {
+            destroy: ToplevelIconSymbols.release(),
+            set_name: ToplevelIconSymbols.obj_set_name(),
+            add_buffer: ToplevelIconSymbols.obj_add_buffer(),
+        })
+        state_ptr.write(ToplevelIconHostState {
+            host: h,
+            display: display,
+            ready: 1u32,
+            pad: 0u32,
+            entries_head: 0u64,
+            entries_tail: 0u64,
+            objects_head: 0u64,
+            manager_impl: manager_ptr.raw(),
+            icon_impl: icon_ptr.raw(),
+        })
+        blood_slot_write(BLOOD_SLOT_TOPLEVEL_ICON, state_ptr.raw())
+        let version = extension_protocol_version(EXT_PROTO_TOPLEVEL_ICON)
+        let version = if version == 0u32 { 1u32 } else { version }
+        let global = WlServerDirect.global_create(
+            display,
+            WlServerDirect.xdg_toplevel_icon_manager_v1_interface().raw(),
+            version.to_i32(), h, ToplevelIconSymbols.bind().raw(),
+        )
+        hostfield_set_WmwlHost_toplevel_icon_global(h, global)
+    }
+}
+
+@c_fn("toplevel_icon_teardown")
+pub fn icon_host_teardown(_h: u64) {
+    provide { BloodGlobals, WlHeap, WlServerDirect, std.Unsafe } {
+        icon_host_teardown_impl()
+    }
+}
+
+// --- host query hooks ------------------------------------------------------
+
+@c_fn("wmwl_toplevel_icon_name")
+pub fn icon_host_query_name(handle: u64, win: u32, mut out: [u8]) -> i32 {
+    provide { ToplevelIconCHost, BloodGlobals, std.Unsafe } {
+        if out.len() == 0u64 { return -1i32 }
+        let state_raw = icon_host_query_state(handle)
+        if state_raw == 0u64 { return -1i32 }
+        let entry_raw = icon_host_entry_find(win)
+        if entry_raw == 0u64 { return -1i32 }
+        let rec = icon_host_entry_read(entry_raw)
+        if rec.applied.has_name == 0i32 { return -1i32 }
+        let n: u64 = 0u64
+        while n < 128u64 && rec.applied.name[n] != 0u8 {
+            n += 1u64
+        }
+        let cap = out.len()
+        let c = if n < cap - 1u64 { n } else { cap - 1u64 }
+        let i: u64 = 0u64
+        while i < c {
+            out[i] = rec.applied.name[i]
+            i += 1u64
+        }
+        out[c] = 0u8
+        c.to_i32()
+    }
+}
+
+@c_fn("wmwl_toplevel_icon_size")
+pub fn icon_host_query_size(handle: u64, win: u32, mut out: [i32]) -> i32 {
+    provide { ToplevelIconCHost, BloodGlobals, std.Unsafe } {
+        if out.len() < 3u64 { return 0i32 }
+        let state_raw = icon_host_query_state(handle)
+        if state_raw == 0u64 { return 0i32 }
+        let entry_raw = icon_host_entry_find(win)
+        if entry_raw == 0u64 { return 0i32 }
+        let rec = icon_host_entry_read(entry_raw)
+        let idx = icon_host_applied_buffer_index(rec.applied)
+        if idx < 0i32 { return 0i32 }
+        let b = rec.applied.bufs[idx.to_u64()]
+        out[0u64] = b.w
+        out[1u64] = b.h
+        out[2u64] = b.scale
+        1i32
+    }
+}
+
+@c_fn("wmwl_toplevel_icon_pixels")
+pub fn icon_host_query_pixels(handle: u64, win: u32, mut out: [u8]) -> i32 {
+    provide { ToplevelIconCHost, BloodGlobals, std.Unsafe } {
+        if out.len() == 0u64 { return -1i32 }
+        let state_raw = icon_host_query_state(handle)
+        if state_raw == 0u64 { return -1i32 }
+        let entry_raw = icon_host_entry_find(win)
+        if entry_raw == 0u64 { return -1i32 }
+        let rec = icon_host_entry_read(entry_raw)
+        let idx = icon_host_applied_buffer_index(rec.applied)
+        if idx < 0i32 { return -1i32 }
+        let b = rec.applied.bufs[idx.to_u64()]
+        if b.rgba == 0u64 { return -1i32 }
+        let len = b.w.to_u64() * b.h.to_u64() * 4u64
+        if out.len() < len { return -1i32 }
+        let i: u64 = 0u64
+        while i < len {
+            out[i] = icon_host_read_byte(b.rgba, i)
+            i += 1u64
+        }
+        len.to_i32()
+    }
+}

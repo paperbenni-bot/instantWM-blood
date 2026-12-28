@@ -1,0 +1,859 @@
+namespace instantwm
+
+// Data-device, primary-selection and data-control request handlers (shared state/helpers live in data_host.blood).
+
+// ---------------------------------------------------------------------------
+// Source/device/offer request implementations
+// ---------------------------------------------------------------------------
+
+fn data_source_offer_impl(
+    _client: WireClient, res: WireResource, mime: Option<std.ffi.CStr>,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let src_raw = data_resource_user_data_raw(wire_resource_identity(res))
+    data_mime_add(src_raw, data_opt_cstr_ptr(mime))
+}
+
+fn data_source_set_actions_impl(res: WireResource, actions: u32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let src_raw = data_resource_user_data_raw(wire_resource_identity(res))
+    if src_raw == 0u64 { return }
+    let src = data_source_load(src_raw)
+    src.actions = actions
+    data_source_store(src_raw, src)
+}
+
+fn data_source_destroyed_impl(res: WireResource) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let src_raw = data_resource_user_data_raw(wire_resource_identity(res))
+    if src_raw == 0u64 { return }
+    let src = data_source_load(src_raw)
+    src.alive = 0i32
+    src.resource = 0u64
+    data_source_store(src_raw, src)
+    data_list_remove_record(src_raw)
+    let h = data_g_host()
+    if h != 0u64 {
+        let xwl = hostfield_addr_WmwlHost_xwl(h)
+        if hostfield_get_Xwl_dnd_source(xwl) == src_raw {
+            xwh_xdnd_reset(xwl)
+        }
+    }
+    let flags = data_source_destroy_step(
+        data_host_live(h),
+        hostfield_get_WmwlHost_selection_source(h) == src_raw,
+        hostfield_get_WmwlHost_primary_source(h) == src_raw,
+        hostfield_get_WmwlHost_drag_source(h) == src_raw,
+        src.kind.to_u32(),
+        hostfield_get_WmwlHost_wm_clip_owned(h) != 0u64,
+    )
+    if (flags & DATA_SRC_ACT_INERT_OFFERS) != 0u32 {
+        let head = hostfield_addr_WmwlHost_offers(h)
+        let cur_link = data_list_head_link(head)
+        while cur_link != head && cur_link != 0u64 {
+            let next_link = data_list_next_link(cur_link)
+            let off_raw = data_record_from_link(cur_link)
+            let off = data_offer_load(off_raw)
+            if off.source == src_raw {
+                data_offer_transition(off_raw, DATA_OFFER_EV_SOURCE_GONE)
+            }
+            cur_link = next_link
+        }
+    }
+    if (flags & DATA_SRC_ACT_CLEAR_SELECTION) != 0u32 {
+        hostfield_set_WmwlHost_selection_source(h, 0u64)
+    }
+    if (flags & DATA_SRC_ACT_BROADCAST_CLIPBOARD) != 0u32 {
+        data_selection_broadcast_impl(h, false, 0u64)
+    }
+    if (flags & DATA_SRC_ACT_NOTIFY_XWL_CLEARED) != 0u32 {
+        DataHostCHost.xwl_selection_notify_wayland(h, 1i32)
+    }
+    if (flags & DATA_SRC_ACT_CLEAR_PRIMARY) != 0u32 {
+        hostfield_set_Xwl_primary_pending(hostfield_addr_WmwlHost_xwl(h), 1u64)
+        hostfield_set_WmwlHost_primary_source(h, 0u64)
+    }
+    if (flags & DATA_SRC_ACT_BROADCAST_PRIMARY) != 0u32 {
+        data_selection_broadcast_impl(h, true, 0u64)
+    }
+    if (flags & DATA_SRC_ACT_DRAG_END) != 0u32 {
+        let _ = data_drag_offer_end_impl(h, false)
+        hostfield_set_WmwlHost_drag_source(h, 0u64)
+        hostfield_set_WmwlHost_drag_active(h, 0u64)
+        hostfield_set_WmwlHost_drag_focus(h, 0u64)
+    }
+    if (flags & DATA_SRC_ACT_TOPLEVEL_DRAG_GONE) != 0u32 {
+        DataHostCHost.toplevel_drag_source_gone(src_raw)
+    }
+    if (flags & DATA_SRC_ACT_PUSH_XWL) != 0u32 {
+        data_set_xwl_push(h)
+    }
+    let i: i32 = 0i32
+    while i < src.mime_count {
+        let mime_ptr = data_read_u64(src.mimes, i.to_u64())
+        if mime_ptr != 0u64 { data_free_raw(mime_ptr) }
+        i += 1i32
+    }
+    if src.mimes != 0u64 { data_free_raw(src.mimes) }
+    data_free_raw(src_raw)
+}
+
+fn data_device_start_drag_impl(
+    source_res: u64, _origin_res: u64, _icon_res: u64, _serial: u32,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let h = data_g_host()
+    if !drag_start_step(hostfield_get_WmwlHost_drag_active(h) != 0u64) {
+        return
+    }
+    let src_raw = if source_res != 0u64 {
+        data_resource_user_data_raw(source_res)
+    } else {
+        0u64
+    }
+    let button = pointer_grab_button(h, _serial)
+    if hostfield_get_WmwlHost_implicit_grab(h) != 0u64 && button == 0u32 { return }
+    xwh_xdnd_reset(hostfield_addr_WmwlHost_xwl(h))
+    hostfield_set_WmwlHost_drag_button(h, button.to_u64())
+    pointer_grab_clear(h)
+    hostfield_set_WmwlHost_drag_active(h, 1u64)
+    hostfield_set_WmwlHost_drag_source(h, src_raw)
+    hostfield_set_WmwlHost_drag_focus(h, 0u64)
+    DataHostCHost.toplevel_drag_drag_started(h, src_raw)
+}
+
+fn data_device_set_selection_impl(
+    client: WireClient, source_res: u64,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    if source_res != 0u64 {
+        let src_raw = data_resource_user_data_raw(source_res)
+        if DataHostCHost.toplevel_drag_source_reserved(src_raw) != 0i32 {
+            DataHostCHost.toplevel_drag_reject_selection(src_raw)
+            return
+        }
+    }
+    data_selection_client_set(
+        data_g_host(), source_res, wire_client_identity(client), false,
+    )
+}
+
+fn data_device_destroyed_impl(res: WireResource) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let dev_raw = data_resource_user_data_raw(wire_resource_identity(res))
+    if dev_raw == 0u64 { return }
+    let h = data_g_host()
+    let dev = data_device_load(dev_raw)
+    let focus = hostfield_get_WmwlHost_drag_focus(h)
+    let is_focus_device = focus != 0u64 &&
+        data_device_for_client(h, DataHostCHost.surface_client(focus)) == dev_raw
+    if data_device_destroy_clears_drag(dev.kind.to_u32(), is_focus_device) {
+        let _ = data_drag_offer_end_impl(h, false)
+        hostfield_set_WmwlHost_drag_focus(h, 0u64)
+    }
+    data_list_remove_record(dev_raw)
+    data_free_raw(dev_raw)
+}
+
+fn data_offer_accept_impl(res: WireResource, mime: Option<std.ffi.CStr>) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, DataHookIndirect, std.Unsafe,
+} {
+    let off_raw = data_resource_user_data_raw(wire_resource_identity(res))
+    let has_offer = off_raw != 0u64
+    let off = if has_offer {
+        data_offer_load(off_raw)
+    } else {
+        DataOfferRec {
+            resource: 0u64, link_prev: 0u64, link_next: 0u64, source: 0u64,
+            wm_owned: 0i32, primary: 0i32, action: 0u32, accepted: 0i32,
+            drag_phase: 0u32, kind: 0i32,
+        }
+    }
+    let has_mime = data_opt_cstr_present(mime)
+    let mime_ptr = data_opt_cstr_ptr(mime)
+    let offered = has_offer &&
+        off.drag_phase == DATA_OFFER_PHASE_HOVER &&
+        off.source != 0u64 && has_mime &&
+        data_mime_offered(off.source, mime_ptr)
+    let flags = data_offer_accept_step(
+        has_offer,
+        if has_offer { off.drag_phase } else { 0u32 },
+        off.source != 0u64,
+        has_mime,
+        offered,
+    )
+    if (flags & DATA_ACCEPT_SEND_TARGET) == 0u32 { return }
+    let accepted = (flags & DATA_ACCEPT_ACCEPTED) != 0u32
+    off.accepted = if accepted { 1i32 } else { 0i32 }
+    data_offer_store(off_raw, off)
+    if off.source == 0u64 { return }
+    let src = data_source_load(off.source)
+    if src.resource == 0u64 { return }
+    data_event_string(
+        src.resource, DATA_WL_DATA_SOURCE_EV_TARGET,
+        if accepted { mime_ptr } else { 0u64 },
+    )
+}
+
+fn data_offer_receive_impl(
+    res: WireResource, mime: Option<std.ffi.CStr>, fd: i32,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, DataHookIndirect, std.Unsafe,
+} {
+    let off_raw = data_resource_user_data_raw(wire_resource_identity(res))
+    if off_raw == 0u64 || fd < 0i32 {
+        if fd >= 0i32 { DataHostLibc.close(fd) }
+        return
+    }
+    let off = data_offer_load(off_raw)
+    if off.primary != 0i32 && off.wm_owned != 0i32 {
+        let xwl = hostfield_addr_WmwlHost_xwl(data_g_host())
+        let offered = hostfield_get_Xwl_primary_mime(xwl)
+        let requested = data_opt_cstr_ptr(mime)
+        if offered != 0u64 && requested != 0u64 && data_cstr_eq(offered, requested) {
+            let _ = data_write_all(fd, hostfield_get_Xwl_primary_data(xwl), hostfield_get_Xwl_primary_len(xwl))
+        }
+        let _ = DataHostLibc.close(fd)
+        return
+    }
+    let h = data_g_host()
+    let mime_ptr = data_opt_cstr_ptr(mime)
+    let source_alive = 0u32
+    let source_has_resource = 0u32
+    let source_mime_offered = 0u32
+    if off.source != 0u64 {
+        let src = data_source_load(off.source)
+        if src.alive != 0i32 { source_alive = 1u32 }
+        if src.resource != 0u64 { source_has_resource = 1u32 }
+        if src.alive != 0i32 && src.resource != 0u64 &&
+            mime_ptr != 0u64 && data_mime_offered(off.source, mime_ptr) {
+            source_mime_offered = 1u32
+        }
+    }
+    let wm_mime = hostfield_get_WmwlHost_wm_clip_mime(h)
+    let wm_match = wm_mime != 0u64 && mime_ptr != 0u64 &&
+        data_cstr_eq(wm_mime, mime_ptr)
+    let action = data_offer_receive_step(
+        off.wm_owned != 0i32,
+        hostfield_get_WmwlHost_wm_clip_owned(h) != 0u64,
+        wm_match,
+        hostfield_get_WmwlHost_wm_clip_data(h) != 0u64,
+        source_alive != 0u32,
+        source_has_resource != 0u32,
+        source_mime_offered != 0u32,
+    )
+    if action == DATA_RECEIVE_WM {
+        let data_ptr = hostfield_get_WmwlHost_wm_clip_data(h)
+        let data_len = hostfield_get_WmwlHost_wm_clip_len(h)
+        data_write_all(fd, data_ptr, data_len)
+    } else if action == DATA_RECEIVE_SOURCE {
+        data_source_send(off.source, mime_ptr, fd)
+    }
+    let _ = DataHostLibc.close(fd)
+}
+
+fn data_write_all(fd: i32, data_ptr: u64, len: u64) -> i32 needs {
+    DataHostLibc, std.Unsafe,
+} {
+    let done = 0u64
+    while done < len {
+        let n = DataHostLibc.write(fd, data_ptr + done, len - done)
+        if n <= 0i64 { return 0i32 }
+        done += n.to_u64()
+    }
+    1i32
+}
+
+fn data_offer_finish_impl(res: WireResource) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let res_raw = wire_resource_identity(res)
+    let off_raw = data_resource_user_data_raw(res_raw)
+    let has_offer = off_raw != 0u64
+    let off = if has_offer {
+        data_offer_load(off_raw)
+    } else {
+        DataOfferRec {
+            resource: 0u64, link_prev: 0u64, link_next: 0u64, source: 0u64,
+            wm_owned: 0i32, primary: 0i32, action: 0u32, accepted: 0i32,
+            drag_phase: 0u32, kind: 0i32,
+        }
+    }
+    let source_version = if off.source != 0u64 {
+        let src = data_source_load(off.source)
+        if src.resource != 0u64 {
+            data_resource_version_raw(src.resource).to_u32()
+        } else {
+            0u32
+        }
+    } else {
+        0u32
+    }
+    let (next_phase, flags) = data_offer_finish_step(
+        has_offer,
+        if has_offer { off.drag_phase } else { 0u32 },
+        off.source != 0u64,
+        source_version,
+        off.accepted != 0i32,
+        if has_offer { off.action } else { 0u32 },
+    )
+    if (flags & DATA_FINISH_STALE) != 0u32 { return }
+    if (flags & DATA_FINISH_INVALID) != 0u32 {
+        data_resource_post_error_raw(
+            res_raw, DATA_WL_DATA_OFFER_ERROR_INVALID_FINISH,
+            c"offer has no pending drop",
+        )
+        return
+    }
+    if (flags & DATA_FINISH_SEND_FINISHED) != 0u32 && off.source != 0u64 {
+        let src = data_source_load(off.source)
+        if src.resource != 0u64 {
+            data_event_empty(src.resource, DATA_WL_DATA_SOURCE_EV_DND_FINISHED)
+        }
+    }
+    if (flags & DATA_FINISH_APPLY) != 0u32 && off_raw != 0u64 {
+        off.drag_phase = next_phase
+        if (flags & DATA_FINISH_CLEAR_SOURCE) != 0u32 {
+            off.source = 0u64
+        }
+        data_offer_store(off_raw, off)
+    }
+}
+
+fn data_offer_set_actions_impl(
+    res: WireResource, actions: u32, preferred: u32,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let res_raw = wire_resource_identity(res)
+    let off_raw = data_resource_user_data_raw(res_raw)
+    let has_offer = off_raw != 0u64
+    let off = if has_offer {
+        data_offer_load(off_raw)
+    } else {
+        DataOfferRec {
+            resource: 0u64, link_prev: 0u64, link_next: 0u64, source: 0u64,
+            wm_owned: 0i32, primary: 0i32, action: 0u32, accepted: 0i32,
+            drag_phase: 0u32, kind: 0i32,
+        }
+    }
+    let source_version = if off.source != 0u64 {
+        let src = data_source_load(off.source)
+        if src.resource != 0u64 {
+            data_resource_version_raw(src.resource).to_u32()
+        } else {
+            0u32
+        }
+    } else {
+        0u32
+    }
+    let source_actions = if off.source != 0u64 {
+        data_source_load(off.source).actions
+    } else {
+        0u32
+    }
+    let (chosen, flags) = data_offer_set_actions_step(
+        has_offer, off.source != 0u64,
+        if has_offer { off.drag_phase } else { 0u32 },
+        source_version, source_actions, actions, preferred,
+    )
+    if (flags & DATA_ACTIONS_ERR_MASK) != 0u32 {
+        data_resource_post_error_raw(
+            res_raw, DATA_WL_DATA_OFFER_ERROR_INVALID_ACTION_MASK,
+            c"invalid target mask",
+        )
+        return
+    }
+    if (flags & DATA_ACTIONS_ERR_ACTION) != 0u32 {
+        data_resource_post_error_raw(
+            res_raw, DATA_WL_DATA_OFFER_ERROR_INVALID_ACTION,
+            c"invalid preferred action",
+        )
+        return
+    }
+    if (flags & DATA_ACTIONS_APPLY) == 0u32 { return }
+    if off.action == chosen { return }
+    off.action = chosen
+    data_offer_store(off_raw, off)
+    data_event_uint(res_raw, DATA_WL_DATA_OFFER_EV_ACTION, chosen)
+    if (flags & DATA_ACTIONS_SEND_SOURCE) != 0u32 && off.source != 0u64 {
+        let src = data_source_load(off.source)
+        if src.resource != 0u64 {
+            data_event_uint(
+                src.resource, DATA_WL_DATA_SOURCE_EV_ACTION, chosen,
+            )
+        }
+    }
+}
+
+fn data_offer_destroyed_impl(res: WireResource) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let res_raw = wire_resource_identity(res)
+    let off_raw = data_resource_user_data_raw(res_raw)
+    if off_raw == 0u64 { return }
+    let off = data_offer_load(off_raw)
+    let source_version = if off.source != 0u64 {
+        let src = data_source_load(off.source)
+        if src.resource != 0u64 {
+            data_resource_version_raw(src.resource).to_u32()
+        } else {
+            0u32
+        }
+    } else {
+        0u32
+    }
+    if data_offer_destroy_cancels(
+        off.drag_phase, off.source != 0u64,
+        data_resource_version_raw(res_raw).to_u32(), source_version,
+    ) {
+        data_source_cancel_send(off.source)
+    }
+    data_list_remove_record(off_raw)
+    data_free_raw(off_raw)
+}
+
+// ---------------------------------------------------------------------------
+// Managers and primary selection implementations
+// ---------------------------------------------------------------------------
+
+fn data_device_manager_create_source_impl(
+    client: WireClient, res: WireResource, id: u32,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let state_raw = data_tables_ensure()
+    if state_raw == 0u64 {
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    let h = data_g_host()
+    let version = data_resource_version_raw(wire_resource_identity(res))
+    let r_raw = data_resource_create_raw(
+        wire_client_identity(client),
+        WlServerDirect.wl_data_source_interface().raw(), version, id,
+    )
+    if r_raw == 0u64 {
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    let src_raw = data_alloc_zeroed_bytes(std.mem.size_of<DataSourceRec>())
+    if src_raw == 0u64 {
+        data_resource_destroy_raw(r_raw)
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    let src = DataSourceRec {
+        resource: r_raw,
+        link_prev: 0u64,
+        link_next: 0u64,
+        mimes: 0u64,
+        mime_count: 0i32,
+        mime_cap: 0i32,
+        actions: 0u32,
+        primary: 0i32,
+        kind: WM_DATA_WL.to_i32(),
+        alive: 1i32,
+        drag_reserved: 0i32,
+        pad: 0u32,
+    }
+    data_source_store(src_raw, src)
+    let head = hostfield_addr_WmwlHost_data_sources(h)
+    WlServerDirect.list_insert(head, data_lock_from_record(src_raw))
+    let state = data_state_load(state_raw)
+    data_resource_set_impl_raw(
+        r_raw, state.data_source_impl, src_raw,
+        DataHostSymbols.source_destroyed().raw(),
+    )
+}
+
+fn data_device_manager_get_device_impl(
+    client: WireClient, res: WireResource, id: u32, _seat: u64,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let state_raw = data_tables_ensure()
+    if state_raw == 0u64 {
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    let h = data_g_host()
+    let version = data_resource_version_raw(wire_resource_identity(res))
+    let r_raw = data_resource_create_raw(
+        wire_client_identity(client),
+        WlServerDirect.wl_data_device_interface().raw(), version, id,
+    )
+    if r_raw == 0u64 {
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    let dev_raw = data_alloc_zeroed_bytes(std.mem.size_of<DataDeviceRec>())
+    if dev_raw == 0u64 {
+        data_resource_destroy_raw(r_raw)
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    data_device_store(dev_raw, DataDeviceRec {
+        resource: r_raw,
+        link_prev: 0u64,
+        link_next: 0u64,
+        focused: 0i32,
+        kind: WM_DATA_WL.to_i32(),
+    })
+    let head = hostfield_addr_WmwlHost_data_devices(h)
+    WlServerDirect.list_insert(head, data_lock_from_record(dev_raw))
+    let state = data_state_load(state_raw)
+    data_resource_set_impl_raw(
+        r_raw, state.data_device_impl, dev_raw,
+        DataHostSymbols.device_destroyed().raw(),
+    )
+    if (data_device_bind_plan(WM_DATA_WL) & DATA_BIND_CLIPBOARD) != 0u32 {
+        data_clipboard_send_to(h, dev_raw, false, false)
+    }
+    let focus = hostfield_get_WmwlHost_drag_focus(h)
+    let has_focus = focus != 0u64
+    let same_client = has_focus &&
+        DataHostCHost.surface_client(focus) == wire_client_identity(client)
+    if data_device_bind_drag_reenter(
+        WM_DATA_WL,
+        hostfield_get_WmwlHost_drag_active(h) != 0u64,
+        has_focus,
+        same_client,
+    ) {
+        let _ = data_drag_offer_end_impl(h, false)
+        hostfield_set_WmwlHost_drag_focus(h, 0u64)
+        data_drag_motion_impl(h)
+    }
+}
+
+fn data_primary_manager_create_source_impl(
+    client: WireClient, res: WireResource, id: u32,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let state_raw = data_tables_ensure()
+    if state_raw == 0u64 {
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    let h = data_g_host()
+    let version = data_resource_version_raw(wire_resource_identity(res))
+    let r_raw = data_resource_create_raw(
+        wire_client_identity(client),
+        WlServerDirect.zwp_primary_selection_source_v1_interface().raw(),
+        version, id,
+    )
+    if r_raw == 0u64 {
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    let src_raw = data_alloc_zeroed_bytes(std.mem.size_of<DataSourceRec>())
+    if src_raw == 0u64 {
+        data_resource_destroy_raw(r_raw)
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    data_source_store(src_raw, DataSourceRec {
+        resource: r_raw,
+        link_prev: 0u64,
+        link_next: 0u64,
+        mimes: 0u64,
+        mime_count: 0i32,
+        mime_cap: 0i32,
+        actions: 0u32,
+        primary: 1i32,
+        kind: WM_DATA_PRIMARY.to_i32(),
+        alive: 1i32,
+        drag_reserved: 0i32,
+        pad: 0u32,
+    })
+    let head = hostfield_addr_WmwlHost_primary_sources(h)
+    WlServerDirect.list_insert(head, data_lock_from_record(src_raw))
+    let state = data_state_load(state_raw)
+    data_resource_set_impl_raw(
+        r_raw, state.primary_source_impl, src_raw,
+        DataHostSymbols.source_destroyed().raw(),
+    )
+}
+
+fn data_primary_manager_get_device_impl(
+    client: WireClient, res: WireResource, id: u32, _seat: u64,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let state_raw = data_tables_ensure()
+    if state_raw == 0u64 {
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    let h = data_g_host()
+    let version = data_resource_version_raw(wire_resource_identity(res))
+    let r_raw = data_resource_create_raw(
+        wire_client_identity(client),
+        WlServerDirect.zwp_primary_selection_device_v1_interface().raw(),
+        version, id,
+    )
+    if r_raw == 0u64 {
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    let dev_raw = data_alloc_zeroed_bytes(std.mem.size_of<DataDeviceRec>())
+    if dev_raw == 0u64 {
+        data_resource_destroy_raw(r_raw)
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    data_device_store(dev_raw, DataDeviceRec {
+        resource: r_raw,
+        link_prev: 0u64,
+        link_next: 0u64,
+        focused: 0i32,
+        kind: WM_DATA_PRIMARY.to_i32(),
+    })
+    let head = hostfield_addr_WmwlHost_primary_devices(h)
+    WlServerDirect.list_insert(head, data_lock_from_record(dev_raw))
+    let state = data_state_load(state_raw)
+    data_resource_set_impl_raw(
+        r_raw, state.primary_device_impl, dev_raw,
+        DataHostSymbols.device_destroyed().raw(),
+    )
+    if (data_device_bind_plan(WM_DATA_PRIMARY) & DATA_BIND_PRIMARY) != 0u32 {
+        data_primary_send_to(h, dev_raw, false, false)
+    }
+}
+
+fn data_primary_offer_receive_impl(
+    res: WireResource, mime: Option<std.ffi.CStr>, fd: i32,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let off_raw = data_resource_user_data_raw(wire_resource_identity(res))
+    if off_raw == 0u64 || fd < 0i32 {
+        if fd >= 0i32 { DataHostLibc.close(fd) }
+        return
+    }
+    let off = data_offer_load(off_raw)
+    if off.primary != 0i32 && off.wm_owned != 0i32 {
+        let xwl = hostfield_addr_WmwlHost_xwl(data_g_host())
+        let offered = hostfield_get_Xwl_primary_mime(xwl)
+        let requested = data_opt_cstr_ptr(mime)
+        if offered != 0u64 && requested != 0u64 && data_cstr_eq(offered, requested) {
+            let _ = data_write_all(fd, hostfield_get_Xwl_primary_data(xwl), hostfield_get_Xwl_primary_len(xwl))
+        }
+        let _ = DataHostLibc.close(fd)
+        return
+    }
+    let has_resource = if off.source != 0u64 {
+        data_source_load(off.source).resource != 0u64
+    } else {
+        false
+    }
+    let action = data_primary_offer_receive_step(
+        off.source != 0u64, has_resource,
+    )
+    if action == DATA_RECEIVE_SOURCE {
+        data_source_send(off.source, data_opt_cstr_ptr(mime), fd)
+    }
+    let _ = DataHostLibc.close(fd)
+}
+
+fn data_ext_manager_create_source_impl(
+    client: WireClient, _res: WireResource, id: u32,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let state_raw = data_tables_ensure()
+    if state_raw == 0u64 {
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    let r_raw = data_resource_create_raw(
+        wire_client_identity(client),
+        WlServerDirect.ext_data_control_source_v1_interface().raw(),
+        1i32, id,
+    )
+    if r_raw == 0u64 {
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    let src_raw = data_alloc_zeroed_bytes(std.mem.size_of<DataSourceRec>())
+    if src_raw == 0u64 {
+        data_resource_destroy_raw(r_raw)
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    data_source_store(src_raw, DataSourceRec {
+        resource: r_raw, link_prev: 0u64, link_next: 0u64, mimes: 0u64,
+        mime_count: 0i32, mime_cap: 0i32, actions: 0u32, primary: 0i32,
+        kind: WM_DATA_EXT_CONTROL.to_i32(), alive: 1i32,
+        drag_reserved: 0i32, pad: 0u32,
+    })
+    let h = data_g_host()
+    let head = hostfield_addr_WmwlHost_data_sources(h)
+    WlServerDirect.list_insert(head, data_lock_from_record(src_raw))
+    let state = data_state_load(state_raw)
+    data_resource_set_impl_raw(
+        r_raw, state.ext_source_impl, src_raw,
+        DataHostSymbols.source_destroyed().raw(),
+    )
+}
+
+fn data_wlr_manager_create_source_impl(
+    client: WireClient, _res: WireResource, id: u32,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let state_raw = data_tables_ensure()
+    if state_raw == 0u64 {
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    let r_raw = data_resource_create_raw(
+        wire_client_identity(client),
+        WlServerDirect.zwlr_data_control_source_v1_interface().raw(),
+        1i32, id,
+    )
+    if r_raw == 0u64 {
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    let src_raw = data_alloc_zeroed_bytes(std.mem.size_of<DataSourceRec>())
+    if src_raw == 0u64 {
+        data_resource_destroy_raw(r_raw)
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    data_source_store(src_raw, DataSourceRec {
+        resource: r_raw, link_prev: 0u64, link_next: 0u64, mimes: 0u64,
+        mime_count: 0i32, mime_cap: 0i32, actions: 0u32, primary: 0i32,
+        kind: WM_DATA_WLR_CONTROL.to_i32(), alive: 1i32,
+        drag_reserved: 0i32, pad: 0u32,
+    })
+    let h = data_g_host()
+    let head = hostfield_addr_WmwlHost_data_sources(h)
+    WlServerDirect.list_insert(head, data_lock_from_record(src_raw))
+    let state = data_state_load(state_raw)
+    data_resource_set_impl_raw(
+        r_raw, state.wlr_source_impl, src_raw,
+        DataHostSymbols.source_destroyed().raw(),
+    )
+}
+
+fn data_ext_manager_get_device_impl(
+    client: WireClient, _res: WireResource, id: u32, _seat: u64,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let state_raw = data_tables_ensure()
+    if state_raw == 0u64 {
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    let h = data_g_host()
+    let r_raw = data_resource_create_raw(
+        wire_client_identity(client),
+        WlServerDirect.ext_data_control_device_v1_interface().raw(),
+        1i32, id,
+    )
+    if r_raw == 0u64 {
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    let dev_raw = data_alloc_zeroed_bytes(std.mem.size_of<DataDeviceRec>())
+    if dev_raw == 0u64 {
+        data_resource_destroy_raw(r_raw)
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    data_device_store(dev_raw, DataDeviceRec {
+        resource: r_raw, link_prev: 0u64, link_next: 0u64, focused: 0i32,
+        kind: WM_DATA_EXT_CONTROL.to_i32(),
+    })
+    let head = hostfield_addr_WmwlHost_data_devices(h)
+    WlServerDirect.list_insert(head, data_lock_from_record(dev_raw))
+    let state = data_state_load(state_raw)
+    data_resource_set_impl_raw(
+        r_raw, state.ext_device_impl, dev_raw,
+        DataHostSymbols.device_destroyed().raw(),
+    )
+    let plan = data_device_bind_plan(WM_DATA_EXT_CONTROL)
+    if (plan & DATA_BIND_CLIPBOARD) != 0u32 {
+        data_clipboard_send_to(h, dev_raw, false, false)
+    }
+    if (plan & DATA_BIND_PRIMARY) != 0u32 {
+        data_primary_send_to(h, dev_raw, false, false)
+    }
+}
+
+fn data_wlr_manager_get_device_impl(
+    client: WireClient, res: WireResource, id: u32, _seat: u64,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let state_raw = data_tables_ensure()
+    if state_raw == 0u64 {
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    let h = data_g_host()
+    let version = data_resource_version_raw(wire_resource_identity(res))
+    let r_raw = data_resource_create_raw(
+        wire_client_identity(client),
+        WlServerDirect.zwlr_data_control_device_v1_interface().raw(),
+        version, id,
+    )
+    if r_raw == 0u64 {
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    let dev_raw = data_alloc_zeroed_bytes(std.mem.size_of<DataDeviceRec>())
+    if dev_raw == 0u64 {
+        data_resource_destroy_raw(r_raw)
+        data_post_no_memory_raw(wire_client_identity(client))
+        return
+    }
+    data_device_store(dev_raw, DataDeviceRec {
+        resource: r_raw, link_prev: 0u64, link_next: 0u64, focused: 0i32,
+        kind: WM_DATA_WLR_CONTROL.to_i32(),
+    })
+    let head = hostfield_addr_WmwlHost_data_devices(h)
+    WlServerDirect.list_insert(head, data_lock_from_record(dev_raw))
+    let state = data_state_load(state_raw)
+    data_resource_set_impl_raw(
+        r_raw, state.wlr_device_impl, dev_raw,
+        DataHostSymbols.device_destroyed().raw(),
+    )
+    let plan = data_device_bind_plan(WM_DATA_WLR_CONTROL)
+    if (plan & DATA_BIND_CLIPBOARD) != 0u32 {
+        data_clipboard_send_to(h, dev_raw, false, false)
+    }
+    if (plan & DATA_BIND_PRIMARY) != 0u32 {
+        data_primary_send_to(h, dev_raw, false, false)
+    }
+}

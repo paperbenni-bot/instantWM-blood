@@ -1,0 +1,513 @@
+namespace instantwm
+
+// Capture FBO setup and readback paths for the Wayland renderer (shared state/helpers live in render_host.blood).
+
+// ---------------------------------------------------------------------------
+// Capture FBOs and readback
+
+fn rl_fbo_delete(fbo: u32) needs { RenderGl } {
+    let box = HostU32Box { value: fbo }
+    RenderGl.delete_framebuffers(1i32, mut box)
+}
+
+fn rl_tex_delete(tex: u32) needs { RenderGl } {
+    let box = HostU32Box { value: tex }
+    RenderGl.delete_textures(1i32, mut box)
+}
+
+fn rl_capture_surface_rgba_impl(
+    h: u64, s: u64, w: i32, ht: i32, out: u64,
+) -> i32 needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    if h == 0u64 || s == 0u64 || out == 0u64 || w <= 0i32 || ht <= 0i32 {
+        return 0i32
+    }
+    if hostfield_get_WmwlHost_gl_ready(h).to_u32() == 0u32 &&
+        rl_gl_init_headless_impl(h) == 0i32 {
+        return 0i32
+    }
+    rl_set_proj(RenderProjection.empty())
+    let tex_box = HostU32Box { value: 0u32 }
+    RenderGl.gen_textures(1i32, mut tex_box)
+    let tex = tex_box.value
+    RenderGl.bind_texture(RL_GL_TEXTURE_2D, tex)
+    RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MIN_FILTER, RL_GL_NEAREST)
+    RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MAG_FILTER, RL_GL_NEAREST)
+    RenderGl.tex_image_2d(
+        RL_GL_TEXTURE_2D, 0i32, RL_GL_RGBA.to_i32(), w, ht,
+        0i32, RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, 0u64,
+    )
+    let fbo_box = HostU32Box { value: 0u32 }
+    RenderGl.gen_framebuffers(1i32, mut fbo_box)
+    let fbo = fbo_box.value
+    RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, fbo)
+    RenderGl.framebuffer_texture_2d(
+        RL_GL_FRAMEBUFFER, RL_GL_COLOR_ATTACHMENT0, RL_GL_TEXTURE_2D, tex, 0i32,
+    )
+    if RenderGl.check_framebuffer_status(RL_GL_FRAMEBUFFER) !=
+        RL_GL_FRAMEBUFFER_COMPLETE {
+        RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, 0u32)
+        rl_fbo_delete(fbo)
+        rl_tex_delete(tex)
+        return 0i32
+    }
+    let save_w = hostfield_get_WmwlHost_width(h).to_u32().to_i32()
+    let save_h = hostfield_get_WmwlHost_height(h).to_u32().to_i32()
+    let save_sx = hostfield_get_WmwlSurface_sx(s).to_u32().to_i32()
+    let save_sy = hostfield_get_WmwlSurface_sy(s).to_u32().to_i32()
+    let save_bw = hostfield_get_WmwlSurface_border_w(s).to_u32().to_i32()
+    let save_wm = hostfield_get_WmwlSurface_wm_mapped(s).to_u32()
+    hostfield_set_WmwlHost_width(h, host_i32_bits(w))
+    hostfield_set_WmwlHost_height(h, host_i32_bits(ht))
+    RenderGl.viewport(0i32, 0i32, w, ht)
+    let _ = rl_gamma_prepare(h)
+    RenderGl.clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    RenderGl.clear(RL_GL_COLOR_BUFFER_BIT)
+    hostfield_set_WmwlSurface_sx(s, 0u64)
+    hostfield_set_WmwlSurface_sy(s, 0u64)
+    hostfield_set_WmwlSurface_border_w(s, 0u64)
+    hostfield_set_WmwlSurface_wm_mapped(s, 1u64)
+    rl_draw_surface_tree_impl(h, RenderProjection.empty(), s)
+    hostfield_set_WmwlSurface_sx(s, host_i32_bits(save_sx))
+    hostfield_set_WmwlSurface_sy(s, host_i32_bits(save_sy))
+    hostfield_set_WmwlSurface_border_w(s, host_i32_bits(save_bw))
+    hostfield_set_WmwlSurface_wm_mapped(s, save_wm.to_u64())
+    hostfield_set_WmwlHost_width(h, host_i32_bits(save_w))
+    hostfield_set_WmwlHost_height(h, host_i32_bits(save_h))
+    let tmp = rl_malloc_bytes(w.to_u64() * ht.to_u64() * 4u64)
+    if tmp == 0u64 {
+        RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, 0u32)
+        rl_fbo_delete(fbo)
+        rl_tex_delete(tex)
+        return 0i32
+    }
+    RenderGl.read_pixels(
+        0i32, 0i32, w, ht, RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, tmp,
+    )
+    let row = 0i32
+    while row < ht {
+        let off = capture_row_offset(row, ht, w * 4i32, false)
+        let dst = out + row.to_u64() * w.to_u64() * 4u64
+        RenderLibc.memcpy_raw(dst, tmp + off, w.to_u64() * 4u64)
+        row += 1i32
+    }
+    WlHeap.free(tmp)
+    RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, 0u32)
+    rl_fbo_delete(fbo)
+    rl_tex_delete(tex)
+    1i32
+}
+
+@c_fn("capture_surface_rgba")
+pub fn rl_capture_surface_rgba_export(
+    h: u64, s: u64, w: i32, ht: i32, out: u64,
+) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+        RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        rl_capture_surface_rgba_impl(h, s, w, ht, out)
+    }
+    }
+}
+
+fn rl_capture_frame_impl(
+    h: u64, x: i32, y: i32, w: i32, ht: i32, out: u64,
+    cursors: i32, upright: i32,
+) -> i32 needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    if h == 0u64 || out == 0u64 { return 0i32 }
+    let host_w = hostfield_get_WmwlHost_width(h).to_u32().to_i32()
+    let host_h = hostfield_get_WmwlHost_height(h).to_u32().to_i32()
+    let host_transform = hostfield_get_WmwlHost_output_transform(h).to_u32().to_i32()
+    let width = host_w
+    let height = host_h
+    if upright != 0i32 {
+        let (cw, ch) = render_capture_size(host_w, host_h, host_transform)
+        width = cw
+        height = ch
+    }
+    if width <= 0i32 || height <= 0i32 { return 0i32 }
+    let clip = match render_capture_clip(width, height, x, y, w, ht) {
+        .None => return 0i32,
+        .Some(v) => v,
+    }
+    let cx = clip.x
+    let cy = clip.y
+    let cw = clip.w
+    let ch = clip.h
+    if hostfield_get_WmwlHost_gl_ready(h).to_u32() == 0u32 &&
+        rl_gl_init_headless_impl(h) == 0i32 {
+        return 0i32
+    }
+    let tex_box = HostU32Box { value: 0u32 }
+    RenderGl.gen_textures(1i32, mut tex_box)
+    let tex = tex_box.value
+    RenderGl.bind_texture(RL_GL_TEXTURE_2D, tex)
+    RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MIN_FILTER, RL_GL_NEAREST)
+    RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MAG_FILTER, RL_GL_NEAREST)
+    RenderGl.tex_image_2d(
+        RL_GL_TEXTURE_2D, 0i32, RL_GL_RGBA.to_i32(), width, height,
+        0i32, RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, 0u64,
+    )
+    let fbo_box = HostU32Box { value: 0u32 }
+    RenderGl.gen_framebuffers(1i32, mut fbo_box)
+    let fbo = fbo_box.value
+    RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, fbo)
+    RenderGl.framebuffer_texture_2d(
+        RL_GL_FRAMEBUFFER, RL_GL_COLOR_ATTACHMENT0, RL_GL_TEXTURE_2D, tex, 0i32,
+    )
+    if RenderGl.check_framebuffer_status(RL_GL_FRAMEBUFFER) !=
+        RL_GL_FRAMEBUFFER_COMPLETE {
+        RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, 0u32)
+        rl_fbo_delete(fbo)
+        rl_tex_delete(tex)
+        return 0i32
+    }
+    rl_render_output_scene_impl(
+        h, width, height,
+        hostfield_get_WmwlHost_output_x(h).to_u32().to_i32(),
+        hostfield_get_WmwlHost_output_y(h).to_u32().to_i32(),
+        if upright != 0i32 { 0i32 } else { host_transform },
+        RenderBridge.output_scale_of(h),
+        rl_get_mirror(),
+        cursors,
+    )
+    let full = width.to_u64() * 4u64 * height.to_u64()
+    let tmp = rl_malloc_bytes(full)
+    if tmp == 0u64 {
+        RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, 0u32)
+        rl_fbo_delete(fbo)
+        rl_tex_delete(tex)
+        return 0i32
+    }
+    RenderGl.read_pixels(
+        0i32, 0i32, width, height, RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, tmp,
+    )
+    let row = 0i32
+    while row < ch {
+        let off = capture_row_offset(cy + row, height, width * 4i32, false)
+        let dst = out + row.to_u64() * cw.to_u64() * 4u64
+        let src = tmp + off + cx.to_u64() * 4u64
+        RenderLibc.memcpy_raw(dst, src, cw.to_u64() * 4u64)
+        row += 1i32
+    }
+    WlHeap.free(tmp)
+    RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, 0u32)
+    rl_fbo_delete(fbo)
+    rl_tex_delete(tex)
+    1i32
+}
+
+@c_fn("capture_scene_rgba")
+pub fn rl_capture_scene_rgba_export(
+    h: u64, x: i32, y: i32, w: i32, ht: i32, out: u64,
+) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+        RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        rl_capture_frame_impl(
+            h, x, y, w, ht, out, RL_CURSOR_PASS_CLIENT, 0i32,
+        )
+    }
+    }
+}
+
+@c_fn("capture_scene_with_cursor")
+pub fn rl_capture_scene_with_cursor_export(
+    h: u64, x: i32, y: i32, w: i32, ht: i32, out: u64, cursors: i32,
+) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+        RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        rl_capture_frame_impl(h, x, y, w, ht, out, cursors, 1i32)
+    }
+    }
+}
+
+@c_fn("wmwl_capture_rgba")
+pub fn rl_wmwl_capture_rgba_export(
+    handle: u64, x: i32, y: i32, w: i32, ht: i32, out: u64, len: u64,
+) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+        RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        if out == 0u64 || w <= 0i32 || ht <= 0i32 { return 0i32 }
+        let h = RenderBridge.host_of(handle)
+        if h == 0u64 { return 0i32 }
+        let need = w.to_u64() * 4u64 * ht.to_u64()
+        if len < need { return 0i32 }
+        if rl_capture_frame_impl(
+            h, x, y, w, ht, out, RL_CURSOR_PASS_CLIENT, 0i32,
+        ) != 0i32 {
+            1i32
+        } else {
+            0i32
+        }
+    }
+    }
+}
+
+@c_fn("capture_rgba_to_dmabuf")
+pub fn rl_capture_rgba_to_dmabuf_export(
+    h: u64, b: u64, w: i32, ht: i32, rgba: u64,
+) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+        RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        if h == 0u64 || b == 0u64 || rgba == 0u64 || w <= 0i32 || ht <= 0i32 {
+            return 0i32
+        }
+        if hostfield_get_WmwlBuffer_kind(b).to_u32() != RL_WM_BUF_DMABUF ||
+            hostfield_get_WmwlBuffer_w(b).to_u32().to_i32() != w ||
+            hostfield_get_WmwlBuffer_h(b).to_u32().to_i32() != ht {
+            return 0i32
+        }
+        if hostfield_get_WmwlHost_gl_ready(h).to_u32() == 0u32 &&
+            rl_gl_init_headless_impl(h) == 0i32 {
+            return 0i32
+        }
+        rl_set_proj(RenderProjection.empty())
+        let dst = RenderBridge.dmabuf_texture(b)
+        if dst == 0u32 { return 0i32 }
+        let tex_box = HostU32Box { value: 0u32 }
+        RenderGl.gen_textures(1i32, mut tex_box)
+        let tex = tex_box.value
+        RenderGl.bind_texture(RL_GL_TEXTURE_2D, tex)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MIN_FILTER, RL_GL_NEAREST)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MAG_FILTER, RL_GL_NEAREST)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_WRAP_S, RL_GL_CLAMP_TO_EDGE)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_WRAP_T, RL_GL_CLAMP_TO_EDGE)
+        RenderGl.pixel_store_i(RL_GL_UNPACK_ALIGNMENT, 1i32)
+        RenderGl.tex_image_2d(
+            RL_GL_TEXTURE_2D, 0i32, RL_GL_RGBA.to_i32(), w, ht,
+            0i32, RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, rgba,
+        )
+        let fbo_box = HostU32Box { value: 0u32 }
+        RenderGl.gen_framebuffers(1i32, mut fbo_box)
+        let fbo = fbo_box.value
+        RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, fbo)
+        RenderGl.framebuffer_texture_2d(
+            RL_GL_FRAMEBUFFER, RL_GL_COLOR_ATTACHMENT0, RL_GL_TEXTURE_2D, dst, 0i32,
+        )
+        if RenderGl.check_framebuffer_status(RL_GL_FRAMEBUFFER) !=
+            RL_GL_FRAMEBUFFER_COMPLETE {
+            RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, 0u32)
+            rl_fbo_delete(fbo)
+            rl_tex_delete(tex)
+            return 0i32
+        }
+        let save_vp = RenderInt4 { a: 0i32, b: 0i32, c: 0i32, d: 0i32 }
+        RenderGl.get_integer_v(RL_GL_VIEWPORT, mut save_vp)
+        let blend_was = RenderGl.is_enabled(RL_GL_BLEND)
+        let save_w = hostfield_get_WmwlHost_width(h).to_u32().to_i32()
+        let save_h = hostfield_get_WmwlHost_height(h).to_u32().to_i32()
+        let save_gamma = hostfield_get_WmwlHost_gamma_draw_enabled(h).to_u32()
+        hostfield_set_WmwlHost_width(h, host_i32_bits(w))
+        hostfield_set_WmwlHost_height(h, host_i32_bits(ht))
+        hostfield_set_WmwlHost_gamma_draw_enabled(h, 0u64)
+        RenderGl.viewport(0i32, 0i32, w, ht)
+        RenderGl.disable(RL_GL_BLEND)
+        RenderGl.clear_color(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        RenderGl.clear(RL_GL_COLOR_BUFFER_BIT)
+        rl_draw_quad_uv_proj(
+            h, RenderProjection.empty(),
+            0.0f32, ht.to_f32(), w.to_f32(), -ht.to_f32(),
+            tex, RL_WM_DRAW_RGBA.to_i32(),
+            1.0f32, 1.0f32, 1.0f32, 1.0f32,
+            0.0f32, 0.0f32, 1.0f32, 1.0f32,
+            0i32, 0i32, 0i32, 0i32, 0i32,
+        )
+        RenderGl.finish()
+        if blend_was != 0u8 { RenderGl.enable(RL_GL_BLEND) }
+        hostfield_set_WmwlHost_gamma_draw_enabled(
+            h, if save_gamma != 0u32 { 1u64 } else { 0u64 },
+        )
+        hostfield_set_WmwlHost_width(h, host_i32_bits(save_w))
+        hostfield_set_WmwlHost_height(h, host_i32_bits(save_h))
+        RenderGl.viewport(save_vp.a, save_vp.b, save_vp.c, save_vp.d)
+        RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, 0u32)
+        rl_fbo_delete(fbo)
+        rl_tex_delete(tex)
+        1i32
+    }
+    }
+}
+
+fn rl_cursor_tree_textures_ready(s: u64) -> bool needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    if s == 0u64 { return true }
+    let b = RenderBridge.cursor_surface_committed_buffer(s)
+    if b == 0u64 { return true }
+    if hostfield_get_WmwlBuffer_kind(b).to_u32() == RL_WM_BUF_DMABUF {
+        if RenderBridge.dmabuf_texture(b) == 0u32 { return false }
+    } else if rl_buffer_texture(b) == 0u32 {
+        return false
+    }
+    let head = hostfield_addr_WmwlSurface_subsurfaces(s)
+    let link_off = hostfield_addr_WmwlSurface_link_sub(0u64)
+    let link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = ffi_list_read(link, 1u64)
+        if !rl_cursor_tree_textures_ready(link - link_off) { return false }
+        link = next
+    }
+    true
+}
+
+@c_fn("capture_cursor_tree_rgba")
+pub fn rl_capture_cursor_tree_rgba_export(
+    h: u64, root: u64, box_x: i32, box_y: i32,
+    cw: i32, ch: i32, out: u64,
+) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+        RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        if h == 0u64 || root == 0u64 || out == 0u64 || cw <= 0i32 || ch <= 0i32 {
+            return 0i32
+        }
+        if cw > RL_WM_MAX_BUFFER_DIM || ch > RL_WM_MAX_BUFFER_DIM ||
+            cw.to_i64() * ch.to_i64() > RL_WM_MAX_BUFFER_PIXELS {
+            return 0i32
+        }
+        if hostfield_get_WmwlHost_gl_ready(h).to_u32() == 0u32 {
+            if hostfield_get_WmwlHost_host_display(h) != 0u64 { return 0i32 }
+            if rl_gl_init_headless_impl(h) == 0i32 { return 0i32 }
+        }
+        if !rl_cursor_tree_textures_ready(root) { return 0i32 }
+        let save_fbo = RenderInt4 { a: 0i32, b: 0i32, c: 0i32, d: 0i32 }
+        let save_vp = RenderInt4 { a: 0i32, b: 0i32, c: 0i32, d: 0i32 }
+        let save_scissor = RenderInt4 { a: 0i32, b: 0i32, c: 0i32, d: 0i32 }
+        let save_src_rgb = RenderInt4 { a: 0i32, b: 0i32, c: 0i32, d: 0i32 }
+        let save_dst_rgb = RenderInt4 { a: 0i32, b: 0i32, c: 0i32, d: 0i32 }
+        let save_src_a = RenderInt4 { a: 0i32, b: 0i32, c: 0i32, d: 0i32 }
+        let save_dst_a = RenderInt4 { a: 0i32, b: 0i32, c: 0i32, d: 0i32 }
+        let save_active_tex = RenderInt4 { a: 0i32, b: 0i32, c: 0i32, d: 0i32 }
+        let save_pack = RenderInt4 { a: 4i32, b: 0i32, c: 0i32, d: 0i32 }
+        RenderGl.get_integer_v(RL_GL_FRAMEBUFFER_BINDING, mut save_fbo)
+        RenderGl.get_integer_v(RL_GL_VIEWPORT, mut save_vp)
+        RenderGl.get_integer_v(RL_GL_SCISSOR_BOX, mut save_scissor)
+        RenderGl.get_integer_v(RL_GL_BLEND_SRC_RGB, mut save_src_rgb)
+        RenderGl.get_integer_v(RL_GL_BLEND_DST_RGB, mut save_dst_rgb)
+        RenderGl.get_integer_v(RL_GL_BLEND_SRC_ALPHA, mut save_src_a)
+        RenderGl.get_integer_v(RL_GL_BLEND_DST_ALPHA, mut save_dst_a)
+        RenderGl.get_integer_v(RL_GL_ACTIVE_TEXTURE, mut save_active_tex)
+        RenderGl.get_integer_v(RL_GL_PACK_ALIGNMENT, mut save_pack)
+        let scissor_was = RenderGl.is_enabled(RL_GL_SCISSOR_TEST)
+        let blend_was = RenderGl.is_enabled(RL_GL_BLEND)
+        let tex_box = HostU32Box { value: 0u32 }
+        RenderGl.gen_textures(1i32, mut tex_box)
+        let tex = tex_box.value
+        RenderGl.bind_texture(RL_GL_TEXTURE_2D, tex)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MIN_FILTER, RL_GL_NEAREST)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MAG_FILTER, RL_GL_NEAREST)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_WRAP_S, RL_GL_CLAMP_TO_EDGE)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_WRAP_T, RL_GL_CLAMP_TO_EDGE)
+        RenderGl.tex_image_2d(
+            RL_GL_TEXTURE_2D, 0i32, RL_GL_RGBA.to_i32(), cw, ch,
+            0i32, RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, 0u64,
+        )
+        let fbo_box = HostU32Box { value: 0u32 }
+        RenderGl.gen_framebuffers(1i32, mut fbo_box)
+        let fbo = fbo_box.value
+        RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, fbo)
+        RenderGl.framebuffer_texture_2d(
+            RL_GL_FRAMEBUFFER, RL_GL_COLOR_ATTACHMENT0, RL_GL_TEXTURE_2D, tex, 0i32,
+        )
+        let ok = RenderGl.check_framebuffer_status(RL_GL_FRAMEBUFFER) ==
+            RL_GL_FRAMEBUFFER_COMPLETE
+        let tmp = if ok { rl_malloc_bytes(cw.to_u64() * ch.to_u64() * 4u64) } else { 0u64 }
+        if tmp == 0u64 { ok = false }
+        if ok {
+            let save_proj = rl_get_proj()
+            rl_set_proj(RenderProjection.empty())
+            let save_w = hostfield_get_WmwlHost_width(h).to_u32().to_i32()
+            let save_h = hostfield_get_WmwlHost_height(h).to_u32().to_i32()
+            let save_gamma = hostfield_get_WmwlHost_gamma_draw_enabled(h).to_u32()
+            hostfield_set_WmwlHost_width(h, host_i32_bits(cw))
+            hostfield_set_WmwlHost_height(h, host_i32_bits(ch))
+            hostfield_set_WmwlHost_gamma_draw_enabled(h, 0u64)
+            RenderGl.viewport(0i32, 0i32, cw, ch)
+            RenderGl.disable(RL_GL_SCISSOR_TEST)
+            RenderGl.enable(RL_GL_BLEND)
+            RenderGl.blend_func(RL_GL_ONE, RL_GL_ONE_MINUS_SRC_ALPHA)
+            RenderGl.clear_color(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+            RenderGl.clear(RL_GL_COLOR_BUFFER_BIT)
+            rl_draw_cursor_surface_tree(
+                h, RenderProjection.empty(), root,
+                -(box_x.to_f64()), -(box_y.to_f64()),
+            )
+            RenderGl.pixel_store_i(RL_GL_PACK_ALIGNMENT, 1i32)
+            RenderGl.read_pixels(
+                0i32, 0i32, cw, ch, RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, tmp,
+            )
+            let row = 0i32
+            while row < ch {
+                let off = capture_row_offset(row, ch, cw * 4i32, false)
+                let dst = out + row.to_u64() * cw.to_u64() * 4u64
+                RenderLibc.memcpy_raw(dst, tmp + off, cw.to_u64() * 4u64)
+                row += 1i32
+            }
+            hostfield_set_WmwlHost_gamma_draw_enabled(
+                h, if save_gamma != 0u32 { 1u64 } else { 0u64 },
+            )
+            hostfield_set_WmwlHost_width(h, host_i32_bits(save_w))
+            hostfield_set_WmwlHost_height(h, host_i32_bits(save_h))
+            rl_set_proj(save_proj)
+        }
+        if tmp != 0u64 { WlHeap.free(tmp) }
+        RenderGl.bind_framebuffer(
+            RL_GL_FRAMEBUFFER, save_fbo.a.to_u32(),
+        )
+        rl_fbo_delete(fbo)
+        rl_tex_delete(tex)
+        RenderGl.viewport(save_vp.a, save_vp.b, save_vp.c, save_vp.d)
+        RenderGl.scissor(
+            save_scissor.a, save_scissor.b, save_scissor.c, save_scissor.d,
+        )
+        if scissor_was != 0u8 {
+            RenderGl.enable(RL_GL_SCISSOR_TEST)
+        } else {
+            RenderGl.disable(RL_GL_SCISSOR_TEST)
+        }
+        RenderGl.blend_func_separate(
+            save_src_rgb.a.to_u32(), save_dst_rgb.a.to_u32(),
+            save_src_a.a.to_u32(), save_dst_a.a.to_u32(),
+        )
+        if blend_was != 0u8 {
+            RenderGl.enable(RL_GL_BLEND)
+        } else {
+            RenderGl.disable(RL_GL_BLEND)
+        }
+        RenderGl.active_texture(save_active_tex.a.to_u32())
+        RenderGl.pixel_store_i(RL_GL_PACK_ALIGNMENT, save_pack.a)
+        if ok { 1i32 } else { 0i32 }
+    }
+    }
+}

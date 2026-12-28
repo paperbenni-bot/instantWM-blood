@@ -1,0 +1,831 @@
+namespace instantwm
+
+// wl_touch delivery state and policy shared by backend/wayland/touch/touch_host.blood and
+// the finite verification models. The FFI host keeps live wl_resource/
+// wl_client pointers, wl_lists, pointer emulation emission, coordinate
+// conversion and wire sends.
+// Blood owns the per-contact slot table, focus-lock surface ids, native vs
+// pointer-emulation selection, WM pending ring/verdict transitions, pseudo
+// release codes, cancellation/teardown transitions and version checks.
+
+pub const TOUCH_MAX_POINTS: u32 = 16u32
+pub const TOUCH_PENDING_CAP: u32 = 64u32
+
+pub const TOUCH_MODE_NONE: u32 = 0u32
+pub const TOUCH_MODE_NATIVE: u32 = 1u32
+pub const TOUCH_MODE_EMULATE: u32 = 2u32
+
+pub const TOUCH_CLAIM_NONE: i32 = 0i32
+pub const TOUCH_CLAIM_CONSUMED: i32 = 1i32
+pub const TOUCH_CLAIM_CAPTURED: i32 = 2i32
+
+pub const TOUCH_ACT_NONE: u32 = 0u32
+pub const TOUCH_ACT_MARK_DIRTY: u32 = 1u32
+pub const TOUCH_ACT_DELIVER_DOWN: u32 = 2u32
+pub const TOUCH_ACT_SEND_MOTION: u32 = 4u32
+pub const TOUCH_ACT_SEND_UP: u32 = 8u32
+pub const TOUCH_ACT_PSEUDO_MOTION: u32 = 16u32
+pub const TOUCH_ACT_PSEUDO_RELEASE: u32 = 32u32
+pub const TOUCH_ACT_RING_FULL: u32 = 64u32
+
+pub const TOUCH_SLOT_ACTION_NONE: u32 = 0u32
+pub const TOUCH_SLOT_ACTION_EMULATE_UP: u32 = 1u32
+pub const TOUCH_SLOT_ACTION_PSEUDO_RELEASE: u32 = 2u32
+pub const TOUCH_SLOT_ACTION_CANCEL_CLIENT: u32 = 4u32
+
+pub const TOUCH_RELEASE_UP_CODE: u32 = 251u32
+pub const TOUCH_RELEASE_CANCEL_CODE: u32 = 252u32
+pub const TOUCH_SHAPE_MIN_VERSION: u32 = 6u32
+pub const WM_TOUCH_PENDING_LAYER: u32 = 16u32
+
+// Mirrors TouchPointState in wayland_host.h. The surface id is captured at
+// down and used for the lifetime of the contact (focus lock). Coordinates are
+// global doubles; the C host retains local conversion and event coordinate
+// casts. pointer_emulated records native wl_touch vs pointer fallback.
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct TouchPointState {
+    pub active: i32,
+    pub id: i32,
+    pub surface_id: u32,
+    pub x: f64,
+    pub y: f64,
+    pub pointer_emulated: i32,
+    pub time: u32,
+    pub pending: i32,
+    pub wm_claimed: i32,
+    pub delivered: i32,
+    pub cancelled: i32,
+    pub ended: i32,
+    pub motion_seen: i32,
+    pub down_x: f64,
+    pub down_y: f64,
+    pub down_time: u32,
+    pub down_serial: u32,
+    pub up_time: u32,
+    pub win: u32,
+}
+
+pub fn TouchPointState.empty() -> TouchPointState {
+    TouchPointState {
+        active: 0i32, id: 0i32, surface_id: 0u32, x: 0.0, y: 0.0,
+        pointer_emulated: 0i32, time: 0u32, pending: 0i32,
+        wm_claimed: 0i32, delivered: 0i32, cancelled: 0i32, ended: 0i32,
+        motion_seen: 0i32, down_x: 0.0, down_y: 0.0, down_time: 0u32,
+        down_serial: 0u32, up_time: 0u32, win: 0u32,
+    }
+}
+
+// Mirrors TouchPendingEntry / WmwlTouchPending in wayland_host.h. `slot`
+// carries the touch id (historic field name); x/y are truncated global ints.
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct TouchPendingEntry {
+    pub slot: i32,
+    pub x: i32,
+    pub y: i32,
+    pub win: u32,
+    pub flags: u32,
+}
+
+pub fn TouchPendingEntry.zero() -> TouchPendingEntry {
+    TouchPendingEntry { slot: 0i32, x: 0i32, y: 0i32, win: 0u32, flags: 0u32 }
+}
+
+// Mirrors TouchDeliveryState in wayland_host.h.
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct TouchDeliveryState {
+    pub wm_mode: u32,
+    pub pending_head: u32,
+    pub pending_tail: u32,
+    pub pad: u32,
+    pub points: [TouchPointState; 16],
+    pub pending: [TouchPendingEntry; 64],
+}
+
+pub fn TouchDeliveryState.empty() -> TouchDeliveryState {
+    TouchDeliveryState {
+        wm_mode: 0u32, pending_head: 0u32, pending_tail: 0u32, pad: 0u32,
+        points: [TouchPointState.empty(); 16],
+        pending: [TouchPendingEntry.zero(); 64],
+    }
+}
+
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct TouchDecision {
+    pub action: u32,
+    pub mode: u32,
+    pub slot: i32,
+    pub result: u32,
+    pub code: u32,
+    pub pad: u32,
+}
+
+pub fn TouchDecision.none() -> TouchDecision {
+    TouchDecision {
+        action: TOUCH_ACT_NONE, mode: TOUCH_MODE_NONE, slot: -1i32,
+        result: 0u32, code: 0u32, pad: 0u32,
+    }
+}
+
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct TouchPendingDecision {
+    pub ok: u32,
+    pub slot: i32,
+    pub x: i32,
+    pub y: i32,
+    pub win: u32,
+    pub flags: u32,
+}
+
+pub fn TouchPendingDecision.none() -> TouchPendingDecision {
+    TouchPendingDecision {
+        ok: 0u32, slot: 0i32, x: 0i32, y: 0i32, win: 0u32, flags: 0u32,
+    }
+}
+
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct TouchSlotAction {
+    pub slot: i32,
+    pub action: u32,
+    pub code: u32,
+    pub surface_id: u32,
+    pub win: u32,
+}
+
+pub fn TouchSlotAction.none() -> TouchSlotAction {
+    TouchSlotAction {
+        slot: -1i32, action: TOUCH_SLOT_ACTION_NONE,
+        code: 0u32, surface_id: 0u32, win: 0u32,
+    }
+}
+
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct TouchBatchDecision {
+    pub count: u32,
+    pub touched: u32,
+    pub cancel_all: u32,
+    pub pad: u32,
+    pub actions: [TouchSlotAction; 16],
+}
+
+pub fn TouchBatchDecision.none() -> TouchBatchDecision {
+    TouchBatchDecision {
+        count: 0u32, touched: 0u32, cancel_all: 0u32, pad: 0u32,
+        actions: [TouchSlotAction.none(); 16],
+    }
+}
+
+@derive(std.Copy, std.Eq)
+pub struct TouchDownInput {
+    pub id: i32,
+    pub time: u32,
+    pub x: f64,
+    pub y: f64,
+    pub ix: i32,
+    pub iy: i32,
+    pub serial: u32,
+    pub surface_id: u32,
+    pub win: u32,
+    pub target_live: bool,
+    pub has_native: bool,
+    pub over_border: bool,
+    pub bar_hit: bool,
+    pub layer_target: bool,
+    pub auto_client: bool,
+}
+
+fn touch_point_cap(point_cap: u32) -> u32 {
+    if point_cap < TOUCH_MAX_POINTS { point_cap } else { TOUCH_MAX_POINTS }
+}
+
+fn touch_ring_cap(ring_cap: u32) -> u32 {
+    if ring_cap < TOUCH_PENDING_CAP { ring_cap } else { TOUCH_PENDING_CAP }
+}
+
+pub fn touch_select_mode(has_native: bool) -> u32 {
+    if has_native { TOUCH_MODE_NATIVE } else { TOUCH_MODE_EMULATE }
+}
+
+pub fn touch_shape_version_ok(version: u32) -> bool {
+    version >= TOUCH_SHAPE_MIN_VERSION
+}
+
+pub fn touch_point_frame_eligible(point: TouchPointState) -> bool {
+    point.active != 0i32 && point.delivered != 0i32 &&
+        point.pending == 0i32 && point.wm_claimed == TOUCH_CLAIM_NONE
+}
+
+pub fn touch_find_index(state: TouchDeliveryState, id: i32, point_cap: u32) -> i32 {
+    let cap = touch_point_cap(point_cap)
+    let i: u32 = 0u32
+    while i < cap {
+        let pt = state.points[i.to_u64()]
+        if pt.active != 0i32 && pt.id == id { return i.to_i32() }
+        i += 1u32
+    }
+    -1i32
+}
+
+fn touch_batch_clear(mut out: TouchBatchDecision) {
+    out.count = 0u32
+    out.touched = 0u32
+    out.cancel_all = 0u32
+    out.pad = 0u32
+    let i: u32 = 0u32
+    while i < TOUCH_MAX_POINTS {
+        out.actions[i.to_u64()] = TouchSlotAction.none()
+        i += 1u32
+    }
+}
+
+fn touch_batch_add(
+    mut out: TouchBatchDecision, slot: i32, action: u32, code: u32,
+    surface_id: u32, win: u32,
+) {
+    if out.count < TOUCH_MAX_POINTS {
+        out.actions[out.count.to_u64()] = TouchSlotAction {
+            slot: slot, action: action, code: code,
+            surface_id: surface_id, win: win,
+        }
+        out.count = out.count + 1u32
+    }
+}
+
+fn touch_push_pending(
+    mut state: TouchDeliveryState, slot_id: i32, x: i32, y: i32,
+    win: u32, flags: u32, ring_cap: u32,
+) -> bool {
+    let cap = touch_ring_cap(ring_cap)
+    if cap == 0u32 { return false }
+    if state.pending_head >= cap || state.pending_tail >= cap { return false }
+    let next = (state.pending_head + 1u32) % cap
+    if next == state.pending_tail { return false }
+    state.pending[state.pending_head.to_u64()] = TouchPendingEntry {
+        slot: slot_id, x: x, y: y, win: win, flags: flags,
+    }
+    state.pending_head = next
+    true
+}
+
+// Enable/disable WM deferred touch mode. Disabling clears the pending ring
+// indices but leaves live point state (matching the host's mode teardown).
+pub fn touch_enable_transition(mut state: TouchDeliveryState, on: bool) {
+    state.wm_mode = if on { 1u32 } else { 0u32 }
+    if !on {
+        state.pending_head = 0u32
+        state.pending_tail = 0u32
+    }
+}
+
+// Allocate or reuse the slot for id and apply a down. In WM mode, non-auto
+// contacts wait in the pending ring until a verdict; a full ring drops the
+// new contact instead of leaving an unqueued pending point (ring-full fix).
+pub fn touch_down_transition(
+    mut state: TouchDeliveryState, input: TouchDownInput,
+    point_cap: u32, ring_cap: u32, mut out: TouchDecision,
+) {
+    out.action = TOUCH_ACT_NONE
+    out.mode = TOUCH_MODE_NONE
+    out.slot = -1i32
+    out.result = 0u32
+    out.code = 0u32
+    out.pad = 0u32
+    let cap = touch_point_cap(point_cap)
+    let slot = touch_find_index(state, input.id, cap)
+    if slot < 0i32 {
+        let i: u32 = 0u32
+        while i < cap {
+            if state.points[i.to_u64()].active == 0i32 {
+                slot = i.to_i32()
+                break
+            }
+            i += 1u32
+        }
+    }
+    if slot < 0i32 { return }
+    out.slot = slot
+    out.result = 1u32
+    let idx = slot.to_u32().to_u64()
+    let pt = TouchPointState {
+        active: 1i32, id: input.id, surface_id: input.surface_id,
+        x: input.x, y: input.y, pointer_emulated: 0i32, time: input.time,
+        pending: 0i32, wm_claimed: TOUCH_CLAIM_NONE, delivered: 0i32,
+        cancelled: 0i32, ended: 0i32, motion_seen: 0i32,
+        down_x: input.x, down_y: input.y, down_time: input.time,
+        down_serial: input.serial, up_time: 0u32, win: input.win,
+    }
+    state.points[idx] = pt
+
+    if state.wm_mode == 0u32 {
+        if !input.target_live {
+            out.action = TOUCH_ACT_MARK_DIRTY
+            return
+        }
+        let mode = touch_select_mode(input.has_native)
+        out.mode = mode
+        pt.pointer_emulated = if mode == TOUCH_MODE_EMULATE { 1i32 } else { 0i32 }
+        pt.delivered = 1i32
+        state.points[idx] = pt
+        out.action = TOUCH_ACT_MARK_DIRTY | TOUCH_ACT_DELIVER_DOWN
+        return
+    }
+
+    let flags = 0u32
+    if input.over_border { flags = flags | WM_TOUCH_PENDING_OVER_BORDER }
+    if input.bar_hit { flags = flags | WM_TOUCH_PENDING_BAR }
+    if input.layer_target { flags = flags | WM_TOUCH_PENDING_LAYER }
+    if input.auto_client { flags = flags | WM_TOUCH_PENDING_AUTO_DELIVER }
+
+    if input.auto_client {
+        let pushed = touch_push_pending(
+            mut state, input.id, input.ix, input.iy, input.win, flags, ring_cap,
+        )
+        let action = TOUCH_ACT_MARK_DIRTY
+        if !pushed { action = action | TOUCH_ACT_RING_FULL }
+        if input.target_live {
+            let mode = touch_select_mode(input.has_native)
+            pt.pointer_emulated = if mode == TOUCH_MODE_EMULATE { 1i32 } else { 0i32 }
+            pt.delivered = 1i32
+            state.points[idx] = pt
+            out.mode = mode
+            action = action | TOUCH_ACT_DELIVER_DOWN
+        }
+        out.action = action
+        return
+    }
+
+    let pushed = touch_push_pending(
+        mut state, input.id, input.ix, input.iy, input.win, flags, ring_cap,
+    )
+    if pushed {
+        pt.pending = 1i32
+        state.points[idx] = pt
+        out.action = TOUCH_ACT_MARK_DIRTY
+    } else {
+        pt.active = 0i32
+        pt.pending = 0i32
+        state.points[idx] = pt
+        out.action = TOUCH_ACT_MARK_DIRTY | TOUCH_ACT_RING_FULL
+    }
+}
+
+// Motion updates the stored contact position/time and returns the delivery
+// action. Pending contacts only record the motion; captured WM contacts emit
+// pseudo pointer motion; delivered contacts send native/emulated motion only
+// while the locked focus surface is still live.
+pub fn touch_motion_transition(
+    mut state: TouchDeliveryState, id: i32, time: u32,
+    x: f64, y: f64, surface_live: bool, point_cap: u32, mut out: TouchDecision,
+) {
+    out.action = TOUCH_ACT_NONE
+    out.mode = TOUCH_MODE_NONE
+    out.slot = -1i32
+    out.result = 0u32
+    out.code = 0u32
+    out.pad = 0u32
+    let cap = touch_point_cap(point_cap)
+    let slot = touch_find_index(state, id, cap)
+    if slot < 0i32 { return }
+    let idx = slot.to_u32().to_u64()
+    out.slot = slot
+    out.result = 1u32
+    let pt = state.points[idx]
+    if pt.pending != 0i32 {
+        pt.x = x
+        pt.y = y
+        pt.time = time
+        pt.motion_seen = 1i32
+        state.points[idx] = pt
+        return
+    }
+    if pt.wm_claimed != TOUCH_CLAIM_NONE {
+        pt.x = x
+        pt.y = y
+        pt.time = time
+        state.points[idx] = pt
+        if pt.wm_claimed == TOUCH_CLAIM_CAPTURED {
+            out.action = TOUCH_ACT_PSEUDO_MOTION | TOUCH_ACT_MARK_DIRTY
+        }
+        return
+    }
+    pt.x = x
+    pt.y = y
+    pt.time = time
+    pt.motion_seen = 1i32
+    state.points[idx] = pt
+    if !surface_live { return }
+    out.mode = if pt.pointer_emulated != 0i32 {
+        TOUCH_MODE_EMULATE
+    } else {
+        TOUCH_MODE_NATIVE
+    }
+    out.action = TOUCH_ACT_SEND_MOTION | TOUCH_ACT_MARK_DIRTY
+}
+
+// Up finishes a contact. A pending contact records ended/up_time (keeping the
+// last motion time for the deferred motion); claimed contacts finish with the
+// 251 pseudo release when captured; delivered contacts send up while their
+// focus surface is live.
+pub fn touch_up_transition(
+    mut state: TouchDeliveryState, id: i32, time: u32,
+    surface_live: bool, point_cap: u32, mut out: TouchDecision,
+) {
+    out.action = TOUCH_ACT_NONE
+    out.mode = TOUCH_MODE_NONE
+    out.slot = -1i32
+    out.result = 0u32
+    out.code = 0u32
+    out.pad = 0u32
+    let cap = touch_point_cap(point_cap)
+    let slot = touch_find_index(state, id, cap)
+    if slot < 0i32 { return }
+    let idx = slot.to_u32().to_u64()
+    out.slot = slot
+    out.result = 1u32
+    let pt = state.points[idx]
+    if pt.pending != 0i32 {
+        pt.ended = 1i32
+        pt.up_time = time
+        state.points[idx] = pt
+        return
+    }
+    if pt.wm_claimed != TOUCH_CLAIM_NONE {
+        if pt.wm_claimed == TOUCH_CLAIM_CAPTURED {
+            out.action = TOUCH_ACT_PSEUDO_RELEASE | TOUCH_ACT_MARK_DIRTY
+            out.code = TOUCH_RELEASE_UP_CODE
+        } else {
+            out.action = TOUCH_ACT_MARK_DIRTY
+        }
+        pt.active = 0i32
+        state.points[idx] = pt
+        return
+    }
+    let action = TOUCH_ACT_MARK_DIRTY
+    if surface_live {
+        out.mode = if pt.pointer_emulated != 0i32 {
+            TOUCH_MODE_EMULATE
+        } else {
+            TOUCH_MODE_NATIVE
+        }
+        action = action | TOUCH_ACT_SEND_UP
+    }
+    pt.active = 0i32
+    state.points[idx] = pt
+    out.action = action
+}
+
+// Pending verdict: outcome <= 0 delivers (native or emulated), 1 consumes,
+// >=2 captures as a WM gesture. The retained last motion position/time is
+// delivered before any deferred up.
+pub fn touch_verdict_transition(
+    mut state: TouchDeliveryState, id: i32, outcome: i32,
+    target_live: bool, has_native: bool, point_cap: u32, mut out: TouchDecision,
+) -> u32 {
+    out.action = TOUCH_ACT_NONE
+    out.mode = TOUCH_MODE_NONE
+    out.slot = -1i32
+    out.result = 0u32
+    out.code = 0u32
+    out.pad = 0u32
+    let cap = touch_point_cap(point_cap)
+    let slot = touch_find_index(state, id, cap)
+    if slot < 0i32 { return 0u32 }
+    let idx = slot.to_u32().to_u64()
+    let pt = state.points[idx]
+    if pt.pending == 0i32 { return 0u32 }
+    pt.pending = 0i32
+    out.slot = slot
+    out.result = 1u32
+
+    if outcome <= 0i32 {
+        if pt.cancelled != 0i32 || pt.surface_id == 0u32 || !target_live {
+            pt.active = 0i32
+            state.points[idx] = pt
+            out.action = TOUCH_ACT_MARK_DIRTY
+            return 1u32
+        }
+        let mode = touch_select_mode(has_native)
+        pt.pointer_emulated = if mode == TOUCH_MODE_EMULATE { 1i32 } else { 0i32 }
+        pt.delivered = 1i32
+        let action = TOUCH_ACT_MARK_DIRTY | TOUCH_ACT_DELIVER_DOWN
+        if pt.motion_seen != 0i32 { action = action | TOUCH_ACT_SEND_MOTION }
+        if pt.ended != 0i32 {
+            action = action | TOUCH_ACT_SEND_UP
+            pt.active = 0i32
+        }
+        state.points[idx] = pt
+        out.action = action
+        out.mode = mode
+        return 1u32
+    }
+
+    pt.wm_claimed = if outcome >= 2i32 {
+        TOUCH_CLAIM_CAPTURED
+    } else {
+        TOUCH_CLAIM_CONSUMED
+    }
+    if pt.cancelled != 0i32 {
+        if pt.wm_claimed == TOUCH_CLAIM_CAPTURED {
+            out.action = TOUCH_ACT_MARK_DIRTY | TOUCH_ACT_PSEUDO_RELEASE
+            out.code = TOUCH_RELEASE_CANCEL_CODE
+        } else {
+            out.action = TOUCH_ACT_MARK_DIRTY
+        }
+        pt.active = 0i32
+    } else if pt.ended != 0i32 {
+        if pt.wm_claimed == TOUCH_CLAIM_CAPTURED {
+            out.action = TOUCH_ACT_MARK_DIRTY | TOUCH_ACT_PSEUDO_RELEASE
+            out.code = TOUCH_RELEASE_UP_CODE
+        } else {
+            out.action = TOUCH_ACT_MARK_DIRTY
+        }
+        pt.active = 0i32
+    } else {
+        out.action = TOUCH_ACT_MARK_DIRTY
+    }
+    state.points[idx] = pt
+    1u32
+}
+
+// Pop the head pending entry matching win. A mismatched head blocks the ring
+// (head-of-line) and leaves state unchanged. The OTHER_CLAIMED bit reports any
+// other active claimed contact (consumed or captured).
+pub fn touch_pending_take_transition(
+    mut state: TouchDeliveryState, win: u32,
+    point_cap: u32, ring_cap: u32, mut out: TouchPendingDecision,
+) -> u32 {
+    out.ok = 0u32
+    out.slot = 0i32
+    out.x = 0i32
+    out.y = 0i32
+    out.win = 0u32
+    out.flags = 0u32
+    let rcap = touch_ring_cap(ring_cap)
+    if rcap == 0u32 { return 0u32 }
+    if state.pending_head >= rcap || state.pending_tail >= rcap { return 0u32 }
+    if state.pending_head == state.pending_tail { return 0u32 }
+    let tail = state.pending_tail
+    let p = state.pending[tail.to_u64()]
+    if p.win != win { return 0u32 }
+    state.pending_tail = (tail + 1u32) % rcap
+    let flags = p.flags
+    let cap = touch_point_cap(point_cap)
+    let i: u32 = 0u32
+    while i < cap {
+        let pt = state.points[i.to_u64()]
+        if pt.active != 0i32 && pt.id != p.slot &&
+            pt.wm_claimed != TOUCH_CLAIM_NONE {
+            flags = flags | WM_TOUCH_PENDING_OTHER_CLAIMED
+            break
+        }
+        i += 1u32
+    }
+    out.ok = 1u32
+    out.slot = p.slot
+    out.x = p.x
+    out.y = p.y
+    out.win = p.win
+    out.flags = flags
+    1u32
+}
+
+// Cancel all contacts: pending points are marked cancelled for the verdict;
+// captured points emit the 252 pseudo release; delivered points emulate a
+// pointer up and collect cancel targets. Legacy mode cancels every touch
+// resource; WM mode only clients that had a delivered contact.
+pub fn touch_cancel_transition(
+    mut state: TouchDeliveryState, point_cap: u32, mut out: TouchBatchDecision,
+) {
+    touch_batch_clear(mut out)
+    if state.wm_mode == 0u32 { out.cancel_all = 1u32 }
+    let cap = touch_point_cap(point_cap)
+    let i: u32 = 0u32
+    while i < cap {
+        let idx = i.to_u64()
+        let pt = state.points[idx]
+        if pt.active == 0i32 { i += 1u32; continue }
+        if pt.pending != 0i32 {
+            pt.cancelled = 1i32
+            state.points[idx] = pt
+            i += 1u32
+            continue
+        }
+        if pt.wm_claimed != TOUCH_CLAIM_NONE {
+            if pt.wm_claimed == TOUCH_CLAIM_CAPTURED {
+                touch_batch_add(
+                    mut out, i.to_i32(), TOUCH_SLOT_ACTION_PSEUDO_RELEASE,
+                    TOUCH_RELEASE_CANCEL_CODE, pt.surface_id, pt.win,
+                )
+            }
+            pt.active = 0i32
+            state.points[idx] = pt
+            i += 1u32
+            continue
+        }
+        let bits = TOUCH_SLOT_ACTION_CANCEL_CLIENT
+        if pt.pointer_emulated != 0i32 {
+            bits = bits | TOUCH_SLOT_ACTION_EMULATE_UP
+        }
+        touch_batch_add(
+            mut out, i.to_i32(), bits, 0u32, pt.surface_id, pt.win,
+        )
+        pt.active = 0i32
+        state.points[idx] = pt
+        i += 1u32
+    }
+}
+
+// A wl_surface disappeared: pending contacts lose their surface id and become
+// cancelled; claimed captured contacts emit 252; delivered contacts emulate
+// up and the destroyed surface's client is cancelled once.
+pub fn touch_surface_gone_transition(
+    mut state: TouchDeliveryState, surface_id: u32,
+    point_cap: u32, mut out: TouchBatchDecision,
+) {
+    touch_batch_clear(mut out)
+    let cap = touch_point_cap(point_cap)
+    let i: u32 = 0u32
+    while i < cap {
+        let idx = i.to_u64()
+        let pt = state.points[idx]
+        if pt.active == 0i32 || pt.surface_id != surface_id {
+            i += 1u32
+            continue
+        }
+        if pt.pending != 0i32 {
+            pt.surface_id = 0u32
+            pt.cancelled = 1i32
+            state.points[idx] = pt
+            i += 1u32
+            continue
+        }
+        if pt.wm_claimed != TOUCH_CLAIM_NONE {
+            if pt.wm_claimed == TOUCH_CLAIM_CAPTURED {
+                touch_batch_add(
+                    mut out, i.to_i32(), TOUCH_SLOT_ACTION_PSEUDO_RELEASE,
+                    TOUCH_RELEASE_CANCEL_CODE, pt.surface_id, pt.win,
+                )
+            }
+            pt.active = 0i32
+            state.points[idx] = pt
+            i += 1u32
+            continue
+        }
+        out.touched = 1u32
+        let bits = TOUCH_SLOT_ACTION_CANCEL_CLIENT
+        if pt.pointer_emulated != 0i32 {
+            bits = bits | TOUCH_SLOT_ACTION_EMULATE_UP
+            pt.pointer_emulated = 0i32
+        }
+        touch_batch_add(
+            mut out, i.to_i32(), bits, 0u32, pt.surface_id, pt.win,
+        )
+        pt.active = 0i32
+        state.points[idx] = pt
+        i += 1u32
+    }
+}
+
+// Session-lock reset: pending points become cancelled; captured contacts emit
+// 252; emulated delivered contacts release their pointer button; every
+// non-pending contact is dropped (the lock already sent wl_touch.cancel).
+pub fn touch_lock_reset_transition(
+    mut state: TouchDeliveryState, point_cap: u32, mut out: TouchBatchDecision,
+) {
+    touch_batch_clear(mut out)
+    let cap = touch_point_cap(point_cap)
+    let i: u32 = 0u32
+    while i < cap {
+        let idx = i.to_u64()
+        let pt = state.points[idx]
+        if pt.active == 0i32 { i += 1u32; continue }
+        if pt.pending != 0i32 {
+            pt.cancelled = 1i32
+            state.points[idx] = pt
+            i += 1u32
+            continue
+        }
+        if pt.wm_claimed != TOUCH_CLAIM_NONE {
+            if pt.wm_claimed == TOUCH_CLAIM_CAPTURED {
+                touch_batch_add(
+                    mut out, i.to_i32(), TOUCH_SLOT_ACTION_PSEUDO_RELEASE,
+                    TOUCH_RELEASE_CANCEL_CODE, pt.surface_id, pt.win,
+                )
+            }
+            pt.active = 0i32
+            state.points[idx] = pt
+            i += 1u32
+            continue
+        }
+        if pt.pointer_emulated != 0i32 {
+            touch_batch_add(
+                mut out, i.to_i32(), TOUCH_SLOT_ACTION_EMULATE_UP,
+                0u32, pt.surface_id, pt.win,
+            )
+        }
+        pt.active = 0i32
+        state.points[idx] = pt
+        i += 1u32
+    }
+}
+
+@c_fn("wmwl_touch_enable_step")
+pub fn touch_enable_step_host(mut state: TouchDeliveryState, on: u32) {
+    touch_enable_transition(mut state, on != 0u32)
+}
+
+@c_fn("wmwl_touch_find_slot")
+pub fn touch_find_slot_host(state: TouchDeliveryState, id: i32, point_cap: u32) -> i32 {
+    touch_find_index(state, id, point_cap)
+}
+
+@c_fn("wmwl_touch_down_step")
+pub fn touch_down_step_host(
+    mut state: TouchDeliveryState,
+    id: i32, time: u32, x: f64, y: f64, ix: i32, iy: i32,
+    serial: u32, surface_id: u32, win: u32,
+    target_live: u32, has_native: u32, over_border: u32, bar_hit: u32,
+    layer_target: u32, auto_client: u32, point_cap: u32, ring_cap: u32,
+    mut out: TouchDecision,
+) {
+    let input = TouchDownInput {
+        id: id, time: time, x: x, y: y, ix: ix, iy: iy, serial: serial,
+        surface_id: surface_id, win: win,
+        target_live: target_live != 0u32, has_native: has_native != 0u32,
+        over_border: over_border != 0u32, bar_hit: bar_hit != 0u32,
+        layer_target: layer_target != 0u32, auto_client: auto_client != 0u32,
+    }
+    touch_down_transition(mut state, input, point_cap, ring_cap, mut out)
+}
+
+@c_fn("wmwl_touch_motion_step")
+pub fn touch_motion_step_host(
+    mut state: TouchDeliveryState, id: i32, time: u32, x: f64, y: f64,
+    surface_live: u32, point_cap: u32, mut out: TouchDecision,
+) {
+    touch_motion_transition(
+        mut state, id, time, x, y, surface_live != 0u32, point_cap, mut out,
+    )
+}
+
+@c_fn("wmwl_touch_up_step")
+pub fn touch_up_step_host(
+    mut state: TouchDeliveryState, id: i32, time: u32, surface_live: u32,
+    point_cap: u32, mut out: TouchDecision,
+) {
+    touch_up_transition(
+        mut state, id, time, surface_live != 0u32, point_cap, mut out,
+    )
+}
+
+@c_fn("wmwl_touch_verdict_step")
+pub fn touch_verdict_step_host(
+    mut state: TouchDeliveryState, id: i32, outcome: i32,
+    target_live: u32, has_native: u32, point_cap: u32, mut out: TouchDecision,
+) -> u32 {
+    touch_verdict_transition(
+        mut state, id, outcome, target_live != 0u32,
+        has_native != 0u32, point_cap, mut out,
+    )
+}
+
+@c_fn("wmwl_touch_pending_take_step")
+pub fn touch_pending_take_step_host(
+    mut state: TouchDeliveryState, win: u32, point_cap: u32, ring_cap: u32,
+    mut out: TouchPendingDecision,
+) -> u32 {
+    touch_pending_take_transition(
+        mut state, win, point_cap, ring_cap, mut out,
+    )
+}
+
+@c_fn("wmwl_touch_cancel_step")
+pub fn touch_cancel_step_host(
+    mut state: TouchDeliveryState, point_cap: u32, mut out: TouchBatchDecision,
+) {
+    touch_cancel_transition(mut state, point_cap, mut out)
+}
+
+@c_fn("wmwl_touch_surface_gone_step")
+pub fn touch_surface_gone_step_host(
+    mut state: TouchDeliveryState, surface_id: u32, point_cap: u32,
+    mut out: TouchBatchDecision,
+) {
+    touch_surface_gone_transition(mut state, surface_id, point_cap, mut out)
+}
+
+@c_fn("wmwl_touch_lock_reset_step")
+pub fn touch_lock_reset_step_host(
+    mut state: TouchDeliveryState, point_cap: u32, mut out: TouchBatchDecision,
+) {
+    touch_lock_reset_transition(mut state, point_cap, mut out)
+}
+
+@c_fn("wmwl_touch_frame_eligible")
+pub fn touch_frame_eligible_host(point: TouchPointState) -> u32 {
+    if touch_point_frame_eligible(point) { 1u32 } else { 0u32 }
+}
+
+@c_fn("wmwl_touch_shape_version_ok")
+pub fn touch_shape_version_ok_host(version: u32) -> u32 {
+    if touch_shape_version_ok(version) { 1u32 } else { 0u32 }
+}

@@ -1,0 +1,703 @@
+namespace instantwm
+
+// xdg_popup placement/configure/dismissal, popup tree queries and popup request lifecycle (shared state/helpers live in xdg_host.blood).
+
+// ---------------------------------------------------------------------------
+// Popup placement, configure and dismissal
+// ---------------------------------------------------------------------------
+
+fn xdh_popup_place_impl(s: u64) needs { HostFieldAccessors } {
+    if s == 0u64 { return }
+    let parent = hostfield_get_WmwlSurface_popup_parent(s)
+    if parent == 0u64 { return }
+    let host = hostfield_get_WmwlSurface_host(s)
+    if host == 0u64 { return }
+    let pos = xdh_positioner_state_load(hostfield_addr_WmwlSurface_positioner(s))
+    let parent_sx = xdh_u64_to_i32(hostfield_get_WmwlSurface_sx(parent))
+    let parent_sy = xdh_u64_to_i32(hostfield_get_WmwlSurface_sy(parent))
+    let out_w = xdh_u64_to_i32(hostfield_get_WmwlHost_width(host))
+    let out_h = xdh_u64_to_i32(hostfield_get_WmwlHost_height(host))
+    let placed = xdg_popup_place(pos, parent_sx, parent_sy, out_w, out_h)
+    hostfield_set_WmwlSurface_popup_x(s, host_i32_bits(placed.popup_x))
+    hostfield_set_WmwlSurface_popup_y(s, host_i32_bits(placed.popup_y))
+    hostfield_set_WmwlSurface_popup_w(s, host_i32_bits(placed.popup_w))
+    hostfield_set_WmwlSurface_popup_h(s, host_i32_bits(placed.popup_h))
+    hostfield_set_WmwlSurface_sw(s, host_i32_bits(placed.sw))
+    hostfield_set_WmwlSurface_sh(s, host_i32_bits(placed.sh))
+    hostfield_set_WmwlSurface_sx(s, host_i32_bits(placed.sx))
+    hostfield_set_WmwlSurface_sy(s, host_i32_bits(placed.sy))
+}
+
+fn xdh_popup_configure_send_with_token(
+    s: u64, has_token: bool, token: u32,
+) needs {
+    WlServerDirect, WlHeap, HostFieldAccessors, XdgCHost, std.Unsafe,
+} {
+    if s == 0u64 { return }
+    let xdg_popup = hostfield_get_WmwlSurface_xdg_popup(s)
+    let xdg_surface = hostfield_get_WmwlSurface_xdg_surface(s)
+    if xdg_popup == 0u64 || xdg_surface == 0u64 { return }
+    let sw = xdh_u64_to_i32(hostfield_get_WmwlSurface_sw(s))
+    let sh = xdh_u64_to_i32(hostfield_get_WmwlSurface_sh(s))
+    let w = if sw > 0i32 { sw } else { 1i32 }
+    let ht = if sh > 0i32 { sh } else { 1i32 }
+    let pop = xdh_popup_state_load(s)
+    let version = WlServerDirect.resource_get_version(
+        wire_resource_of(xdg_popup),
+    ).to_u32()
+    let (next_pop, pact) = xdg_popup_configure_sent(pop, version, has_token)
+    xdh_popup_state_store(s, next_pop)
+    if (pact & XDG_POPUP_ACT_REPOSITIONED) != 0u32 {
+        wl_event_uint(
+            wire_resource_of(xdg_popup), XDG_POPUP_EV_REPOSITIONED, token,
+        )
+    }
+    let px = xdh_u64_to_i32(hostfield_get_WmwlSurface_popup_x(s))
+    let py = xdh_u64_to_i32(hostfield_get_WmwlSurface_popup_y(s))
+    wl_event_quad_int(
+        wire_resource_of(xdg_popup), XDG_POPUP_EV_CONFIGURE,
+        px, py, w, ht,
+    )
+    let host = hostfield_get_WmwlSurface_host(s)
+    let display = if host != 0u64 {
+        hostfield_get_WmwlHost_display(host)
+    } else {
+        0u64
+    }
+    let serial = WlServerDirect.display_next_serial(display)
+    wl_event_uint(
+        wire_resource_of(xdg_surface), XDG_SURFACE_EV_CONFIGURE, serial,
+    )
+    let ss = xdh_surface_state_load(s)
+    let (next_ss, sact) = xdg_surface_configure_sent(ss, serial)
+    xdh_surface_state_store(s, next_ss)
+    if (sact & XDG_SURF_ACT_TRACK_SERIAL) != 0u32 {
+        XdgCHost.surface_track_configure(s, serial)
+    }
+}
+
+fn xdh_popup_configure_send_impl(s: u64) needs {
+    WlServerDirect, WlHeap, HostFieldAccessors, XdgCHost, std.Unsafe,
+} {
+    xdh_popup_configure_send_with_token(s, false, 0u32)
+}
+
+@c_fn("popup_configure_send")
+pub fn xdh_popup_configure_send_host(s: u64) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, XdgCHost, std.Unsafe,
+    } {
+        xdh_popup_configure_send_impl(s)
+    }
+}
+
+fn xdh_popup_root(s: u64) -> u64 needs { HostFieldAccessors } {
+    let cur = s
+    while cur != 0u64 {
+        let parent = hostfield_get_WmwlSurface_popup_parent(cur)
+        if parent == 0u64 { return cur }
+        cur = parent
+    }
+    cur
+}
+
+fn xdh_popup_reactive_update(h: u64, root: u64) needs {
+    WlServerDirect, WlHeap, HostFieldAccessors, XdgCHost, std.Unsafe,
+} {
+    if h == 0u64 || root == 0u64 { return }
+    let head = hostfield_addr_WmwlHost_popups(h)
+    if head == 0u64 { return }
+    let link_off = hostfield_addr_WmwlSurface_link_popup(0u64)
+    let cur = xdh_list_first(head)
+    while cur != head && cur != 0u64 {
+        let next = xdh_list_next(cur)
+        let s = cur - link_off
+        if xdh_popup_root(s) == root {
+            let reactive = hostfield_get_WmwlPositioner_reactive(
+                hostfield_addr_WmwlSurface_positioner(s),
+            )
+            if reactive != 0u64 {
+                xdh_popup_place_impl(s)
+                let configured = hostfield_get_WmwlSurface_popup_configured(s) != 0u64
+                let popup_res = hostfield_get_WmwlSurface_xdg_popup(s)
+                if configured && popup_res != 0u64 {
+                    let ver = WlServerDirect.resource_get_version(
+                        wire_resource_of(popup_res),
+                    )
+                    if ver >= 3i32 {
+                        xdh_popup_configure_send_impl(s)
+                    }
+                }
+            }
+        }
+        cur = next
+    }
+}
+
+fn xdh_toplevel_configure_send_impl(s: u64) needs {
+    WlServerDirect, WlHeap, HostFieldAccessors, XdgCHost, std.Unsafe,
+} {
+    if s == 0u64 { return }
+    let xdg_toplevel = hostfield_get_WmwlSurface_xdg_toplevel(s)
+    let xdg_surface = hostfield_get_WmwlSurface_xdg_surface(s)
+    if xdg_toplevel == 0u64 || xdg_surface == 0u64 { return }
+    let host = hostfield_get_WmwlSurface_host(s)
+    if host == 0u64 { return }
+    let tl_version = WlServerDirect.resource_get_version(
+        wire_resource_of(xdg_toplevel),
+    ).to_u32()
+    let ts = xdh_toplevel_state_load(s)
+    let plan = xdg_toplevel_configure_plan(ts, tl_version)
+    let w = plan.width
+    let ht = plan.height
+    let states_raw = xdh_array_new()
+    if states_raw == 0u64 { return }
+    let i: u64 = 0u64
+    while i < plan.state_count.to_u64() {
+        xdh_array_add_u32(states_raw, plan.states[i])
+        i += 1u64
+    }
+    if (plan.flags & XDG_CFG_FLAG_BOUNDS) != 0u32 {
+        let bw = HostI32Box { value: 0i32 }
+        let bh = HostI32Box { value: 0i32 }
+        XdgCHost.output_logical_size(host, mut bw, mut bh)
+        let bwi = if bw.value > 0i32 { bw.value } else { 0i32 }
+        let bhi = if bh.value > 0i32 { bh.value } else { 0i32 }
+        wl_event_pair_int(
+            wire_resource_of(xdg_toplevel),
+            XDG_TOPLEVEL_EV_CONFIGURE_BOUNDS, bwi, bhi,
+        )
+    }
+    if (plan.flags & XDG_CFG_FLAG_CAPS) != 0u32 {
+        let caps_raw = xdh_array_new()
+        if caps_raw != 0u64 {
+            let j: u64 = 0u64
+            while j < plan.cap_count.to_u64() {
+                xdh_array_add_u32(caps_raw, plan.caps[j])
+                j += 1u64
+            }
+            wl_event_array(
+                wire_resource_of(xdg_toplevel),
+                XDG_TOPLEVEL_EV_WM_CAPABILITIES, caps_raw,
+            )
+            xdh_array_free(caps_raw)
+        }
+    }
+    wl_event_int_int_pointer(
+        wire_resource_of(xdg_toplevel), XDG_TOPLEVEL_EV_CONFIGURE,
+        w, ht, states_raw,
+    )
+    xdh_array_free(states_raw)
+    let display = hostfield_get_WmwlHost_display(host)
+    let serial = WlServerDirect.display_next_serial(display)
+    wl_event_uint(
+        wire_resource_of(xdg_surface), XDG_SURFACE_EV_CONFIGURE, serial,
+    )
+    let ss = xdh_surface_state_load(s)
+    let (next_ss, sact) = xdg_surface_configure_sent(ss, serial)
+    xdh_surface_state_store(s, next_ss)
+    if (sact & XDG_SURF_ACT_TRACK_SERIAL) != 0u32 {
+        XdgCHost.surface_track_configure(s, serial)
+    }
+    let (next_ts, _) = xdg_toplevel_transition(
+        ts, XDG_TL_EV_CONFIGURE_RECORD, w, ht, 0i32,
+    )
+    xdh_toplevel_state_store(s, next_ts)
+    xdh_popup_reactive_update(host, s)
+    XdgCHost.pointer_constraint_focus_changed(host)
+}
+
+@c_fn("toplevel_configure_send")
+pub fn xdh_toplevel_configure_send_host(s: u64) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, XdgCHost, std.Unsafe,
+    } {
+        xdh_toplevel_configure_send_impl(s)
+    }
+}
+
+@c_fn("popup_place")
+pub fn xdh_popup_place_host(s: u64) {
+    provide { HostFieldAccessors, std.Unsafe } {
+        xdh_popup_place_impl(s)
+    }
+}
+
+// Send xdg_popup.popup_done for a still-live popup resource.
+fn xdh_popup_send_done(popup_res: u64) needs { WlServerDirect } {
+    if popup_res == 0u64 { return }
+    wl_event_empty(wire_resource_of(popup_res), XDG_POPUP_EV_POPUP_DONE)
+}
+
+fn xdh_popup_grab_forget_impl(h: u64, s: u64) needs {
+    HostFieldAccessors, XdgCHost, std.Unsafe,
+} {
+    if h == 0u64 || s == 0u64 { return }
+    let parent = hostfield_get_WmwlSurface_popup_grab_parent(s)
+    let grab = hostfield_get_WmwlHost_popup_grab(h)
+    let act = xdg_popup_grab_forget_transition(
+        grab != 0u64,
+        grab == s,
+        parent != 0u64,
+        parent != 0u64 && hostfield_get_WmwlSurface_popup_grabbed(parent) != 0u64,
+        parent != 0u64 && hostfield_get_WmwlSurface_xdg_popup(parent) != 0u64,
+    )
+    if (act & XDG_GRAB_ACT_CLEAR_SELF) != 0u32 {
+        hostfield_set_WmwlSurface_popup_grabbed(s, 0u64)
+        hostfield_set_WmwlSurface_popup_grab_parent(s, 0u64)
+    }
+    if (act & XDG_GRAB_ACT_RESTORE_PARENT) != 0u32 {
+        hostfield_set_WmwlHost_popup_grab(h, parent)
+    } else if (act & XDG_GRAB_ACT_CLEAR_GRAB) != 0u32 {
+        hostfield_set_WmwlHost_popup_grab(h, 0u64)
+        hostfield_set_WmwlHost_popup_grab_seat(h, 0u64)
+    }
+    if (act & XDG_GRAB_ACT_FOCUS) != 0u32 {
+        XdgCHost.keyboard_focus_update(h)
+        XdgCHost.pointer_focus_update(h, 0i32)
+        XdgCHost.pointer_constraint_focus_changed(h)
+    }
+}
+
+@c_fn("popup_grab_forget")
+pub fn xdh_popup_grab_forget_host(h: u64, s: u64) {
+    provide {
+        HostFieldAccessors, XdgCHost, BloodGlobals, std.Unsafe,
+    } {
+        xdh_popup_grab_forget_impl(h, s)
+    }
+}
+
+@c_fn("popup_grab_end")
+pub fn xdh_popup_grab_end_host(h: u64, dismissed: i32) {
+    provide {
+        WlServerDirect, HostFieldAccessors, XdgCHost, BloodGlobals, std.Unsafe,
+    } {
+        if h == 0u64 { return }
+        let s = hostfield_get_WmwlHost_popup_grab(h)
+        let popup_res = if s != 0u64 {
+            hostfield_get_WmwlSurface_xdg_popup(s)
+        } else {
+            0u64
+        }
+        let act = xdg_popup_grab_end_plan(
+            s != 0u64, dismissed != 0i32, popup_res != 0u64,
+        )
+        if (act & XDG_GRAB_ACT_CLEAR_CHAIN) == 0u32 { return }
+        if (act & XDG_GRAB_ACT_SEND_DONE) != 0u32 {
+            xdh_popup_send_done(popup_res)
+        }
+        let cur = s
+        while cur != 0u64 {
+            hostfield_set_WmwlSurface_popup_grabbed(cur, 0u64)
+            let parent = hostfield_get_WmwlSurface_popup_grab_parent(cur)
+            hostfield_set_WmwlSurface_popup_grab_parent(cur, 0u64)
+            cur = parent
+        }
+        hostfield_set_WmwlHost_popup_grab(h, 0u64)
+        hostfield_set_WmwlHost_popup_grab_seat(h, 0u64)
+        if (act & XDG_GRAB_ACT_FOCUS) != 0u32 {
+            XdgCHost.keyboard_focus_update(h)
+            XdgCHost.pointer_focus_update(h, 0i32)
+            XdgCHost.pointer_constraint_focus_changed(h)
+        }
+    }
+}
+
+fn xdh_popup_dismiss(s: u64) needs {
+    HostFieldAccessors, WlServerDirect, XdgCHost, BloodGlobals, std.Unsafe,
+} {
+    if s == 0u64 { return }
+    let popup_res = hostfield_get_WmwlSurface_xdg_popup(s)
+    if popup_res != 0u64 {
+        xdh_popup_send_done(popup_res)
+    }
+    let host = hostfield_get_WmwlSurface_host(s)
+    xdh_popup_grab_forget_impl(host, s)
+    XdgCHost.popup_remove(s)
+    hostfield_set_WmwlSurface_popup_parent(s, 0u64)
+}
+
+fn xdh_popup_dismiss_subtree(h: u64, parent: u64) needs {
+    HostFieldAccessors, WlServerDirect, XdgCHost, BloodGlobals, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    while true {
+        let head = hostfield_addr_WmwlHost_popups(h)
+        if head == 0u64 { break }
+        let link_off = hostfield_addr_WmwlSurface_link_popup(0u64)
+        let found: u64 = 0u64
+        let cur = xdh_list_first(head)
+        while cur != head && cur != 0u64 {
+            let s = cur - link_off
+            if hostfield_get_WmwlSurface_popup_parent(s) == parent {
+                found = s
+                break
+            }
+            cur = xdh_list_next(cur)
+        }
+        if found == 0u64 { break }
+        xdh_popup_dismiss_subtree(h, found)
+        xdh_popup_dismiss(found)
+    }
+}
+
+@c_fn("popup_dismiss_tree")
+pub fn xdh_popup_dismiss_tree_host(h: u64, root: u64) {
+    provide {
+        HostFieldAccessors, WlServerDirect, XdgCHost, BloodGlobals, std.Unsafe,
+    } {
+        if h == 0u64 { return }
+        xdh_popup_dismiss_subtree(h, root)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Popup tree queries and hook bridge
+// ---------------------------------------------------------------------------
+
+fn xdh_node_read(ptr: u64, index: u64) -> WmwlPopupNode needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<WmwlPopupNode>(ptr).read_at(index)
+}
+
+fn xdh_popup_index_of(
+    ptrs: [u64; 128], count: u64, s: u64,
+) -> u32 {
+    if s == 0u64 { return 0u32 }
+    let i: u64 = 0u64
+    while i < count {
+        if ptrs[i] == s { return (i + 1u64).to_u32() }
+        i += 1u64
+    }
+    0u32
+}
+
+fn xdh_popup_build_nodes(
+    h: u64, mut ptrs: [u64; 128], mut nodes: [WmwlPopupNode; 128], cap: u64,
+) -> u64 needs { HostFieldAccessors, std.Unsafe } {
+    if h == 0u64 { return 0u64 }
+    let head = hostfield_addr_WmwlHost_surfaces(h)
+    let link_off = hostfield_addr_WmwlSurface_link(0u64)
+    let cur = xdh_list_first(head)
+    let count: u64 = 0u64
+    while cur != head && cur != 0u64 {
+        if count >= cap { return 0u64 }
+        ptrs[count] = cur - link_off
+        count += 1u64
+        cur = xdh_list_next(cur)
+    }
+    let i: u64 = 0u64
+    while i < count {
+        let s = ptrs[i]
+        let parent = hostfield_get_WmwlSurface_parent(s)
+        let popup_parent = hostfield_get_WmwlSurface_popup_parent(s)
+        nodes[i] = WmwlPopupNode {
+            id: hostfield_get_WmwlSurface_id(s).to_u32(),
+            role: hostfield_get_WmwlSurface_role(s).to_u32(),
+            parent: xdh_popup_index_of(ptrs, count, parent),
+            popup_parent: xdh_popup_index_of(ptrs, count, popup_parent),
+        }
+        i += 1u64
+    }
+    count
+}
+
+fn xdh_popup_has_child_popup(h: u64, parent: u64) -> bool needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    if h == 0u64 || parent == 0u64 { return false }
+    let ptrs: [u64; 128] = [0u64; 128]
+    let nodes: [WmwlPopupNode; 128] = [WmwlPopupNode.zero(); 128]
+    let count = xdh_popup_build_nodes(h, mut ptrs, mut nodes, 128u64)
+    if count > 0u64 {
+        let parent_idx = xdh_popup_index_of(ptrs, count, parent)
+        if parent_idx != 0u32 {
+            if popup_has_child_index(parent_idx, nodes[0..count]) {
+                return true
+            }
+        }
+    }
+    let head = hostfield_addr_WmwlHost_surfaces(h)
+    let link_off = hostfield_addr_WmwlSurface_link(0u64)
+    let cur = xdh_list_first(head)
+    while cur != head && cur != 0u64 {
+        let s = cur - link_off
+        if s != parent && hostfield_get_WmwlSurface_xdg_popup(s) != 0u64 {
+            let cur_parent = hostfield_get_WmwlSurface_popup_parent(s)
+            let guard: i32 = 0i32
+            while cur_parent != 0u64 && guard < 4096i32 {
+                if cur_parent == parent { return true }
+                cur_parent = hostfield_get_WmwlSurface_popup_parent(cur_parent)
+                guard += 1i32
+            }
+        }
+        cur = xdh_list_next(cur)
+    }
+    false
+}
+
+fn xdh_popup_member_ref_raw(
+    grab_idx: u32, target_idx: u32, nodes_ptr: u64, nodes_len: u64,
+) -> i32 needs { std.Unsafe } {
+    if grab_idx == 0u32 { return 1i32 }
+    let cur = target_idx
+    let steps: u64 = 0u64
+    while cur != 0u32 && steps <= nodes_len {
+        if cur == grab_idx { return 1i32 }
+        if nodes_ptr == 0u64 || cur.to_u64() > nodes_len { return 0i32 }
+        let n = xdh_node_read(nodes_ptr, (cur - 1u32).to_u64())
+        if n.role == WM_ROLE_SUBSURFACE {
+            cur = n.parent
+        } else {
+            cur = n.popup_parent
+        }
+        steps += 1u64
+    }
+    0i32
+}
+
+fn xdh_popup_hook_raw() -> u64 needs { BloodGlobals, std.Unsafe } {
+    let raw = xdh_state_raw()
+    if raw == 0u64 { return 0u64 }
+    xdh_state_at(raw).popup_hook
+}
+
+fn xdh_popup_call_hook_raw(
+    grab: u32, target: u32, nodes_ptr: u64, nodes_len: u64,
+) -> i32 needs { BloodGlobals, XdgIndirect, std.Unsafe } {
+    let hook = xdh_popup_hook_raw()
+    if hook == 0u64 { return -1i32 }
+    let ret = XdgIndirect.call_popup_member_raw(
+        hook, grab, target, nodes_ptr, nodes_len,
+    )
+    if ret != 0u32 { 1i32 } else { 0i32 }
+}
+
+@c_fn("wmwl_set_popup_hooks")
+pub fn xdh_set_popup_hooks(
+    popup: std.ffi.CFn<fn(u32, u32, [WmwlPopupNode]) -> u32>,
+) {
+    provide { WlHeap, BloodGlobals, std.Unsafe } {
+        let raw = xdh_state_ensure()
+        if raw == 0u64 { return }
+        let st = xdh_state_at(raw)
+        let next = XdgHostState {
+            host: st.host,
+            display: st.display,
+            wm_base_head: st.wm_base_head,
+            wm_base_impl: st.wm_base_impl,
+            positioner_impl: st.positioner_impl,
+            surface_impl: st.surface_impl,
+            toplevel_impl: st.toplevel_impl,
+            popup_impl: st.popup_impl,
+            popup_hook: if popup.is_null() { 0u64 } else { popup.raw() },
+            ready: st.ready,
+            pad: st.pad,
+        }
+        xdh_state_put(raw, next)
+    }
+}
+
+@c_fn("popup_within_grab")
+pub fn xdh_popup_within_grab_host(h: u64, s: u64) -> i32 {
+    provide { std.Unsafe } {
+      provide {
+        HostFieldAccessors, BloodGlobals, XdgIndirect,
+      } {
+        if h == 0u64 { return 0i32 }
+        let grab = hostfield_get_WmwlHost_popup_grab(h)
+        if grab == 0u64 { return 1i32 }
+        let hook = xdh_popup_hook_raw()
+        if hook != 0u64 {
+            let ptrs: [u64; 128] = [0u64; 128]
+            let nodes: [WmwlPopupNode; 128] = [WmwlPopupNode.zero(); 128]
+            let count = xdh_popup_build_nodes(h, mut ptrs, mut nodes, 128u64)
+            if count > 0u64 {
+                let grab_idx = xdh_popup_index_of(ptrs, count, grab)
+                let target_idx = xdh_popup_index_of(ptrs, count, s)
+                if grab_idx != 0u32 && (s == 0u64 || target_idx != 0u32) {
+                    let ret = XdgIndirect.call_popup_member_slice(
+                        hook, grab_idx, target_idx, nodes[0..count],
+                    )
+                    if ret != 0u32 { return 1i32 } else { return 0i32 }
+                }
+            }
+        }
+        let cur = s
+        while cur != 0u64 {
+            if cur == grab { return 1i32 }
+            let role = hostfield_get_WmwlSurface_role(cur).to_u32()
+            if role == WM_ROLE_SUBSURFACE {
+                cur = hostfield_get_WmwlSurface_parent(cur)
+            } else {
+                cur = hostfield_get_WmwlSurface_popup_parent(cur)
+            }
+        }
+        0i32
+      }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// xdg_popup requests and lifecycle
+// ---------------------------------------------------------------------------
+
+@c_fn("wmwl_xdg_host_popup_destroy_req")
+pub fn xdh_popup_destroy_req(_client: WireClient, res: WireResource) {
+    provide {
+        WlServerDirect, HostFieldAccessors, BloodGlobals, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        let has_child = false
+        if s != 0u64 {
+            let host = hostfield_get_WmwlSurface_host(s)
+            has_child = xdh_popup_has_child_popup(host, s)
+        }
+        let act = xdg_popup_destroy_action(has_child)
+        if (act & XDG_POPUP_ACT_ERR_NOT_TOPMOST) != 0u32 {
+            let client_raw = WlServerDirect.resource_get_client(res)
+            let wm_base = xdh_wm_base_for_client(client_raw)
+            let err_res = if wm_base != 0u64 {
+                wire_resource_of(wm_base)
+            } else {
+                res
+            }
+            WlServerDirect.resource_post_error(
+                err_res, XDG_WM_BASE_ERROR_NOT_THE_TOPMOST_POPUP,
+                c"popup is not the topmost popup",
+            )
+            return
+        }
+        WlServerDirect.resource_destroy(res)
+    }
+}
+
+@c_fn("wmwl_xdg_host_popup_grab")
+pub fn xdh_popup_grab(
+    client: WireClient, res: WireResource, seat_raw: u64, serial: u32,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, XdgCHost, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return }
+        let host = hostfield_get_WmwlSurface_host(s)
+        if host == 0u64 { return }
+        let parent = hostfield_get_WmwlSurface_popup_parent(s)
+        let grab = hostfield_get_WmwlHost_popup_grab(host)
+        let client_raw = wire_client_identity(client)
+        let res_owner = WlServerDirect.resource_get_client(res)
+        let parent_role = if parent != 0u64 {
+            hostfield_get_WmwlSurface_role(parent).to_u32()
+        } else {
+            WM_ROLE_NONE
+        }
+        let serial_valid = client_raw != 0u64 && res_owner == client_raw
+            && serial != 0u32
+            && xdh_seat_resource_valid(host, client_raw, seat_raw)
+            && input_serial_history_lookup_host(host, serial, client_raw)
+                != INPUT_SERIAL_KIND_NONE
+        let act = xdg_popup_grab_transition(
+            grab != 0u64,
+            parent != 0u64,
+            grab != 0u64 && parent != 0u64 && parent == grab,
+            parent != 0u64 && hostfield_get_WmwlSurface_popup_grabbed(parent) != 0u64,
+            parent_role,
+            serial_valid,
+        )
+        if (act & XDG_GRAB_ACT_INVALID) != 0u32 {
+            WlServerDirect.resource_post_error(
+                res, XDG_POPUP_ERROR_INVALID_GRAB, c"invalid popup grab",
+            )
+            return
+        }
+        if (act & (XDG_GRAB_ACT_TOP | XDG_GRAB_ACT_NESTED)) == 0u32 {
+            return
+        }
+        if (act & XDG_GRAB_ACT_NESTED) != 0u32 {
+            hostfield_set_WmwlSurface_popup_grab_parent(s, parent)
+        }
+        pointer_grab_clear(host)
+        hostfield_set_WmwlHost_popup_grab(host, s)
+        hostfield_set_WmwlHost_popup_grab_seat(host, seat_raw)
+        hostfield_set_WmwlSurface_popup_grabbed(s, 1u64)
+        if (act & XDG_GRAB_ACT_FOCUS) != 0u32 {
+            XdgCHost.keyboard_focus_update(host)
+            XdgCHost.pointer_focus_update(host, 0i32)
+            XdgCHost.pointer_constraint_focus_changed(host)
+        }
+    }
+}
+
+@c_fn("wmwl_xdg_host_popup_reposition")
+pub fn xdh_popup_reposition(
+    _client: WireClient, res: WireResource,
+    positioner_raw: u64, token: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, XdgCHost, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return }
+        let pos = if positioner_raw != 0u64 {
+            WlServerDirect.resource_get_user_data(wire_resource_of(positioner_raw))
+        } else {
+            0u64
+        }
+        let pst = xdh_positioner_state_load(pos)
+        let version = WlServerDirect.resource_get_version(res).to_u32()
+        let configured =
+            hostfield_get_WmwlSurface_popup_configured(s) != 0u64
+        let has_parent = hostfield_get_WmwlSurface_popup_parent(s) != 0u64
+        let act = xdg_popup_reposition_action(
+            version, xdg_positioner_state_valid(pst), configured, has_parent,
+        )
+        if (act & XDG_POPUP_ACT_IGNORE) != 0u32 { return }
+        if (act & XDG_POPUP_ACT_ERR_INVALID_POSITIONER) != 0u32 {
+            WlServerDirect.resource_post_error(
+                res, XDG_WM_BASE_ERROR_INVALID_POSITIONER,
+                c"incomplete positioner",
+            )
+            return
+        }
+        if (act & XDG_POPUP_ACT_ERR_INVALID_SURFACE_STATE) != 0u32 {
+            WlServerDirect.resource_post_error(
+                res, XDG_WM_BASE_ERROR_INVALID_SURFACE_STATE,
+                c"popup is not mapped",
+            )
+            return
+        }
+        if (act & XDG_POPUP_ACT_REPOSITION) == 0u32 { return }
+        xdh_positioner_state_store(
+            hostfield_addr_WmwlSurface_positioner(s), pst,
+        )
+        xdh_popup_place_impl(s)
+        xdh_popup_configure_send_with_token(s, true, token)
+    }
+}
+
+@c_fn("wmwl_xdg_host_popup_destroyed")
+pub fn xdh_popup_destroyed(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, XdgCHost,
+        BloodGlobals, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return }
+        let host = hostfield_get_WmwlSurface_host(s)
+        if host != 0u64 && hostfield_get_WmwlHost_display(host) != 0u64 {
+            xdh_popup_dismiss_subtree(host, s)
+        }
+        hostfield_set_WmwlSurface_xdg_popup(s, 0u64)
+        XdgCHost.popup_remove(s)
+        hostfield_set_WmwlSurface_popup_parent(s, 0u64)
+        let st = xdh_surface_state_load(s)
+        let (next, act) = xdg_surface_role_transition(
+            st, XDG_SURF_EV_DESTROY_POPUP, false, false, WM_ROLE_NONE,
+        )
+        xdh_surface_state_store(s, next)
+        if (act & XDG_SURF_ACT_CLEAR_RUNTIME) != 0u32 {
+            hostfield_set_WmwlSurface_ever_committed(s, 0u64)
+        }
+    }
+}

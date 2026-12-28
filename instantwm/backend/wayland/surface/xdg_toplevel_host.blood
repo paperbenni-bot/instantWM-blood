@@ -1,0 +1,482 @@
+namespace instantwm
+
+// xdg_toplevel request handlers and lifecycle (shared state/helpers live in xdg_host.blood).
+
+// ---------------------------------------------------------------------------
+// xdg_toplevel requests and lifecycle
+// ---------------------------------------------------------------------------
+
+fn xdh_resize_edges_valid(edges: u32) -> bool {
+    edges == XDG_TOPLEVEL_RESIZE_EDGE_NONE
+        || edges == XDG_TOPLEVEL_RESIZE_EDGE_TOP
+        || edges == XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM
+        || edges == XDG_TOPLEVEL_RESIZE_EDGE_LEFT
+        || edges == XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT
+        || edges == XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT
+        || edges == XDG_TOPLEVEL_RESIZE_EDGE_RIGHT
+        || edges == XDG_TOPLEVEL_RESIZE_EDGE_TOP_RIGHT
+        || edges == XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT
+}
+
+fn xdh_resize_edge_direction(edges: u32) -> u32 {
+    match edges {
+        XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT => 1u32,
+        XDG_TOPLEVEL_RESIZE_EDGE_TOP => 2u32,
+        XDG_TOPLEVEL_RESIZE_EDGE_TOP_RIGHT => 3u32,
+        XDG_TOPLEVEL_RESIZE_EDGE_RIGHT => 4u32,
+        XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT => 5u32,
+        XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM => 6u32,
+        XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT => 7u32,
+        XDG_TOPLEVEL_RESIZE_EDGE_LEFT => 8u32,
+        _ => 0u32,
+    }
+}
+
+fn xdh_seat_resource_valid(
+    h: u64, client_raw: u64, seat_raw: u64,
+) -> bool needs { WlServerDirect, HostFieldAccessors, std.Unsafe } {
+    if h == 0u64 || client_raw == 0u64 || seat_raw == 0u64 { return false }
+    let seat = wire_resource_of(seat_raw)
+    if WlServerDirect.resource_get_client(seat) != client_raw {
+        return false
+    }
+    let cls = WlServerDirect.resource_get_class(seat)
+    if cls == 0u64 { return false }
+    let seat_iface = WlServerDirect.wl_seat_interface().raw()
+    let seat_name = xdh_read_u64(seat_iface, 0u64)
+    if seat_name == 0u64 || !xdh_cstr_eq(cls, seat_name) { return false }
+    let head = hostfield_addr_WmwlHost_seat_resources(h)
+    let link_off = hostfield_addr_WmwlSeatRes_link(0u64)
+    let cur = xdh_list_first(head)
+    while cur != head && cur != 0u64 {
+        let sr = cur - link_off
+        if hostfield_get_WmwlSeatRes_resource(sr) == seat_raw
+            && hostfield_get_WmwlSeatRes_host(sr) == h {
+            return true
+        }
+        cur = xdh_list_next(cur)
+    }
+    false
+}
+
+fn xdh_toplevel_take_serial(
+    h: u64, client_raw: u64, s: u64, serial: u32,
+) -> bool needs {
+    WlServerDirect, HostFieldAccessors, XdgCHost, std.Unsafe,
+} {
+    if h == 0u64 || client_raw == 0u64 || s == 0u64 || serial == 0u32 {
+        return false
+    }
+    let kind = input_serial_history_lookup_host(h, serial, client_raw)
+    if kind == INPUT_SERIAL_KIND_NONE { return false }
+    let accepted = false
+    if kind == INPUT_SERIAL_KIND_POINTER {
+        let head = hostfield_addr_WmwlHost_pointer_resources(h)
+        let link_off = hostfield_addr_WmwlPtr_link(0u64)
+        let cur = xdh_list_first(head)
+        while cur != head && cur != 0u64 {
+            let p = cur - link_off
+            let res = hostfield_get_WmwlPtr_resource(p)
+            let focused = hostfield_get_WmwlPtr_focused(p)
+            if res != 0u64 && focused != 0u64
+                && WlServerDirect.resource_get_client(
+                    wire_resource_of(res),
+                ) == client_raw
+                && XdgCHost.surface_root(focused) == s {
+                accepted = true
+                break
+            }
+            cur = xdh_list_next(cur)
+        }
+    } else if kind == INPUT_SERIAL_KIND_KEY {
+        let head = hostfield_addr_WmwlHost_keyboard_resources(h)
+        let link_off = hostfield_addr_WmwlKbd_link(0u64)
+        let cur = xdh_list_first(head)
+        while cur != head && cur != 0u64 {
+            let k = cur - link_off
+            let res = hostfield_get_WmwlKbd_resource(k)
+            let focused = hostfield_get_WmwlKbd_focused(k)
+            if res != 0u64 && focused != 0u64
+                && WlServerDirect.resource_get_client(
+                    wire_resource_of(res),
+                ) == client_raw
+                && XdgCHost.surface_root(focused) == s {
+                accepted = true
+                break
+            }
+            cur = xdh_list_next(cur)
+        }
+    }
+    if !accepted { return false }
+    let _ = input_serial_history_consume_host(h, serial, client_raw)
+    if hostfield_get_WmwlHost_last_pointer_serial(h).to_u32() == serial {
+        hostfield_set_WmwlHost_last_pointer_serial(h, 0u64)
+    }
+    if hostfield_get_WmwlHost_last_key_serial(h).to_u32() == serial {
+        hostfield_set_WmwlHost_last_key_serial(h, 0u64)
+    }
+    true
+}
+
+fn xdh_toplevel_start_interaction(s: u64, direction: u32) needs {
+    HostFieldAccessors, XdgCHost,
+} {
+    let h = hostfield_get_WmwlSurface_host(s)
+    if h == 0u64 { return }
+    let px = std.f64.from_bits(
+        hostfield_get_WmwlHost_pointer_x(h),
+    ).to_i32()
+    let py = std.f64.from_bits(
+        hostfield_get_WmwlHost_pointer_y(h),
+    ).to_i32()
+    let ev = WmwlEvent.zero()
+    ev.kind = WLEV_CLIENT_MESSAGE
+    ev.win = hostfield_get_WmwlSurface_id(s).to_u32()
+    ev.x = px
+    ev.y = py
+    ev.data[0] = WM_CLIENT_MSG_NET_WM_MOVERESIZE.to_i64()
+    ev.data[1] = direction.to_i64()
+    ev.data[2] = 1i64
+    xdh_push_event(h, move ev)
+}
+
+@c_fn("wmwl_xdg_host_toplevel_set_parent")
+pub fn xdh_toplevel_set_parent(
+    _client: WireClient, res: WireResource, parent_raw: u64,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, XdgCHost, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return }
+        let p = if parent_raw != 0u64 {
+            WlServerDirect.resource_get_user_data(wire_resource_of(parent_raw))
+        } else {
+            0u64
+        }
+        let parent_id = if p != 0u64 {
+            hostfield_get_WmwlSurface_id(p).to_u32()
+        } else {
+            0u32
+        }
+        let st = xdh_toplevel_state_load(s)
+        let (next, act) = xdg_toplevel_transition(
+            st, XDG_TL_EV_SET_PARENT, parent_id.to_i32(), 0i32, 0i32,
+        )
+        xdh_toplevel_state_store(s, next)
+        if (act & XDG_TL_ACT_PARENT_NOTIFY) == 0u32 { return }
+        let host = hostfield_get_WmwlSurface_host(s)
+        let win = hostfield_get_WmwlSurface_id(s).to_u32()
+        xdh_push_property_event(host, win, WM_PROP_ID_PARENT)
+    }
+}
+
+fn xdh_toplevel_set_string_prop(
+    s: u64, event: u32, is_title: bool, text_ptr: u64,
+) needs { HostFieldAccessors, WlHeap, XdgCHost, std.Unsafe } {
+    let st = xdh_toplevel_state_load(s)
+    let (next, act) = xdg_toplevel_transition(st, event, 0i32, 0i32, 0i32)
+    xdh_toplevel_state_store(s, next)
+    let set_act = if is_title {
+        XDG_TL_ACT_SET_TITLE
+    } else {
+        XDG_TL_ACT_SET_APP_ID
+    }
+    let notify_act = if is_title {
+        XDG_TL_ACT_TITLE_NOTIFY
+    } else {
+        XDG_TL_ACT_APP_ID_NOTIFY
+    }
+    if (act & set_act) != 0u32 {
+        let old = if is_title {
+            hostfield_get_WmwlSurface_title(s)
+        } else {
+            hostfield_get_WmwlSurface_app_id(s)
+        }
+        xdh_free(old)
+        let copy = xdh_cstr_dup(text_ptr)
+        if is_title {
+            hostfield_set_WmwlSurface_title(s, copy)
+        } else {
+            hostfield_set_WmwlSurface_app_id(s, copy)
+        }
+    }
+    if (act & notify_act) != 0u32 {
+        let host = hostfield_get_WmwlSurface_host(s)
+        let win = hostfield_get_WmwlSurface_id(s).to_u32()
+        let mode = if is_title { WM_PROP_ID_TITLE } else { WM_PROP_ID_APP_ID }
+        xdh_push_property_event(host, win, mode)
+    }
+    if (act & XDG_TL_ACT_EXT_PROPS) != 0u32 {
+        XdgCHost.toplevel_ext_props(s)
+    }
+}
+
+@c_fn("wmwl_xdg_host_toplevel_set_title")
+pub fn xdh_toplevel_set_title(
+    _client: WireClient, res: WireResource, title_raw: u64,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, WlHeap, XdgCHost, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return }
+        xdh_toplevel_set_string_prop(s, XDG_TL_EV_SET_TITLE, true, title_raw)
+    }
+}
+
+@c_fn("wmwl_xdg_host_toplevel_set_app_id")
+pub fn xdh_toplevel_set_app_id(
+    _client: WireClient, res: WireResource, app_id_raw: u64,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, WlHeap, XdgCHost, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return }
+        xdh_toplevel_set_string_prop(s, XDG_TL_EV_SET_APP_ID, false, app_id_raw)
+    }
+}
+
+@c_fn("wmwl_xdg_host_toplevel_show_window_menu")
+pub fn xdh_toplevel_show_window_menu(
+    _client: WireClient, _res: WireResource, _seat: u64,
+    _serial: u32, _x: i32, _y: i32,
+) {
+}
+
+@c_fn("wmwl_xdg_host_toplevel_move")
+pub fn xdh_toplevel_move(
+    client: WireClient, res: WireResource, seat_raw: u64, serial: u32,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, XdgCHost, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return }
+        let host = hostfield_get_WmwlSurface_host(s)
+        if host == 0u64
+            || hostfield_get_WmwlSurface_xdg_toplevel(s) != wire_resource_identity(res)
+            || hostfield_get_WmwlSurface_role(s).to_u32() != WM_ROLE_TOPLEVEL {
+            return
+        }
+        let client_raw = wire_client_identity(client)
+        if !xdh_seat_resource_valid(host, client_raw, seat_raw) { return }
+        if !xdh_toplevel_take_serial(host, client_raw, s, serial) { return }
+        xdh_toplevel_start_interaction(s, 0u32)
+    }
+}
+
+@c_fn("wmwl_xdg_host_toplevel_resize")
+pub fn xdh_toplevel_resize(
+    client: WireClient, res: WireResource, seat_raw: u64,
+    serial: u32, edges: u32,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, XdgCHost, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return }
+        let host = hostfield_get_WmwlSurface_host(s)
+        if host == 0u64
+            || hostfield_get_WmwlSurface_xdg_toplevel(s) != wire_resource_identity(res)
+            || hostfield_get_WmwlSurface_role(s).to_u32() != WM_ROLE_TOPLEVEL {
+            return
+        }
+        if !xdh_resize_edges_valid(edges) {
+            WlServerDirect.resource_post_error(
+                res, XDG_TOPLEVEL_ERROR_INVALID_RESIZE_EDGE,
+                c"invalid resize edge",
+            )
+            return
+        }
+        let client_raw = wire_client_identity(client)
+        if !xdh_seat_resource_valid(host, client_raw, seat_raw) { return }
+        let direction = xdh_resize_edge_direction(edges)
+        if direction == 0u32 { return }
+        if !xdh_toplevel_take_serial(host, client_raw, s, serial) { return }
+        xdh_toplevel_start_interaction(s, direction)
+    }
+}
+
+@c_fn("wmwl_xdg_host_toplevel_set_max_size")
+pub fn xdh_toplevel_set_max_size(
+    _client: WireClient, res: WireResource, w: i32, h: i32,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, XdgCHost, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return }
+        let st = xdh_toplevel_state_load(s)
+        if st.max_w == w && st.max_h == h { return }
+        let (next, act) = xdg_toplevel_transition(
+            st, XDG_TL_EV_SET_MAX_SIZE, w, h, 0i32,
+        )
+        xdh_toplevel_state_store(s, next)
+        if (act & XDG_TL_ACT_SIZE_NOTIFY) == 0u32 { return }
+        let host = hostfield_get_WmwlSurface_host(s)
+        let win = hostfield_get_WmwlSurface_id(s).to_u32()
+        xdh_push_property_event(host, win, WM_PROP_ID_SIZE)
+    }
+}
+
+@c_fn("wmwl_xdg_host_toplevel_set_min_size")
+pub fn xdh_toplevel_set_min_size(
+    _client: WireClient, res: WireResource, w: i32, h: i32,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, XdgCHost, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return }
+        let st = xdh_toplevel_state_load(s)
+        if st.min_w == w && st.min_h == h { return }
+        let (next, act) = xdg_toplevel_transition(
+            st, XDG_TL_EV_SET_MIN_SIZE, w, h, 0i32,
+        )
+        xdh_toplevel_state_store(s, next)
+        if (act & XDG_TL_ACT_SIZE_NOTIFY) == 0u32 { return }
+        let host = hostfield_get_WmwlSurface_host(s)
+        let win = hostfield_get_WmwlSurface_id(s).to_u32()
+        xdh_push_property_event(host, win, WM_PROP_ID_SIZE)
+    }
+}
+
+fn xdh_toplevel_request_event(
+    s: u64, event: u32, on: bool, kind: u32,
+) needs { HostFieldAccessors, XdgCHost, std.Unsafe } {
+    let st = xdh_toplevel_state_load(s)
+    let a: i32 = if on { 1i32 } else { 0i32 }
+    let (next, act) = xdg_toplevel_transition(st, event, a, 0i32, 0i32)
+    xdh_toplevel_state_store(s, next)
+    if (act & XDG_TL_ACT_REQUEST) == 0u32 { return }
+    let actual_on = if (act & XDG_TL_ACT_REQUEST_UNSET) != 0u32 {
+        0i32
+    } else {
+        1i32
+    }
+    let host = hostfield_get_WmwlSurface_host(s)
+    let win = hostfield_get_WmwlSurface_id(s).to_u32()
+    if kind == WM_CONFIGURE_FULLSCREEN {
+        if actual_on == 0i32 { hostfield_set_WmwlSurface_pending_fullscreen(s, 0u64) }
+        if hostfield_get_WmwlSurface_map_requested(s) == 0u64 { return }
+        let pending = hostfield_get_WmwlSurface_pending_fullscreen(s)
+        hostfield_set_WmwlSurface_pending_fullscreen(s, 0u64)
+        xdh_push_event(host, fullscreen_request_event(host, win, pending))
+        return
+    }
+    let ev = WmwlEvent.zero()
+    ev.kind = WLEV_CONFIGURE_REQUEST
+    ev.win = win
+    ev.mode = kind
+    ev.data[0] = actual_on.to_i64()
+    xdh_push_event(host, move ev)
+}
+
+@c_fn("wmwl_xdg_host_toplevel_set_maximized")
+pub fn xdh_toplevel_set_maximized(_client: WireClient, res: WireResource) {
+    provide {
+        WlServerDirect, HostFieldAccessors, XdgCHost, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s != 0u64 {
+            xdh_toplevel_request_event(
+                s, XDG_TL_EV_SET_MAXIMIZED, true, WM_CONFIGURE_MAXIMIZE,
+            )
+        }
+    }
+}
+
+@c_fn("wmwl_xdg_host_toplevel_unset_maximized")
+pub fn xdh_toplevel_unset_maximized(_client: WireClient, res: WireResource) {
+    provide {
+        WlServerDirect, HostFieldAccessors, XdgCHost, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s != 0u64 {
+            xdh_toplevel_request_event(
+                s, XDG_TL_EV_SET_MAXIMIZED, false, WM_CONFIGURE_MAXIMIZE,
+            )
+        }
+    }
+}
+
+@c_fn("wmwl_xdg_host_toplevel_set_fullscreen")
+pub fn xdh_toplevel_set_fullscreen(
+    _client: WireClient, res: WireResource, output: u64,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, XdgCHost, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s != 0u64 {
+            let pending = 1u64
+            if output != 0u64 {
+                let bound = WlServerDirect.resource_get_user_data(wire_resource_of(output))
+                if bound != 0u64 { pending = 2u64 + hostfield_get_WmwlOutputRes_connector_index(bound) }
+            }
+            hostfield_set_WmwlSurface_pending_fullscreen(s, pending)
+            xdh_toplevel_request_event(
+                s, XDG_TL_EV_SET_FULLSCREEN, true, WM_CONFIGURE_FULLSCREEN,
+            )
+        }
+    }
+}
+
+@c_fn("wmwl_xdg_host_toplevel_unset_fullscreen")
+pub fn xdh_toplevel_unset_fullscreen(_client: WireClient, res: WireResource) {
+    provide {
+        WlServerDirect, HostFieldAccessors, XdgCHost, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s != 0u64 {
+            xdh_toplevel_request_event(
+                s, XDG_TL_EV_SET_FULLSCREEN, false, WM_CONFIGURE_FULLSCREEN,
+            )
+        }
+    }
+}
+
+@c_fn("wmwl_xdg_host_toplevel_set_minimized")
+pub fn xdh_toplevel_set_minimized(_client: WireClient, res: WireResource) {
+    provide {
+        WlServerDirect, HostFieldAccessors, XdgCHost, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s != 0u64 {
+            xdh_toplevel_request_event(
+                s, XDG_TL_EV_SET_MINIMIZED, true, WM_CONFIGURE_MINIMIZE,
+            )
+        }
+    }
+}
+
+@c_fn("wmwl_xdg_host_toplevel_destroyed")
+pub fn xdh_toplevel_destroyed(res: WireResource) {
+    provide {
+        WlServerDirect, HostFieldAccessors, XdgCHost, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return }
+        hostfield_set_WmwlSurface_xdg_toplevel(s, 0u64)
+        let st = xdh_surface_state_load(s)
+        let (next, act) = xdg_surface_role_transition(
+            st, XDG_SURF_EV_DESTROY_TOPLEVEL, false, false, WM_ROLE_NONE,
+        )
+        xdh_surface_state_store(s, next)
+        if (act & XDG_SURF_ACT_CLEAR_RUNTIME) != 0u32 {
+            XdgCHost.toplevel_ext_unmap(s)
+            XdgCHost.surface_emit_destroy(s)
+            XdgCHost.stack_remove(s)
+            hostfield_set_WmwlSurface_wm_mapped(s, 0u64)
+            hostfield_set_WmwlSurface_drawable(s, 0u64)
+            hostfield_set_WmwlSurface_pending_fullscreen(s, 0u64)
+            hostfield_set_WmwlSurface_map_requested(s, 0u64)
+            hostfield_set_WmwlSurface_layout_assigned(s, 0u64)
+            hostfield_set_WmwlSurface_ever_committed(s, 0u64)
+            let host = hostfield_get_WmwlSurface_host(s)
+            XdgCHost.focus_clear_if(host, s)
+        }
+    }
+}

@@ -1,0 +1,472 @@
+namespace instantwm
+
+// wlr-layer-shell-unstable-v1 host: layer surface requests, configure/placement hooks and arrange helpers (shared state/helpers live in desktop_host.blood).
+
+// --- Layer-shell host ------------------------------------------------------
+
+// wl_list links at offset 0; the embedded list head lives in state.
+fn dh_layer_pending_head() -> u64 needs { BloodGlobals, std.Unsafe } {
+    let raw = dh_state_raw()
+    if raw == 0u64 { return 0u64 }
+    dh_state_at(raw).layer_pending_head
+}
+
+fn dh_layer_pending_find(surface: u64, create: bool) -> u64 needs {
+    BloodGlobals, WlServerDirect, WlHeap, HostFieldAccessors, std.Unsafe,
+} {
+    if surface == 0u64 { return 0u64 }
+    let head = dh_layer_pending_head()
+    if head == 0u64 { return 0u64 }
+    let cur = dh_list_first(head)
+    while cur != head && cur != 0u64 {
+        let rec = dh_pending_load(cur)
+        if rec.surface == surface { return cur }
+        cur = rec.link_next
+    }
+    if !create { return 0u64 }
+    let raw = dh_alloc(std.mem.size_of<DesktopLayerPendingRecord>())
+    if raw == 0u64 { return 0u64 }
+    let rec = DesktopLayerPendingRecord {
+        link_prev: 0u64,
+        link_next: 0u64,
+        surface: surface,
+        state: LayerPendingState.empty(
+            hostfield_get_WmwlSurface_layer(surface).to_u32(),
+        ),
+    }
+    dh_pending_put(raw, rec)
+    WlServerDirect.list_insert(head, raw)
+    raw
+}
+
+fn dh_layer_pending_free(surface: u64) needs {
+    BloodGlobals, WlHeap, WlServerDirect, HostFieldAccessors, std.Unsafe,
+} {
+    let raw = dh_layer_pending_find(surface, false)
+    if raw == 0u64 { return }
+    let rec = dh_pending_load(raw)
+    let (next, _) = layer_pending_transition(
+        rec.state, DESKTOP_LAYER_EV_CLEAR, 0u32,
+    )
+    rec.state = next
+    dh_pending_put(raw, rec)
+    WlServerDirect.list_remove(raw)
+    dh_free(raw)
+}
+
+// A wl_surface may receive a fresh layer_surface after the previous role
+// object was destroyed. Clear all per-role configure/size/placement state so
+// the new surface starts unconfigured and its first commit gets a configure.
+fn dh_layer_role_reset(surface: u64) needs { HostFieldAccessors } {
+    hostfield_set_WmwlSurface_sw(surface, 0u64)
+    hostfield_set_WmwlSurface_sh(surface, 0u64)
+    hostfield_set_WmwlSurface_configure_w(surface, 0u64)
+    hostfield_set_WmwlSurface_configure_h(surface, 0u64)
+    hostfield_set_WmwlSurface_layer_configured(surface, 0u64)
+    hostfield_set_WmwlSurface_configured(surface, 0u64)
+    hostfield_set_WmwlSurface_layer_mapped(surface, 0u64)
+    hostfield_set_WmwlSurface_anchor(surface, 0u64)
+    hostfield_set_WmwlSurface_kb_interactivity(surface, 0u64)
+    hostfield_set_WmwlSurface_exclusive(surface, 0u64)
+    hostfield_set_WmwlSurface_margin_top(surface, 0u64)
+    hostfield_set_WmwlSurface_margin_right(surface, 0u64)
+    hostfield_set_WmwlSurface_margin_bottom(surface, 0u64)
+    hostfield_set_WmwlSurface_margin_left(surface, 0u64)
+    hostfield_set_WmwlSurface_sx(surface, 0u64)
+    hostfield_set_WmwlSurface_sy(surface, 0u64)
+}
+
+fn dh_layer_place_update(surface: u64) needs {
+    BloodGlobals, HostFieldAccessors, std.Unsafe,
+} {
+    let host = hostfield_get_WmwlSurface_host(surface)
+    let bar_bottom: i32 = 0i32
+    let count = dh_u64_to_i32(hostfield_get_WmwlHost_bar_count(host))
+    if count > 0i32 {
+        let bars_addr = hostfield_addr_WmwlHost_bars(host)
+        // WmwlBar ends in int tex_valid at offset 60; sizeof is 64.
+        let bar_size = hostfield_addr_WmwlBar_tex_valid(0u64) + 4u64
+        let limit = if count > DESKTOP_WM_MAX_BARS { DESKTOP_WM_MAX_BARS } else { count }
+        let i: i32 = 0i32
+        while i < limit {
+            let bar = bars_addr + i.to_u64() * bar_size
+            let bw = dh_u64_to_i32(hostfield_get_WmwlBar_w(bar))
+            let bh = dh_u64_to_i32(hostfield_get_WmwlBar_h(bar))
+            let by = dh_u64_to_i32(hostfield_get_WmwlBar_y(bar))
+            bar_bottom = layer_bar_bottom_candidate(bw, bh, by, bar_bottom)
+            i += 1i32
+        }
+    }
+    let st = dh_layer_state_read(surface)
+    let next = layer_host_place(
+        st, dh_host_width(host), dh_host_height(host), bar_bottom,
+    )
+    dh_layer_state_write(surface, next)
+}
+
+@c_fn("layer_arrange")
+pub fn desktop_layer_arrange(host: u64) {
+    provide {
+        BloodGlobals, HostFieldAccessors, DesktopHostCHost, std.Unsafe,
+    } {
+        if host == 0u64 { return }
+        let head = hostfield_addr_WmwlHost_surfaces(host)
+        let link_offset = hostfield_addr_WmwlSurface_link(0u64)
+        let cur = dh_list_first(head)
+        while cur != head && cur != 0u64 {
+            let next = dh_list_next(cur)
+            let surface = cur - link_offset
+            let role = dh_surface_role(surface)
+            let layer_res = hostfield_get_WmwlSurface_layer_surface(surface)
+            if role == DESKTOP_WM_ROLE_LAYER && layer_res != 0u64 {
+                let st = dh_layer_state_read(surface)
+                let (next_st, actions) = layer_host_arrange(
+                    st, dh_host_width(host), dh_host_height(host),
+                )
+                dh_layer_state_write(surface, next_st)
+                if (actions & DESKTOP_LAYER_HOST_ACT_CONFIGURE) != 0u32 {
+                    DesktopHostCHost.layer_surface_configure_send(surface)
+                }
+                if (actions & DESKTOP_LAYER_HOST_ACT_PLACE) != 0u32 {
+                    dh_layer_place_update(surface)
+                }
+            }
+            cur = next
+        }
+    }
+}
+
+@c_fn("wmwl_desktop_layer_set_size")
+pub fn desktop_layer_set_size(
+    _client: WireClient, res: WireResource, w: u32, h: u32,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, DesktopHostSymbols, std.Unsafe,
+    } {
+        let raw = WlServerDirect.resource_get_user_data(res)
+        if raw == 0u64 { return }
+        let st = dh_layer_state_read(raw)
+        let next = layer_host_set_size(st, w, h)
+        dh_layer_state_write(raw, next)
+    }
+}
+
+@c_fn("wmwl_desktop_layer_set_anchor")
+pub fn desktop_layer_set_anchor(
+    _client: WireClient, res: WireResource, anchor: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, DesktopHostSymbols, std.Unsafe,
+    } {
+        let raw = WlServerDirect.resource_get_user_data(res)
+        if raw == 0u64 { return }
+        let st = dh_layer_state_read(raw)
+        let (next, error) = layer_host_set_anchor(st, anchor)
+        if error == LAYER_HOST_ERR_INVALID_ANCHOR {
+            dh_post_error_value(
+                res, DESKTOP_LAYER_SURFACE_ERROR_INVALID_ANCHOR,
+                c"unknown anchor bits 0x", anchor, true,
+            )
+            return
+        }
+        dh_layer_state_write(raw, next)
+    }
+}
+
+@c_fn("wmwl_desktop_layer_set_exclusive_zone")
+pub fn desktop_layer_set_exclusive_zone(
+    _client: WireClient, res: WireResource, zone: i32,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, DesktopHostSymbols, std.Unsafe,
+    } {
+        let raw = WlServerDirect.resource_get_user_data(res)
+        if raw == 0u64 { return }
+        let st = dh_layer_state_read(raw)
+        let next = layer_host_set_exclusive(st, zone)
+        dh_layer_state_write(raw, next)
+    }
+}
+
+@c_fn("wmwl_desktop_layer_set_margin")
+pub fn desktop_layer_set_margin(
+    _client: WireClient, res: WireResource,
+    top: i32, right: i32, bottom: i32, left: i32,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, DesktopHostSymbols, std.Unsafe,
+    } {
+        let raw = WlServerDirect.resource_get_user_data(res)
+        if raw == 0u64 { return }
+        let st = dh_layer_state_read(raw)
+        let next = layer_host_set_margin(st, top, right, bottom, left)
+        dh_layer_state_write(raw, next)
+    }
+}
+
+@c_fn("wmwl_desktop_layer_set_keyboard_interactivity")
+pub fn desktop_layer_set_keyboard_interactivity(
+    _client: WireClient, res: WireResource, ki: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, DesktopHostSymbols, std.Unsafe,
+    } {
+        let raw = WlServerDirect.resource_get_user_data(res)
+        if raw == 0u64 { return }
+        let st = dh_layer_state_read(raw)
+        let (next, error) = layer_host_set_keyboard(st, ki)
+        if error == LAYER_HOST_ERR_INVALID_KEYBOARD {
+            dh_post_error_value(
+                res, DESKTOP_LAYER_SURFACE_ERROR_INVALID_KEYBOARD,
+                c"invalid keyboard interactivity ", ki, false,
+            )
+            return
+        }
+        dh_layer_state_write(raw, next)
+    }
+}
+
+@c_fn("wmwl_desktop_layer_get_popup")
+pub fn desktop_layer_get_popup(
+    _client: WireClient, res: WireResource, popup_raw: u64,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, DesktopHostCHost, std.Unsafe,
+    } {
+        let layer = WlServerDirect.resource_get_user_data(res)
+        let ps = if popup_raw != 0u64 {
+            WlServerDirect.resource_get_user_data(wire_resource_of(popup_raw))
+        } else {
+            0u64
+        }
+        if layer == 0u64 || ps == 0u64 { return }
+        if !layer_popup_attach_role_ok(dh_surface_role(ps)) { return }
+        hostfield_set_WmwlSurface_popup_parent(ps, layer)
+        DesktopHostCHost.popup_place(ps)
+    }
+}
+
+@c_fn("wmwl_desktop_layer_ack_configure")
+pub fn desktop_layer_ack_configure(
+    _client: WireClient, res: WireResource, _serial: u32,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, DesktopHostSymbols, std.Unsafe,
+    } {
+        let raw = WlServerDirect.resource_get_user_data(res)
+        if raw == 0u64 { return }
+        let st = dh_layer_state_read(raw)
+        let next = layer_host_ack(st)
+        dh_layer_state_write(raw, next)
+    }
+}
+
+@c_fn("wmwl_desktop_layer_set_layer")
+pub fn desktop_layer_set_layer(
+    _client: WireClient, res: WireResource, layer: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopHostSymbols, std.Unsafe,
+    } {
+        let raw = WlServerDirect.resource_get_user_data(res)
+        if raw == 0u64 { return }
+        let _ = desktop_layer_request_layer_impl(raw, layer)
+    }
+}
+
+fn desktop_layer_request_layer_impl(surface: u64, layer: u32) -> i32 needs {
+    BloodGlobals, WlHeap, WlServerDirect, HostFieldAccessors, std.Unsafe,
+} {
+    if surface == 0u64 || dh_surface_role(surface) != DESKTOP_WM_ROLE_LAYER {
+        return 0i32
+    }
+    let state = LayerPendingState.empty(
+        hostfield_get_WmwlSurface_layer(surface).to_u32(),
+    )
+    let existing = dh_layer_pending_find(surface, false)
+    let initial = if existing != 0u64 {
+        dh_pending_load(existing).state
+    } else {
+        state
+    }
+    let (next, _) = layer_pending_transition(initial, DESKTOP_LAYER_EV_SET, layer)
+    let rec_raw = if existing == 0u64 {
+        if next.has_pending == 0u32 { return 1i32 }
+        dh_layer_pending_find(surface, true)
+    } else {
+        existing
+    }
+    if rec_raw == 0u64 { return 1i32 }
+    let rec = dh_pending_load(rec_raw)
+    rec.state = next
+    dh_pending_put(rec_raw, rec)
+    1i32
+}
+
+@c_fn("layer_surface_request_layer")
+pub fn desktop_layer_request_layer(surface: u64, layer: u32) -> i32 {
+    provide {
+        BloodGlobals, WlHeap, WlServerDirect, HostFieldAccessors, std.Unsafe,
+    } {
+        desktop_layer_request_layer_impl(surface, layer)
+    }
+}
+
+@c_fn("layer_surface_commit")
+pub fn desktop_layer_surface_commit(surface: u64) {
+    provide {
+        BloodGlobals, WlHeap, WlServerDirect, HostFieldAccessors,
+        DesktopHostCHost, std.Unsafe,
+    } {
+        if surface == 0u64 ||
+            dh_surface_role(surface) != DESKTOP_WM_ROLE_LAYER {
+            return
+        }
+        let rec_raw = dh_layer_pending_find(surface, false)
+        if rec_raw == 0u64 { return }
+        let rec = dh_pending_load(rec_raw)
+        let st = rec.state
+        st.current = hostfield_get_WmwlSurface_layer(surface).to_u32()
+        let (next_st, action) = layer_pending_transition(
+            st, DESKTOP_LAYER_EV_COMMIT, 0u32,
+        )
+        rec.state = next_st
+        dh_pending_put(rec_raw, rec)
+        if (action & DESKTOP_LAYER_ACT_APPLY) == 0u32 { return }
+        let next_layer = next_st.current
+        let host = hostfield_get_WmwlSurface_host(surface)
+        let was_mapped = hostfield_get_WmwlSurface_layer_mapped(surface).to_u32() != 0u32
+        if was_mapped {
+            DesktopHostCHost.layer_remove(surface)
+        }
+        let host_state = dh_layer_state_read(surface)
+        let next_host_state = layer_host_set_layer(host_state, next_layer)
+        dh_layer_state_write(surface, next_host_state)
+        if was_mapped {
+            dh_layer_place_update(surface)
+            let layers_addr = hostfield_addr_WmwlHost_layers(host)
+            let head = layers_addr + next_layer.to_u64() * DESKTOP_WL_LIST_SIZE
+            let link = hostfield_addr_WmwlSurface_link_layer(surface)
+            WlServerDirect.list_insert(head, link)
+            hostfield_set_WmwlSurface_layer_mapped(surface, 1u64)
+        }
+        DesktopHostCHost.mark_dirty(host)
+    }
+}
+
+@c_fn("wmwl_desktop_layer_surface_destroyed")
+pub fn desktop_layer_surface_destroyed(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopHostCHost, std.Unsafe,
+    } {
+        let surface = WlServerDirect.resource_get_user_data(res)
+        if surface == 0u64 { return }
+        dh_layer_pending_free(surface)
+        hostfield_set_WmwlSurface_layer_surface(surface, 0u64)
+        DesktopHostCHost.layer_remove(surface)
+        if dh_surface_role(surface) == DESKTOP_WM_ROLE_LAYER {
+            dh_surface_set_role(surface, DESKTOP_WM_ROLE_NONE)
+        }
+        dh_layer_role_reset(surface)
+    }
+}
+
+@c_fn("wmwl_desktop_layer_get_layer_surface")
+pub fn desktop_layer_get_layer_surface(
+    client: WireClient, res: WireResource, id: u32,
+    surface_res: u64, _output_res: u64, layer: u32, _namespace: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopHostSymbols, std.Unsafe,
+    } {
+        if surface_res == 0u64 { return }
+        let surface = WlServerDirect.resource_get_user_data(wire_resource_of(surface_res))
+        if surface == 0u64 { return }
+        let role = dh_surface_role(surface)
+        let has_subsurface = hostfield_get_WmwlSurface_subsurface_res(surface) != 0u64
+        let ever_committed = hostfield_get_WmwlSurface_ever_committed(surface).to_u32() != 0u32
+        let has_buffer = hostfield_get_WmwlSurface_buffer(surface) != 0u64
+        let check = layer_surface_create_check(
+            role, has_subsurface, layer, ever_committed, has_buffer,
+        )
+        if check == LAYER_CREATE_ERR_ROLE {
+            WlServerDirect.resource_post_error(
+                res, DESKTOP_LAYER_SHELL_ERROR_ROLE,
+                c"surface already has a role",
+            )
+            return
+        }
+        if check == LAYER_CREATE_ERR_INVALID_LAYER {
+            dh_post_error_value(
+                res, DESKTOP_LAYER_SHELL_ERROR_INVALID_LAYER,
+                c"invalid layer ", layer, false,
+            )
+            return
+        }
+        if check == LAYER_CREATE_ERR_ALREADY_CONSTRUCTED {
+            WlServerDirect.resource_post_error(
+                res, DESKTOP_LAYER_SHELL_ERROR_ALREADY_CONSTRUCTED,
+                c"surface already has a buffer or was committed",
+            )
+            return
+        }
+        let version = WlServerDirect.resource_get_version(res)
+        let iface = WlServerDirect.zwlr_layer_surface_v1_interface().raw()
+        let raw = WlServerDirect.resource_create(client, iface, version, id)
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let r = wire_resource_of(raw)
+        let state_raw = dh_state_raw()
+        if state_raw == 0u64 {
+            WlServerDirect.resource_destroy(r)
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state = dh_state_at(state_raw)
+        let host = if state.host != 0u64 {
+            state.host
+        } else {
+            hostfield_get_WmwlSurface_host(surface)
+        }
+        dh_surface_set_role(surface, DESKTOP_WM_ROLE_LAYER)
+        dh_layer_role_reset(surface)
+        let win_id = dh_host_next_win_inc(host)
+        hostfield_set_WmwlSurface_id(surface, win_id.to_u64())
+        hostfield_set_WmwlSurface_layer(surface, layer.to_u64())
+        hostfield_set_WmwlSurface_layer_surface(surface, raw)
+        WlServerDirect.resource_set_implementation(
+            r, state.layer_surface_impl, surface,
+            DesktopHostSymbols.layer_surface_destroyed().raw(),
+        )
+    }
+}
+
+@c_fn("layer_shell_bind")
+pub fn desktop_layer_shell_bind(
+    client: WireClient, _data: u64, version: u32, id: u32,
+) {
+    provide {
+        WlServerDirect, BloodGlobals, DesktopHostSymbols, std.Unsafe,
+    } {
+        let iface = WlServerDirect.zwlr_layer_shell_v1_interface().raw()
+        let raw = WlServerDirect.resource_create(client, iface, version.to_i32(), id)
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state_raw = dh_state_raw()
+        if state_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state = dh_state_at(state_raw)
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(raw), state.layer_shell_impl, 0u64, 0u64,
+        )
+    }
+}

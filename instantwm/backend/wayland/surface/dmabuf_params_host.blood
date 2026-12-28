@@ -1,0 +1,562 @@
+namespace instantwm
+
+// linux-dmabuf manager/params request handlers and buffer texture import/cleanup (shared state/helpers live in dmabuf_host.blood).
+
+// ---------------------------------------------------------------------------
+// linux-dmabuf manager and buffer params
+// ---------------------------------------------------------------------------
+
+fn dmabuf_params_read(raw: u64) -> DmabufParamsRecord needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DmabufParamsRecord>(raw).read()
+}
+
+fn dmabuf_params_write(raw: u64, rec: DmabufParamsRecord) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DmabufParamsRecord>(raw).write(rec)
+}
+
+@c_fn("wmwl_dmabuf_host_params_destroy")
+pub fn dmabuf_params_resource_destroy_host(res: WireResource) {
+    provide { WlServerDirect, WlHeap, DmabufLibc, std.Unsafe } {
+        let p_raw = WlServerDirect.resource_get_user_data(res)
+        if p_raw == 0u64 { return }
+        let rec = dmabuf_params_read(p_raw)
+        let i: i32 = 0i32
+        while i < rec.state.nplanes.to_i32() && i < 4i32 {
+            let fd = rec.fds[i.to_i64().to_u64()]
+            if fd >= 0i32 { let _ = DmabufLibc.close(fd) }
+            rec.fds[i.to_i64().to_u64()] = -1i32
+            i += 1i32
+        }
+        wl_free_raw(p_raw)
+    }
+}
+
+@c_fn("wmwl_dmabuf_host_params_add")
+pub fn dmabuf_params_add_cb(
+    _client: WireClient, res: WireResource, fd: i32, plane_idx: u32,
+    offset: u32, stride: u32, modifier_hi: u32, modifier_lo: u32,
+) {
+    provide { WlServerDirect, WlHeap, DmabufLibc, std.Unsafe } {
+        let p_raw = WlServerDirect.resource_get_user_data(res)
+        if p_raw == 0u64 {
+            if fd >= 0i32 { let _ = DmabufLibc.close(fd) }
+            return
+        }
+        let rec = dmabuf_params_read(p_raw)
+        let modifier = (modifier_hi.to_u64() << 32u64) | modifier_lo.to_u64()
+        let (next_state, action) = dmabuf_params_add(rec.state, plane_idx, modifier)
+        if action != DMABUF_PARAM_ACT_ADD_OK {
+            if fd >= 0i32 { let _ = DmabufLibc.close(fd) }
+            let code = if action == DMABUF_PARAM_ACT_ADD_ERR_PLANE_IDX {
+                DMABUF_ERR_PLANE_IDX
+            } else if action == DMABUF_PARAM_ACT_ADD_ERR_PLANE_SET {
+                DMABUF_ERR_PLANE_SET
+            } else {
+                DMABUF_ERR_ALREADY_USED
+            }
+            dmabuf_post_error_formatted(
+                res, code, "cannot add plane ", "", plane_idx.to_i64(), false, 0i64,
+            )
+            return
+        }
+        let updated = rec
+        updated.state = next_state
+        updated.fds[plane_idx.to_u64()] = fd
+        updated.offsets[plane_idx.to_u64()] = offset
+        updated.strides[plane_idx.to_u64()] = stride
+        dmabuf_params_write(p_raw, updated)
+    }
+}
+
+fn dmabuf_params_create_body(
+    client: WireClient, res: WireResource, width: i32, height: i32,
+    format: u32, _flags: u32, buffer_id: u32, immediate: bool,
+) needs {
+    WlServerDirect, WlHeap, HostFieldAccessors, DmabufHostSymbols, DmabufBridge,
+    DmabufEgl, DmabufIndirect, DmabufLibc, DmabufDrm, BloodGlobals, std.Unsafe,
+    std.os.Libc,
+} {
+    let p_raw = WlServerDirect.resource_get_user_data(res)
+    if p_raw == 0u64 { return }
+    let rec = dmabuf_params_read(p_raw)
+    let (prepared, action) = dmabuf_params_create_prepare(rec.state, width, height)
+    let staged = rec
+    staged.state = prepared
+    dmabuf_params_write(p_raw, staged)
+    if action != DMABUF_PARAM_ACT_CREATE_READY {
+        if action == DMABUF_PARAM_ACT_CREATE_ERR_INVALID_DIMENSIONS {
+            dmabuf_post_error_formatted(
+                res, DMABUF_ERR_INVALID_DIMENSIONS,
+                "invalid dimensions ", "x", width.to_i64(), true,
+                height.to_i64(),
+            )
+        } else if action == DMABUF_PARAM_ACT_CREATE_ERR_INCOMPLETE {
+            WlServerDirect.resource_post_error(
+                res, DMABUF_ERR_INCOMPLETE, c"missing DMA-BUF planes",
+            )
+        } else if action == DMABUF_PARAM_ACT_CREATE_ERR_INVALID_FORMAT {
+            WlServerDirect.resource_post_error(
+                res, DMABUF_ERR_INVALID_FORMAT, c"planes use different modifiers",
+            )
+        } else {
+            WlServerDirect.resource_post_error(
+                res, DMABUF_ERR_ALREADY_USED, c"params already used",
+            )
+        }
+        return
+    }
+    let modifier = prepared.modifiers[0u64]
+    let nplanes = prepared.nplanes.to_i32()
+    let h = DmabufBridge.host_handle()
+    dmabuf_probe_impl(h)
+    let import_ok = hostfield_get_WmwlHost_dmabuf_import_ok(h).to_u32() != 0u32
+    let supported = if import_ok {
+        dmabuf_supported_impl(h, format, modifier) != 0i32
+    } else {
+        false
+    }
+    let (finish_state, finish_action) = dmabuf_params_create_finish(
+        prepared, import_ok, supported, immediate,
+    )
+    let after_finish = staged
+    after_finish.state = finish_state
+    dmabuf_params_write(p_raw, after_finish)
+    if finish_action == DMABUF_PARAM_ACT_FAILED ||
+        finish_action == DMABUF_PARAM_ACT_FAILED_IMMEDIATE {
+        if immediate {
+            let dead_iface = WlServerDirect.wl_buffer_interface().raw()
+            let dead_raw = WlServerDirect.resource_create(client, dead_iface, 1i32, buffer_id)
+            if dead_raw != 0u64 {
+                WlServerDirect.resource_set_implementation(
+                    wire_resource_of(dead_raw),
+                    DmabufHostSymbols.buffer_impl().raw(), 0u64, 0u64,
+                )
+            }
+        }
+        wl_event_empty(res, DMABUF_PARAMS_EV_FAILED)
+        return
+    }
+    if finish_action != DMABUF_PARAM_ACT_CREATED &&
+        finish_action != DMABUF_PARAM_ACT_CREATED_IMMEDIATE {
+        wl_event_empty(res, DMABUF_PARAMS_EV_FAILED)
+        return
+    }
+    let buf_iface = WlServerDirect.wl_buffer_interface().raw()
+    let buf_id = if immediate { buffer_id } else { 0u32 }
+    let bres_raw = WlServerDirect.resource_create(client, buf_iface, 1i32, buf_id)
+    if bres_raw == 0u64 {
+        wl_event_empty(res, DMABUF_PARAMS_EV_FAILED)
+        return
+    }
+    let bres = wire_resource_of(bres_raw)
+    let b_raw = dmabuf_alloc(dmabuf_wmwl_buffer_size())
+    if b_raw == 0u64 {
+        WlServerDirect.resource_destroy(bres)
+        wl_event_empty(res, DMABUF_PARAMS_EV_FAILED)
+        return
+    }
+    hostfield_set_WmwlBuffer_resource(b_raw, bres_raw)
+    hostfield_set_WmwlBuffer_kind(b_raw, DMABUF_WM_BUF_DMABUF)
+    hostfield_set_WmwlBuffer_w(b_raw, host_i32_bits(width))
+    hostfield_set_WmwlBuffer_h(b_raw, host_i32_bits(height))
+    hostfield_set_WmwlBuffer_format(b_raw, format.to_u64())
+    hostfield_set_WmwlBuffer_modifier(b_raw, modifier)
+    hostfield_set_WmwlBuffer_nplanes(b_raw, host_i32_bits(nplanes))
+    hostfield_set_WmwlBuffer_egl_image(b_raw, 0u64)
+    // Transfer the per-plane fds/offsets/strides to the buffer and clear the
+    // params ownership so cleanup cannot close them twice.
+    let pi: i32 = 0i32
+    while pi < nplanes && pi < 4i32 {
+        let idx = pi.to_i64().to_u64()
+        dmabuf_buffer_set_plane_fd(b_raw, pi, after_finish.fds[idx])
+        dmabuf_buffer_set_plane_offset(b_raw, pi, after_finish.offsets[idx])
+        dmabuf_buffer_set_plane_stride(b_raw, pi, after_finish.strides[idx])
+        after_finish.fds[idx] = -1i32
+        pi += 1i32
+    }
+    after_finish.state = dmabuf_params_take_planes(after_finish.state)
+    dmabuf_params_write(p_raw, after_finish)
+    let list_head = hostfield_addr_WmwlHost_buffers(h)
+    let link = hostfield_addr_WmwlBuffer_link(b_raw)
+    WlServerDirect.list_insert(list_head, link)
+    WlServerDirect.resource_set_implementation(
+        bres, DmabufHostSymbols.buffer_impl().raw(), b_raw,
+        DmabufHostSymbols.buffer_resource_destroy().raw(),
+    )
+    if !immediate {
+        wl_event_object(
+            res,
+            DMABUF_PARAMS_EV_CREATED, bres_raw,
+        )
+    }
+}
+
+@c_fn("wmwl_dmabuf_host_params_create")
+pub fn dmabuf_params_create_req_host(
+    client: WireClient, res: WireResource, width: i32, height: i32,
+    format: u32, flags: u32,
+) {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, DmabufHostSymbols,
+        DmabufBridge, DmabufEgl, DmabufIndirect, DmabufLibc, DmabufDrm,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        dmabuf_params_create_body(client, res, width, height, format, flags, 0u32, false)
+    }
+}
+}
+
+@c_fn("wmwl_dmabuf_host_params_create_immed")
+pub fn dmabuf_params_create_immed_host(
+    client: WireClient, res: WireResource, buffer_id: u32, width: i32,
+    height: i32, format: u32, flags: u32,
+) {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, DmabufHostSymbols,
+        DmabufBridge, DmabufEgl, DmabufIndirect, DmabufLibc, DmabufDrm,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        dmabuf_params_create_body(
+            client, res, width, height, format, flags, buffer_id, true,
+        )
+    }
+}
+}
+
+@c_fn("wmwl_dmabuf_host_create_params")
+pub fn dmabuf_create_params_host(client: WireClient, res: WireResource, id: u32) {
+    provide { WlServerDirect, WlHeap, BloodGlobals, DmabufHostSymbols, std.Unsafe } {
+        let state_raw = dmabuf_state_ensure()
+        if state_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state = dmabuf_state_load(state_raw)
+        let iface = WlServerDirect.zwp_linux_buffer_params_v1_interface().raw()
+        let raw = WlServerDirect.resource_create(
+            client, iface, WlServerDirect.resource_get_version(res), id,
+        )
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let r = wire_resource_of(raw)
+        let p_raw = dmabuf_alloc(std.mem.size_of<DmabufParamsRecord>())
+        if p_raw == 0u64 {
+            WlServerDirect.resource_destroy(r)
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let rec = DmabufParamsRecord {
+            resource: raw,
+            state: DmabufParamsState.empty(),
+            fds: [-1i32, -1i32, -1i32, -1i32],
+            offsets: [0u32, 0u32, 0u32, 0u32],
+            strides: [0u32, 0u32, 0u32, 0u32],
+        }
+        dmabuf_params_write(p_raw, rec)
+        WlServerDirect.resource_set_implementation(
+            r, state.params_impl, p_raw,
+            DmabufHostSymbols.params_destroy().raw(),
+        )
+    }
+}
+
+@c_fn("dmabuf_bind")
+pub fn dmabuf_bind_host(client: WireClient, data: u64, version: u32, id: u32) {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, DmabufHostSymbols,
+        DmabufBridge, DmabufEgl, DmabufIndirect, BloodGlobals, std.Unsafe,
+        std.os.Libc,
+    } {
+        let h = data
+        dmabuf_probe_impl(h)
+        let state_raw = dmabuf_state_ensure()
+        if state_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state = dmabuf_state_load(state_raw)
+        let iface = WlServerDirect.zwp_linux_dmabuf_v1_interface().raw()
+        let raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let r = wire_resource_of(raw)
+        WlServerDirect.resource_set_implementation(r, state.dmabuf_impl, h, 0u64)
+        let plan = dmabuf_bind_plan(version)
+        if (plan & DMABUF_BIND_ACT_FORMATS) != 0u32 {
+            let count = dmabuf_host_format_count(h)
+            let i: i32 = 0i32
+            while i < count {
+                let fmt = dmabuf_host_format_at(h, i)
+                wl_event_uint(r, DMABUF_EV_FORMAT, fmt)
+                if (plan & DMABUF_BIND_ACT_MODIFIERS) != 0u32 {
+                    let mc = dmabuf_host_mod_count_at(h, i)
+                    let m: i32 = 0i32
+                    while m < mc {
+                        let modifier = dmabuf_host_mod_at(h, i, m)
+                        wl_event_triple_uint(
+                            r, DMABUF_EV_MODIFIER, fmt,
+                            (modifier >> 32u64).to_u32(),
+                            (modifier & 0xFFFFFFFFu64).to_u32(),
+                        )
+                        m += 1i32
+                    }
+                }
+                i += 1i32
+            }
+        }
+    }
+}
+}
+
+// ---------------------------------------------------------------------------
+// Buffer texture import and cleanup
+// ---------------------------------------------------------------------------
+
+fn dmabuf_plane_fd_attr(plane: i32) -> i32 {
+    if plane == 0i32 { return EGL_DMA_BUF_PLANE0_FD_EXT }
+    if plane == 1i32 { return EGL_DMA_BUF_PLANE1_FD_EXT }
+    if plane == 2i32 { return EGL_DMA_BUF_PLANE2_FD_EXT }
+    EGL_DMA_BUF_PLANE3_FD_EXT
+}
+
+fn dmabuf_ensure_texture_procs() -> bool needs {
+    WlHeap, BloodGlobals, DmabufEgl, DmabufHostSymbols, std.Unsafe,
+} {
+    let create = dmabuf_proc_egl_create_image()
+    let _ = dmabuf_proc_egl_destroy_image()
+    let target = dmabuf_proc_gl_target_texture()
+    create != 0u64 && target != 0u64
+}
+
+fn dmabuf_texture_impl(b: u64) -> u32 needs {
+    WlHeap, BloodGlobals, HostFieldAccessors, DmabufBridge, DmabufEgl,
+    DmabufGl, DmabufIndirect, DmabufHostSymbols, std.Unsafe,
+} {
+    if hostfield_get_WmwlBuffer_tex_valid(b).to_u32() != 0u32 {
+        return hostfield_get_WmwlBuffer_tex(b).to_u32()
+    }
+    let bw = dmabuf_u64_i32(hostfield_get_WmwlBuffer_w(b))
+    let bh = dmabuf_u64_i32(hostfield_get_WmwlBuffer_h(b))
+    if !dmabuf_dimensions_valid(bw, bh) { return 0u32 }
+    let h = DmabufBridge.host_handle()
+    let dpy = hostfield_get_WmwlHost_egl_display(h)
+    if dpy == 0u64 || hostfield_get_WmwlHost_gl_ready(h).to_u32() == 0u32 {
+        return 0u32
+    }
+    if !dmabuf_ensure_texture_procs() { return 0u32 }
+    let create = dmabuf_proc_egl_create_image()
+    let target = dmabuf_proc_gl_target_texture()
+    let img = hostfield_get_WmwlBuffer_egl_image(b)
+    if img == 0u64 {
+        let attrs_raw = dmabuf_alloc(64u64 * 4u64)
+        if attrs_raw == 0u64 { return 0u32 }
+        let attrs = std.ffi.MutPtr.from_raw<i32>(attrs_raw)
+        let n: u64 = 0u64
+        let format = hostfield_get_WmwlBuffer_format(b).to_u32()
+        let modifier = hostfield_get_WmwlBuffer_modifier(b)
+        attrs.write_at(n, EGL_LINUX_DRM_FOURCC_EXT)
+        n += 1u64
+        attrs.write_at(n, format.to_i32())
+        n += 1u64
+        attrs.write_at(n, EGL_WIDTH)
+        n += 1u64
+        attrs.write_at(n, bw)
+        n += 1u64
+        attrs.write_at(n, EGL_HEIGHT)
+        n += 1u64
+        attrs.write_at(n, bh)
+        n += 1u64
+        let nplanes = dmabuf_u64_i32(hostfield_get_WmwlBuffer_nplanes(b))
+        let modifiers_ok = hostfield_get_WmwlHost_dmabuf_modifiers_ok(h).to_u32() != 0u32
+        let modifier_valid = modifier != DRM_FORMAT_MOD_INVALID
+        let use_modifier = dmabuf_modifier_attrs_enabled(modifiers_ok, modifier_valid)
+        let i: i32 = 0i32
+        while i < nplanes && i < 4i32 {
+            let base = dmabuf_plane_fd_attr(i)
+            attrs.write_at(n, base)
+            n += 1u64
+            attrs.write_at(n, dmabuf_buffer_plane_fd_at(b, i))
+            n += 1u64
+            attrs.write_at(n, base + 1i32)
+            n += 1u64
+            attrs.write_at(n, dmabuf_buffer_plane_offset_at(b, i).to_i32())
+            n += 1u64
+            attrs.write_at(n, base + 2i32)
+            n += 1u64
+            attrs.write_at(n, dmabuf_buffer_plane_stride_at(b, i).to_i32())
+            n += 1u64
+            if use_modifier {
+                attrs.write_at(n, EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT + i * 2i32)
+                n += 1u64
+                attrs.write_at(n, (modifier & 0xFFFFFFFFu64).to_u32().to_i32())
+                n += 1u64
+                attrs.write_at(n, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT + i * 2i32)
+                n += 1u64
+                attrs.write_at(n, (modifier >> 32u64).to_u32().to_i32())
+                n += 1u64
+            }
+            i += 1i32
+        }
+        attrs.write_at(n, EGL_NONE)
+        n += 1u64
+        img = DmabufIndirect.create_image(
+            create, dpy, 0u64, EGL_LINUX_DMA_BUF_EXT, 0u64, attrs_raw,
+        )
+        wl_free_raw(attrs_raw)
+        if img == 0u64 {
+            return 0u32
+        }
+        hostfield_set_WmwlBuffer_egl_image(b, img)
+    }
+    let tex = hostfield_get_WmwlBuffer_tex(b).to_u32()
+    if tex == 0u32 {
+        let box = HostU32Box { value: 0u32 }
+        DmabufGl.gen_textures(1i32, mut box)
+        tex = box.value
+        hostfield_set_WmwlBuffer_tex(b, tex.to_u64())
+    }
+    DmabufGl.bind_texture(GL_TEXTURE_2D, tex)
+    DmabufGl.tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST)
+    DmabufGl.tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
+    DmabufGl.tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+    DmabufGl.tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+    DmabufIndirect.gl_egl_image_target_texture(target, GL_TEXTURE_2D, img)
+    hostfield_set_WmwlBuffer_tex_valid(b, 1u64)
+    tex
+}
+
+@c_fn("dmabuf_texture")
+pub fn dmabuf_texture_host(b: u64) -> u32 {
+    provide { std.Unsafe } {
+    provide {
+        WlHeap, BloodGlobals, HostFieldAccessors, DmabufBridge, DmabufEgl,
+        DmabufGl, DmabufIndirect, DmabufHostSymbols, std.Unsafe,
+    } {
+        dmabuf_texture_impl(b)
+    }
+}
+}
+
+@c_fn("dmabuf_buffer_cleanup")
+pub fn dmabuf_buffer_cleanup_host(b: u64) {
+    provide { std.Unsafe } {
+    provide {
+        WlHeap, BloodGlobals, HostFieldAccessors, DmabufBridge, DmabufEgl,
+        DmabufIndirect, DmabufLibc, DmabufHostSymbols, std.Unsafe,
+    } {
+        if hostfield_get_WmwlBuffer_kind(b).to_u32().to_u64() != DMABUF_WM_BUF_DMABUF {
+            return
+        }
+        let img = hostfield_get_WmwlBuffer_egl_image(b)
+        if img != 0u64 {
+            let destroy = dmabuf_proc_egl_destroy_image()
+            let dpy = hostfield_get_WmwlHost_egl_display(DmabufBridge.host_handle())
+            if destroy != 0u64 && dpy != 0u64 {
+                let _ = DmabufIndirect.destroy_image(destroy, dpy, img)
+            }
+            hostfield_set_WmwlBuffer_egl_image(b, 0u64)
+        }
+        let nplanes = dmabuf_u64_i32(hostfield_get_WmwlBuffer_nplanes(b))
+        let i: i32 = 0i32
+        while i < nplanes && i < 4i32 {
+            let fd = dmabuf_buffer_plane_fd_at(b, i)
+            if fd >= 0i32 { let _ = DmabufLibc.close(fd) }
+            dmabuf_buffer_set_plane_fd(b, i, -1i32)
+            i += 1i32
+        }
+    }
+}
+}
+
+fn dmabuf_can_import_impl(h: u64, format: u32, modifier: u64) -> i32 needs {
+    WlHeap, BloodGlobals, HostFieldAccessors, DmabufEgl, DmabufIndirect,
+    DmabufLibc, DmabufHostSymbols, std.Unsafe,
+} {
+    if h == 0u64 { return 0i32 }
+    let dpy = hostfield_get_WmwlHost_egl_display(h)
+    if dpy == 0u64 || hostfield_get_WmwlHost_gl_ready(h).to_u32() == 0u32 {
+        return 0i32
+    }
+    let create = dmabuf_proc_egl_create_image()
+    let destroy = dmabuf_proc_egl_destroy_image()
+    if create == 0u64 { return 0i32 }
+    let fd = DmabufLibc.memfd_create(c"instantwm-import-probe", DMABUF_MFD_CLOEXEC)
+    if fd < 0i32 { return 0i32 }
+    if DmabufLibc.ftruncate(fd, (64i64 * 64i64 * 4i64)) != 0i32 {
+        let _ = DmabufLibc.close(fd)
+        return 0i32
+    }
+    let attrs_raw = dmabuf_alloc(32u64 * 4u64)
+    if attrs_raw == 0u64 {
+        let _ = DmabufLibc.close(fd)
+        return 0i32
+    }
+    let attrs = std.ffi.MutPtr.from_raw<i32>(attrs_raw)
+    let n: u64 = 0u64
+    attrs.write_at(n, EGL_LINUX_DRM_FOURCC_EXT)
+    n += 1u64
+    attrs.write_at(n, format.to_i32())
+    n += 1u64
+    attrs.write_at(n, EGL_WIDTH)
+    n += 1u64
+    attrs.write_at(n, 64i32)
+    n += 1u64
+    attrs.write_at(n, EGL_HEIGHT)
+    n += 1u64
+    attrs.write_at(n, 64i32)
+    n += 1u64
+    attrs.write_at(n, EGL_DMA_BUF_PLANE0_FD_EXT)
+    n += 1u64
+    attrs.write_at(n, fd)
+    n += 1u64
+    attrs.write_at(n, EGL_DMA_BUF_PLANE0_FD_EXT + 1i32)
+    n += 1u64
+    attrs.write_at(n, 0i32)
+    n += 1u64
+    attrs.write_at(n, EGL_DMA_BUF_PLANE0_FD_EXT + 2i32)
+    n += 1u64
+    attrs.write_at(n, 64i32 * 4i32)
+    n += 1u64
+    let modifiers_ok = hostfield_get_WmwlHost_dmabuf_modifiers_ok(h).to_u32() != 0u32
+    if dmabuf_modifier_attrs_enabled(modifiers_ok, modifier != DRM_FORMAT_MOD_INVALID) {
+        attrs.write_at(n, EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT)
+        n += 1u64
+        attrs.write_at(n, (modifier & 0xFFFFFFFFu64).to_u32().to_i32())
+        n += 1u64
+        attrs.write_at(n, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT)
+        n += 1u64
+        attrs.write_at(n, (modifier >> 32u64).to_u32().to_i32())
+        n += 1u64
+    }
+    attrs.write_at(n, EGL_NONE)
+    let img = DmabufIndirect.create_image(
+        create, dpy, 0u64, EGL_LINUX_DMA_BUF_EXT, 0u64, attrs_raw,
+    )
+    if img != 0u64 && destroy != 0u64 {
+        let _ = DmabufIndirect.destroy_image(destroy, dpy, img)
+    }
+    wl_free_raw(attrs_raw)
+    let _ = DmabufLibc.close(fd)
+    if img != 0u64 { 1i32 } else { 0i32 }
+}
+
+@c_fn("dmabuf_can_import")
+pub fn dmabuf_can_import_host(h: u64, format: u32, modifier: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlHeap, BloodGlobals, HostFieldAccessors, DmabufEgl, DmabufIndirect,
+        DmabufLibc, DmabufHostSymbols, std.Unsafe,
+    } {
+        dmabuf_can_import_impl(h, format, modifier)
+    }
+}
+}

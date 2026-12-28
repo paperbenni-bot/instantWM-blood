@@ -1,0 +1,1149 @@
+namespace instantwm
+
+// Split modules: `backend/wayland/capture/image_capture_frame_host.blood`, `backend/wayland/capture/image_capture_cursor_host.blood`, `backend/wayland/capture/image_capture_source_host.blood`.
+
+// ext-image-copy-capture-v1 and ext-image-capture-source-v1 protocol hosts,
+// owned entirely by Blood through direct libwayland-server/libc FFI.
+//
+// The session/frame/cursor protocol transitions and target/cursor/dmabuf
+// policy live in backend/wayland/capture/image_capture.blood and
+// backend/wayland/protocol/extension_host_policy.blood. This module owns the manager/source
+// objects, sessions, frames and cursor sessions together with their live
+// wl_resources, wl_lists, pixel snapshots and wire events.
+//
+// State and lifetime rules:
+// - BLOOD_SLOT_IMAGE_CAPTURE holds one C-allocated ImageCaptureHostState
+//   pointer (WlHeap.calloc, zeroed). It owns the borrowed host/display handles,
+//   the intrusive session/cursor-session/source record lists and one
+//   C-allocated block of seven @repr(C) CFn dispatch tables. Teardown frees
+//   every leftover record, frame, table block and the state, then clears the
+//   slot. Registration allocates the state and table block through WlHeap.
+// - ImageCaptureSessionRecord/ImageCaptureCursorSessionRecord/
+//   ImageCaptureSourceRecord are C-heap records with explicit prev/next links
+//   owned by the state. ImageCaptureFrameRecord is C-allocated per frame; its
+//   first 24 bytes mirror libwayland `struct wl_listener { prev, next,
+//   notify }`, so the record address is the listener pointer passed to
+//   wl_resource_add_destroy_listener and returned to the destroy callback.
+//   Resource destroy callbacks unlink/free records or clear the linked
+//   resource pointer. Sessions keep a refcount for their single frame, as the
+//   former C host did: destroying the session resource while a frame lives
+//   leaves the session record until the frame is destroyed.
+// - WmwlHost/WmwlSurface/WmwlBuffer/WmwlShmPool fields are read only through
+//   the generated hostfield_* ABI accessors in
+//   generated/wayland_host_fields_generated.blood. Getter results are raw low
+//   8-byte field bits (converted with truncating integer casts); pointer
+//   fields are converted back with documented std.Unsafe helpers. Arrays
+//   (dmabuf_formats/mod_counts/mods, shm data, pixels) are addressed through
+//   the generated addr_* accessors and raw pointer reads/writes.
+// - All raw pointer casts, record reads/writes, manual byte accesses and
+//   libwayland callback pointer invocations live in documented std.Unsafe
+//   helpers below. wl_resource/wl_client/wl_global handles are borrowed for
+//   one synchronous call; wl_array storage is C-heap allocated, filled through
+//   libwayland's wl_array API, marshalled synchronously and released/freed.
+// - Pixel snapshots and the capture RGBA staging buffer are allocated through
+//   WlHeap (libc calloc) and freed before each request returns. The renderer,
+//   cursor export and dmabuf import/copy implementations remain in C and are
+//   called through their existing exported symbols with exact ABI.
+//
+// Protocol event opcodes/errors mirror the generated server headers:
+// session: buffer_size 0, shm_format 1, dmabuf_device 2, dmabuf_format 3,
+// done 4, stopped 5; frame: transform 0, damage 1, presentation_time 2,
+// ready 3, failed 4; cursor session: enter 0, leave 1, position 2,
+// hotspot 3. Error codes: manager invalid_option 1; session duplicate_frame
+// 1; frame no_buffer 1, invalid_buffer_damage 2, already_captured 3; cursor
+// session duplicate_session 1. Failure reasons: unknown 0,
+// buffer_constraints 1, stopped 2.
+
+const IC_SESSION_EV_BUFFER_SIZE: u32 = 0u32
+const IC_SESSION_EV_SHM_FORMAT: u32 = 1u32
+const IC_SESSION_EV_DMABUF_DEVICE: u32 = 2u32
+const IC_SESSION_EV_DMABUF_FORMAT: u32 = 3u32
+const IC_SESSION_EV_DONE: u32 = 4u32
+const IC_SESSION_EV_STOPPED: u32 = 5u32
+
+const IC_FRAME_EV_TRANSFORM: u32 = 0u32
+const IC_FRAME_EV_DAMAGE: u32 = 1u32
+const IC_FRAME_EV_PRESENTATION_TIME: u32 = 2u32
+const IC_FRAME_EV_READY: u32 = 3u32
+const IC_FRAME_EV_FAILED: u32 = 4u32
+
+const IC_CURSOR_EV_ENTER: u32 = 0u32
+const IC_CURSOR_EV_LEAVE: u32 = 1u32
+const IC_CURSOR_EV_POSITION: u32 = 2u32
+const IC_CURSOR_EV_HOTSPOT: u32 = 3u32
+
+const IC_MANAGER_ERROR_INVALID_OPTION: u32 = 1u32
+const IC_SESSION_ERROR_DUPLICATE_FRAME: u32 = 1u32
+const IC_FRAME_ERROR_NO_BUFFER: u32 = 1u32
+const IC_FRAME_ERROR_INVALID_BUFFER_DAMAGE: u32 = 2u32
+const IC_FRAME_ERROR_ALREADY_CAPTURED: u32 = 3u32
+const IC_CURSOR_SESSION_ERROR_DUPLICATE_SESSION: u32 = 1u32
+
+const IC_FRAME_FAIL_UNKNOWN: u32 = 0u32
+const IC_FRAME_FAIL_BUFFER_CONSTRAINTS: u32 = 1u32
+const IC_FRAME_FAIL_STOPPED: u32 = 2u32
+
+const IC_WL_OUTPUT_TRANSFORM_NORMAL: u32 = 0u32
+const IC_CURSOR_PASS_NONE: i32 = 0i32
+const IC_CURSOR_PASS_ALL: i32 = 2i32
+
+@repr(C) @derive(std.Copy)
+pub struct ImageCaptureHostState {
+    pub host: u64,
+    pub ready: u32,
+    pub pad: u32,
+    pub sessions_head: u64,
+    pub sessions_tail: u64,
+    pub cursor_sessions_head: u64,
+    pub cursor_sessions_tail: u64,
+    pub sources_head: u64,
+    pub sources_tail: u64,
+    pub manager_impl: u64,
+    pub session_impl: u64,
+    pub frame_impl: u64,
+    pub cursor_session_impl: u64,
+    pub source_impl: u64,
+    pub output_manager_impl: u64,
+    pub foreign_manager_impl: u64,
+    pub tables: u64,
+}
+
+pub fn ImageCaptureHostState.empty() -> ImageCaptureHostState {
+    ImageCaptureHostState {
+        host: 0u64,
+        ready: 0u32,
+        pad: 0u32,
+        sessions_head: 0u64,
+        sessions_tail: 0u64,
+        cursor_sessions_head: 0u64,
+        cursor_sessions_tail: 0u64,
+        sources_head: 0u64,
+        sources_tail: 0u64,
+        manager_impl: 0u64,
+        session_impl: 0u64,
+        frame_impl: 0u64,
+        cursor_session_impl: 0u64,
+        source_impl: 0u64,
+        output_manager_impl: 0u64,
+        foreign_manager_impl: 0u64,
+        tables: 0u64,
+    }
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ImageCaptureSessionRecord {
+    pub prev: u64,
+    pub next: u64,
+    pub refs: i32,
+    pub pad: u32,
+    pub host: u64,
+    pub resource: u64,
+    pub state: ImageCaptureState,
+    pub frame: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ImageCaptureCursorSessionRecord {
+    pub prev: u64,
+    pub next: u64,
+    pub resource: u64,
+    pub host: u64,
+    pub state: ImageCaptureState,
+}
+
+// The first 24 bytes are libwayland struct wl_listener { prev, next, notify };
+// the destroy callback receives this record address.
+@repr(C) @derive(std.Copy)
+pub struct ImageCaptureFrameRecord {
+    pub listener_prev: u64,
+    pub listener_next: u64,
+    pub listener_notify: std.ffi.CFn<fn(u64, u64)>,
+    pub resource: u64,
+    pub session: u64,
+    pub buffer_res: u64,
+    pub listener_added: u32,
+    pub pad: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ImageCaptureSourceRecord {
+    pub prev: u64,
+    pub next: u64,
+    pub kind: u32,
+    pub surface_id: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ImageCaptureManagerImpl {
+    pub create_session: std.ffi.CFn<fn(WireClient, WireResource, u32, WireResource, u32)>,
+    pub create_pointer_cursor_session:
+        std.ffi.CFn<fn(WireClient, WireResource, u32, WireResource, WireResource)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ImageCaptureSessionImpl {
+    pub create_frame: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ImageCaptureFrameImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub attach_buffer: std.ffi.CFn<fn(WireClient, WireResource, WireResource)>,
+    pub damage_buffer: std.ffi.CFn<fn(WireClient, WireResource, i32, i32, i32, i32)>,
+    pub capture: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ImageCaptureCursorSessionImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub get_capture_session: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ImageCaptureSourceImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ImageCaptureOutputSourceManagerImpl {
+    pub create_source: std.ffi.CFn<fn(WireClient, WireResource, u32, WireResource)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ImageCaptureForeignSourceManagerImpl {
+    pub create_source: std.ffi.CFn<fn(WireClient, WireResource, u32, WireResource)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+extern service ImageCaptureSymbols {
+    @c_symbol("wmwl_resource_release")
+    fn release() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    fn host_handle() -> u64 = "host_handle"
+
+    @c_symbol("wmwl_image_capture_host_manager_bind")
+    fn manager_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_image_capture_host_output_source_manager_bind")
+    fn output_source_manager_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_image_capture_host_foreign_source_manager_bind")
+    fn foreign_source_manager_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+
+    @c_symbol("wmwl_image_capture_host_manager_create_session")
+    fn manager_create_session() -> std.ffi.CFn<fn(WireClient, WireResource, u32, WireResource, u32)>
+    @c_symbol("wmwl_image_capture_host_manager_create_cursor_session")
+    fn manager_create_cursor_session() ->
+        std.ffi.CFn<fn(WireClient, WireResource, u32, WireResource, WireResource)>
+    @c_symbol("wmwl_image_capture_host_session_create_frame")
+    fn session_create_frame() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_image_capture_host_frame_attach_buffer")
+    fn frame_attach_buffer() -> std.ffi.CFn<fn(WireClient, WireResource, WireResource)>
+    @c_symbol("wmwl_image_capture_host_frame_damage_buffer")
+    fn frame_damage_buffer() -> std.ffi.CFn<fn(WireClient, WireResource, i32, i32, i32, i32)>
+    @c_symbol("wmwl_image_capture_host_frame_capture")
+    fn frame_capture() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_image_capture_host_cursor_session_get_capture_session")
+    fn cursor_session_get_capture_session() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_image_capture_host_output_source_create")
+    fn output_source_create() -> std.ffi.CFn<fn(WireClient, WireResource, u32, WireResource)>
+    @c_symbol("wmwl_image_capture_host_foreign_source_create")
+    fn foreign_source_create() -> std.ffi.CFn<fn(WireClient, WireResource, u32, WireResource)>
+
+    @c_symbol("wmwl_image_capture_host_session_resource_destroy")
+    fn session_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_image_capture_host_frame_resource_destroy")
+    fn frame_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_image_capture_host_cursor_session_resource_destroy")
+    fn cursor_session_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_image_capture_host_source_resource_destroy")
+    fn source_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_image_capture_host_buffer_destroyed")
+    fn buffer_destroyed() -> std.ffi.CFn<fn(u64, u64)>
+}
+
+// Existing C host/renderer/capture helpers. All pointers are passed as raw
+// addresses; the host layout fields are read through HostFieldAccessors.
+extern service ImageCaptureCHost {
+    fn surface_by_id(host: u64, id: u32) -> u64 = "surface_by_id"
+    fn surface_logical_w(surface: u64) -> i32 = "surface_logical_w"
+    fn surface_logical_h(surface: u64) -> i32 = "surface_logical_h"
+    fn output_scale_of(host: u64) -> f64 = "output_scale_of"
+    fn now_ns() -> u64 = "now_ns"
+    fn host_cursor_rgba(
+        host: u64, out: u64, cap: u64,
+        mut width: HostI32Box, mut height: HostI32Box,
+        mut hot_x: HostI32Box, mut hot_y: HostI32Box,
+    ) -> i32 = "host_cursor_rgba"
+    fn dmabuf_probe(host: u64) = "dmabuf_probe"
+    fn dmabuf_supported(host: u64, format: u32, modifier: u64) -> i32 = "dmabuf_supported"
+    fn capture_scene_with_cursor(
+        host: u64, x: i32, y: i32, w: i32, ht: i32,
+        out: u64, cursors: i32,
+    ) -> i32 = "capture_scene_with_cursor"
+    fn capture_surface_rgba(
+        host: u64, surface: u64, w: i32, ht: i32, out: u64,
+    ) -> i32 = "capture_surface_rgba"
+    fn capture_rgba_to_dmabuf(
+        host: u64, buffer: u64, w: i32, ht: i32, rgba: u64,
+    ) -> i32 = "capture_rgba_to_dmabuf"
+    fn toplevel_ext_surface_for_handle(handle: u64) -> u32 =
+        "toplevel_ext_surface_for_handle"
+}
+
+// --- state/record memory helpers (all C-allocated heap memory) --------------
+
+fn ic_state_raw() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_IMAGE_CAPTURE)
+}
+
+fn ic_state_read(raw: u64) -> ImageCaptureHostState needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ImageCaptureHostState>(raw).read()
+}
+
+fn ic_state_write(raw: u64, value: ImageCaptureHostState) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ImageCaptureHostState>(raw).write(value)
+}
+
+fn ic_session_read(raw: u64) -> ImageCaptureSessionRecord needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ImageCaptureSessionRecord>(raw).read()
+}
+
+fn ic_session_write(raw: u64, value: ImageCaptureSessionRecord) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ImageCaptureSessionRecord>(raw).write(value)
+}
+
+fn ic_cursor_session_read(raw: u64) -> ImageCaptureCursorSessionRecord needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ImageCaptureCursorSessionRecord>(raw).read()
+}
+
+fn ic_cursor_session_write(raw: u64, value: ImageCaptureCursorSessionRecord) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ImageCaptureCursorSessionRecord>(raw).write(value)
+}
+
+fn ic_frame_read(raw: u64) -> ImageCaptureFrameRecord needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ImageCaptureFrameRecord>(raw).read()
+}
+
+fn ic_frame_write(raw: u64, value: ImageCaptureFrameRecord) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ImageCaptureFrameRecord>(raw).write(value)
+}
+
+fn ic_source_read(raw: u64) -> ImageCaptureSourceRecord needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ImageCaptureSourceRecord>(raw).read()
+}
+
+fn ic_source_write(raw: u64, value: ImageCaptureSourceRecord) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ImageCaptureSourceRecord>(raw).write(value)
+}
+
+fn ic_alloc<T: std.Copy>(size: u64) -> Option<std.ffi.MutPtr<T>>
+    needs { WlHeap, std.Unsafe } {
+    wl_alloc_zeroed<T>(size)
+}
+
+fn ic_alloc_raw(size: u64) -> u64 needs { WlHeap, std.Unsafe } {
+    match wl_alloc_zeroed<u8>(size) {
+        .None => 0u64,
+        .Some(p) => p.raw(),
+    }
+}
+
+// --- intrusive record lists (explicit prev/next links) ----------------------
+
+fn ic_sessions_append(state_raw: u64, rec_raw: u64) needs { std.Unsafe } {
+    if state_raw == 0u64 || rec_raw == 0u64 { return }
+    let st = ic_state_read(state_raw)
+    let rec = ic_session_read(rec_raw)
+    rec.prev = st.sessions_tail
+    rec.next = 0u64
+    ic_session_write(rec_raw, rec)
+    if st.sessions_tail != 0u64 {
+        let tail = ic_session_read(st.sessions_tail)
+        tail.next = rec_raw
+        ic_session_write(st.sessions_tail, tail)
+    } else {
+        st.sessions_head = rec_raw
+    }
+    st.sessions_tail = rec_raw
+    ic_state_write(state_raw, st)
+}
+
+fn ic_sessions_remove(state_raw: u64, rec_raw: u64) needs { std.Unsafe } {
+    if state_raw == 0u64 || rec_raw == 0u64 { return }
+    let st = ic_state_read(state_raw)
+    let rec = ic_session_read(rec_raw)
+    let in_list = rec.prev != 0u64 || rec.next != 0u64
+        || st.sessions_head == rec_raw || st.sessions_tail == rec_raw
+    if !in_list { return }
+    if rec.prev != 0u64 {
+        let prev = ic_session_read(rec.prev)
+        prev.next = rec.next
+        ic_session_write(rec.prev, prev)
+    } else if st.sessions_head == rec_raw {
+        st.sessions_head = rec.next
+    }
+    if rec.next != 0u64 {
+        let nxt = ic_session_read(rec.next)
+        nxt.prev = rec.prev
+        ic_session_write(rec.next, nxt)
+    } else if st.sessions_tail == rec_raw {
+        st.sessions_tail = rec.prev
+    }
+    rec.prev = 0u64
+    rec.next = 0u64
+    ic_session_write(rec_raw, rec)
+    ic_state_write(state_raw, st)
+}
+
+fn ic_cursors_append(state_raw: u64, rec_raw: u64) needs { std.Unsafe } {
+    if state_raw == 0u64 || rec_raw == 0u64 { return }
+    let st = ic_state_read(state_raw)
+    let rec = ic_cursor_session_read(rec_raw)
+    rec.prev = st.cursor_sessions_tail
+    rec.next = 0u64
+    ic_cursor_session_write(rec_raw, rec)
+    if st.cursor_sessions_tail != 0u64 {
+        let tail = ic_cursor_session_read(st.cursor_sessions_tail)
+        tail.next = rec_raw
+        ic_cursor_session_write(st.cursor_sessions_tail, tail)
+    } else {
+        st.cursor_sessions_head = rec_raw
+    }
+    st.cursor_sessions_tail = rec_raw
+    ic_state_write(state_raw, st)
+}
+
+fn ic_cursors_remove(state_raw: u64, rec_raw: u64) needs { std.Unsafe } {
+    if state_raw == 0u64 || rec_raw == 0u64 { return }
+    let st = ic_state_read(state_raw)
+    let rec = ic_cursor_session_read(rec_raw)
+    let in_list = rec.prev != 0u64 || rec.next != 0u64
+        || st.cursor_sessions_head == rec_raw || st.cursor_sessions_tail == rec_raw
+    if !in_list { return }
+    if rec.prev != 0u64 {
+        let prev = ic_cursor_session_read(rec.prev)
+        prev.next = rec.next
+        ic_cursor_session_write(rec.prev, prev)
+    } else if st.cursor_sessions_head == rec_raw {
+        st.cursor_sessions_head = rec.next
+    }
+    if rec.next != 0u64 {
+        let nxt = ic_cursor_session_read(rec.next)
+        nxt.prev = rec.prev
+        ic_cursor_session_write(rec.next, nxt)
+    } else if st.cursor_sessions_tail == rec_raw {
+        st.cursor_sessions_tail = rec.prev
+    }
+    rec.prev = 0u64
+    rec.next = 0u64
+    ic_cursor_session_write(rec_raw, rec)
+    ic_state_write(state_raw, st)
+}
+
+fn ic_sources_append(state_raw: u64, rec_raw: u64) needs { std.Unsafe } {
+    if state_raw == 0u64 || rec_raw == 0u64 { return }
+    let st = ic_state_read(state_raw)
+    let rec = ic_source_read(rec_raw)
+    rec.prev = st.sources_tail
+    rec.next = 0u64
+    ic_source_write(rec_raw, rec)
+    if st.sources_tail != 0u64 {
+        let tail = ic_source_read(st.sources_tail)
+        tail.next = rec_raw
+        ic_source_write(st.sources_tail, tail)
+    } else {
+        st.sources_head = rec_raw
+    }
+    st.sources_tail = rec_raw
+    ic_state_write(state_raw, st)
+}
+
+fn ic_sources_remove(state_raw: u64, rec_raw: u64) needs { std.Unsafe } {
+    if state_raw == 0u64 || rec_raw == 0u64 { return }
+    let st = ic_state_read(state_raw)
+    let rec = ic_source_read(rec_raw)
+    let in_list = rec.prev != 0u64 || rec.next != 0u64
+        || st.sources_head == rec_raw || st.sources_tail == rec_raw
+    if !in_list { return }
+    if rec.prev != 0u64 {
+        let prev = ic_source_read(rec.prev)
+        prev.next = rec.next
+        ic_source_write(rec.prev, prev)
+    } else if st.sources_head == rec_raw {
+        st.sources_head = rec.next
+    }
+    if rec.next != 0u64 {
+        let nxt = ic_source_read(rec.next)
+        nxt.prev = rec.prev
+        ic_source_write(rec.next, nxt)
+    } else if st.sources_tail == rec_raw {
+        st.sources_tail = rec.prev
+    }
+    rec.prev = 0u64
+    rec.next = 0u64
+    ic_source_write(rec_raw, rec)
+    ic_state_write(state_raw, st)
+}
+
+fn ic_session_unref(state_raw: u64, s_raw: u64) needs { WlHeap, std.Unsafe } {
+    if s_raw == 0u64 { return }
+    let s = ic_session_read(s_raw)
+    s.refs = s.refs - 1i32
+    if s.refs > 0i32 {
+        ic_session_write(s_raw, s)
+        return
+    }
+    if state_raw != 0u64 { ic_sessions_remove(state_raw, s_raw) }
+    wl_free_raw(s_raw)
+}
+
+fn ic_session_transition(s_raw: u64, event: ImageCaptureEvent) -> u32 needs { std.Unsafe } {
+    if s_raw == 0u64 { return IMAGE_CAPTURE_ACT_NONE }
+    let s = ic_session_read(s_raw)
+    let (next, actions) = image_capture_transition(s.state, event)
+    s.state = next
+    ic_session_write(s_raw, s)
+    actions
+}
+
+fn ic_cursor_session_transition(
+    cs_raw: u64, event: ImageCaptureEvent,
+) -> u32 needs { std.Unsafe } {
+    if cs_raw == 0u64 { return IMAGE_CAPTURE_ACT_NONE }
+    let cs = ic_cursor_session_read(cs_raw)
+    let (next, actions) = image_capture_transition(cs.state, event)
+    cs.state = next
+    ic_cursor_session_write(cs_raw, cs)
+    actions
+}
+
+// --- primitive conversions and wire event helpers ---------------------------
+
+fn ic_word_u32(value: u32) -> WlArgumentWord {
+    WlArgumentWord { word: value.to_u64() }
+}
+
+fn ic_post_empty(res_raw: u64, opcode: u32) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    WlServerDirect.resource_post_event(
+        wire_resource_of(res_raw), opcode, WlArgumentWord { word: 0u64 },
+    )
+}
+
+fn ic_post_u32(res_raw: u64, opcode: u32, value: u32) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    WlServerDirect.resource_post_event(
+        wire_resource_of(res_raw), opcode, ic_word_u32(value),
+    )
+}
+
+fn ic_post_u32_pair(
+    res_raw: u64, opcode: u32, first: u32, second: u32,
+) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    let args: [WlArgumentWord; 2] = [
+        ic_word_u32(first), ic_word_u32(second),
+    ]
+    WlServerDirect.resource_post_event_words(
+        wire_resource_of(res_raw), opcode, args,
+    )
+}
+
+fn ic_post_i32_pair(
+    res_raw: u64, opcode: u32, first: i32, second: i32,
+) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    let args: [WlArgumentWord; 2] = [
+        host_word_i32(first), host_word_i32(second),
+    ]
+    WlServerDirect.resource_post_event_words(
+        wire_resource_of(res_raw), opcode, args,
+    )
+}
+
+fn ic_post_i32_quad(
+    res_raw: u64, opcode: u32,
+    a: i32, b: i32, c: i32, d: i32,
+) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    let args: [WlArgumentWord; 4] = [
+        host_word_i32(a), host_word_i32(b), host_word_i32(c), host_word_i32(d),
+    ]
+    WlServerDirect.resource_post_event_words(
+        wire_resource_of(res_raw), opcode, args,
+    )
+}
+
+fn ic_post_u32_triple(
+    res_raw: u64, opcode: u32, first: u32, second: u32, third: u32,
+) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    let args: [WlArgumentWord; 3] = [
+        ic_word_u32(first), ic_word_u32(second), ic_word_u32(third),
+    ]
+    WlServerDirect.resource_post_event_words(
+        wire_resource_of(res_raw), opcode, args,
+    )
+}
+
+fn ic_post_u32_ptr(
+    res_raw: u64, opcode: u32, value: u32, pointer: u64,
+) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    let args: [WlArgumentWord; 2] = [
+        ic_word_u32(value), host_word_u64(pointer),
+    ]
+    WlServerDirect.resource_post_event_words(
+        wire_resource_of(res_raw), opcode, args,
+    )
+}
+
+fn ic_post_ptr(res_raw: u64, opcode: u32, pointer: u64) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    WlServerDirect.resource_post_event(
+        wire_resource_of(res_raw), opcode, host_word_u64(pointer),
+    )
+}
+
+// --- generated host field helpers -------------------------------------------
+
+fn ic_i32_low(value: u64) -> i32 {
+    value.to_u32().to_i32()
+}
+
+fn ic_host_output_enabled(host: u64) -> bool needs { HostFieldAccessors } {
+    hostfield_get_WmwlHost_output_enabled(host).to_u32() != 0u32
+}
+
+// Mirrors capture_width/capture_height in wayland_host.h: capture follows the
+// visible desktop axes at full pixel density (90/270 transforms swap mode).
+fn ic_host_output_dims(host: u64) -> (i32, i32) needs { HostFieldAccessors } {
+    let w = ic_i32_low(hostfield_get_WmwlHost_width(host))
+    let h = ic_i32_low(hostfield_get_WmwlHost_height(host))
+    let tr = ic_i32_low(hostfield_get_WmwlHost_output_transform(host))
+    render_capture_size(w, h, tr)
+}
+
+// WmwlHost.pointer_x/pointer_y are C doubles. The generated getter returns the
+// low 8 bytes as u64; read the field directly through its generated address.
+fn ic_host_pointer_x(host: u64) -> f64 needs { HostFieldAccessors, std.Unsafe } {
+    let addr = hostfield_addr_WmwlHost_pointer_x(host)
+    std.ffi.MutPtr.from_raw<f64>(addr).read()
+}
+
+fn ic_host_pointer_y(host: u64) -> f64 needs { HostFieldAccessors, std.Unsafe } {
+    let addr = hostfield_addr_WmwlHost_pointer_y(host)
+    std.ffi.MutPtr.from_raw<f64>(addr).read()
+}
+
+fn ic_positive_trunc_u64(v: f64) -> u64 {
+    if !v.is_finite() || v <= 0.0f64 { return 0u64 }
+    v.to_i64().to_u64()
+}
+
+fn ic_protocol_version(protocol: u32) -> u32 {
+    let version = extension_protocol_version(protocol)
+    if version != 0u32 { version } else { 1u32 }
+}
+
+// --- cursor snapshot and target observations --------------------------------
+
+fn ic_cursor_rgba(host: u64, out: u64, cap: u64) -> (bool, i32, i32, i32, i32)
+    needs { ImageCaptureCHost } {
+    let width = HostI32Box { value: 0i32 }
+    let height = HostI32Box { value: 0i32 }
+    let hot_x = HostI32Box { value: 0i32 }
+    let hot_y = HostI32Box { value: 0i32 }
+    let ok = ImageCaptureCHost.host_cursor_rgba(
+        host, out, cap, mut width, mut height, mut hot_x, mut hot_y,
+    )
+    (ok != 0i32, width.value, height.value, hot_x.value, hot_y.value)
+}
+
+// Output frames are upright display pixels, while toplevel frames use logical
+// surface coordinates. Keep cursor buffers, hotspots and positions in the
+// coordinate space of their source. Returns (ok, width, height, hot_x, hot_y).
+fn ic_cursor_snapshot(
+    host: u64, kind: u32, out: u64, capacity: u64,
+) -> (bool, i32, i32, i32, i32) needs { WlHeap, ImageCaptureCHost, std.Unsafe } {
+    let scale = ImageCaptureCHost.output_scale_of(host)
+    if kind != IMAGE_CAPTURE_SRC_OUTPUT || scale == 1.0f64 {
+        return ic_cursor_rgba(host, out, capacity)
+    }
+    let (qok, w, ht, hx, hy) = ic_cursor_rgba(host, 0u64, 0u64)
+    if !qok { return (false, 0i32, 0i32, 0i32, 0i32) }
+    let plan = image_capture_cursor_scale_plan(scale, w, ht, hx, hy)
+    if plan.valid == 0u32 { return (false, 0i32, 0i32, 0i32, 0i32) }
+    if out == 0u64 { return (true, plan.width, plan.height, plan.hot_x, plan.hot_y) }
+    let need = plan.width.to_u64() * plan.height.to_u64() * 4u64
+    if capacity < need {
+        return (false, plan.width, plan.height, plan.hot_x, plan.hot_y)
+    }
+    let bytes = w.to_u64() * ht.to_u64() * 4u64
+    let pixels = ic_alloc_raw(bytes)
+    if pixels == 0u64 {
+        return (false, plan.width, plan.height, plan.hot_x, plan.hot_y)
+    }
+    let (ok, w2, ht2, _hx2, _hy2) = ic_cursor_rgba(host, pixels, bytes)
+    if !ok {
+        wl_free_raw(pixels)
+        return (false, plan.width, plan.height, plan.hot_x, plan.hot_y)
+    }
+    let src = std.ffi.Ptr.from_raw<u32>(pixels)
+    let dst = std.ffi.MutPtr.from_raw<u32>(out)
+    let row: i32 = 0i32
+    while row < plan.height {
+        let y = row.to_f64() + 0.5f64
+        let sy = ic_positive_trunc_u64(y * ht2.to_f64() / plan.height.to_f64())
+        let col: i32 = 0i32
+        while col < plan.width {
+            let x = col.to_f64() + 0.5f64
+            let sx = ic_positive_trunc_u64(x * w2.to_f64() / plan.width.to_f64())
+            let source = sy * w2.to_u64() + sx
+            let dest = row.to_u64() * plan.width.to_u64() + col.to_u64()
+            dst.write_at(dest, src.read_at(source))
+            col += 1i32
+        }
+        row += 1i32
+    }
+    wl_free_raw(pixels)
+    (true, plan.width, plan.height, plan.hot_x, plan.hot_y)
+}
+
+// Fill the target-policy observation record from the live host. The cursor
+// snapshot query is only made for constraint target sizing (with_snapshot).
+// Returns (input, mapped toplevel surface candidate).
+fn ic_target_input(
+    host: u64, kind: u32, cursor_mode: u32, alive: u32,
+    surface_id: u32, with_snapshot: bool,
+) -> (ImageCaptureTargetInput, u64)
+    needs { HostFieldAccessors, ImageCaptureCHost, WlHeap, std.Unsafe } {
+    let input = ImageCaptureTargetInput.empty()
+    input.kind = kind
+    input.cursor_mode = cursor_mode
+    input.alive = alive
+    input.output_enabled = if ic_host_output_enabled(host) { 1u32 } else { 0u32 }
+    let (ow, oh) = ic_host_output_dims(host)
+    input.output_w = ow
+    input.output_h = oh
+    let surf: u64 = 0u64
+    if kind != IMAGE_CAPTURE_SRC_OUTPUT {
+        surf = ImageCaptureCHost.surface_by_id(host, surface_id)
+        if surf != 0u64 {
+            input.surface_found = 1u32
+            let role = hostfield_get_WmwlSurface_role(surf).to_u32()
+            input.surface_toplevel = if role == WM_ROLE_TOPLEVEL { 1u32 } else { 0u32 }
+            input.surface_mapped = if hostfield_get_WmwlSurface_wm_mapped(surf).to_u32()
+                != 0u32 { 1u32 } else { 0u32 }
+            input.surface_sw = ic_i32_low(hostfield_get_WmwlSurface_sw(surf))
+            input.surface_sh = ic_i32_low(hostfield_get_WmwlSurface_sh(surf))
+            let buffer = hostfield_get_WmwlSurface_buffer(surf)
+            input.surface_has_buffer = if buffer != 0u64 { 1u32 } else { 0u32 }
+            if buffer != 0u64 {
+                input.surface_logical_w = ImageCaptureCHost.surface_logical_w(surf)
+                input.surface_logical_h = ImageCaptureCHost.surface_logical_h(surf)
+            }
+            input.surface_x = ic_i32_low(hostfield_get_WmwlSurface_sx(surf))
+            input.surface_y = ic_i32_low(hostfield_get_WmwlSurface_sy(surf))
+        }
+    }
+    let toplevel: u64 = 0u64
+    if surf != 0u64 && hostfield_get_WmwlSurface_role(surf).to_u32() == WM_ROLE_TOPLEVEL
+        && hostfield_get_WmwlSurface_wm_mapped(surf).to_u32() != 0u32 {
+        toplevel = surf
+    }
+    if with_snapshot && cursor_mode != 0u32 {
+        let (ok, cw, ch, _hx, _hy) = ic_cursor_snapshot(host, kind, 0u64, 0u64)
+        if ok {
+            input.snapshot_ok = 1u32
+            input.snapshot_w = cw
+            input.snapshot_h = ch
+        }
+    }
+    (input, toplevel)
+}
+
+// --- record destroy callbacks ------------------------------------------------
+
+@c_fn("wmwl_image_capture_host_session_resource_destroy")
+pub fn ic_host_session_resource_destroy(resource: WireResource) {
+    provide { WlServerDirect, WlHeap, BloodGlobals, std.Unsafe } {
+        let s_raw = WlServerDirect.resource_get_user_data(resource)
+        if s_raw == 0u64 { return }
+        let s = ic_session_read(s_raw)
+        s.resource = 0u64
+        let (next, _actions) = image_capture_transition(
+            s.state, ImageCaptureEvent.SessionResourceDestroyed,
+        )
+        s.state = next
+        ic_session_write(s_raw, s)
+        let state_raw = ic_state_raw()
+        ic_session_unref(state_raw, s_raw)
+    }
+}
+
+@c_fn("wmwl_image_capture_host_frame_resource_destroy")
+pub fn ic_host_frame_resource_destroy(resource: WireResource) {
+    provide { WlServerDirect, WlHeap, BloodGlobals, std.Unsafe } {
+        let f_raw = WlServerDirect.resource_get_user_data(resource)
+        if f_raw == 0u64 { return }
+        let f = ic_frame_read(f_raw)
+        if f.listener_added != 0u32 && f.buffer_res != 0u64 {
+            WlServerDirect.list_remove(f_raw)
+        }
+        let s_raw = f.session
+        let state_raw = ic_state_raw()
+        if s_raw != 0u64 {
+            let s = ic_session_read(s_raw)
+            if s.frame == f_raw {
+                s.frame = 0u64
+                let (next, _actions) = image_capture_transition(
+                    s.state, ImageCaptureEvent.FrameDestroyed,
+                )
+                s.state = next
+                ic_session_write(s_raw, s)
+            }
+        }
+        wl_free_raw(f_raw)
+        if s_raw != 0u64 { ic_session_unref(state_raw, s_raw) }
+    }
+}
+
+@c_fn("wmwl_image_capture_host_cursor_session_resource_destroy")
+pub fn ic_host_cursor_session_resource_destroy(resource: WireResource) {
+    provide { WlServerDirect, WlHeap, BloodGlobals, std.Unsafe } {
+        let cs_raw = WlServerDirect.resource_get_user_data(resource)
+        if cs_raw == 0u64 { return }
+        let cs = ic_cursor_session_read(cs_raw)
+        let (next, _actions) = image_capture_transition(
+            cs.state, ImageCaptureEvent.CursorResourceDestroyed,
+        )
+        cs.state = next
+        ic_cursor_session_write(cs_raw, cs)
+        let state_raw = ic_state_raw()
+        if state_raw != 0u64 { ic_cursors_remove(state_raw, cs_raw) }
+        wl_free_raw(cs_raw)
+    }
+}
+
+@c_fn("wmwl_image_capture_host_source_resource_destroy")
+pub fn ic_host_source_resource_destroy(resource: WireResource) {
+    provide { WlServerDirect, WlHeap, BloodGlobals, std.Unsafe } {
+        let src_raw = WlServerDirect.resource_get_user_data(resource)
+        if src_raw == 0u64 { return }
+        let state_raw = ic_state_raw()
+        if state_raw != 0u64 { ic_sources_remove(state_raw, src_raw) }
+        wl_free_raw(src_raw)
+    }
+}
+
+@c_fn("wmwl_image_capture_host_buffer_destroyed")
+pub fn ic_host_buffer_destroyed(listener: u64, _data: u64) {
+    provide { WlHeap, BloodGlobals, std.Unsafe } {
+        if listener == 0u64 { return }
+        let f = ic_frame_read(listener)
+        f.buffer_res = 0u64
+        f.listener_added = 0u32
+        ic_frame_write(listener, f)
+        if f.session != 0u64 {
+            let _ = ic_session_transition(
+                f.session, ImageCaptureEvent.FrameBufferDestroyed,
+            )
+        }
+    }
+}
+
+// --- host integration hooks --------------------------------------------------
+
+fn ic_toplevel_gone_impl(host: u64, surface_id: u32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+    ImageCaptureCHost, std.Unsafe,
+} {
+    if surface_id == 0u32 { return }
+    let state_raw = ic_state_raw()
+    if state_raw == 0u64 { return }
+    let st = ic_state_read(state_raw)
+    if st.ready == 0u32 { return }
+    let cur = st.sessions_head
+    while cur != 0u64 {
+        let rec = ic_session_read(cur)
+        let next = rec.next
+        if rec.resource != 0u64 {
+            let actions = ic_session_transition(
+                cur, ImageCaptureEvent.ToplevelGone(surface_id),
+            )
+            let updated = ic_session_read(cur)
+            if (actions & IMAGE_CAPTURE_ACT_SEND_STOPPED) != 0u32
+                && updated.resource != 0u64 {
+                ic_post_empty(updated.resource, IC_SESSION_EV_STOPPED)
+            }
+        }
+        cur = next
+    }
+    ic_cursor_session_sync_all(state_raw, host)
+}
+
+@c_fn("image_capture_toplevel_gone")
+pub fn ic_image_capture_toplevel_gone_entry(host: u64, surface_id: u32) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        ImageCaptureCHost, std.Unsafe,
+    } {
+        ic_toplevel_gone_impl(host, surface_id)
+    }
+}
+
+fn ic_cursor_changed_impl(host: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+    ImageCaptureCHost, std.Unsafe,
+} {
+    if host == 0u64 { return }
+    let state_raw = ic_state_raw()
+    if state_raw == 0u64 { return }
+    let st = ic_state_read(state_raw)
+    if st.ready == 0u32 || st.host != host { return }
+    let cur = st.sessions_head
+    while cur != 0u64 {
+        let rec = ic_session_read(cur)
+        let next = rec.next
+        if rec.resource != 0u64 {
+            let (available, cw, ch, _top) = ic_session_target_size(cur, host)
+            let actions = ic_session_transition(
+                cur, ImageCaptureEvent.SessionCursorChanged(available, cw, ch),
+            )
+            if (actions & IMAGE_CAPTURE_ACT_SEND_CONSTRAINTS) != 0u32 {
+                ic_session_send_constraints_wire(cur)
+            }
+        }
+        cur = next
+    }
+    ic_cursor_session_sync_all(state_raw, host)
+}
+
+@c_fn("image_capture_cursor_changed")
+pub fn ic_image_capture_cursor_changed_entry(host: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        ImageCaptureCHost, std.Unsafe,
+    } {
+        ic_cursor_changed_impl(host)
+    }
+}
+
+@c_fn("image_capture_pointer_motion")
+pub fn ic_image_capture_pointer_motion_entry(host: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        ImageCaptureCHost, std.Unsafe,
+    } {
+        if host == 0u64 { return }
+        let state_raw = ic_state_raw()
+        if state_raw == 0u64 { return }
+        let st = ic_state_read(state_raw)
+        if st.ready == 0u32 || st.host != host { return }
+        ic_cursor_session_sync_all(state_raw, host)
+    }
+}
+
+@c_fn("image_capture_output_changed")
+pub fn ic_image_capture_output_changed_entry(host: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        ImageCaptureCHost, std.Unsafe,
+    } {
+        if host == 0u64 { return }
+        let state_raw = ic_state_raw()
+        if state_raw == 0u64 { return }
+        let st = ic_state_read(state_raw)
+        if st.ready == 0u32 || st.host != host { return }
+        let cur = st.sessions_head
+        while cur != 0u64 {
+            let rec = ic_session_read(cur)
+            let next = rec.next
+            if rec.resource != 0u64 {
+                let enabled = ic_host_output_enabled(host)
+                let (w, ht) = ic_host_output_dims(host)
+                let actions = ic_session_transition(
+                    cur, ImageCaptureEvent.SessionOutputChanged(enabled, w, ht),
+                )
+                if (actions & IMAGE_CAPTURE_ACT_SEND_CONSTRAINTS) != 0u32 {
+                    ic_session_send_constraints_wire(cur)
+                }
+            }
+            cur = next
+        }
+        ic_cursor_changed_impl(host)
+    }
+}
+
+// --- registration and teardown ----------------------------------------------
+
+fn ic_teardown_impl() needs {
+    WlServerDirect, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let state_raw = ic_state_raw()
+    if state_raw == 0u64 { return }
+    let st = ic_state_read(state_raw)
+    let cur = st.sessions_head
+    while cur != 0u64 {
+        let s = ic_session_read(cur)
+        let next = s.next
+        if s.frame != 0u64 {
+            let f = ic_frame_read(s.frame)
+            if f.listener_added != 0u32 && f.buffer_res != 0u64 {
+                WlServerDirect.list_remove(s.frame)
+            }
+            wl_free_raw(s.frame)
+        }
+        wl_free_raw(cur)
+        cur = next
+    }
+    cur = st.cursor_sessions_head
+    while cur != 0u64 {
+        let cs = ic_cursor_session_read(cur)
+        let next = cs.next
+        wl_free_raw(cur)
+        cur = next
+    }
+    cur = st.sources_head
+    while cur != 0u64 {
+        let src = ic_source_read(cur)
+        let next = src.next
+        wl_free_raw(cur)
+        cur = next
+    }
+    if st.tables != 0u64 { wl_free_raw(st.tables) }
+    wl_free_raw(state_raw)
+    blood_slot_write(BLOOD_SLOT_IMAGE_CAPTURE, 0u64)
+}
+
+@c_fn("image_capture_register")
+pub fn ic_image_capture_register_entry(host: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        ImageCaptureSymbols, std.Unsafe,
+    } {
+        if host == 0u64 { return }
+        if ic_state_raw() != 0u64 { ic_teardown_impl() }
+        let display = hostfield_get_WmwlHost_display(host)
+        if display == 0u64 { return }
+        let state_ptr = match ic_alloc<ImageCaptureHostState>(
+            std.mem.size_of<ImageCaptureHostState>(),
+        ) {
+            .None => return,
+            .Some(p) => p,
+        }
+        let manager_sz = std.mem.size_of<ImageCaptureManagerImpl>()
+        let session_sz = std.mem.size_of<ImageCaptureSessionImpl>()
+        let frame_sz = std.mem.size_of<ImageCaptureFrameImpl>()
+        let cursor_sz = std.mem.size_of<ImageCaptureCursorSessionImpl>()
+        let source_sz = std.mem.size_of<ImageCaptureSourceImpl>()
+        let output_mgr_sz = std.mem.size_of<ImageCaptureOutputSourceManagerImpl>()
+        let foreign_mgr_sz = std.mem.size_of<ImageCaptureForeignSourceManagerImpl>()
+        let total = manager_sz + session_sz + frame_sz + cursor_sz + source_sz
+            + output_mgr_sz + foreign_mgr_sz
+        let tables = ic_alloc_raw(total)
+        if tables == 0u64 {
+            wl_free_raw(state_ptr.raw())
+            return
+        }
+        let manager_raw = tables
+        let session_raw = manager_raw + manager_sz
+        let frame_raw = session_raw + session_sz
+        let cursor_raw = frame_raw + frame_sz
+        let source_raw = cursor_raw + cursor_sz
+        let output_mgr_raw = source_raw + source_sz
+        let foreign_mgr_raw = output_mgr_raw + output_mgr_sz
+        let release = ImageCaptureSymbols.release()
+        std.ffi.MutPtr.from_raw<ImageCaptureManagerImpl>(manager_raw).write(
+            ImageCaptureManagerImpl {
+                create_session: ImageCaptureSymbols.manager_create_session(),
+                create_pointer_cursor_session:
+                    ImageCaptureSymbols.manager_create_cursor_session(),
+                destroy: release,
+            },
+        )
+        std.ffi.MutPtr.from_raw<ImageCaptureSessionImpl>(session_raw).write(
+            ImageCaptureSessionImpl {
+                create_frame: ImageCaptureSymbols.session_create_frame(),
+                destroy: release,
+            },
+        )
+        std.ffi.MutPtr.from_raw<ImageCaptureFrameImpl>(frame_raw).write(
+            ImageCaptureFrameImpl {
+                destroy: release,
+                attach_buffer: ImageCaptureSymbols.frame_attach_buffer(),
+                damage_buffer: ImageCaptureSymbols.frame_damage_buffer(),
+                capture: ImageCaptureSymbols.frame_capture(),
+            },
+        )
+        std.ffi.MutPtr.from_raw<ImageCaptureCursorSessionImpl>(cursor_raw).write(
+            ImageCaptureCursorSessionImpl {
+                destroy: release,
+                get_capture_session:
+                    ImageCaptureSymbols.cursor_session_get_capture_session(),
+            },
+        )
+        std.ffi.MutPtr.from_raw<ImageCaptureSourceImpl>(source_raw).write(
+            ImageCaptureSourceImpl { destroy: release },
+        )
+        std.ffi.MutPtr.from_raw<ImageCaptureOutputSourceManagerImpl>(
+            output_mgr_raw,
+        ).write(ImageCaptureOutputSourceManagerImpl {
+            create_source: ImageCaptureSymbols.output_source_create(),
+            destroy: release,
+        })
+        std.ffi.MutPtr.from_raw<ImageCaptureForeignSourceManagerImpl>(
+            foreign_mgr_raw,
+        ).write(ImageCaptureForeignSourceManagerImpl {
+            create_source: ImageCaptureSymbols.foreign_source_create(),
+            destroy: release,
+        })
+        state_ptr.write(ImageCaptureHostState {
+            host: host,
+            ready: 1u32,
+            pad: 0u32,
+            sessions_head: 0u64,
+            sessions_tail: 0u64,
+            cursor_sessions_head: 0u64,
+            cursor_sessions_tail: 0u64,
+            sources_head: 0u64,
+            sources_tail: 0u64,
+            manager_impl: manager_raw,
+            session_impl: session_raw,
+            frame_impl: frame_raw,
+            cursor_session_impl: cursor_raw,
+            source_impl: source_raw,
+            output_manager_impl: output_mgr_raw,
+            foreign_manager_impl: foreign_mgr_raw,
+            tables: tables,
+        })
+        blood_slot_write(BLOOD_SLOT_IMAGE_CAPTURE, state_ptr.raw())
+        let _ = WlServerDirect.global_create(
+            display,
+            WlServerDirect.ext_image_copy_capture_manager_v1_interface().raw(),
+            ic_protocol_version(EXT_PROTO_IMAGE_CAPTURE).to_i32(),
+            host, ImageCaptureSymbols.manager_bind().raw(),
+        )
+        let _ = WlServerDirect.global_create(
+            display,
+            WlServerDirect.ext_output_image_capture_source_manager_v1_interface().raw(),
+            ic_protocol_version(EXT_PROTO_OUTPUT_SOURCE).to_i32(),
+            host, ImageCaptureSymbols.output_source_manager_bind().raw(),
+        )
+        let _ = WlServerDirect.global_create(
+            display,
+            WlServerDirect.ext_foreign_toplevel_image_capture_source_manager_v1_interface().raw(),
+            ic_protocol_version(EXT_PROTO_FOREIGN_SOURCE).to_i32(),
+            host, ImageCaptureSymbols.foreign_source_manager_bind().raw(),
+        )
+    }
+}
+
+@c_fn("image_capture_teardown")
+pub fn ic_image_capture_teardown_entry(_host: u64) {
+    provide { WlServerDirect, WlHeap, BloodGlobals, std.Unsafe } {
+        ic_teardown_impl()
+    }
+}

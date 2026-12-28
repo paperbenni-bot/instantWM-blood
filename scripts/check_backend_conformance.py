@@ -17,7 +17,7 @@ MATRIX = ROOT / "docs/BACKEND-CONFORMANCE.md"
 STACKS = {"X11": "x11", "Nested": "wayland-nested", "DRM": "wayland-drm"}
 MOVED_HOSTS = {
     "x11": "instantwm/backend/x11/x11.blood",
-    "wayland": "instantwm/backend/wayland/wayland.blood",
+    "wayland": "instantwm/backend/wayland/core/wayland.blood",
 }
 # Common Wayland methods must be identical after removing comments and
 # whitespace. These are the only transport-dependent implementations.

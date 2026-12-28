@@ -1,0 +1,1168 @@
+namespace instantwm
+
+// Split modules: `backend/wayland/surface/xdg_popup_host.blood`, `backend/wayland/surface/xdg_surface_host.blood`, `backend/wayland/surface/xdg_toplevel_host.blood`.
+
+// xdg-shell server host (xdg_wm_base, xdg_positioner, xdg_surface,
+// xdg_toplevel, xdg_popup), owned by Blood through direct libwayland-server
+// and libc FFI. Shared protocol policy lives in backend/wayland/surface/xdg_shell.blood
+// (compatibility @c_fn entry points still used by the native tests) and
+// backend/wayland/core/wayland.blood (positioner solver/popup grab membership).
+//
+// State and ownership:
+// - BLOOD_SLOT_XDG holds one C-allocated XdgHostState pointer (WlHeap calloc,
+//   zeroed). It stores the host/display handles, the wm_base resource list
+//   head, the five static dispatch-table pointers, the popup-member hook
+//   pointer and the ready flag. Registration fills/keeps the tables,
+//   teardown frees leftover wm_base records, the list head, the tables and
+//   the state, then clears the slot. The popup hook may be installed before
+//   registration (hook-only state), and registration preserves it.
+// - WmwlWmBaseRes records are C-heap allocations linked into the head with
+//   their wl_list link at offset 0, so a record address is also its list
+//   participant address. Resource destroy callbacks unlink and free them.
+// - WmwlPositioner objects created by xdg_wm_base.create_positioner are
+//   C-heap zeroed allocations whose user data is the MwmwlPositioner pointer.
+//   Their fields are read/written through the generated WmwlPositioner
+//   accessors; the allocation size is derived from the generated field
+//   offsets (reactive offset + 4) and checked by backend/wayland/surface/xdg_host_tests.blood.
+// - All legacy WmwlHost/WmwlSurface/WmwlPositioner/WmwlPtr/WmwlKbd/
+//   WmwlSeatRes field reads and writes go through the generated accessors in
+//   generated/wayland_host_fields_generated.blood. Lists are traversed with
+//   hostfield_addr_* offsets (a wl_list is two u64 words prev/next); nested
+//   WmwlSurface.positioner is addressed with
+//   hostfield_addr_WmwlSurface_positioner and loaded/stored through the
+//   WmwlPositioner accessors. Configure serial arrays remain C-owned by
+//   WmwlSurface: this host frees them on reset/teardown and calls the
+//   existing C helpers surface_track_configure / wmwl_xdg_surface_ack_configure.
+// - Title and app_id strings are C-heap copies made with WlHeap and freed
+//   with libc free (superseding the old pointer before storing the new one),
+//   matching the ownership expected by old wayland_surface.c's surface_free.
+// - wl_resource/wl_client pointers are borrowed opaque addresses for one
+//   synchronous libwayland call. Wire event argument words and the temporary
+//   WlArray structures passed to wl_resource_post_event_array are built and
+//   released synchronously. Every raw pointer cast, list read, record
+//   read/write, byte copy and indirect hook invocation is confined to a
+//   documented std.Unsafe helper or provide block below.
+
+// ---------------------------------------------------------------------------
+// Protocol constants
+// ---------------------------------------------------------------------------
+
+const XDG_WM_BASE_ERROR_ROLE: u32 = 0u32
+const XDG_WM_BASE_ERROR_NOT_THE_TOPMOST_POPUP: u32 = 2u32
+const XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT: u32 = 3u32
+const XDG_WM_BASE_ERROR_INVALID_SURFACE_STATE: u32 = 4u32
+const XDG_WM_BASE_ERROR_INVALID_POSITIONER: u32 = 5u32
+
+const XDG_POSITIONER_ERROR_INVALID_INPUT: u32 = 0u32
+
+const XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED: u32 = 2u32
+const XDG_SURFACE_ERROR_INVALID_SERIAL: u32 = 4u32
+const XDG_SURFACE_ERROR_INVALID_SIZE: u32 = 5u32
+
+const XDG_TOPLEVEL_ERROR_INVALID_RESIZE_EDGE: u32 = 0u32
+const XDG_TOPLEVEL_RESIZE_EDGE_NONE: u32 = 0u32
+const XDG_TOPLEVEL_RESIZE_EDGE_TOP: u32 = 1u32
+const XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM: u32 = 2u32
+const XDG_TOPLEVEL_RESIZE_EDGE_LEFT: u32 = 4u32
+const XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT: u32 = 5u32
+const XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT: u32 = 6u32
+const XDG_TOPLEVEL_RESIZE_EDGE_RIGHT: u32 = 8u32
+const XDG_TOPLEVEL_RESIZE_EDGE_TOP_RIGHT: u32 = 9u32
+const XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT: u32 = 10u32
+
+const XDG_POPUP_ERROR_INVALID_GRAB: u32 = 0u32
+
+const XDG_SURFACE_EV_CONFIGURE: u32 = 0u32
+const XDG_TOPLEVEL_EV_CONFIGURE: u32 = 0u32
+const XDG_TOPLEVEL_EV_CONFIGURE_BOUNDS: u32 = 2u32
+const XDG_TOPLEVEL_EV_WM_CAPABILITIES: u32 = 3u32
+const XDG_POPUP_EV_CONFIGURE: u32 = 0u32
+const XDG_POPUP_EV_POPUP_DONE: u32 = 1u32
+const XDG_POPUP_EV_REPOSITIONED: u32 = 2u32
+
+const XDG_POPUP_NODES_MAX: u64 = 128u64
+
+// ---------------------------------------------------------------------------
+// Blood-owned state, records and static dispatch tables
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(std.Copy)
+pub struct XdgHostState {
+    pub host: u64,
+    pub display: u64,
+    pub wm_base_head: u64,
+    pub wm_base_impl: u64,
+    pub positioner_impl: u64,
+    pub surface_impl: u64,
+    pub toplevel_impl: u64,
+    pub popup_impl: u64,
+    pub popup_hook: u64,
+    pub ready: u32,
+    pub pad: u32,
+}
+
+pub fn XdgHostState.empty() -> XdgHostState {
+    XdgHostState {
+        host: 0u64,
+        display: 0u64,
+        wm_base_head: 0u64,
+        wm_base_impl: 0u64,
+        positioner_impl: 0u64,
+        surface_impl: 0u64,
+        toplevel_impl: 0u64,
+        popup_impl: 0u64,
+        popup_hook: 0u64,
+        ready: 0u32,
+        pad: 0u32,
+    }
+}
+
+// wl_list link at offset 0, then the legacy WmwlWmBaseRes fields.
+@repr(C) @derive(std.Copy)
+pub struct XdgWmBaseRes {
+    pub link_prev: u64,
+    pub link_next: u64,
+    pub resource: u64,
+    pub client: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XdgWmBaseImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub create_positioner: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub get_xdg_surface: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+    pub pong: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XdgPositionerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_size: std.ffi.CFn<fn(WireClient, WireResource, i32, i32)>,
+    pub set_anchor_rect: std.ffi.CFn<fn(WireClient, WireResource, i32, i32, i32, i32)>,
+    pub set_anchor: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub set_gravity: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub set_constraint_adjustment: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub set_offset: std.ffi.CFn<fn(WireClient, WireResource, i32, i32)>,
+    pub set_reactive: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_parent_size: std.ffi.CFn<fn(WireClient, WireResource, i32, i32)>,
+    pub set_parent_configure: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XdgSurfaceImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub get_toplevel: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub get_popup: std.ffi.CFn<fn(WireClient, WireResource, u32, u64, u64)>,
+    pub set_window_geometry: std.ffi.CFn<fn(WireClient, WireResource, i32, i32, i32, i32)>,
+    pub ack_configure: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XdgToplevelImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_parent: std.ffi.CFn<fn(WireClient, WireResource, u64)>,
+    pub set_title: std.ffi.CFn<fn(WireClient, WireResource, u64)>,
+    pub set_app_id: std.ffi.CFn<fn(WireClient, WireResource, u64)>,
+    pub show_window_menu: std.ffi.CFn<fn(WireClient, WireResource, u64, u32, i32, i32)>,
+    pub move_req: std.ffi.CFn<fn(WireClient, WireResource, u64, u32)>,
+    pub resize: std.ffi.CFn<fn(WireClient, WireResource, u64, u32, u32)>,
+    pub set_max_size: std.ffi.CFn<fn(WireClient, WireResource, i32, i32)>,
+    pub set_min_size: std.ffi.CFn<fn(WireClient, WireResource, i32, i32)>,
+    pub set_maximized: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub unset_maximized: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_fullscreen: std.ffi.CFn<fn(WireClient, WireResource, u64)>,
+    pub unset_fullscreen: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_minimized: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XdgPopupImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub grab: std.ffi.CFn<fn(WireClient, WireResource, u64, u32)>,
+    pub reposition: std.ffi.CFn<fn(WireClient, WireResource, u64, u32)>,
+}
+
+// ---------------------------------------------------------------------------
+// External C/Blood symbols and libwayland resource callbacks
+// ---------------------------------------------------------------------------
+
+extern service XdgSymbols {
+    @c_symbol("wmwl_resource_release")
+    fn release() -> std.ffi.CFn<fn(WireClient, WireResource)>
+
+    @c_symbol("wmwl_xdg_host_wm_base_create_positioner")
+    fn wm_base_create_positioner() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_xdg_host_wm_base_get_xdg_surface")
+    fn wm_base_get_xdg_surface() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+    @c_symbol("wmwl_xdg_host_wm_base_pong")
+    fn wm_base_pong() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_xdg_host_wm_base_destroyed")
+    fn wm_base_destroyed() -> std.ffi.CFn<fn(WireResource)>
+
+    @c_symbol("wmwl_xdg_host_positioner_set_size")
+    fn positioner_set_size() -> std.ffi.CFn<fn(WireClient, WireResource, i32, i32)>
+    @c_symbol("wmwl_xdg_host_positioner_set_anchor_rect")
+    fn positioner_set_anchor_rect() -> std.ffi.CFn<fn(WireClient, WireResource, i32, i32, i32, i32)>
+    @c_symbol("wmwl_xdg_host_positioner_set_anchor")
+    fn positioner_set_anchor() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_xdg_host_positioner_set_gravity")
+    fn positioner_set_gravity() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_xdg_host_positioner_set_constraint_adjustment")
+    fn positioner_set_constraint_adjustment() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_xdg_host_positioner_set_offset")
+    fn positioner_set_offset() -> std.ffi.CFn<fn(WireClient, WireResource, i32, i32)>
+    @c_symbol("wmwl_xdg_host_positioner_set_reactive")
+    fn positioner_set_reactive() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_xdg_host_positioner_set_parent_size")
+    fn positioner_set_parent_size() -> std.ffi.CFn<fn(WireClient, WireResource, i32, i32)>
+    @c_symbol("wmwl_xdg_host_positioner_set_parent_configure")
+    fn positioner_set_parent_configure() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_xdg_host_positioner_destroyed")
+    fn positioner_destroyed() -> std.ffi.CFn<fn(WireResource)>
+
+    @c_symbol("wmwl_xdg_host_surface_get_toplevel")
+    fn surface_get_toplevel() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_xdg_host_surface_get_popup")
+    fn surface_get_popup() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64, u64)>
+    @c_symbol("wmwl_xdg_host_surface_set_window_geometry")
+    fn surface_set_window_geometry() -> std.ffi.CFn<fn(WireClient, WireResource, i32, i32, i32, i32)>
+    @c_symbol("wmwl_xdg_host_surface_ack_configure")
+    fn surface_ack_configure() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_xdg_host_surface_destroyed")
+    fn surface_destroyed() -> std.ffi.CFn<fn(WireResource)>
+
+    @c_symbol("wmwl_xdg_host_toplevel_set_parent")
+    fn toplevel_set_parent() -> std.ffi.CFn<fn(WireClient, WireResource, u64)>
+    @c_symbol("wmwl_xdg_host_toplevel_set_title")
+    fn toplevel_set_title() -> std.ffi.CFn<fn(WireClient, WireResource, u64)>
+    @c_symbol("wmwl_xdg_host_toplevel_set_app_id")
+    fn toplevel_set_app_id() -> std.ffi.CFn<fn(WireClient, WireResource, u64)>
+    @c_symbol("wmwl_xdg_host_toplevel_show_window_menu")
+    fn toplevel_show_window_menu() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u32, i32, i32)>
+    @c_symbol("wmwl_xdg_host_toplevel_move")
+    fn toplevel_move() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u32)>
+    @c_symbol("wmwl_xdg_host_toplevel_resize")
+    fn toplevel_resize() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u32, u32)>
+    @c_symbol("wmwl_xdg_host_toplevel_set_max_size")
+    fn toplevel_set_max_size() -> std.ffi.CFn<fn(WireClient, WireResource, i32, i32)>
+    @c_symbol("wmwl_xdg_host_toplevel_set_min_size")
+    fn toplevel_set_min_size() -> std.ffi.CFn<fn(WireClient, WireResource, i32, i32)>
+    @c_symbol("wmwl_xdg_host_toplevel_set_maximized")
+    fn toplevel_set_maximized() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_xdg_host_toplevel_unset_maximized")
+    fn toplevel_unset_maximized() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_xdg_host_toplevel_set_fullscreen")
+    fn toplevel_set_fullscreen() -> std.ffi.CFn<fn(WireClient, WireResource, u64)>
+    @c_symbol("wmwl_xdg_host_toplevel_unset_fullscreen")
+    fn toplevel_unset_fullscreen() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_xdg_host_toplevel_set_minimized")
+    fn toplevel_set_minimized() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_xdg_host_toplevel_destroyed")
+    fn toplevel_destroyed() -> std.ffi.CFn<fn(WireResource)>
+
+    @c_symbol("wmwl_xdg_host_popup_destroy_req")
+    fn popup_destroy_req() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_xdg_host_popup_grab")
+    fn popup_grab() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u32)>
+    @c_symbol("wmwl_xdg_host_popup_reposition")
+    fn popup_reposition() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u32)>
+    @c_symbol("wmwl_xdg_host_popup_destroyed")
+    fn popup_destroyed() -> std.ffi.CFn<fn(WireResource)>
+}
+
+extern service XdgCHost {
+    fn host_handle() -> u64 = "host_handle"
+    fn surface_root(surface: u64) -> u64 = "surface_root"
+    fn surface_track_configure(surface: u64, serial: u32) = "surface_track_configure"
+    fn surface_emit_destroy(surface: u64) = "surface_emit_destroy"
+    fn stack_remove(surface: u64) = "stack_remove"
+    fn popup_remove(surface: u64) = "popup_remove"
+    fn focus_clear_if(host: u64, surface: u64) = "focus_clear_if"
+    fn keyboard_focus_update(host: u64) = "keyboard_focus_update"
+    fn pointer_focus_update(host: u64, motion: i32) = "pointer_focus_update"
+    fn pointer_constraint_focus_changed(host: u64) = "pointer_constraint_focus_changed"
+    fn toplevel_ext_props(surface: u64) = "toplevel_ext_props"
+    fn toplevel_ext_unmap(surface: u64) = "toplevel_ext_unmap"
+    fn toplevel_drag_surface_unmapped(surface: u64) = "toplevel_drag_surface_unmapped"
+    fn output_logical_size(
+        host: u64, mut width: HostI32Box, mut height: HostI32Box,
+    ) = "wmwl_output_logical_size"
+    fn push_event_activation(host: u64, move ev: WmwlEvent) = "wmwl_push_event_activation"
+}
+
+// Raw call into the shared backend/wayland/surface/xdg_shell.blood Ack policy with the legacy C-owned
+// configure-serial array pointer. The C ABI is
+// wmwl_xdg_surface_ack_configure(XdgSurfaceState*, uint32_t*, size_t, u32, u32).
+extern service XdgPolicyRaw {
+    fn ack_configure(
+        mut state: XdgSurfaceState, pending: u64, pending_len: u64,
+        count: u32, serial: u32,
+    ) -> i32 = "wmwl_xdg_surface_ack_configure"
+}
+
+// Dynamic invocation of the process-global popup-member hook installed by
+// wmwl_set_popup_hooks. The hook is a C ABI function pointer taking
+// (u32, u32, const WmwlPopupNode*, size_t) -> u32; the raw form is used by
+// the benchmark/query entry points and the slice form by popup_within_grab.
+extern service XdgIndirect {
+    @indirect
+    fn call_popup_member_raw(
+        fp: u64, grab: u32, target: u32, nodes_ptr: u64, nodes_len: u64,
+    ) -> u32
+    @indirect
+    fn call_popup_member_slice(
+        fp: u64, grab: u32, target: u32, nodes: [WmwlPopupNode],
+    ) -> u32
+}
+
+// ---------------------------------------------------------------------------
+// Allocation, raw memory, list and state helpers (documented std.Unsafe)
+// ---------------------------------------------------------------------------
+
+fn xdh_alloc(size: u64) -> u64 needs { WlHeap, std.Unsafe } {
+    match wl_alloc_zeroed<u8>(size) {
+        .None => 0u64,
+        .Some(p) => p.raw(),
+    }
+}
+
+fn xdh_free(ptr: u64) needs { WlHeap } {
+    wl_free_raw(ptr)
+}
+
+fn xdh_alloc_impl<T: std.Copy>() -> u64 needs { WlHeap, std.Unsafe } {
+    xdh_alloc(std.mem.size_of<T>())
+}
+
+fn xdh_state_raw() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_XDG)
+}
+
+fn xdh_state_at(raw: u64) -> XdgHostState needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<XdgHostState>(raw).read()
+}
+
+fn xdh_state_put(raw: u64, state: XdgHostState) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<XdgHostState>(raw).write(state)
+}
+
+fn xdh_state_ensure() -> u64 needs { WlHeap, BloodGlobals, std.Unsafe } {
+    let raw = xdh_state_raw()
+    if raw != 0u64 { return raw }
+    let ptr = match wl_alloc_zeroed<XdgHostState>(
+        std.mem.size_of<XdgHostState>(),
+    ) {
+        .None => return 0u64,
+        .Some(p) => p,
+    }
+    ptr.write(XdgHostState.empty())
+    blood_slot_write(BLOOD_SLOT_XDG, ptr.raw())
+    ptr.raw()
+}
+
+fn xdh_read_u64(addr: u64, index: u64) -> u64 needs { std.Unsafe } {
+    if addr == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<u64>(addr).read_at(index)
+}
+
+fn xdh_write_u64(addr: u64, index: u64, value: u64) needs { std.Unsafe } {
+    if addr == 0u64 { return }
+    std.ffi.MutPtr.from_raw<u64>(addr).write_at(index, value)
+}
+
+
+fn xdh_list_first(head: u64) -> u64 needs { std.Unsafe } {
+    if head == 0u64 { return 0u64 }
+    xdh_read_u64(head, 1u64)
+}
+
+fn xdh_list_next(link: u64) -> u64 needs { std.Unsafe } {
+    if link == 0u64 { return 0u64 }
+    xdh_read_u64(link, 1u64)
+}
+
+
+
+fn xdh_wm_base_res_at(raw: u64) -> XdgWmBaseRes needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<XdgWmBaseRes>(raw).read()
+}
+
+fn xdh_wm_base_res_put(raw: u64, rec: XdgWmBaseRes) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<XdgWmBaseRes>(raw).write(rec)
+}
+
+fn xdh_u64_to_i32(value: u64) -> i32 {
+    value.to_u32().to_i32()
+}
+
+fn xdh_bool_u32(value: u64) -> u32 {
+    if value != 0u64 { 1u32 } else { 0u32 }
+}
+
+fn xdh_bool_u64(value: bool) -> u64 {
+    if value { 1u64 } else { 0u64 }
+}
+
+fn xdh_cstr_len(ptr: u64) -> u64 needs { std.Unsafe } {
+    if ptr == 0u64 { return 0u64 }
+    let src = std.ffi.Ptr.from_raw<u8>(ptr)
+    let n: u64 = 0u64
+    while src.read_at(n) != 0u8 { n += 1u64 }
+    n
+}
+
+// C-heap copy of a NUL-terminated string; a NULL source becomes "". The
+// returned pointer is freed by WlHeap/libc free and may be stored into the
+// legacy WmwlSurface title/app_id fields.
+fn xdh_cstr_dup(ptr: u64) -> u64 needs { WlHeap, std.Unsafe } {
+    let n = xdh_cstr_len(ptr)
+    match wl_alloc_zeroed<u8>(n + 1u64) {
+        .None => 0u64,
+        .Some(buf) => {
+            if ptr != 0u64 && n > 0u64 {
+                let src = std.ffi.Ptr.from_raw<u8>(ptr)
+                let i: u64 = 0u64
+                while i < n {
+                    buf.write_at(i, src.read_at(i))
+                    i += 1u64
+                }
+            }
+            buf.raw()
+        },
+    }
+}
+
+fn xdh_cstr_eq(a: u64, b: u64) -> bool needs { std.Unsafe } {
+    if a == b { return true }
+    if a == 0u64 || b == 0u64 { return false }
+    let pa = std.ffi.Ptr.from_raw<u8>(a)
+    let pb = std.ffi.Ptr.from_raw<u8>(b)
+    let i: u64 = 0u64
+    loop {
+        let ca = pa.read_at(i)
+        let cb = pb.read_at(i)
+        if ca != cb { break false }
+        if ca == 0u8 { break true }
+        i += 1u64
+    }
+}
+
+fn xdh_next_win_take() -> u32 needs { XdgCHost, HostFieldAccessors } {
+    let g = XdgCHost.host_handle()
+    let cur = hostfield_get_WmwlHost_next_win(g).to_u32()
+    let next = if cur == 0xFFFFFFFFu32 { 0u32 } else { cur + 1u32 }
+    hostfield_set_WmwlHost_next_win(g, next.to_u64())
+    cur
+}
+
+// ---------------------------------------------------------------------------
+// Legacy WmwlSurface nested/policy state mirrors via generated accessors
+// ---------------------------------------------------------------------------
+
+fn xdh_geometry_state_load(s: u64) -> XdgGeometryState needs { HostFieldAccessors } {
+    XdgGeometryState {
+        has_geometry: xdh_bool_u32(hostfield_get_WmwlSurface_has_geometry(s)),
+        geo_x: xdh_u64_to_i32(hostfield_get_WmwlSurface_geo_x(s)),
+        geo_y: xdh_u64_to_i32(hostfield_get_WmwlSurface_geo_y(s)),
+        geo_w: xdh_u64_to_i32(hostfield_get_WmwlSurface_geo_w(s)),
+        geo_h: xdh_u64_to_i32(hostfield_get_WmwlSurface_geo_h(s)),
+        pending_valid: xdh_bool_u32(hostfield_get_WmwlSurface_geo_pending_valid(s)),
+        pending_x: xdh_u64_to_i32(hostfield_get_WmwlSurface_geo_pending_x(s)),
+        pending_y: xdh_u64_to_i32(hostfield_get_WmwlSurface_geo_pending_y(s)),
+        pending_w: xdh_u64_to_i32(hostfield_get_WmwlSurface_geo_pending_w(s)),
+        pending_h: xdh_u64_to_i32(hostfield_get_WmwlSurface_geo_pending_h(s)),
+    }
+}
+
+fn xdh_geometry_state_store(s: u64, g: XdgGeometryState) needs { HostFieldAccessors } {
+    hostfield_set_WmwlSurface_has_geometry(s, xdh_bool_u64(g.has_geometry != 0u32))
+    hostfield_set_WmwlSurface_geo_x(s, host_i32_bits(g.geo_x))
+    hostfield_set_WmwlSurface_geo_y(s, host_i32_bits(g.geo_y))
+    hostfield_set_WmwlSurface_geo_w(s, host_i32_bits(g.geo_w))
+    hostfield_set_WmwlSurface_geo_h(s, host_i32_bits(g.geo_h))
+    hostfield_set_WmwlSurface_geo_pending_valid(s, xdh_bool_u64(g.pending_valid != 0u32))
+    hostfield_set_WmwlSurface_geo_pending_x(s, host_i32_bits(g.pending_x))
+    hostfield_set_WmwlSurface_geo_pending_y(s, host_i32_bits(g.pending_y))
+    hostfield_set_WmwlSurface_geo_pending_w(s, host_i32_bits(g.pending_w))
+    hostfield_set_WmwlSurface_geo_pending_h(s, host_i32_bits(g.pending_h))
+}
+
+fn xdh_surface_state_load(s: u64) -> XdgSurfaceState needs { HostFieldAccessors } {
+    XdgSurfaceState {
+        role: hostfield_get_WmwlSurface_role(s).to_u32(),
+        has_surface: if hostfield_get_WmwlSurface_xdg_surface(s) != 0u64 { 1u32 } else { 0u32 },
+        configured: xdh_bool_u32(hostfield_get_WmwlSurface_configured(s)),
+        configure_serial: hostfield_get_WmwlSurface_configure_serial(s).to_u32(),
+    }
+}
+
+fn xdh_surface_state_store(s: u64, st: XdgSurfaceState) needs { HostFieldAccessors } {
+    hostfield_set_WmwlSurface_role(s, host_i32_bits(st.role.to_i32()))
+    hostfield_set_WmwlSurface_configured(s, xdh_bool_u64(st.configured != 0u32))
+    hostfield_set_WmwlSurface_configure_serial(s, st.configure_serial.to_u64())
+}
+
+fn xdh_positioner_state_load(pos: u64) -> XdgPositionerState needs { HostFieldAccessors } {
+    if pos == 0u64 { return XdgPositionerState.empty() }
+    XdgPositionerState {
+        width: xdh_u64_to_i32(hostfield_get_WmwlPositioner_width(pos)),
+        height: xdh_u64_to_i32(hostfield_get_WmwlPositioner_height(pos)),
+        anchor_x: xdh_u64_to_i32(hostfield_get_WmwlPositioner_anchor_x(pos)),
+        anchor_y: xdh_u64_to_i32(hostfield_get_WmwlPositioner_anchor_y(pos)),
+        anchor_w: xdh_u64_to_i32(hostfield_get_WmwlPositioner_anchor_w(pos)),
+        anchor_h: xdh_u64_to_i32(hostfield_get_WmwlPositioner_anchor_h(pos)),
+        anchor: hostfield_get_WmwlPositioner_anchor(pos).to_u32(),
+        gravity: hostfield_get_WmwlPositioner_gravity(pos).to_u32(),
+        constraint: hostfield_get_WmwlPositioner_constraint(pos).to_u32(),
+        offset_x: xdh_u64_to_i32(hostfield_get_WmwlPositioner_offset_x(pos)),
+        offset_y: xdh_u64_to_i32(hostfield_get_WmwlPositioner_offset_y(pos)),
+        parent_w: xdh_u64_to_i32(hostfield_get_WmwlPositioner_parent_w(pos)),
+        parent_h: xdh_u64_to_i32(hostfield_get_WmwlPositioner_parent_h(pos)),
+        parent_configure: hostfield_get_WmwlPositioner_parent_configure(pos).to_u32(),
+        reactive: xdh_bool_u32(hostfield_get_WmwlPositioner_reactive(pos)),
+    }
+}
+
+fn xdh_positioner_state_store(pos: u64, st: XdgPositionerState) needs { HostFieldAccessors } {
+    if pos == 0u64 { return }
+    hostfield_set_WmwlPositioner_width(pos, host_i32_bits(st.width))
+    hostfield_set_WmwlPositioner_height(pos, host_i32_bits(st.height))
+    hostfield_set_WmwlPositioner_anchor_x(pos, host_i32_bits(st.anchor_x))
+    hostfield_set_WmwlPositioner_anchor_y(pos, host_i32_bits(st.anchor_y))
+    hostfield_set_WmwlPositioner_anchor_w(pos, host_i32_bits(st.anchor_w))
+    hostfield_set_WmwlPositioner_anchor_h(pos, host_i32_bits(st.anchor_h))
+    hostfield_set_WmwlPositioner_anchor(pos, st.anchor.to_u64())
+    hostfield_set_WmwlPositioner_gravity(pos, st.gravity.to_u64())
+    hostfield_set_WmwlPositioner_constraint(pos, st.constraint.to_u64())
+    hostfield_set_WmwlPositioner_offset_x(pos, host_i32_bits(st.offset_x))
+    hostfield_set_WmwlPositioner_offset_y(pos, host_i32_bits(st.offset_y))
+    hostfield_set_WmwlPositioner_parent_w(pos, host_i32_bits(st.parent_w))
+    hostfield_set_WmwlPositioner_parent_h(pos, host_i32_bits(st.parent_h))
+    hostfield_set_WmwlPositioner_parent_configure(pos, st.parent_configure.to_u64())
+    hostfield_set_WmwlPositioner_reactive(
+        pos, host_i32_bits(if st.reactive != 0u32 { 1i32 } else { 0i32 }),
+    )
+}
+
+fn xdh_toplevel_state_load(s: u64) -> XdgToplevelState needs { HostFieldAccessors } {
+    XdgToplevelState {
+        parent_id: hostfield_get_WmwlSurface_parent_id(s).to_u32(),
+        min_w: xdh_u64_to_i32(hostfield_get_WmwlSurface_min_w(s)),
+        min_h: xdh_u64_to_i32(hostfield_get_WmwlSurface_min_h(s)),
+        max_w: xdh_u64_to_i32(hostfield_get_WmwlSurface_max_w(s)),
+        max_h: xdh_u64_to_i32(hostfield_get_WmwlSurface_max_h(s)),
+        state_fullscreen: xdh_bool_u32(hostfield_get_WmwlSurface_state_fullscreen(s)),
+        state_maximized_v: xdh_bool_u32(hostfield_get_WmwlSurface_state_maximized_v(s)),
+        state_maximized_h: xdh_bool_u32(hostfield_get_WmwlSurface_state_maximized_h(s)),
+        state_activated: xdh_bool_u32(hostfield_get_WmwlSurface_state_activated(s)),
+        state_tiled: xdh_bool_u32(hostfield_get_WmwlSurface_state_tiled(s)),
+        layout_assigned: xdh_bool_u32(hostfield_get_WmwlSurface_layout_assigned(s)),
+        configure_w: xdh_u64_to_i32(hostfield_get_WmwlSurface_configure_w(s)),
+        configure_h: xdh_u64_to_i32(hostfield_get_WmwlSurface_configure_h(s)),
+        sw: xdh_u64_to_i32(hostfield_get_WmwlSurface_sw(s)),
+        sh: xdh_u64_to_i32(hostfield_get_WmwlSurface_sh(s)),
+    }
+}
+
+fn xdh_toplevel_state_store(s: u64, st: XdgToplevelState) needs { HostFieldAccessors } {
+    hostfield_set_WmwlSurface_parent_id(s, st.parent_id.to_u64())
+    hostfield_set_WmwlSurface_min_w(s, host_i32_bits(st.min_w))
+    hostfield_set_WmwlSurface_min_h(s, host_i32_bits(st.min_h))
+    hostfield_set_WmwlSurface_max_w(s, host_i32_bits(st.max_w))
+    hostfield_set_WmwlSurface_max_h(s, host_i32_bits(st.max_h))
+    hostfield_set_WmwlSurface_state_fullscreen(s, xdh_bool_u64(st.state_fullscreen != 0u32))
+    hostfield_set_WmwlSurface_state_maximized_v(s, xdh_bool_u64(st.state_maximized_v != 0u32))
+    hostfield_set_WmwlSurface_state_maximized_h(s, xdh_bool_u64(st.state_maximized_h != 0u32))
+    hostfield_set_WmwlSurface_state_activated(s, xdh_bool_u64(st.state_activated != 0u32))
+    hostfield_set_WmwlSurface_state_tiled(s, xdh_bool_u64(st.state_tiled != 0u32))
+    hostfield_set_WmwlSurface_layout_assigned(s, xdh_bool_u64(st.layout_assigned != 0u32))
+    hostfield_set_WmwlSurface_configure_w(s, host_i32_bits(st.configure_w))
+    hostfield_set_WmwlSurface_configure_h(s, host_i32_bits(st.configure_h))
+    hostfield_set_WmwlSurface_sw(s, host_i32_bits(st.sw))
+    hostfield_set_WmwlSurface_sh(s, host_i32_bits(st.sh))
+}
+
+fn xdh_popup_state_load(s: u64) -> XdgPopupState needs { HostFieldAccessors } {
+    XdgPopupState {
+        popup_configured: xdh_bool_u32(hostfield_get_WmwlSurface_popup_configured(s)),
+        popup_grabbed: xdh_bool_u32(hostfield_get_WmwlSurface_popup_grabbed(s)),
+        pad: 0u32,
+        pad2: 0u32,
+    }
+}
+
+fn xdh_popup_state_store(s: u64, st: XdgPopupState) needs { HostFieldAccessors } {
+    hostfield_set_WmwlSurface_popup_configured(
+        s, xdh_bool_u64(st.popup_configured != 0u32),
+    )
+    hostfield_set_WmwlSurface_popup_grabbed(
+        s, xdh_bool_u64(st.popup_grabbed != 0u32),
+    )
+}
+
+fn xdh_surface_reset_serials(s: u64) needs { HostFieldAccessors, WlHeap } {
+    let old = hostfield_get_WmwlSurface_configure_serials(s)
+    xdh_free(old)
+    hostfield_set_WmwlSurface_configure_serials(s, 0u64)
+    hostfield_set_WmwlSurface_configure_serial_count(s, 0u64)
+    hostfield_set_WmwlSurface_configure_serial_capacity(s, 0u64)
+}
+
+/// Clear per-role protocol state when a wl_surface gets a fresh role object
+/// (the same failure class as layer-surface reopen). Toplevel size hints /
+/// fullscreen-maximized state, popup configure/grab flags and popup geometry
+/// must not leak into the next role on the surface.
+fn xdh_role_state_reset(s: u64) needs { HostFieldAccessors } {
+    xdh_toplevel_state_store(s, XdgToplevelState.empty())
+    // A fresh wl_surface starts with the 1x1 placeholder logical size; a new
+    // role must not inherit the previous role's committed size.
+    hostfield_set_WmwlSurface_sw(s, host_i32_bits(1i32))
+    hostfield_set_WmwlSurface_sh(s, host_i32_bits(1i32))
+    xdh_popup_state_store(s, XdgPopupState.empty())
+    hostfield_set_WmwlSurface_popup_x(s, 0u64)
+    hostfield_set_WmwlSurface_popup_y(s, 0u64)
+    hostfield_set_WmwlSurface_popup_w(s, 0u64)
+    hostfield_set_WmwlSurface_popup_h(s, 0u64)
+    hostfield_set_WmwlSurface_popup_parent(s, 0u64)
+    hostfield_set_WmwlSurface_popup_grab_parent(s, 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// State registration / teardown and static table setup
+// ---------------------------------------------------------------------------
+
+fn xdh_tables_ensure() -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, XdgSymbols, std.Unsafe,
+} {
+    let raw = xdh_state_ensure()
+    if raw == 0u64 { return 0u64 }
+    let st = xdh_state_at(raw)
+    if st.wm_base_head != 0u64 && st.wm_base_impl != 0u64
+        && st.positioner_impl != 0u64 && st.surface_impl != 0u64
+        && st.toplevel_impl != 0u64 && st.popup_impl != 0u64 {
+        return raw
+    }
+    let head = if st.wm_base_head != 0u64 { st.wm_base_head } else { xdh_alloc(16u64) }
+    let wm_base_impl = if st.wm_base_impl != 0u64 { st.wm_base_impl } else { xdh_alloc_impl<XdgWmBaseImpl>() }
+    let positioner_impl = if st.positioner_impl != 0u64 { st.positioner_impl } else { xdh_alloc_impl<XdgPositionerImpl>() }
+    let surface_impl = if st.surface_impl != 0u64 { st.surface_impl } else { xdh_alloc_impl<XdgSurfaceImpl>() }
+    let toplevel_impl = if st.toplevel_impl != 0u64 { st.toplevel_impl } else { xdh_alloc_impl<XdgToplevelImpl>() }
+    let popup_impl = if st.popup_impl != 0u64 { st.popup_impl } else { xdh_alloc_impl<XdgPopupImpl>() }
+    if head == 0u64 || wm_base_impl == 0u64 || positioner_impl == 0u64
+        || surface_impl == 0u64 || toplevel_impl == 0u64 || popup_impl == 0u64 {
+        xdh_free(head)
+        xdh_free(wm_base_impl)
+        xdh_free(positioner_impl)
+        xdh_free(surface_impl)
+        xdh_free(toplevel_impl)
+        xdh_free(popup_impl)
+        let cleared = XdgHostState {
+            host: st.host,
+            display: st.display,
+            wm_base_head: 0u64,
+            wm_base_impl: 0u64,
+            positioner_impl: 0u64,
+            surface_impl: 0u64,
+            toplevel_impl: 0u64,
+            popup_impl: 0u64,
+            popup_hook: st.popup_hook,
+            ready: st.ready,
+            pad: st.pad,
+        }
+        xdh_state_put(raw, cleared)
+        return 0u64
+    }
+    ffi_list_init(head)
+    let release = XdgSymbols.release()
+    std.ffi.MutPtr.from_raw<XdgWmBaseImpl>(wm_base_impl).write(XdgWmBaseImpl {
+        destroy: release,
+        create_positioner: XdgSymbols.wm_base_create_positioner(),
+        get_xdg_surface: XdgSymbols.wm_base_get_xdg_surface(),
+        pong: XdgSymbols.wm_base_pong(),
+    })
+    std.ffi.MutPtr.from_raw<XdgPositionerImpl>(positioner_impl).write(XdgPositionerImpl {
+        destroy: release,
+        set_size: XdgSymbols.positioner_set_size(),
+        set_anchor_rect: XdgSymbols.positioner_set_anchor_rect(),
+        set_anchor: XdgSymbols.positioner_set_anchor(),
+        set_gravity: XdgSymbols.positioner_set_gravity(),
+        set_constraint_adjustment: XdgSymbols.positioner_set_constraint_adjustment(),
+        set_offset: XdgSymbols.positioner_set_offset(),
+        set_reactive: XdgSymbols.positioner_set_reactive(),
+        set_parent_size: XdgSymbols.positioner_set_parent_size(),
+        set_parent_configure: XdgSymbols.positioner_set_parent_configure(),
+    })
+    std.ffi.MutPtr.from_raw<XdgSurfaceImpl>(surface_impl).write(XdgSurfaceImpl {
+        destroy: release,
+        get_toplevel: XdgSymbols.surface_get_toplevel(),
+        get_popup: XdgSymbols.surface_get_popup(),
+        set_window_geometry: XdgSymbols.surface_set_window_geometry(),
+        ack_configure: XdgSymbols.surface_ack_configure(),
+    })
+    std.ffi.MutPtr.from_raw<XdgToplevelImpl>(toplevel_impl).write(XdgToplevelImpl {
+        destroy: release,
+        set_parent: XdgSymbols.toplevel_set_parent(),
+        set_title: XdgSymbols.toplevel_set_title(),
+        set_app_id: XdgSymbols.toplevel_set_app_id(),
+        show_window_menu: XdgSymbols.toplevel_show_window_menu(),
+        move_req: XdgSymbols.toplevel_move(),
+        resize: XdgSymbols.toplevel_resize(),
+        set_max_size: XdgSymbols.toplevel_set_max_size(),
+        set_min_size: XdgSymbols.toplevel_set_min_size(),
+        set_maximized: XdgSymbols.toplevel_set_maximized(),
+        unset_maximized: XdgSymbols.toplevel_unset_maximized(),
+        set_fullscreen: XdgSymbols.toplevel_set_fullscreen(),
+        unset_fullscreen: XdgSymbols.toplevel_unset_fullscreen(),
+        set_minimized: XdgSymbols.toplevel_set_minimized(),
+    })
+    std.ffi.MutPtr.from_raw<XdgPopupImpl>(popup_impl).write(XdgPopupImpl {
+        destroy: XdgSymbols.popup_destroy_req(),
+        grab: XdgSymbols.popup_grab(),
+        reposition: XdgSymbols.popup_reposition(),
+    })
+    let next = XdgHostState {
+        host: st.host,
+        display: st.display,
+        wm_base_head: head,
+        wm_base_impl: wm_base_impl,
+        positioner_impl: positioner_impl,
+        surface_impl: surface_impl,
+        toplevel_impl: toplevel_impl,
+        popup_impl: popup_impl,
+        popup_hook: st.popup_hook,
+        ready: st.ready,
+        pad: st.pad,
+    }
+    xdh_state_put(raw, next)
+    raw
+}
+
+fn xdh_teardown_internal() needs {
+    WlServerDirect, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let raw = xdh_state_raw()
+    if raw == 0u64 { return }
+    let st = xdh_state_at(raw)
+    let head = st.wm_base_head
+    if head != 0u64 {
+        let cur = xdh_list_first(head)
+        while cur != head && cur != 0u64 {
+            let next = xdh_list_next(cur)
+            ffi_list_remove(cur)
+            xdh_free(cur)
+            cur = next
+        }
+        xdh_free(head)
+    }
+    xdh_free(st.wm_base_impl)
+    xdh_free(st.positioner_impl)
+    xdh_free(st.surface_impl)
+    xdh_free(st.toplevel_impl)
+    xdh_free(st.popup_impl)
+    blood_slot_write(BLOOD_SLOT_XDG, 0u64)
+    xdh_free(raw)
+}
+
+@c_fn("xdg_host_register")
+pub fn xdh_host_register(host: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        XdgSymbols, std.Unsafe,
+    } {
+        if host == 0u64 { return }
+        let raw0 = xdh_state_raw()
+        if raw0 != 0u64 {
+            let st0 = xdh_state_at(raw0)
+            if st0.host != 0u64 && st0.host != host {
+                xdh_teardown_internal()
+            }
+        }
+        let raw = xdh_state_ensure()
+        if raw == 0u64 { return }
+        let _ = xdh_tables_ensure()
+        let st = xdh_state_at(raw)
+        let next = XdgHostState {
+            host: host,
+            display: hostfield_get_WmwlHost_display(host),
+            wm_base_head: st.wm_base_head,
+            wm_base_impl: st.wm_base_impl,
+            positioner_impl: st.positioner_impl,
+            surface_impl: st.surface_impl,
+            toplevel_impl: st.toplevel_impl,
+            popup_impl: st.popup_impl,
+            popup_hook: st.popup_hook,
+            ready: 1u32,
+            pad: st.pad,
+        }
+        xdh_state_put(raw, next)
+    }
+}
+
+@c_fn("xdg_host_teardown")
+pub fn xdh_host_teardown(_host: u64) {
+    provide { WlServerDirect, WlHeap, BloodGlobals, std.Unsafe } {
+        xdh_teardown_internal()
+    }
+}
+
+fn xdh_table_ptr(wm_base: bool, positioner: bool, surface: bool,
+                  toplevel: bool, popup: bool) -> u64 needs {
+    BloodGlobals, std.Unsafe,
+} {
+    let raw = xdh_state_raw()
+    if raw == 0u64 { return 0u64 }
+    let st = xdh_state_at(raw)
+    if wm_base { return st.wm_base_impl }
+    if positioner { return st.positioner_impl }
+    if surface { return st.surface_impl }
+    if toplevel { return st.toplevel_impl }
+    if popup { return st.popup_impl }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// Wire event helpers
+// ---------------------------------------------------------------------------
+
+fn xdh_array_new() -> u64 needs { WlHeap, std.Unsafe } {
+    let raw = xdh_alloc(std.mem.size_of<WlArray>())
+    if raw == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<WlArray>(raw).write(WlArray {
+        size: 0u64,
+        alloc: 0u64,
+        data: 0u64,
+    })
+    raw
+}
+
+fn xdh_array_add_u32(array_raw: u64, value: u32) needs { WlServerDirect, std.Unsafe } {
+    if array_raw == 0u64 { return }
+    let elem = WlServerDirect.array_add(array_raw, 4u64)
+    if elem != 0u64 {
+        std.ffi.MutPtr.from_raw<u32>(elem).write(value)
+    }
+}
+
+fn xdh_array_free(array_raw: u64) needs { WlServerDirect, WlHeap } {
+    if array_raw == 0u64 { return }
+    WlServerDirect.array_release(array_raw)
+    xdh_free(array_raw)
+}
+
+fn xdh_push_event(host: u64, move ev: WmwlEvent) needs { XdgCHost } {
+    if host == 0u64 { return }
+    XdgCHost.push_event_activation(host, move ev)
+}
+
+fn xdh_push_property_event(host: u64, win: u32, mode: u32) needs { XdgCHost } {
+    let ev = WmwlEvent.zero()
+    ev.kind = WLEV_PROPERTY_NOTIFY
+    ev.win = win
+    ev.mode = mode
+    xdh_push_event(host, move ev)
+}
+
+// Keep the connector index, never a borrowed wl_output resource, until map.
+// Zero means unset, one leaves placement to the WM, and indices start at two.
+pub fn fullscreen_request_event(host: u64, win: u32, pending: u64) -> WmwlEvent
+    needs { HostFieldAccessors, std.Unsafe } {
+    let ev = WmwlEvent.zero()
+    ev.kind = WLEV_CONFIGURE_REQUEST
+    ev.win = win
+    ev.mode = WM_CONFIGURE_FULLSCREEN
+    ev.data[0] = if pending != 0u64 { 1i64 } else { 0i64 }
+    if pending >= 2u64 && pending - 2u64 < hostfield_get_WmwlHost_connector_count(host) {
+        let out = connector_output(host, pending - 2u64)
+        if out.enabled != 0u32 {
+            ev.data[1] = 1i64
+            ev.x = out.x
+            ev.y = out.y
+        }
+    }
+    ev
+}
+
+// ---------------------------------------------------------------------------
+// wm_base resource tracking and bind
+// ---------------------------------------------------------------------------
+
+fn xdh_wm_base_for_client(client_raw: u64) -> u64 needs {
+    BloodGlobals, std.Unsafe,
+} {
+    if client_raw == 0u64 { return 0u64 }
+    let raw = xdh_state_raw()
+    if raw == 0u64 { return 0u64 }
+    let head = xdh_state_at(raw).wm_base_head
+    if head == 0u64 { return 0u64 }
+    let cur = xdh_list_first(head)
+    while cur != head && cur != 0u64 {
+        let rec = xdh_wm_base_res_at(cur)
+        if rec.client == client_raw && rec.resource != 0u64 {
+            return rec.resource
+        }
+        cur = xdh_list_next(cur)
+    }
+    0u64
+}
+
+@c_fn("wmwl_xdg_host_wm_base_destroyed")
+pub fn xdh_wm_base_destroyed(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, std.Unsafe,
+    } {
+        let res_raw = wire_resource_identity(res)
+        let raw = xdh_state_raw()
+        if raw == 0u64 { return }
+        let head = xdh_state_at(raw).wm_base_head
+        if head == 0u64 { return }
+        let cur = xdh_list_first(head)
+        while cur != head && cur != 0u64 {
+            let next = xdh_list_next(cur)
+            let rec = xdh_wm_base_res_at(cur)
+            if rec.resource == res_raw {
+                ffi_list_remove(cur)
+                xdh_free(cur)
+                return
+            }
+            cur = next
+        }
+    }
+}
+
+@c_fn("xdg_wm_base_bind")
+pub fn xdh_wm_base_bind(client: WireClient, _data: u64, version: u32, id: u32) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, XdgSymbols, std.Unsafe,
+    } {
+        let raw = xdh_tables_ensure()
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let st = xdh_state_at(raw)
+        let iface = WlServerDirect.xdg_wm_base_interface().raw()
+        let res_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if res_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let rec_raw = xdh_alloc(std.mem.size_of<XdgWmBaseRes>())
+        if rec_raw != 0u64 {
+            xdh_wm_base_res_put(rec_raw, XdgWmBaseRes {
+                link_prev: 0u64,
+                link_next: 0u64,
+                resource: res_raw,
+                client: wire_client_identity(client),
+            })
+            ffi_list_insert(st.wm_base_head, rec_raw)
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(res_raw), st.wm_base_impl, 0u64,
+            XdgSymbols.wm_base_destroyed().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_xdg_host_wm_base_pong")
+pub fn xdh_wm_base_pong(
+    _client: WireClient, _res: WireResource, _serial: u32,
+) {
+}
+
+// ---------------------------------------------------------------------------
+// xdg_positioner requests
+// ---------------------------------------------------------------------------
+
+fn xdh_positioner_of(res: WireResource) -> u64 needs { WlServerDirect } {
+    WlServerDirect.resource_get_user_data(res)
+}
+
+@c_fn("wmwl_xdg_host_positioner_set_size")
+pub fn xdh_positioner_set_size(
+    _client: WireClient, res: WireResource, w: i32, h: i32,
+) {
+    provide { WlServerDirect, HostFieldAccessors } {
+        let pos = xdh_positioner_of(res)
+        if pos == 0u64 { return }
+        let st = xdh_positioner_state_load(pos)
+        let (next, act) = xdg_positioner_set_size(st, w, h)
+        if (act & XDG_POS_ACT_INVALID) != 0u32 {
+            WlServerDirect.resource_post_error(
+                res, XDG_POSITIONER_ERROR_INVALID_INPUT, c"invalid size",
+            )
+            return
+        }
+        xdh_positioner_state_store(pos, next)
+    }
+}
+
+@c_fn("wmwl_xdg_host_positioner_set_anchor_rect")
+pub fn xdh_positioner_set_anchor_rect(
+    _client: WireClient, res: WireResource,
+    x: i32, y: i32, w: i32, h: i32,
+) {
+    provide { WlServerDirect, HostFieldAccessors } {
+        let pos = xdh_positioner_of(res)
+        if pos == 0u64 { return }
+        let st = xdh_positioner_state_load(pos)
+        let (next, act) = xdg_positioner_set_anchor_rect(st, x, y, w, h)
+        if (act & XDG_POS_ACT_INVALID) != 0u32 {
+            WlServerDirect.resource_post_error(
+                res, XDG_POSITIONER_ERROR_INVALID_INPUT,
+                c"negative anchor rect",
+            )
+            return
+        }
+        xdh_positioner_state_store(pos, next)
+    }
+}
+
+@c_fn("wmwl_xdg_host_positioner_set_anchor")
+pub fn xdh_positioner_set_anchor(
+    _client: WireClient, res: WireResource, anchor: u32,
+) {
+    provide { WlServerDirect, HostFieldAccessors } {
+        let pos = xdh_positioner_of(res)
+        if pos == 0u64 { return }
+        let st = xdh_positioner_state_load(pos)
+        let (next, act) = xdg_positioner_set_anchor(st, anchor)
+        if (act & XDG_POS_ACT_INVALID) != 0u32 {
+            WlServerDirect.resource_post_error(
+                res, XDG_POSITIONER_ERROR_INVALID_INPUT, c"invalid anchor",
+            )
+            return
+        }
+        xdh_positioner_state_store(pos, next)
+    }
+}
+
+@c_fn("wmwl_xdg_host_positioner_set_gravity")
+pub fn xdh_positioner_set_gravity(
+    _client: WireClient, res: WireResource, gravity: u32,
+) {
+    provide { WlServerDirect, HostFieldAccessors } {
+        let pos = xdh_positioner_of(res)
+        if pos == 0u64 { return }
+        let st = xdh_positioner_state_load(pos)
+        let (next, act) = xdg_positioner_set_gravity(st, gravity)
+        if (act & XDG_POS_ACT_INVALID) != 0u32 {
+            WlServerDirect.resource_post_error(
+                res, XDG_POSITIONER_ERROR_INVALID_INPUT, c"invalid gravity",
+            )
+            return
+        }
+        xdh_positioner_state_store(pos, next)
+    }
+}
+
+@c_fn("wmwl_xdg_host_positioner_set_constraint_adjustment")
+pub fn xdh_positioner_set_constraint_adjustment(
+    _client: WireClient, res: WireResource, adj: u32,
+) {
+    provide { WlServerDirect, HostFieldAccessors } {
+        let pos = xdh_positioner_of(res)
+        if pos == 0u64 { return }
+        let st = xdh_positioner_state_load(pos)
+        let (next, act) = xdg_positioner_set_constraint(st, adj)
+        if (act & XDG_POS_ACT_INVALID) != 0u32 {
+            WlServerDirect.resource_post_error(
+                res, XDG_POSITIONER_ERROR_INVALID_INPUT,
+                c"invalid constraint adjustment",
+            )
+            return
+        }
+        xdh_positioner_state_store(pos, next)
+    }
+}
+
+@c_fn("wmwl_xdg_host_positioner_set_offset")
+pub fn xdh_positioner_set_offset(
+    _client: WireClient, res: WireResource, x: i32, y: i32,
+) {
+    provide { WlServerDirect, HostFieldAccessors } {
+        let pos = xdh_positioner_of(res)
+        if pos == 0u64 { return }
+        let st = xdh_positioner_state_load(pos)
+        st.offset_x = x
+        st.offset_y = y
+        xdh_positioner_state_store(pos, st)
+    }
+}
+
+@c_fn("wmwl_xdg_host_positioner_set_reactive")
+pub fn xdh_positioner_set_reactive(_client: WireClient, res: WireResource) {
+    provide { WlServerDirect, HostFieldAccessors } {
+        let pos = xdh_positioner_of(res)
+        if pos == 0u64 { return }
+        let st = xdh_positioner_state_load(pos)
+        st.reactive = 1u32
+        xdh_positioner_state_store(pos, st)
+    }
+}
+
+@c_fn("wmwl_xdg_host_positioner_set_parent_size")
+pub fn xdh_positioner_set_parent_size(
+    _client: WireClient, res: WireResource, w: i32, h: i32,
+) {
+    provide { WlServerDirect, HostFieldAccessors } {
+        let pos = xdh_positioner_of(res)
+        if pos == 0u64 { return }
+        let st = xdh_positioner_state_load(pos)
+        st.parent_w = w
+        st.parent_h = h
+        xdh_positioner_state_store(pos, st)
+    }
+}
+
+@c_fn("wmwl_xdg_host_positioner_set_parent_configure")
+pub fn xdh_positioner_set_parent_configure(
+    _client: WireClient, res: WireResource, serial: u32,
+) {
+    provide { WlServerDirect, HostFieldAccessors } {
+        let pos = xdh_positioner_of(res)
+        if pos == 0u64 { return }
+        let st = xdh_positioner_state_load(pos)
+        st.parent_configure = serial
+        xdh_positioner_state_store(pos, st)
+    }
+}
+
+@c_fn("wmwl_xdg_host_positioner_destroyed")
+pub fn xdh_positioner_destroyed(res: WireResource) {
+    provide { WlServerDirect, WlHeap, std.Unsafe } {
+        let pos = WlServerDirect.resource_get_user_data(res)
+        if pos != 0u64 { xdh_free(pos) }
+    }
+}
+
+@c_fn("wmwl_xdg_host_wm_base_create_positioner")
+pub fn xdh_wm_base_create_positioner(
+    client: WireClient, res: WireResource, id: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        XdgSymbols, std.Unsafe,
+    } {
+        let iface = WlServerDirect.xdg_positioner_interface().raw()
+        let version = WlServerDirect.resource_get_version(res)
+        let r_raw = WlServerDirect.resource_create(client, iface, version, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let r = wire_resource_of(r_raw)
+        let pos_size = hostfield_addr_WmwlPositioner_reactive(0u64) + 4u64
+        let pos = xdh_alloc(pos_size)
+        if pos == 0u64 {
+            WlServerDirect.resource_destroy(r)
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let impl_ptr = xdh_table_ptr(false, true, false, false, false)
+        WlServerDirect.resource_set_implementation(
+            r, impl_ptr, pos, XdgSymbols.positioner_destroyed().raw(),
+        )
+    }
+}

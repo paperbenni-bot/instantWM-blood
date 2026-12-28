@@ -1,0 +1,1080 @@
+namespace instantwm
+
+// Verification models and direct tests for backend/wayland/data/data_device.blood.
+// Model bounds:
+// - DataSelectionModel: two source tokens (WL/EXT kinds), clipboard owner
+//   {none, token1, token2, WM}, primary owner {none, token1, token2}, live
+//   source mask, WM clipboard bytes present; host-live=false, drag cleanup and
+//   offer lists stay out of this model (offers/drag have their own model).
+// - DataOfferModel: one drag offer in hover/dropped/inert with source present
+//   or absent, source/offer versions 2 or 3, accepted flag and action bit
+//   {none, copy, move, ask}; no wl_resource pointers, wire protocol errors or
+//   asynchronous client lifetimes.
+// - DataDeliveryModel: one live or destroyed device of kind WL, primary,
+//   ext-data-control or wlr-data-control (version 1/2), cached focus, and the
+//   selection offer source variant; live device lists, fd passing and wire
+//   events stay in C.
+//
+// Unmodeled C host behavior: live wl_resource/wl_client identity and
+// destruction order, wl_list ordering, allocation failure/no-memory paths,
+// string MIME buffers, pipe/poll transfer timing, pixel copies, and the actual
+// protocol event sends.
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct DataSelectionModelState {
+    pub clip: u32,       // 0 none, 1 token1, 2 token2, 3 WM clipboard
+    pub primary: u32,    // 0 none, 1 token1, 2 token2
+    pub live: u32,       // bit 0 token1, bit 1 token2
+    pub wm_data: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum DataSelectionAction {
+    SetClip(u32),
+    SetPrimary(u32),
+    WmWrite,
+    WmPrimary,
+    DestroySource(u32),
+    ReadClipboard,
+    ReadPrimary,
+}
+
+@derive(std.Copy)
+pub struct DataSelectionModel {}
+
+fn selection_model_clip_owner(state: DataSelectionModelState) -> u32 {
+    if state.clip == 0u32 {
+        WLSEL_OWNER_NONE
+    } else if state.clip == 3u32 {
+        WLSEL_OWNER_WM
+    } else {
+        WLSEL_OWNER_CLIENT
+    }
+}
+
+fn selection_model_primary_owner(state: DataSelectionModelState) -> u32 {
+    if state.primary == 0u32 { WLSEL_OWNER_NONE } else { WLSEL_OWNER_CLIENT }
+}
+
+fn selection_model_live(state: DataSelectionModelState, token: u32) -> bool {
+    token != 0u32 && (state.live & (1u32 << (token - 1u32))) != 0u32
+}
+
+fn selection_model_set_flags(owner: u32, has_source: bool, same_source: bool,
+                             primary: bool) -> u32 {
+    let flags: u32 = WLSEL_ACT_BROADCAST
+    if !primary { flags |= WLSEL_ACT_CLEAR_WM | WLSEL_ACT_PUSH_XWL }
+    if has_source {
+        if !same_source && owner == WLSEL_OWNER_CLIENT {
+            flags |= WLSEL_ACT_CANCEL_OLD
+        }
+    } else if owner == WLSEL_OWNER_CLIENT {
+        flags |= WLSEL_ACT_CANCEL_OLD
+    }
+    flags
+}
+
+impl verify.Model<DataSelectionModelState, DataSelectionAction> for DataSelectionModel {
+    fn init(_model: Self, mut out: Vec<DataSelectionModelState>) {
+        out.push(DataSelectionModelState {
+            clip: 0u32, primary: 0u32, live: 3u32, wm_data: false, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, state: DataSelectionModelState, mut out: Vec<DataSelectionAction>,
+    ) {
+        out.push(DataSelectionAction.SetClip(0u32))
+        out.push(DataSelectionAction.SetPrimary(0u32))
+        out.push(DataSelectionAction.WmWrite)
+        out.push(DataSelectionAction.WmPrimary)
+        out.push(DataSelectionAction.ReadClipboard)
+        out.push(DataSelectionAction.ReadPrimary)
+        for token in [1u32, 2u32] {
+            if selection_model_live(state, token) {
+                out.push(DataSelectionAction.SetClip(token))
+                out.push(DataSelectionAction.SetPrimary(token))
+                out.push(DataSelectionAction.DestroySource(token))
+            }
+        }
+    }
+
+    fn step(
+        _model: Self, state: DataSelectionModelState, action: DataSelectionAction,
+    ) -> Option<DataSelectionModelState> {
+        let expected = state
+        let expected_clip_owner = selection_model_clip_owner(state)
+        let expected_primary_owner = selection_model_primary_owner(state)
+        let owners_ok =
+            data_selection_owner_code(
+                state.clip == 1u32 || state.clip == 2u32,
+                state.clip == 3u32, false) == expected_clip_owner &&
+            data_selection_owner_code(
+                state.primary != 0u32, false, true) == expected_primary_owner
+        match action {
+            .SetClip(src) => {
+                let has_source = src != 0u32
+                let same_source = has_source && state.clip == src
+                let actual = data_selection_set_step(
+                    false, expected_clip_owner, has_source, same_source)
+                let want = selection_model_set_flags(
+                    expected_clip_owner, has_source, same_source, false)
+                if actual != want { expected.invalid = true }
+                expected.clip = src
+                expected.wm_data = false
+            },
+            .SetPrimary(src) => {
+                let has_source = src != 0u32
+                let same_source = has_source && state.primary == src
+                let actual = data_selection_set_step(
+                    true, expected_primary_owner, has_source, same_source)
+                let want = selection_model_set_flags(
+                    expected_primary_owner, has_source, same_source, true)
+                if actual != want { expected.invalid = true }
+                expected.primary = src
+            },
+            .WmWrite => {
+                let (next, flags, ok) = wm_clipboard_write_step(
+                    expected_clip_owner, false)
+                let want_flags = WLSEL_ACT_BROADCAST | WLSEL_ACT_CLEAR_WM
+                    | WLSEL_ACT_PUSH_XWL
+                    | (if expected_clip_owner == WLSEL_OWNER_CLIENT {
+                        WLSEL_ACT_CANCEL_OLD
+                    } else {
+                        0u32
+                    })
+                if next != WLSEL_OWNER_WM || flags != want_flags || !ok {
+                    expected.invalid = true
+                }
+                expected.clip = 3u32
+                expected.wm_data = true
+            },
+            .WmPrimary => {
+                let (next, flags, ok) = wm_clipboard_write_step(
+                    expected_clip_owner, true)
+                if next != expected_clip_owner || flags != WLSEL_ACT_NONE || ok {
+                    expected.invalid = true
+                }
+            },
+            .DestroySource(token) => {
+                let is_sel = state.clip == token
+                let is_prim = state.primary == token
+                let kind = if token == 1u32 { WM_DATA_WL } else { WM_DATA_EXT_CONTROL }
+                let actual = data_source_destroy_step(
+                    true, is_sel, is_prim, false, kind, false)
+                let want: u32 = DATA_SRC_ACT_INERT_OFFERS
+                    | DATA_SRC_ACT_TOPLEVEL_DRAG_GONE
+                if kind == WM_DATA_WL { want |= DATA_SRC_ACT_PUSH_XWL }
+                if is_sel {
+                    want |= DATA_SRC_ACT_CLEAR_SELECTION
+                        | DATA_SRC_ACT_BROADCAST_CLIPBOARD
+                        | DATA_SRC_ACT_NOTIFY_XWL_CLEARED
+                }
+                if is_prim {
+                    want |= DATA_SRC_ACT_CLEAR_PRIMARY
+                        | DATA_SRC_ACT_BROADCAST_PRIMARY
+                }
+                if actual != want { expected.invalid = true }
+                expected.live = expected.live & (3u32 ^ (1u32 << (token - 1u32)))
+                if is_sel {
+                    expected.clip = 0u32
+                    expected.wm_data = false
+                }
+                if is_prim { expected.primary = 0u32 }
+            },
+            .ReadClipboard => {
+                let token = if state.clip <= 2u32 { state.clip } else { 0u32 }
+                let source_live = selection_model_live(state, token)
+                let actual = data_selection_read_step(
+                    false, source_live, source_live,
+                    state.clip == 3u32, true, state.wm_data)
+                let want = if source_live {
+                    DATA_READ_SOURCE
+                } else if state.clip == 3u32 && state.wm_data {
+                    DATA_READ_WM
+                } else {
+                    DATA_READ_NONE
+                }
+                if actual != want { expected.invalid = true }
+            },
+            .ReadPrimary => {
+                let token = if state.primary <= 2u32 { state.primary } else { 0u32 }
+                let source_live = selection_model_live(state, token)
+                let actual = data_selection_read_step(
+                    true, source_live, source_live,
+                    state.clip == 3u32, true, state.wm_data)
+                let want = if source_live { DATA_READ_SOURCE } else { DATA_READ_NONE }
+                if actual != want { expected.invalid = true }
+            },
+        }
+        .Some(DataSelectionModelState {
+            clip: expected.clip,
+            primary: expected.primary,
+            live: expected.live,
+            wm_data: expected.wm_data,
+            invalid: state.invalid || expected.invalid || !owners_ok,
+        })
+    }
+
+    fn check(
+        _model: Self, state: DataSelectionModelState, mut broken: Vec<verify.FailureId>,
+    ) {
+        let clip_owner_live = state.clip == 0u32 || state.clip == 3u32 ||
+            (state.clip <= 2u32 &&
+                (state.live & (1u32 << (state.clip - 1u32))) != 0u32)
+        let primary_owner_live = state.primary == 0u32 ||
+            (state.primary <= 2u32 &&
+                (state.live & (1u32 << (state.primary - 1u32))) != 0u32)
+        let wm_data_ok = !state.wm_data || state.clip == 3u32
+        if state.invalid || !clip_owner_live || !primary_owner_live ||
+            !wm_data_ok || state.live > 3u32 || state.clip > 3u32 ||
+            state.primary > 2u32 {
+            broken.push(verify.FailureId.invariant(
+                "data_selection", verify.FailureKind.Custom("selection-ownership"),
+            ))
+        }
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct DataOfferModelState {
+    pub phase: u32,
+    pub source_present: bool,
+    pub source_version: u32,
+    pub offer_version: u32,
+    pub accepted: bool,
+    pub action: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum DataOfferAction {
+    Accept(bool, bool),
+    SetActions(u32),
+    DropEnd(bool),
+    SourceGone,
+    Finish,
+    DestroyCheck,
+}
+
+@derive(std.Copy)
+pub struct DataOfferModel {}
+
+fn offer_model_pattern(pattern: u32) -> (u32, u32, u32) {
+    match pattern {
+        0u32 => (1u32, 1u32, 1u32),
+        1u32 => (3u32, 3u32, 2u32),
+        2u32 => (7u32, 4u32, 0u32),
+        3u32 => (2u32, 1u32, 0u32),
+        4u32 => (1u32, 8u32, 0u32),
+        5u32 => (1u32, 1u32, 2u32),
+        6u32 => (1u32, 3u32, 3u32),
+        _ => (0u32, 7u32, 4u32),
+    }
+}
+
+fn offer_model_action(source_mask: u32, target: u32, preferred: u32) -> u32 {
+    let common = source_mask & target & 7u32
+    if (preferred == 1u32 || preferred == 2u32 || preferred == 4u32) &&
+        (preferred & common) != 0u32 {
+        return preferred
+    }
+    if (common & 1u32) != 0u32 { return 1u32 }
+    if (common & 2u32) != 0u32 { return 2u32 }
+    common & 4u32
+}
+
+impl verify.Model<DataOfferModelState, DataOfferAction> for DataOfferModel {
+    fn init(_model: Self, mut out: Vec<DataOfferModelState>) {
+        for source_version in [2u32, 3u32] {
+            for offer_version in [2u32, 3u32] {
+                out.push(DataOfferModelState {
+                    phase: DATA_OFFER_PHASE_HOVER,
+                    source_present: true,
+                    source_version: source_version,
+                    offer_version: offer_version,
+                    accepted: false,
+                    action: 0u32,
+                    invalid: false,
+                })
+            }
+        }
+    }
+
+    fn actions(
+        _model: Self, _state: DataOfferModelState, mut out: Vec<DataOfferAction>,
+    ) {
+        out.push(DataOfferAction.Accept(false, false))
+        out.push(DataOfferAction.Accept(true, false))
+        out.push(DataOfferAction.Accept(true, true))
+        for pattern in 0u32..8u32 {
+            out.push(DataOfferAction.SetActions(pattern))
+        }
+        out.push(DataOfferAction.DropEnd(false))
+        out.push(DataOfferAction.DropEnd(true))
+        out.push(DataOfferAction.SourceGone)
+        out.push(DataOfferAction.Finish)
+        out.push(DataOfferAction.DestroyCheck)
+    }
+
+    fn step(
+        _model: Self, state: DataOfferModelState, action: DataOfferAction,
+    ) -> Option<DataOfferModelState> {
+        let expected = state
+        match action {
+            .Accept(has_mime, offered) => {
+                let actual = data_offer_accept_step(
+                    true, state.phase, state.source_present, has_mime, offered)
+                let active = state.phase == DATA_OFFER_PHASE_HOVER &&
+                    state.source_present
+                let accepted = active && has_mime && offered
+                let want = if active {
+                    DATA_ACCEPT_SEND_TARGET |
+                        (if accepted { DATA_ACCEPT_ACCEPTED } else { 0u32 })
+                } else {
+                    0u32
+                }
+                if actual != want { expected.invalid = true }
+                if active { expected.accepted = accepted }
+            },
+            .SetActions(pattern) => {
+                let (source_actions, target_actions, preferred) =
+                    offer_model_pattern(pattern)
+                let (actual_action, actual_flags) = data_offer_set_actions_step(
+                    true, state.source_present, state.phase,
+                    state.source_version, source_actions, target_actions,
+                    preferred)
+                let want_action = 0u32
+                let want_flags = 0u32
+                if state.source_present && state.phase != DATA_OFFER_PHASE_SELECTION {
+                    if (target_actions & 0xFFFFFFF8u32) != 0u32 {
+                        want_flags = DATA_ACTIONS_ERR_MASK
+                    } else if (preferred & (0xFFFFFFFFu32 - target_actions)) != 0u32 ||
+                        (preferred != 0u32 &&
+                            (preferred & preferred.wrapping_sub(1u32)) != 0u32) {
+                        want_flags = DATA_ACTIONS_ERR_ACTION
+                    } else {
+                        let mask = if state.source_version >= 3u32 {
+                            source_actions
+                        } else {
+                            1u32
+                        }
+                        want_action = offer_model_action(
+                            mask, target_actions, preferred)
+                        want_flags = DATA_ACTIONS_APPLY |
+                            (if state.source_version >= 3u32 {
+                                DATA_ACTIONS_SEND_SOURCE
+                            } else {
+                                0u32
+                            })
+                    }
+                }
+                if actual_action != want_action || actual_flags != want_flags {
+                    expected.invalid = true
+                }
+                if (want_flags & DATA_ACTIONS_APPLY) != 0u32 {
+                    expected.action = want_action
+                }
+            },
+            .DropEnd(has_target) => {
+                let actual_acts = drag_drop_step(
+                    has_target, 3u32, state.source_present, state.phase,
+                    state.accepted, state.action)
+                let eligible = has_target &&
+                    (if !state.source_present {
+                        true
+                    } else {
+                        state.phase == DATA_OFFER_PHASE_HOVER &&
+                            state.accepted && state.action != 0u32
+                    })
+                let want_acts = dnd_drop_actions(eligible, state.source_present)
+                if has_target && !eligible { want_acts |= DND_DROP_LEAVE }
+                if actual_acts != want_acts { expected.invalid = true }
+                let dropped = (want_acts & DND_DROP_SEND_DROP) != 0u32
+                let (actual_next, actual_clear, actual_await) =
+                    drag_offer_end_step(state.phase, state.offer_version, dropped)
+                let want_next = if state.phase == DATA_OFFER_PHASE_HOVER {
+                    if dropped { DATA_OFFER_PHASE_DROPPED } else { DATA_OFFER_PHASE_INERT }
+                } else {
+                    state.phase
+                }
+                let want_clear = state.phase == DATA_OFFER_PHASE_HOVER && !dropped
+                let want_await = state.phase == DATA_OFFER_PHASE_HOVER && dropped &&
+                    state.offer_version >= 3u32
+                if actual_next != want_next || actual_clear != want_clear ||
+                    actual_await != want_await {
+                    expected.invalid = true
+                }
+                expected.phase = want_next
+                if want_clear { expected.source_present = false }
+            },
+            .SourceGone => {
+                let (actual_next, actual_clear) =
+                    data_offer_event_step(state.phase, DATA_OFFER_EV_SOURCE_GONE)
+                let want_next = if state.phase == DATA_OFFER_PHASE_SELECTION {
+                    0u32
+                } else {
+                    DATA_OFFER_PHASE_INERT
+                }
+                if actual_next != want_next || !actual_clear {
+                    expected.invalid = true
+                }
+                expected.phase = want_next
+                expected.source_present = false
+            },
+            .Finish => {
+                let (actual_next, actual_flags) = data_offer_finish_step(
+                    true, state.phase, state.source_present,
+                    state.source_version, state.accepted, state.action)
+                let want_next = state.phase
+                let want_flags = 0u32
+                if state.phase == DATA_OFFER_PHASE_INERT && !state.source_present {
+                    want_flags = DATA_FINISH_STALE
+                } else if state.phase != DATA_OFFER_PHASE_DROPPED ||
+                    !state.accepted || state.action == 0u32 ||
+                    state.action == 4u32 {
+                    want_flags = DATA_FINISH_INVALID
+                } else {
+                    want_next = DATA_OFFER_PHASE_INERT
+                    want_flags = DATA_FINISH_APPLY | DATA_FINISH_CLEAR_SOURCE |
+                        (if state.source_present && state.source_version >= 3u32 {
+                            DATA_FINISH_SEND_FINISHED
+                        } else {
+                            0u32
+                        })
+                }
+                if actual_next != want_next || actual_flags != want_flags {
+                    expected.invalid = true
+                }
+                if (want_flags & DATA_FINISH_APPLY) != 0u32 {
+                    expected.phase = want_next
+                    if (want_flags & DATA_FINISH_CLEAR_SOURCE) != 0u32 {
+                        expected.source_present = false
+                    }
+                }
+            },
+            .DestroyCheck => {
+                let actual = data_offer_destroy_cancels(
+                    state.phase, state.source_present,
+                    state.offer_version, state.source_version)
+                let want = state.phase == DATA_OFFER_PHASE_DROPPED &&
+                    state.source_present && state.offer_version >= 3u32 &&
+                    state.source_version >= 3u32
+                if actual != want { expected.invalid = true }
+            },
+        }
+        .Some(DataOfferModelState {
+            phase: expected.phase,
+            source_present: expected.source_present,
+            source_version: expected.source_version,
+            offer_version: expected.offer_version,
+            accepted: expected.accepted,
+            action: expected.action,
+            invalid: state.invalid || expected.invalid,
+        })
+    }
+
+    fn check(
+        _model: Self, state: DataOfferModelState, mut broken: Vec<verify.FailureId>,
+    ) {
+        let phase_ok = state.phase == DATA_OFFER_PHASE_HOVER ||
+            state.phase == DATA_OFFER_PHASE_DROPPED ||
+            state.phase == DATA_OFFER_PHASE_INERT
+        let inert_sourceless = state.phase != DATA_OFFER_PHASE_INERT ||
+            !state.source_present
+        let action_ok = state.action == 0u32 || state.action == 1u32 ||
+            state.action == 2u32 || state.action == 4u32
+        let versions_ok = (state.source_version == 2u32 ||
+            state.source_version == 3u32) &&
+            (state.offer_version == 2u32 || state.offer_version == 3u32)
+        if state.invalid || !phase_ok || !inert_sourceless || !action_ok ||
+            !versions_ok {
+            broken.push(verify.FailureId.invariant(
+                "data_offer", verify.FailureKind.Custom("offer-lifecycle"),
+            ))
+        }
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct DataDeliveryModelState {
+    pub live: bool,
+    pub kind: u32,
+    pub version: u32,
+    pub cached: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum DataDeliveryAction {
+    Bind(u32, u32),
+    Destroy,
+    DeliverClipboard(u32, bool, bool, bool),
+    DeliverPrimary(bool, bool, bool, bool),
+}
+
+@derive(std.Copy)
+pub struct DataDeliveryModel {}
+
+fn delivery_model_receives(kind: u32, focused: bool, cached: bool,
+                           refresh: bool) -> bool {
+    if kind == WM_DATA_EXT_CONTROL || kind == WM_DATA_WLR_CONTROL {
+        !refresh
+    } else {
+        focused && (!refresh || !cached)
+    }
+}
+
+fn delivery_model_bind_plan(kind: u32) -> u32 {
+    if kind == WM_DATA_WL {
+        DATA_BIND_CLIPBOARD
+    } else if kind == WM_DATA_PRIMARY {
+        DATA_BIND_PRIMARY
+    } else if kind == WM_DATA_EXT_CONTROL || kind == WM_DATA_WLR_CONTROL {
+        DATA_BIND_CLIPBOARD | DATA_BIND_PRIMARY
+    } else {
+        0u32
+    }
+}
+
+impl verify.Model<DataDeliveryModelState, DataDeliveryAction> for DataDeliveryModel {
+    fn init(_model: Self, mut out: Vec<DataDeliveryModelState>) {
+        out.push(DataDeliveryModelState {
+            live: false, kind: WM_DATA_WL, version: 1u32,
+            cached: false, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, _state: DataDeliveryModelState, mut out: Vec<DataDeliveryAction>,
+    ) {
+        for kind in 0u32..4u32 {
+            for version in [1u32, 2u32] {
+                out.push(DataDeliveryAction.Bind(kind, version))
+            }
+        }
+        out.push(DataDeliveryAction.Destroy)
+        for selection in 0u32..3u32 {
+            for focused in [false, true] {
+                for refresh in [false, true] {
+                    for excluded in [false, true] {
+                        out.push(DataDeliveryAction.DeliverClipboard(
+                            selection, focused, refresh, excluded))
+                    }
+                }
+            }
+        }
+        for has_source in [false, true] {
+            for focused in [false, true] {
+                for refresh in [false, true] {
+                    for excluded in [false, true] {
+                        out.push(DataDeliveryAction.DeliverPrimary(
+                            has_source, focused, refresh, excluded))
+                    }
+                }
+            }
+        }
+    }
+
+    fn step(
+        _model: Self, state: DataDeliveryModelState, action: DataDeliveryAction,
+    ) -> Option<DataDeliveryModelState> {
+        let expected = state
+        match action {
+            .Bind(kind, version) => {
+                let actual = data_device_bind_plan(kind)
+                if actual != delivery_model_bind_plan(kind) {
+                    expected.invalid = true
+                }
+                expected.live = true
+                expected.kind = kind
+                expected.version = version
+                expected.cached = false
+            },
+            .Destroy => {
+                expected.live = false
+                expected.cached = false
+            },
+            .DeliverClipboard(selection, focused, refresh, excluded) => {
+                if !state.live {
+                    // Removed devices are not in the host list.
+                    expected.cached = false
+                } else if excluded {
+                    // Excluded clients are skipped before focus/delivery.
+                    expected.cached = state.cached
+                } else {
+                    let actual = data_selection_device_step(
+                        false, state.kind, state.version, false,
+                        focused, state.cached, refresh,
+                        selection == 1u32, selection == 2u32)
+                    let want: u32 = DATA_DELIVERY_UPDATE_FOCUS
+                    if delivery_model_receives(
+                        state.kind, focused, state.cached, refresh) &&
+                        selection_device_receives(false, state.kind) {
+                        if selection == 1u32 {
+                            want |= DATA_DELIVERY_OFFER_CLIENT
+                        } else if selection == 2u32 {
+                            want |= DATA_DELIVERY_OFFER_WM
+                        } else {
+                            want |= DATA_DELIVERY_NULL
+                        }
+                    }
+                    if actual != want { expected.invalid = true }
+                    expected.cached = focused
+                }
+            },
+            .DeliverPrimary(has_source, focused, refresh, excluded) => {
+                if !state.live {
+                    expected.cached = false
+                } else if excluded {
+                    expected.cached = state.cached
+                } else {
+                    let actual = data_selection_device_step(
+                        true, state.kind, state.version, false,
+                        focused, state.cached, refresh, has_source, false)
+                    let want: u32 = DATA_DELIVERY_UPDATE_FOCUS
+                    let version_ok = !(state.kind == WM_DATA_WLR_CONTROL &&
+                        state.version < DATA_WLR_PRIMARY_SELECTION_VERSION)
+                    if delivery_model_receives(
+                        state.kind, focused, state.cached, refresh) &&
+                        version_ok &&
+                        selection_device_receives(true, state.kind) {
+                        want |= if has_source {
+                            DATA_DELIVERY_OFFER_CLIENT
+                        } else {
+                            DATA_DELIVERY_NULL
+                        }
+                    }
+                    if actual != want { expected.invalid = true }
+                    expected.cached = focused
+                }
+            },
+        }
+        .Some(DataDeliveryModelState {
+            live: expected.live,
+            kind: expected.kind,
+            version: expected.version,
+            cached: expected.cached,
+            invalid: state.invalid || expected.invalid,
+        })
+    }
+
+    fn check(
+        _model: Self, state: DataDeliveryModelState, mut broken: Vec<verify.FailureId>,
+    ) {
+        if state.invalid || state.kind > 3u32 ||
+            (state.version != 1u32 && state.version != 2u32) {
+            broken.push(verify.FailureId.invariant(
+                "data_delivery", verify.FailureKind.Custom("device-delivery"),
+            ))
+        }
+    }
+}
+
+test "data selection model owns clipboard primary source destruction and reads" {
+    let spec = verify.spec<DataSelectionModel, DataSelectionModelState, DataSelectionAction>(
+        DataSelectionModel {},
+    )
+    let space = spec.explore(.{ name: "data_selection_ownership" })
+    assert space.is_exhausted() && space.states_len() == 26u64
+}
+
+test "data offer model tracks hover drop source loss finish and actions" {
+    let spec = verify.spec<DataOfferModel, DataOfferModelState, DataOfferAction>(
+        DataOfferModel {},
+    )
+    let space = spec.explore(.{ name: "data_offer_lifecycle" })
+    assert space.is_exhausted() && space.states_len() == 60u64
+}
+
+test "data delivery model covers broadcast eligibility data-control and stale devices" {
+    let spec = verify.spec<DataDeliveryModel, DataDeliveryModelState, DataDeliveryAction>(
+        DataDeliveryModel {},
+    )
+    let space = spec.explore(.{ name: "data_device_delivery" })
+    assert space.is_exhausted() && space.states_len() == 24u64
+}
+
+test "data selection transitions distinguish primary clipboard and source cleanup" {
+    // Owner code mapping.
+    assert data_selection_owner_code(false, false, false) == WLSEL_OWNER_NONE
+    assert data_selection_owner_code(true, false, false) == WLSEL_OWNER_CLIENT
+    assert data_selection_owner_code(false, true, false) == WLSEL_OWNER_WM
+    assert data_selection_owner_code(true, true, false) == WLSEL_OWNER_CLIENT
+    assert data_selection_owner_code(false, false, true) == WLSEL_OWNER_NONE
+    assert data_selection_owner_code(true, false, true) == WLSEL_OWNER_CLIENT
+    assert data_selection_owner_code(false, true, true) == WLSEL_OWNER_NONE
+    assert data_selection_owner_code_host(1u32, 0u32, 0u32) == WLSEL_OWNER_CLIENT
+
+    // Clipboard source set, same source, replacement and clear.
+    assert data_selection_set_step(false, WLSEL_OWNER_NONE, true, false)
+        == (WLSEL_ACT_CLEAR_WM | WLSEL_ACT_BROADCAST | WLSEL_ACT_PUSH_XWL)
+    assert data_selection_set_step(false, WLSEL_OWNER_CLIENT, true, false)
+        == (WLSEL_ACT_CLEAR_WM | WLSEL_ACT_CANCEL_OLD
+            | WLSEL_ACT_BROADCAST | WLSEL_ACT_PUSH_XWL)
+    assert data_selection_set_step(false, WLSEL_OWNER_CLIENT, true, true)
+        == (WLSEL_ACT_CLEAR_WM | WLSEL_ACT_BROADCAST | WLSEL_ACT_PUSH_XWL)
+    assert data_selection_set_step(false, WLSEL_OWNER_CLIENT, false, false)
+        == (WLSEL_ACT_CLEAR_WM | WLSEL_ACT_CANCEL_OLD
+            | WLSEL_ACT_BROADCAST | WLSEL_ACT_PUSH_XWL)
+    assert data_selection_set_step(false, WLSEL_OWNER_WM, false, false)
+        == (WLSEL_ACT_CLEAR_WM | WLSEL_ACT_BROADCAST | WLSEL_ACT_PUSH_XWL)
+    // Primary set/clear never clears WM bytes or pushes to X11.
+    assert data_selection_set_step(true, WLSEL_OWNER_NONE, true, false)
+        == WLSEL_ACT_BROADCAST
+    assert data_selection_set_step(true, WLSEL_OWNER_CLIENT, true, false)
+        == (WLSEL_ACT_CANCEL_OLD | WLSEL_ACT_BROADCAST)
+    assert data_selection_set_step(true, WLSEL_OWNER_CLIENT, true, true)
+        == WLSEL_ACT_BROADCAST
+    assert data_selection_set_step(true, WLSEL_OWNER_CLIENT, false, false)
+        == (WLSEL_ACT_CANCEL_OLD | WLSEL_ACT_BROADCAST)
+    assert data_selection_set_step_host(1u32, WLSEL_OWNER_CLIENT, 1u32, 0u32)
+        == (WLSEL_ACT_CANCEL_OLD | WLSEL_ACT_BROADCAST)
+
+    // Data-control source sets are not excluded from their own device.
+    assert data_selection_set_excludes(true, false)
+    assert !data_selection_set_excludes(true, true)
+    assert !data_selection_set_excludes(false, false)
+    assert data_selection_set_excludes_host(1u32, 0u32) == 1u32
+
+    // WM clipboard write replaces client/WM bytes; primary write is rejected.
+    let (next, flags, ok) = wm_clipboard_write_step(WLSEL_OWNER_CLIENT, false)
+    assert next == WLSEL_OWNER_WM && ok
+    assert flags == (WLSEL_ACT_CLEAR_WM | WLSEL_ACT_CANCEL_OLD
+        | WLSEL_ACT_BROADCAST | WLSEL_ACT_PUSH_XWL)
+    let (next2, flags2, ok2) = wm_clipboard_write_step(WLSEL_OWNER_WM, false)
+    assert next2 == WLSEL_OWNER_WM && ok2
+    assert flags2 == (WLSEL_ACT_CLEAR_WM | WLSEL_ACT_BROADCAST | WLSEL_ACT_PUSH_XWL)
+    let (next3, flags3, ok3) = wm_clipboard_write_step(WLSEL_OWNER_CLIENT, true)
+    assert next3 == WLSEL_OWNER_CLIENT && !ok3 && flags3 == WLSEL_ACT_NONE
+    let packed = wm_clipboard_write_step_host(WLSEL_OWNER_CLIENT, 0u32)
+    assert (packed & 0xFFu64).to_u32() == WLSEL_OWNER_WM
+    assert ((packed >> 8u64) & 0xFFu64).to_u32() == flags
+    assert ((packed >> 32u64) & 1u64) == 1u64
+
+    // Source destruction clears/broadcasts only current owners while host live.
+    let sel_destroy = data_source_destroy_step(true, true, false, false, WM_DATA_WL, false)
+    assert sel_destroy == (DATA_SRC_ACT_INERT_OFFERS | DATA_SRC_ACT_TOPLEVEL_DRAG_GONE
+        | DATA_SRC_ACT_PUSH_XWL | DATA_SRC_ACT_CLEAR_SELECTION
+        | DATA_SRC_ACT_BROADCAST_CLIPBOARD | DATA_SRC_ACT_NOTIFY_XWL_CLEARED)
+    let prim_destroy = data_source_destroy_step(true, false, true, false, WM_DATA_EXT_CONTROL, false)
+    assert prim_destroy == (DATA_SRC_ACT_INERT_OFFERS | DATA_SRC_ACT_TOPLEVEL_DRAG_GONE
+        | DATA_SRC_ACT_CLEAR_PRIMARY | DATA_SRC_ACT_BROADCAST_PRIMARY)
+    let dead_host = data_source_destroy_step(false, true, false, false, WM_DATA_WL, false)
+    assert dead_host == (DATA_SRC_ACT_INERT_OFFERS | DATA_SRC_ACT_TOPLEVEL_DRAG_GONE
+        | DATA_SRC_ACT_PUSH_XWL | DATA_SRC_ACT_CLEAR_SELECTION)
+    let stale = data_source_destroy_step(true, false, false, false, WM_DATA_EXT_CONTROL, false)
+    assert stale == (DATA_SRC_ACT_INERT_OFFERS | DATA_SRC_ACT_TOPLEVEL_DRAG_GONE)
+    let drag_only = data_source_destroy_step(true, false, false, true, WM_DATA_EXT_CONTROL, false)
+    assert drag_only == (DATA_SRC_ACT_INERT_OFFERS | DATA_SRC_ACT_TOPLEVEL_DRAG_GONE
+        | DATA_SRC_ACT_DRAG_END)
+    let wm_present = data_source_destroy_step(true, true, false, false, WM_DATA_EXT_CONTROL, true)
+    assert wm_present == (DATA_SRC_ACT_INERT_OFFERS | DATA_SRC_ACT_TOPLEVEL_DRAG_GONE
+        | DATA_SRC_ACT_CLEAR_SELECTION | DATA_SRC_ACT_NOTIFY_XWL_CLEARED)
+
+    // Broadcast lists and focus offer revocation.
+    assert selection_broadcast_lists(false) == DATA_LIST_DATA_DEVICES
+    assert selection_broadcast_lists(true)
+        == (DATA_LIST_DATA_DEVICES | DATA_LIST_PRIMARY_DEVICES)
+    assert selection_broadcast_lists_host(1u32)
+        == (DATA_LIST_DATA_DEVICES | DATA_LIST_PRIMARY_DEVICES)
+    assert data_focus_revoke(DATA_OFFER_PHASE_SELECTION, WM_DATA_WL, false)
+    assert !data_focus_revoke(DATA_OFFER_PHASE_SELECTION, WM_DATA_WL, true)
+    assert !data_focus_revoke(DATA_OFFER_PHASE_HOVER, WM_DATA_WL, false)
+    assert !data_focus_revoke(DATA_OFFER_PHASE_SELECTION, WM_DATA_EXT_CONTROL, false)
+    assert data_focus_revoke(DATA_OFFER_PHASE_SELECTION, WM_DATA_PRIMARY, false)
+    assert data_focus_revoke_host(DATA_OFFER_PHASE_SELECTION, WM_DATA_PRIMARY, 0u32) == 1u32
+
+    // Selection read routing: live source wins, WM bytes clipboard-only.
+    assert data_selection_read_step(false, true, true, false, false, false) == DATA_READ_SOURCE
+    assert data_selection_read_step(true, false, false, true, true, true) == DATA_READ_NONE
+    assert data_selection_read_step(false, false, false, true, true, true) == DATA_READ_WM
+    assert data_selection_read_step(false, false, false, true, false, true) == DATA_READ_NONE
+    assert data_selection_read_step(false, false, false, true, true, false) == DATA_READ_NONE
+    assert data_selection_read_step_host(0u32, 0u32, 0u32, 1u32, 1u32, 1u32) == DATA_READ_WM
+
+    // Device binding and drag re-entry/destruction policy.
+    assert data_device_bind_plan(WM_DATA_WL) == DATA_BIND_CLIPBOARD
+    assert data_device_bind_plan(WM_DATA_PRIMARY) == DATA_BIND_PRIMARY
+    assert data_device_bind_plan(WM_DATA_EXT_CONTROL)
+        == (DATA_BIND_CLIPBOARD | DATA_BIND_PRIMARY)
+    assert data_device_bind_plan(WM_DATA_WLR_CONTROL)
+        == (DATA_BIND_CLIPBOARD | DATA_BIND_PRIMARY)
+    assert data_device_bind_plan(9u32) == 0u32
+    assert data_device_bind_drag_reenter(WM_DATA_WL, true, true, true)
+    assert !data_device_bind_drag_reenter(WM_DATA_EXT_CONTROL, true, true, true)
+    assert !data_device_bind_drag_reenter(WM_DATA_WL, false, true, true)
+    assert !data_device_bind_drag_reenter(WM_DATA_WL, true, false, true)
+    assert !data_device_bind_drag_reenter(WM_DATA_WL, true, true, false)
+    assert data_device_destroy_clears_drag(WM_DATA_WL, true)
+    assert !data_device_destroy_clears_drag(WM_DATA_WL, false)
+    assert !data_device_destroy_clears_drag(WM_DATA_EXT_CONTROL, true)
+
+    // Device delivery edge cases.
+    assert data_selection_device_step(
+        false, WM_DATA_WL, 1u32, false, true, false, false, true, false)
+        == (DATA_DELIVERY_UPDATE_FOCUS | DATA_DELIVERY_OFFER_CLIENT)
+    assert data_selection_device_step(
+        false, WM_DATA_WL, 1u32, false, false, true, true, true, false)
+        == DATA_DELIVERY_UPDATE_FOCUS
+    assert data_selection_device_step(
+        false, WM_DATA_WL, 1u32, true, true, false, false, true, false) == 0u32
+    assert data_selection_device_step(
+        false, WM_DATA_EXT_CONTROL, 1u32, false, false, false, false, false, true)
+        == (DATA_DELIVERY_UPDATE_FOCUS | DATA_DELIVERY_OFFER_WM)
+    assert data_selection_device_step(
+        false, WM_DATA_EXT_CONTROL, 1u32, false, false, false, true, false, false)
+        == DATA_DELIVERY_UPDATE_FOCUS
+    assert data_selection_device_step(
+        false, WM_DATA_PRIMARY, 1u32, false, true, false, false, true, false)
+        == DATA_DELIVERY_UPDATE_FOCUS
+    assert data_selection_device_step(
+        true, WM_DATA_WLR_CONTROL, 1u32, false, false, false, false, true, false)
+        == DATA_DELIVERY_UPDATE_FOCUS
+    assert data_selection_device_step(
+        true, WM_DATA_WLR_CONTROL, 2u32, false, false, false, false, true, false)
+        == (DATA_DELIVERY_UPDATE_FOCUS | DATA_DELIVERY_OFFER_CLIENT)
+    assert data_selection_device_step(
+        true, WM_DATA_PRIMARY, 1u32, false, true, false, false, false, false)
+        == (DATA_DELIVERY_UPDATE_FOCUS | DATA_DELIVERY_NULL)
+    assert data_selection_device_step_host(
+        0u32, WM_DATA_WL, 1u32, 0u32, 1u32, 0u32, 0u32, 0u32, 0u32)
+        == (DATA_DELIVERY_UPDATE_FOCUS | DATA_DELIVERY_NULL)
+}
+
+test "data offer lifecycle transitions cover accept actions finish and source loss" {
+    // Generic event transitions (including selection offers phase 0).
+    let (phase, clear) = data_offer_event_step(
+        DATA_OFFER_PHASE_SELECTION, DATA_OFFER_EV_SOURCE_GONE)
+    assert phase == DATA_OFFER_PHASE_SELECTION && clear
+    let (phase2, clear2) = data_offer_event_step(
+        DATA_OFFER_PHASE_HOVER, DATA_OFFER_EV_LEAVE)
+    assert phase2 == DATA_OFFER_PHASE_INERT && clear2
+    let (phase3, clear3) = data_offer_event_step(
+        DATA_OFFER_PHASE_HOVER, DATA_OFFER_EV_DROP)
+    assert phase3 == DATA_OFFER_PHASE_DROPPED && !clear3
+    let (phase4, clear4) = data_offer_event_step(
+        DATA_OFFER_PHASE_DROPPED, DATA_OFFER_EV_FINISH)
+    assert phase4 == DATA_OFFER_PHASE_INERT && clear4
+    let (phase5, clear5) = data_offer_event_step(
+        DATA_OFFER_PHASE_DROPPED, DATA_OFFER_EV_SOURCE_GONE)
+    assert phase5 == DATA_OFFER_PHASE_INERT && clear5
+    let packed = data_offer_event_host(
+        DATA_OFFER_PHASE_HOVER, DATA_OFFER_EV_DROP)
+    assert (packed & 0xFFFFFFFFu64).to_u32() == DATA_OFFER_PHASE_DROPPED
+    assert ((packed >> 32u64) & 1u64) == 0u64
+
+    // Dropped offer destruction cancels only modern source and offer.
+    assert data_offer_destroy_cancels(DATA_OFFER_PHASE_DROPPED, true, 3u32, 3u32)
+    assert !data_offer_destroy_cancels(DATA_OFFER_PHASE_DROPPED, false, 3u32, 3u32)
+    assert !data_offer_destroy_cancels(DATA_OFFER_PHASE_DROPPED, true, 2u32, 3u32)
+    assert !data_offer_destroy_cancels(DATA_OFFER_PHASE_DROPPED, true, 3u32, 2u32)
+    assert !data_offer_destroy_cancels(DATA_OFFER_PHASE_HOVER, true, 3u32, 3u32)
+    assert data_offer_destroy_cancels_host(
+        DATA_OFFER_PHASE_DROPPED, 1u32, 3u32, 3u32) == 1u32
+
+    // Accept negotiation sends target(NULL) even for missing/unoffered MIME.
+    assert data_offer_accept_step(true, DATA_OFFER_PHASE_HOVER, true, true, true)
+        == (DATA_ACCEPT_SEND_TARGET | DATA_ACCEPT_ACCEPTED)
+    assert data_offer_accept_step(true, DATA_OFFER_PHASE_HOVER, true, true, false)
+        == DATA_ACCEPT_SEND_TARGET
+    assert data_offer_accept_step(true, DATA_OFFER_PHASE_HOVER, true, false, false)
+        == DATA_ACCEPT_SEND_TARGET
+    assert data_offer_accept_step(true, DATA_OFFER_PHASE_DROPPED, true, true, true) == 0u32
+    assert data_offer_accept_step(true, DATA_OFFER_PHASE_HOVER, false, true, true) == 0u32
+    assert data_offer_accept_step(false, DATA_OFFER_PHASE_HOVER, true, true, true) == 0u32
+
+    // Finish: stale inert offer is ignored, bad phases/actions error, valid
+    // modern sources get one finish notification and inert transition.
+    let (fn1, ff1) = data_offer_finish_step(
+        true, DATA_OFFER_PHASE_INERT, false, 3u32, true, 1u32)
+    assert fn1 == DATA_OFFER_PHASE_INERT && ff1 == DATA_FINISH_STALE
+    let (fn2, ff2) = data_offer_finish_step(
+        true, DATA_OFFER_PHASE_HOVER, true, 3u32, true, 1u32)
+    assert fn2 == DATA_OFFER_PHASE_HOVER && ff2 == DATA_FINISH_INVALID
+    let (fn3, ff3) = data_offer_finish_step(
+        true, DATA_OFFER_PHASE_DROPPED, true, 3u32, false, 1u32)
+    assert fn3 == DATA_OFFER_PHASE_DROPPED && ff3 == DATA_FINISH_INVALID
+    let (fn4, ff4) = data_offer_finish_step(
+        true, DATA_OFFER_PHASE_DROPPED, true, 3u32, true, 0u32)
+    assert fn4 == DATA_OFFER_PHASE_DROPPED && ff4 == DATA_FINISH_INVALID
+    let (fn5, ff5) = data_offer_finish_step(
+        true, DATA_OFFER_PHASE_DROPPED, true, 3u32, true, 4u32)
+    assert fn5 == DATA_OFFER_PHASE_DROPPED && ff5 == DATA_FINISH_INVALID
+    let (fn6, ff6) = data_offer_finish_step(
+        false, DATA_OFFER_PHASE_DROPPED, true, 3u32, true, 1u32)
+    assert fn6 == DATA_OFFER_PHASE_DROPPED && ff6 == DATA_FINISH_INVALID
+    let (fn7, ff7) = data_offer_finish_step(
+        true, DATA_OFFER_PHASE_DROPPED, true, 3u32, true, 1u32)
+    assert fn7 == DATA_OFFER_PHASE_INERT
+    assert ff7 == (DATA_FINISH_APPLY | DATA_FINISH_SEND_FINISHED
+        | DATA_FINISH_CLEAR_SOURCE)
+    let (fn8, ff8) = data_offer_finish_step(
+        true, DATA_OFFER_PHASE_DROPPED, true, 2u32, true, 2u32)
+    assert fn8 == DATA_OFFER_PHASE_INERT
+    assert ff8 == (DATA_FINISH_APPLY | DATA_FINISH_CLEAR_SOURCE)
+    let (fn9, ff9) = data_offer_finish_step(
+        true, DATA_OFFER_PHASE_DROPPED, false, 3u32, true, 1u32)
+    assert fn9 == DATA_OFFER_PHASE_INERT
+    assert ff9 == (DATA_FINISH_APPLY | DATA_FINISH_CLEAR_SOURCE)
+    let fpacked = data_offer_finish_step_host(
+        1u32, DATA_OFFER_PHASE_DROPPED, 1u32, 3u32, 1u32, 1u32)
+    assert (fpacked & 0xFFFFFFFFu64).to_u32() == DATA_OFFER_PHASE_INERT
+    assert ((fpacked >> 32u64) & 0xFFFFFFFFu64).to_u32() == ff7
+
+    // Action negotiation validation, mask fallback and wire flags.
+    let (a1, af1) = data_offer_set_actions_step(
+        true, true, DATA_OFFER_PHASE_HOVER, 3u32, 7u32, 7u32, 2u32)
+    assert a1 == 2u32 && af1 == (DATA_ACTIONS_APPLY | DATA_ACTIONS_SEND_SOURCE)
+    let (a2, af2) = data_offer_set_actions_step(
+        true, true, DATA_OFFER_PHASE_HOVER, 2u32, 7u32, 3u32, 2u32)
+    assert a2 == 1u32 && af2 == DATA_ACTIONS_APPLY
+    let (a3, af3) = data_offer_set_actions_step(
+        true, true, DATA_OFFER_PHASE_HOVER, 3u32, 1u32, 8u32, 0u32)
+    assert a3 == 0u32 && af3 == DATA_ACTIONS_ERR_MASK
+    let (a4, af4) = data_offer_set_actions_step(
+        true, true, DATA_OFFER_PHASE_HOVER, 3u32, 1u32, 1u32, 2u32)
+    assert a4 == 0u32 && af4 == DATA_ACTIONS_ERR_ACTION
+    let (a5, af5) = data_offer_set_actions_step(
+        true, true, DATA_OFFER_PHASE_HOVER, 3u32, 1u32, 3u32, 3u32)
+    assert a5 == 0u32 && af5 == DATA_ACTIONS_ERR_ACTION
+    let (a6, af6) = data_offer_set_actions_step(
+        true, false, DATA_OFFER_PHASE_HOVER, 3u32, 1u32, 1u32, 1u32)
+    assert a6 == 0u32 && af6 == 0u32
+    let (a7, af7) = data_offer_set_actions_step(
+        false, true, DATA_OFFER_PHASE_HOVER, 3u32, 1u32, 1u32, 1u32)
+    assert a7 == 0u32 && af7 == 0u32
+    let (a8, af8) = data_offer_set_actions_step(
+        true, true, DATA_OFFER_PHASE_SELECTION, 3u32, 1u32, 1u32, 1u32)
+    assert a8 == 0u32 && af8 == 0u32
+    let (a9, af9) = data_offer_set_actions_step(
+        true, true, DATA_OFFER_PHASE_DROPPED, 3u32, 1u32, 7u32, 0u32)
+    assert a9 == 1u32 && af9 == (DATA_ACTIONS_APPLY | DATA_ACTIONS_SEND_SOURCE)
+    let apack = data_offer_set_actions_step_host(
+        1u32, 1u32, DATA_OFFER_PHASE_HOVER, 3u32, 7u32, 7u32, 2u32)
+    assert (apack & 0xFFFFFFFFu64).to_u32() == 2u32
+    assert ((apack >> 32u64) & 0xFFFFFFFFu64).to_u32() == af1
+
+    // Receive routing for WM bytes, stale source and primary offers.
+    assert data_offer_receive_step(true, true, true, true, false, false, false)
+        == DATA_RECEIVE_WM
+    assert data_offer_receive_step(true, false, true, true, false, false, false)
+        == DATA_RECEIVE_DROP
+    assert data_offer_receive_step(true, true, false, true, false, false, false)
+        == DATA_RECEIVE_DROP
+    assert data_offer_receive_step(true, true, true, false, false, false, false)
+        == DATA_RECEIVE_DROP
+    assert data_offer_receive_step(false, false, false, false, true, true, true)
+        == DATA_RECEIVE_SOURCE
+    assert data_offer_receive_step(false, false, false, false, false, true, true)
+        == DATA_RECEIVE_DROP
+    assert data_offer_receive_step(false, false, false, false, true, true, false)
+        == DATA_RECEIVE_DROP
+    assert data_offer_receive_step_host(0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 1u32)
+        == DATA_RECEIVE_SOURCE
+    assert data_primary_offer_receive_step(true, true) == DATA_RECEIVE_SOURCE
+    assert data_primary_offer_receive_step(true, false) == DATA_RECEIVE_DROP
+    assert data_primary_offer_receive_step(false, true) == DATA_RECEIVE_DROP
+    assert data_primary_offer_receive_step_host(1u32, 1u32) == DATA_RECEIVE_SOURCE
+
+    // Source actions event fallback for legacy v2 and modern v3 sources.
+    assert drag_offer_source_actions(2u32, 7u32) == 1u32
+    assert drag_offer_source_actions(3u32, 7u32) == 7u32
+    assert drag_offer_source_actions_host(2u32, 4u32) == 1u32
+}
+
+test "drag focus drop and source event transitions" {
+    assert drag_start_step(false)
+    assert !drag_start_step(true)
+    assert drag_start_step_host(0u32) == 1u32
+    assert drag_start_step_host(1u32) == 0u32
+
+    // drag_offer_end step only touches hover offers.
+    let (ep1, ec1, ea1) = drag_offer_end_step(
+        DATA_OFFER_PHASE_HOVER, 3u32, true)
+    assert ep1 == DATA_OFFER_PHASE_DROPPED && !ec1 && ea1
+    let (ep2, ec2, ea2) = drag_offer_end_step(
+        DATA_OFFER_PHASE_HOVER, 2u32, true)
+    assert ep2 == DATA_OFFER_PHASE_DROPPED && !ec2 && !ea2
+    let (ep3, ec3, ea3) = drag_offer_end_step(
+        DATA_OFFER_PHASE_HOVER, 3u32, false)
+    assert ep3 == DATA_OFFER_PHASE_INERT && ec3 && !ea3
+    let (ep4, ec4, ea4) = drag_offer_end_step(
+        DATA_OFFER_PHASE_DROPPED, 3u32, true)
+    assert ep4 == DATA_OFFER_PHASE_DROPPED && !ec4 && !ea4
+    assert drag_offer_end_step_host(
+        DATA_OFFER_PHASE_HOVER, 3u32, 1u32)
+        == (DATA_OFFER_PHASE_DROPPED.to_u64() | (1u64 << 33u64))
+
+    // Motion: same surface sends motion if device exists; focus change
+    // leaves old offers/device and creates/sends enter on a bound target.
+    let (mn1, mf1) = drag_motion_step(1u32, 1u32, true, true, true)
+    assert mn1 == 1u32 && mf1 == (DATA_DRAG_ACT_MOTION | DATA_DRAG_ACT_SEND_MOTION)
+    let (mn2, mf2) = drag_motion_step(1u32, 1u32, true, true, false)
+    assert mn2 == 1u32 && mf2 == DATA_DRAG_ACT_MOTION
+    let (mn3, mf3) = drag_motion_step(0u32, 0u32, false, false, false)
+    assert mn3 == 0u32 && mf3 == DATA_DRAG_ACT_UPDATE_FOCUS
+    let (mn4, mf4) = drag_motion_step(0u32, 2u32, true, false, true)
+    assert mn4 == 2u32
+    assert mf4 == (DATA_DRAG_ACT_UPDATE_FOCUS | DATA_DRAG_ACT_CREATE_OFFER
+        | DATA_DRAG_ACT_SEND_ENTER)
+    let (mn5, mf5) = drag_motion_step(0u32, 2u32, true, false, false)
+    assert mn5 == 2u32 && mf5 == DATA_DRAG_ACT_UPDATE_FOCUS
+    let (mn6, mf6) = drag_motion_step(1u32, 0u32, false, true, false)
+    assert mn6 == 0u32
+    assert mf6 == (DATA_DRAG_ACT_END_OFFERS | DATA_DRAG_ACT_SEND_LEAVE
+        | DATA_DRAG_ACT_UPDATE_FOCUS)
+    let (mn7, mf7) = drag_motion_step(1u32, 0u32, false, false, false)
+    assert mn7 == 0u32
+    assert mf7 == (DATA_DRAG_ACT_END_OFFERS | DATA_DRAG_ACT_UPDATE_FOCUS)
+    let (mn8, mf8) = drag_motion_step(1u32, 2u32, true, true, true)
+    assert mn8 == 2u32
+    assert mf8 == (DATA_DRAG_ACT_END_OFFERS | DATA_DRAG_ACT_SEND_LEAVE
+        | DATA_DRAG_ACT_UPDATE_FOCUS | DATA_DRAG_ACT_CREATE_OFFER
+        | DATA_DRAG_ACT_SEND_ENTER)
+    let (mn9, mf9) = drag_motion_step(1u32, 2u32, true, true, false)
+    assert mn9 == 2u32
+    assert mf9 == (DATA_DRAG_ACT_END_OFFERS | DATA_DRAG_ACT_SEND_LEAVE
+        | DATA_DRAG_ACT_UPDATE_FOCUS)
+    let mpack = drag_motion_step_host(1u32, 2u32, 1u32, 1u32, 1u32)
+    assert (mpack & 0xFFFFFFFFu64).to_u32() == 2u32
+    assert ((mpack >> 32u64) & 0xFFFFFFFFu64).to_u32() == mf8
+
+    // Drop action planning across target/source/version/negotiation states.
+    assert drag_drop_step(true, 3u32, true, 1u32, true, 1u32)
+        == (DND_DROP_SEND_DROP | DND_DROP_PERFORMED | DND_DROP_FINISHED
+            | DND_DROP_LEAVE)
+    assert drag_drop_step(true, 2u32, true, 0u32, false, 0u32)
+        == (DND_DROP_LEAVE | DND_DROP_CANCELLED)
+    assert drag_drop_step(true, 2u32, true, 1u32, false, 0u32)
+        == (DND_DROP_SEND_DROP | DND_DROP_PERFORMED | DND_DROP_FINISHED
+            | DND_DROP_LEAVE)
+    assert drag_drop_step(true, 3u32, true, 1u32, false, 0u32)
+        == (DND_DROP_LEAVE | DND_DROP_CANCELLED)
+    assert drag_drop_step(true, 3u32, true, 1u32, true, 0u32)
+        == (DND_DROP_LEAVE | DND_DROP_CANCELLED)
+    assert drag_drop_step(true, 3u32, true, 2u32, true, 1u32)
+        == (DND_DROP_LEAVE | DND_DROP_CANCELLED)
+    assert drag_drop_step(true, 3u32, false, 0u32, false, 0u32)
+        == (DND_DROP_SEND_DROP | DND_DROP_LEAVE)
+    assert drag_drop_step(false, 3u32, true, 1u32, true, 1u32)
+        == DND_DROP_CANCELLED
+    assert drag_drop_step(false, 3u32, false, 0u32, false, 0u32) == 0u32
+    assert drag_drop_step_host(1u32, 3u32, 1u32, 1u32, 1u32, 1u32)
+        == (DND_DROP_SEND_DROP | DND_DROP_PERFORMED | DND_DROP_FINISHED
+            | DND_DROP_LEAVE)
+
+    // Source-side DnD event gating and asynchronous finish suppression.
+    let acts = DND_DROP_SEND_DROP | DND_DROP_PERFORMED | DND_DROP_FINISHED
+        | DND_DROP_LEAVE
+    assert drag_source_event_step(true, 3u32, acts, false)
+        == (DATA_SRC_EV_PERFORMED | DATA_SRC_EV_FINISHED)
+    assert drag_source_event_step(true, 3u32, acts, true) == DATA_SRC_EV_PERFORMED
+    assert drag_source_event_step(true, 2u32, acts, false) == 0u32
+    assert drag_source_event_step(true, 2u32, DND_DROP_CANCELLED, false)
+        == DATA_SRC_EV_CANCELLED
+    assert drag_source_event_step(false, 3u32, acts, false) == 0u32
+    assert drag_source_event_step_host(1u32, 3u32, acts, 1u32)
+        == DATA_SRC_EV_PERFORMED
+}

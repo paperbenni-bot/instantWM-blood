@@ -1,0 +1,581 @@
+namespace instantwm
+
+// linux-drm-syncobj-v1 explicit synchronization host (shared state/helpers live in dmabuf_host.blood).
+
+// ---------------------------------------------------------------------------
+// Explicit synchronization (linux-drm-syncobj-v1)
+// ---------------------------------------------------------------------------
+
+fn dmabuf_sync_addr(s: u64) -> u64 needs { HostFieldAccessors } {
+    hostfield_addr_WmwlSurface_sync(s)
+}
+
+fn dmabuf_sync_read(s: u64) -> DmabufSyncMirror needs { HostFieldAccessors, std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DmabufSyncMirror>(dmabuf_sync_addr(s)).read()
+}
+
+fn dmabuf_sync_write(s: u64, st: DmabufSyncMirror) needs { HostFieldAccessors, std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DmabufSyncMirror>(dmabuf_sync_addr(s)).write(st)
+}
+
+fn dmabuf_sync_to_policy(st: DmabufSyncMirror) -> DmabufSyncState {
+    DmabufSyncState {
+        syncobj_token: st.syncobj_res,
+        acquire_point: st.acquire_point,
+        release_point: st.release_point,
+        pending_acquire_point: st.pending_acquire_point,
+        pending_release_point: st.pending_release_point,
+        acquire_handle: st.acquire_handle,
+        release_handle: st.release_handle,
+        pending_acquire_handle: st.pending_acquire_handle,
+        pending_release_handle: st.pending_release_handle,
+        acquire_set: st.acquire_set,
+        acquire_blocked: st.acquire_blocked,
+        release_set: st.release_set,
+        pending_acquire_set: st.pending_acquire_set,
+        pending_release_set: st.pending_release_set,
+        pad: st.pad,
+    }
+}
+
+fn dmabuf_sync_from_policy(old: DmabufSyncMirror, next: DmabufSyncState) -> DmabufSyncMirror {
+    DmabufSyncMirror {
+        syncobj_res: next.syncobj_token,
+        acquire_point: next.acquire_point,
+        release_point: next.release_point,
+        pending_acquire_point: next.pending_acquire_point,
+        pending_release_point: next.pending_release_point,
+        acquire_handle: next.acquire_handle,
+        release_handle: next.release_handle,
+        pending_acquire_handle: next.pending_acquire_handle,
+        pending_release_handle: next.pending_release_handle,
+        acquire_set: next.acquire_set,
+        acquire_blocked: next.acquire_blocked,
+        release_set: next.release_set,
+        pending_acquire_set: next.pending_acquire_set,
+        pending_release_set: next.pending_release_set,
+        pad: next.pad,
+        acquire_source: old.acquire_source,
+    }
+}
+
+fn dmabuf_sync_remove_source(s: u64) needs { WlServerDirect, HostFieldAccessors, std.Unsafe } {
+    let st = dmabuf_sync_read(s)
+    if st.acquire_source != 0u64 {
+        let _ = WlServerDirect.event_source_remove(st.acquire_source)
+        let next = st
+        next.acquire_source = 0u64
+        dmabuf_sync_write(s, next)
+    }
+}
+
+fn dmabuf_sync_signal(host: u64, handle: i32, point: u64) needs {
+    HostFieldAccessors, DmabufDrm,
+} {
+    let drm_fd = hostfield_get_WmwlHost_drm_fd(host).to_u32().to_i32()
+    if !sync_signal_allowed(handle >= 0i32, drm_fd >= 0i32) { return }
+    let handles = HostU32Box { value: handle.to_u32() }
+    let points = HostU64Box { value: point }
+    let _ = DmabufDrm.syncobj_timeline_signal(
+        drm_fd, mut handles, mut points, 1u32,
+    )
+}
+
+fn dmabuf_sync_release_signal(host: u64, handle: i32, point: u64) needs {
+    HostFieldAccessors, DmabufDrm,
+} {
+    dmabuf_sync_signal(host, handle, point)
+}
+
+fn dmabuf_sync_handle_drop(host: u64, handle: i32) needs {
+    HostFieldAccessors, DmabufDrm,
+} {
+    let drm_fd = hostfield_get_WmwlHost_drm_fd(host).to_u32().to_i32()
+    if handle < 0i32 || drm_fd < 0i32 { return }
+    let _ = DmabufDrm.syncobj_destroy(drm_fd, handle.to_u32())
+}
+
+fn dmabuf_sync_point_ready(host: u64, handle: i32, point: u64) -> bool needs {
+    HostFieldAccessors, DmabufDrm,
+} {
+    let drm_fd = hostfield_get_WmwlHost_drm_fd(host).to_u32().to_i32()
+    let handle_valid = handle >= 0i32
+    let drm_available = drm_fd >= 0i32
+    let kernel_ready = false
+    if handle_valid && drm_available {
+        let handles = HostU32Box { value: handle.to_u32() }
+        let points = HostU64Box { value: point }
+        let rc = DmabufDrm.syncobj_timeline_wait(
+            drm_fd, mut handles, mut points, 1u32, 0i64,
+            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, 0u64,
+        )
+        if rc == 0i32 { kernel_ready = true }
+    }
+    sync_point_ready_decision(handle_valid, drm_available, kernel_ready)
+}
+
+fn dmabuf_sync_import_fd(fd: i32) -> i32 needs {
+    HostFieldAccessors, DmabufLibc, DmabufDrm, DmabufBridge,
+} {
+    let host = DmabufBridge.host_handle()
+    let drm_fd = hostfield_get_WmwlHost_drm_fd(host).to_u32().to_i32()
+    if !sync_should_import(fd >= 0i32, drm_fd >= 0i32) {
+        if fd >= 0i32 { let _ = DmabufLibc.close(fd) }
+        return -1i32
+    }
+    let handle = HostU32Box { value: 0u32 }
+    let rc = DmabufDrm.syncobj_fd_to_handle(drm_fd, fd, mut handle)
+    let _ = DmabufLibc.close(fd)
+    if rc == 0i32 { handle.value.to_i32() } else { -1i32 }
+}
+
+@c_fn("sync_surface_ready")
+pub fn sync_surface_ready_bridge(s: u64) -> i32 {
+    provide { HostFieldAccessors, std.Unsafe } {
+        if s == 0u64 { return 1i32 }
+        let st = dmabuf_sync_read(s)
+        if sync_surface_ready(dmabuf_sync_to_policy(st)) { 1i32 } else { 0i32 }
+    }
+}
+
+fn dmabuf_sync_arm_retry(s: u64, host: u64) needs {
+    WlServerDirect, HostFieldAccessors, DmabufHostSymbols, std.Unsafe,
+} {
+    if s == 0u64 || host == 0u64 { return }
+    let st = dmabuf_sync_read(s)
+    let mut_source = st.acquire_source
+    if mut_source == 0u64 {
+        let event_loop = hostfield_get_WmwlHost_loop(host)
+        if event_loop == 0u64 { return }
+        mut_source = WlServerDirect.event_loop_add_timer(
+            event_loop, DmabufHostSymbols.sync_acquire_cb().raw(), s,
+        )
+        if mut_source == 0u64 { return }
+        let next = st
+        next.acquire_source = mut_source
+        dmabuf_sync_write(s, next)
+    }
+    let _ = WlServerDirect.event_source_timer_update(
+        mut_source, SYNC_RETRY_MS,
+    )
+}
+
+@c_fn("sync_pump")
+pub fn sync_pump_host(h: u64) {
+    provide {
+        HostFieldAccessors, DmabufBridge, DmabufDrm, DmabufHostSymbols,
+        WlServerDirect, std.Unsafe,
+    } {
+        if h == 0u64 { return }
+        let head = hostfield_addr_WmwlHost_surfaces(h)
+        let link_offset = hostfield_addr_WmwlSurface_link(0u64)
+        let cur = ffi_list_read(head, 1u64)
+        while cur != 0u64 && cur != head {
+            let s = cur - link_offset
+            let st = dmabuf_sync_read(s)
+            if st.acquire_set != 0u32 {
+                let ready = dmabuf_sync_point_ready(
+                    h, st.acquire_handle, st.acquire_point,
+                )
+                let (next, action) = sync_pump_sample(
+                    dmabuf_sync_to_policy(st), ready,
+                )
+                dmabuf_sync_write(s, dmabuf_sync_from_policy(st, next))
+                if (action & SYNC_ACT_MARK_DIRTY) != 0u32 {
+                    dmabuf_sync_remove_source(s)
+                    DmabufBridge.mark_dirty(h)
+                } else {
+                    dmabuf_sync_arm_retry(s, h)
+                }
+            } else if st.acquire_source != 0u64 {
+                dmabuf_sync_remove_source(s)
+            }
+            cur = ffi_list_read(cur, 1u64)
+        }
+    }
+}
+
+@c_fn("wmwl_sync_acquire_cb")
+pub fn sync_acquire_cb_export(data: u64) -> i32 {
+    provide {
+        WlServerDirect, HostFieldAccessors, DmabufBridge, DmabufDrm,
+        DmabufHostSymbols, std.Unsafe,
+    } {
+        let s = data
+        if s == 0u64 { return 0i32 }
+        let host = hostfield_get_WmwlSurface_host(s)
+        if host == 0u64 { return 0i32 }
+        let st = dmabuf_sync_read(s)
+        if st.acquire_source == 0u64 { return 0i32 }
+        if st.acquire_set == 0u32 {
+            dmabuf_sync_remove_source(s)
+            return 0i32
+        }
+        let ready = dmabuf_sync_point_ready(
+            host, st.acquire_handle, st.acquire_point,
+        )
+        let (next, action) = sync_pump_sample(
+            dmabuf_sync_to_policy(st), ready,
+        )
+        let mut_next = dmabuf_sync_from_policy(st, next)
+        let source = st.acquire_source
+        if ready {
+            mut_next.acquire_source = 0u64
+            dmabuf_sync_write(s, mut_next)
+            let _ = WlServerDirect.event_source_remove(source)
+        } else {
+            dmabuf_sync_write(s, mut_next)
+            let _ = WlServerDirect.event_source_timer_update(
+                source, SYNC_RETRY_MS,
+            )
+        }
+        if (action & SYNC_ACT_MARK_DIRTY) != 0u32 {
+            DmabufBridge.mark_dirty(host)
+        }
+        0i32
+    }
+}
+
+@c_fn("sync_surface_reset")
+pub fn sync_surface_reset_wire(s: u64) {
+    provide {
+        WlServerDirect, HostFieldAccessors, DmabufDrm, std.Unsafe,
+    } {
+        if s == 0u64 { return }
+        let old = dmabuf_sync_read(s)
+        let (next, action) = sync_surface_reset(dmabuf_sync_to_policy(old))
+        dmabuf_sync_write(s, dmabuf_sync_from_policy(old, next))
+        let host = hostfield_get_WmwlSurface_host(s)
+        if (action & SYNC_ACT_REMOVE_SOURCE) != 0u32 { dmabuf_sync_remove_source(s) }
+        if (action & SYNC_ACT_SIGNAL_RELEASE) != 0u32 {
+            dmabuf_sync_release_signal(host, old.release_handle, old.release_point)
+        }
+        if (action & SYNC_ACT_SIGNAL_PENDING_RELEASE) != 0u32 {
+            dmabuf_sync_release_signal(
+                host, old.pending_release_handle, old.pending_release_point,
+            )
+        }
+        if (action & SYNC_ACT_DROP_ACQUIRE) != 0u32 {
+            dmabuf_sync_handle_drop(host, old.acquire_handle)
+        }
+        if (action & SYNC_ACT_DROP_RELEASE) != 0u32 {
+            dmabuf_sync_handle_drop(host, old.release_handle)
+        }
+        if (action & SYNC_ACT_DROP_PENDING_ACQUIRE) != 0u32 {
+            dmabuf_sync_handle_drop(host, old.pending_acquire_handle)
+        }
+        if (action & SYNC_ACT_DROP_PENDING_RELEASE) != 0u32 {
+            dmabuf_sync_handle_drop(host, old.pending_release_handle)
+        }
+        if (action & SYNC_ACT_DETACH_RESOURCE) != 0u32 && old.syncobj_res != 0u64 {
+            WlServerDirect.resource_set_user_data(
+                wire_resource_of(old.syncobj_res), 0u64,
+            )
+        }
+    }
+}
+
+@c_fn("sync_surface_commit")
+pub fn sync_surface_commit_wire(s: u64) {
+    provide {
+        WlServerDirect, HostFieldAccessors, DmabufDrm, std.Unsafe,
+    } {
+        if s == 0u64 { return }
+        let old = dmabuf_sync_read(s)
+        let pending_detach = hostfield_get_WmwlSurface_pending_detach(s).to_u32() != 0u32
+        let pending_buffer = hostfield_get_WmwlSurface_pending_buffer(s) != 0u64
+        let buffer = hostfield_get_WmwlSurface_buffer(s) != 0u64
+        let committed = !pending_detach && (pending_buffer || buffer)
+        let attach_pending = hostfield_get_WmwlSurface_attach_pending(s).to_u32() != 0u32
+        let (next, action) = sync_surface_commit(
+            dmabuf_sync_to_policy(old), attach_pending, committed, pending_buffer,
+        )
+        dmabuf_sync_write(s, dmabuf_sync_from_policy(old, next))
+        let host = hostfield_get_WmwlSurface_host(s)
+        if (action & SYNC_ACT_ERR_NO_ACQUIRE) != 0u32 && old.syncobj_res != 0u64 {
+            WlServerDirect.resource_post_error(
+                wire_resource_of(old.syncobj_res), SYNC_ERROR_NO_ACQUIRE_POINT,
+                c"buffer committed without acquire point",
+            )
+        }
+        if (action & SYNC_ACT_ERR_NO_BUFFER) != 0u32 && old.syncobj_res != 0u64 {
+            WlServerDirect.resource_post_error(
+                wire_resource_of(old.syncobj_res), SYNC_ERROR_NO_BUFFER,
+                c"acquire point without buffer",
+            )
+        }
+        if (action & SYNC_ACT_SIGNAL_RELEASE) != 0u32 {
+            dmabuf_sync_release_signal(host, old.release_handle, old.release_point)
+        }
+        if (action & SYNC_ACT_REMOVE_SOURCE) != 0u32 { dmabuf_sync_remove_source(s) }
+        if (action & SYNC_ACT_DROP_ACQUIRE) != 0u32 {
+            dmabuf_sync_handle_drop(host, old.acquire_handle)
+        }
+        if (action & SYNC_ACT_DROP_RELEASE) != 0u32 {
+            dmabuf_sync_handle_drop(host, old.release_handle)
+        }
+        if (action & SYNC_ACT_CLEAR_ATTACH_PENDING) != 0u32 {
+            hostfield_set_WmwlSurface_attach_pending(s, 0u64)
+        }
+    }
+}
+
+@c_fn("sync_surface_held_current")
+pub fn sync_surface_held_current_wire(s: u64) {
+    provide {
+        WlServerDirect, HostFieldAccessors, DmabufDrm, std.Unsafe,
+    } {
+        if s == 0u64 { return }
+        let old = dmabuf_sync_read(s)
+        let (next, action) = sync_surface_held_current(
+            dmabuf_sync_to_policy(old),
+        )
+        dmabuf_sync_write(s, dmabuf_sync_from_policy(old, next))
+        let host = hostfield_get_WmwlSurface_host(s)
+        if (action & SYNC_ACT_SIGNAL_RELEASE) != 0u32 {
+            dmabuf_sync_release_signal(host, old.release_handle, old.release_point)
+        }
+        if (action & SYNC_ACT_REMOVE_SOURCE) != 0u32 { dmabuf_sync_remove_source(s) }
+        if (action & SYNC_ACT_DROP_ACQUIRE) != 0u32 {
+            dmabuf_sync_handle_drop(host, old.acquire_handle)
+        }
+        if (action & SYNC_ACT_DROP_RELEASE) != 0u32 {
+            dmabuf_sync_handle_drop(host, old.release_handle)
+        }
+    }
+}
+
+@c_fn("sync_surface_presented")
+pub fn sync_surface_presented_wire(s: u64) {
+    provide { WlServerDirect, HostFieldAccessors, DmabufDrm, std.Unsafe } {
+        if s == 0u64 { return }
+        let old = dmabuf_sync_read(s)
+        let (next, action) = sync_surface_presented(dmabuf_sync_to_policy(old))
+        dmabuf_sync_write(s, dmabuf_sync_from_policy(old, next))
+        let host = hostfield_get_WmwlSurface_host(s)
+        if (action & SYNC_ACT_SIGNAL_RELEASE) != 0u32 {
+            dmabuf_sync_release_signal(host, old.release_handle, old.release_point)
+        }
+        if (action & SYNC_ACT_REMOVE_SOURCE) != 0u32 { dmabuf_sync_remove_source(s) }
+        if (action & SYNC_ACT_DROP_ACQUIRE) != 0u32 {
+            dmabuf_sync_handle_drop(host, old.acquire_handle)
+        }
+        if (action & SYNC_ACT_DROP_RELEASE) != 0u32 {
+            dmabuf_sync_handle_drop(host, old.release_handle)
+        }
+    }
+}
+
+@c_fn("wmwl_dmabuf_host_timeline_destroy")
+pub fn dmabuf_timeline_resource_destroy_host(res: WireResource) {
+    provide { WlServerDirect, WlHeap, DmabufLibc, std.Unsafe } {
+        let raw = WlServerDirect.resource_get_user_data(res)
+        if raw == 0u64 { return }
+        let rec = std.ffi.MutPtr.from_raw<DmabufTimelineRecord>(raw).read()
+        if rec.fd >= 0i32 { let _ = DmabufLibc.close(rec.fd) }
+        wl_free_raw(raw)
+    }
+}
+
+@c_fn("wmwl_dmabuf_host_syncobj_import_timeline")
+pub fn dmabuf_syncobj_import_timeline_host(
+    client: WireClient, manager: WireResource, id: u32, fd: i32,
+) {
+    provide { WlServerDirect, WlHeap, BloodGlobals, DmabufHostSymbols, DmabufLibc, std.Unsafe } {
+        let state_raw = dmabuf_state_ensure()
+        if state_raw == 0u64 {
+            if fd >= 0i32 { let _ = DmabufLibc.close(fd) }
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state = dmabuf_state_load(state_raw)
+        let iface = WlServerDirect.wp_linux_drm_syncobj_timeline_v1_interface().raw()
+        let raw = WlServerDirect.resource_create(
+            client, iface, WlServerDirect.resource_get_version(manager), id,
+        )
+        if raw == 0u64 {
+            if fd >= 0i32 { let _ = DmabufLibc.close(fd) }
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let r = wire_resource_of(raw)
+        let rec_raw = dmabuf_alloc(std.mem.size_of<DmabufTimelineRecord>())
+        if rec_raw == 0u64 {
+            if fd >= 0i32 { let _ = DmabufLibc.close(fd) }
+            WlServerDirect.resource_destroy(r)
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let rec = std.ffi.MutPtr.from_raw<DmabufTimelineRecord>(rec_raw)
+        rec.write(DmabufTimelineRecord { fd: fd, pad: 0u32 })
+        WlServerDirect.resource_set_implementation(
+            r, state.timeline_impl, rec_raw,
+            DmabufHostSymbols.timeline_destroy().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_dmabuf_host_syncobj_surface_destroy")
+pub fn dmabuf_syncobj_surface_destroy_host(res: WireResource) {
+    provide {
+        WlServerDirect, HostFieldAccessors, DmabufDrm, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        let token = wire_resource_identity(res)
+        if s == 0u64 {
+            let _ = sync_surface_destroy(DmabufSyncState.empty(), token, false)
+            return
+        }
+        let old = dmabuf_sync_read(s)
+        let (next, action) = sync_surface_destroy(
+            dmabuf_sync_to_policy(old), token, true,
+        )
+        dmabuf_sync_write(s, dmabuf_sync_from_policy(old, next))
+        let host = hostfield_get_WmwlSurface_host(s)
+        if (action & SYNC_ACT_SIGNAL_PENDING_RELEASE) != 0u32 {
+            dmabuf_sync_release_signal(
+                host, old.pending_release_handle, old.pending_release_point,
+            )
+        }
+        if (action & SYNC_ACT_DROP_PENDING_ACQUIRE) != 0u32 {
+            dmabuf_sync_handle_drop(host, old.pending_acquire_handle)
+        }
+        if (action & SYNC_ACT_DROP_PENDING_RELEASE) != 0u32 {
+            dmabuf_sync_handle_drop(host, old.pending_release_handle)
+        }
+    }
+}
+
+fn dmabuf_syncobj_set_point(
+    res: WireResource, timeline_raw: u64, hi: u32, lo: u32, acquire: bool,
+) needs {
+    WlServerDirect, HostFieldAccessors, DmabufLibc, DmabufDrm, DmabufBridge,
+    std.Unsafe,
+} {
+    let point = (hi.to_u64() << 32u64) | lo.to_u64()
+    let s = WlServerDirect.resource_get_user_data(res)
+    if s == 0u64 {
+        let _ = sync_point_set(DmabufSyncState.empty(), false, acquire, -1i32, point)
+        return
+    }
+    let fd: i32 = -1i32
+    if timeline_raw != 0u64 {
+        let t_raw = WlServerDirect.resource_get_user_data(wire_resource_of(timeline_raw))
+        if t_raw != 0u64 {
+            let rec = std.ffi.MutPtr.from_raw<DmabufTimelineRecord>(t_raw).read()
+            if rec.fd >= 0i32 {
+                fd = DmabufLibc.fcntl(rec.fd, DMABUF_F_DUPFD_CLOEXEC, 0i32)
+            }
+        }
+    }
+    let handle = dmabuf_sync_import_fd(fd)
+    let old = dmabuf_sync_read(s)
+    let (next, action) = sync_point_set(
+        dmabuf_sync_to_policy(old), true, acquire, handle, point,
+    )
+    dmabuf_sync_write(s, dmabuf_sync_from_policy(old, next))
+    let host = hostfield_get_WmwlSurface_host(s)
+    if (action & SYNC_ACT_DROP_PENDING_ACQUIRE) != 0u32 {
+        dmabuf_sync_handle_drop(host, old.pending_acquire_handle)
+    }
+    if (action & SYNC_ACT_DROP_PENDING_RELEASE) != 0u32 {
+        dmabuf_sync_handle_drop(host, old.pending_release_handle)
+    }
+}
+
+@c_fn("wmwl_dmabuf_host_syncobj_set_acquire")
+pub fn dmabuf_syncobj_set_acquire_host(
+    _client: WireClient, res: WireResource, timeline: u64, hi: u32, lo: u32,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, DmabufLibc, DmabufDrm, DmabufBridge,
+        std.Unsafe,
+    } {
+        dmabuf_syncobj_set_point(res, timeline, hi, lo, true)
+    }
+}
+
+@c_fn("wmwl_dmabuf_host_syncobj_set_release")
+pub fn dmabuf_syncobj_set_release_host(
+    _client: WireClient, res: WireResource, timeline: u64, hi: u32, lo: u32,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, DmabufLibc, DmabufDrm, DmabufBridge,
+        std.Unsafe,
+    } {
+        dmabuf_syncobj_set_point(res, timeline, hi, lo, false)
+    }
+}
+
+@c_fn("wmwl_dmabuf_host_syncobj_get_surface")
+pub fn dmabuf_syncobj_get_surface_host(
+    client: WireClient, manager: WireResource, id: u32, surface: WireResource,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DmabufHostSymbols, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(surface)
+        let present = false
+        if s != 0u64 {
+            let st = dmabuf_sync_read(s)
+            present = st.syncobj_res != 0u64
+        }
+        let decide = sync_get_surface_decide(s != 0u64, present)
+        if decide == SYNC_GET_ACT_SURFACE_EXISTS {
+            WlServerDirect.resource_post_error(
+                manager, SYNC_ERROR_SURFACE_EXISTS,
+                c"surface already has a syncobj object",
+            )
+            return
+        }
+        let state_raw = dmabuf_state_ensure()
+        if state_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state = dmabuf_state_load(state_raw)
+        let iface = WlServerDirect.wp_linux_drm_syncobj_surface_v1_interface().raw()
+        let raw = WlServerDirect.resource_create(
+            client, iface, WlServerDirect.resource_get_version(manager), id,
+        )
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let r = wire_resource_of(raw)
+        if s != 0u64 {
+            let old = dmabuf_sync_read(s)
+            let next = old
+            next.syncobj_res = raw
+            dmabuf_sync_write(s, next)
+        }
+        WlServerDirect.resource_set_implementation(
+            r, state.syncobj_surface_impl, s,
+            DmabufHostSymbols.syncobj_surface_destroy().raw(),
+        )
+    }
+}
+
+@c_fn("syncobj_bind")
+pub fn syncobj_bind_host(client: WireClient, _data: u64, version: u32, id: u32) {
+    provide { WlServerDirect, WlHeap, BloodGlobals, DmabufHostSymbols, std.Unsafe } {
+        let state_raw = dmabuf_state_ensure()
+        if state_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state = dmabuf_state_load(state_raw)
+        let iface = WlServerDirect.wp_linux_drm_syncobj_manager_v1_interface().raw()
+        let raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(raw), state.syncobj_manager_impl, 0u64, 0u64,
+        )
+    }
+}

@@ -1,0 +1,955 @@
+namespace instantwm
+
+// Pure Wayland shell/server policy: conversions, security-context/icon queries, xdg positioner solving, layer-shell zones/focus, scene bands, idle decisions and renderer capabilities.
+
+// ---------------------------------------------------------------------------
+// Pure conversions (unit-testable without the host)
+// ---------------------------------------------------------------------------
+
+/// Decode a NUL-padded byte field into text (up to the first NUL).
+pub fn cstr_at(raw: [u8]) -> str {
+    let n = raw.len()
+    let end: u64 = 0
+    while end < n && raw[end] != 0u8 { end += 1 }
+    if end == 0u64 { return "" }
+    std.text.from_utf8_lossy(raw[0..end])
+}
+
+/// Where a pointer event happened: tracked bar windows first, then a client
+/// window, else the desktop root.
+pub fn wmwl_button_target(win: u32, bars: WlBarList) -> ButtonTarget {
+    if WlBarList.contains(bars, win) { return ButtonTarget.Bar(win) }
+    if win != 0u32 { return ButtonTarget.Client(win) }
+    ButtonTarget.Root
+}
+
+// Linux evdev button codes (linux/input-event-codes.h). libinput and
+// wl_pointer both report these; the C host carries them raw in
+// WmwlEvent.code and Blood turns them into X11 button details.
+pub const BTN_MOUSE: u32 = 0x110
+pub const BTN_LEFT: u32 = 0x110
+pub const BTN_RIGHT: u32 = 0x111
+pub const BTN_MIDDLE: u32 = 0x112
+pub const BTN_SIDE: u32 = 0x113
+pub const BTN_EXTRA: u32 = 0x114
+pub const BTN_JOYSTICK: u32 = 0x120
+
+/// evdev button code -> X11 button detail, the numbering the WM core matches
+/// bindings against (1 left, 2 middle, 3 right, 8/9 side, wheel 4/5). Extra
+/// mouse buttons keep their evdev offset; anything else is clamped to 255.
+pub fn x11_button_of(evdev: u32) -> u32 {
+    match evdev {
+        BTN_LEFT => 1u32,
+        BTN_MIDDLE => 2u32,
+        BTN_RIGHT => 3u32,
+        BTN_SIDE => 8u32,
+        BTN_EXTRA => 9u32,
+        _ => {
+            if evdev >= BTN_MOUSE && evdev < BTN_JOYSTICK {
+                let n = evdev - BTN_MOUSE + 1u32
+                if n > 255u32 { 255u32 } else { n }
+            } else if evdev > 255u32 {
+                255u32
+            } else {
+                evdev
+            }
+        },
+    }
+}
+
+/// Resolve the effective pointer scroll factor like the Rust original's
+/// `resolve_scroll_factor`: check `type:pointer`, `type:touchpad`, then the
+/// wildcard `*`, returning the first `scroll_factor` set (clamped >= 0), or
+/// 1.0 when none is configured.
+pub fn scroll_factor_of(configs: Map<str, InputCfgPatch>) -> f64 {
+    let keys: Vec<str> = []
+    keys.push("type:pointer")
+    keys.push("type:touchpad")
+    keys.push("*")
+    for k in keys.view_of() {
+        match configs.lookup(k.clone()) {
+            .Some(p) => match p.scroll_factor {
+                .Some(f) => {
+                    return if f < 0.0 { 0.0 } else { f }
+                },
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    1.0
+}
+
+/// Pseudo atom id for a property notification.
+pub fn wmwl_prop_atom(prop: u32) -> u32 { WL_PROP_ATOM_BASE + prop }
+
+/// xdg configure requests become the EWMH client messages the runtime
+/// already understands, plus a direct hide/restore request.
+pub fn wmwl_configure_request(ev: WmwlEvent) -> Option<BackendEvent> {
+    let action = ev.data[0].to_u32()
+    if ev.mode == WM_CONFIGURE_MINIMIZE {
+        return Option<BackendEvent>.Some(.ClientMessage {
+            win: ev.win, kind: .SetMinimized { minimized: action != 0u32 },
+        })
+    }
+    if ev.mode == WM_CONFIGURE_FULLSCREEN {
+        if action == 1u32 && ev.data[1] != 0i64 {
+            return .Some(.ClientMessage { win: ev.win, kind: .FullscreenOnOutput { x: ev.x, y: ev.y } })
+        }
+        return Option<BackendEvent>.Some(BackendEvent.ClientMessage {
+            win: ev.win,
+            kind: ClientMsgKind.NetWmState { action, first: 4u32, second: 0u32 },
+        })
+    }
+    if ev.mode == WM_CONFIGURE_MAXIMIZE {
+        return Option<BackendEvent>.Some(BackendEvent.ClientMessage {
+            win: ev.win,
+            kind: ClientMsgKind.NetWmState { action, first: 2u32, second: 3u32 },
+        })
+    }
+    Option<BackendEvent>.None
+}
+
+/// xdg_toplevel.resize `edges` enum -> EWMH `_NET_WM_MOVERESIZE` direction:
+/// 1 top-left, 2 top, 3 top-right, 4 right, 5 bottom-right, 6 bottom,
+/// 7 bottom-left, 8 left; 0 for none/invalid (host posts the protocol error
+/// for invalid values and ignores none). Mirrors `old wayland_xdg.c`; a native test
+/// cross-checks the live client request events against this table.
+pub fn xdg_resize_edge_direction(edges: u32) -> u32 {
+    match edges {
+        1u32 => 2u32, // top
+        2u32 => 6u32, // bottom
+        4u32 => 8u32, // left
+        5u32 => 1u32, // top-left
+        6u32 => 7u32, // bottom-left
+        8u32 => 4u32, // right
+        9u32 => 3u32, // top-right
+        10u32 => 5u32, // bottom-right
+        _ => 0u32,
+    }
+}
+
+/// X11 client messages (through XWayland) and xdg_toplevel move/resize
+/// requests as backend-neutral client messages. `data[0]` is the sub-kind,
+/// the following words its arguments.
+pub fn wmwl_client_message(ev: WmwlEvent) -> Option<BackendEvent> {
+    let kind = ev.data[0].to_u32()
+    if kind == WM_CLIENT_MSG_NET_ACTIVE_WINDOW {
+        return Option<BackendEvent>.Some(BackendEvent.ClientMessage {
+            win: ev.win,
+            kind: ClientMsgKind.NetActiveWindow { win: ev.data[1].to_u32() },
+        })
+    }
+    if kind == WM_CLIENT_MSG_NET_WM_STATE {
+        return Option<BackendEvent>.Some(BackendEvent.ClientMessage {
+            win: ev.win,
+            kind: ClientMsgKind.NetWmState {
+                action: ev.data[1].to_u32(),
+                first: ev.data[2].to_u32(),
+                second: ev.data[3].to_u32(),
+            },
+        })
+    }
+    if kind == WM_CLIENT_MSG_WORKSPACE_ACTIVATE || kind == WM_CLIENT_MSG_NET_CURRENT_DESKTOP {
+        // ext-workspace-v1 activate / X11 root _NET_CURRENT_DESKTOP: the host
+        // maps one workspace group to the primary output's tags, so data[1]
+        // is already the desktop index.
+        return Option<BackendEvent>.Some(BackendEvent.ClientMessage {
+            win: ev.win,
+            kind: ClientMsgKind.NetCurrentDesktop { desktop: ev.data[1].to_u32() },
+        })
+    }
+    if kind == WM_CLIENT_MSG_NET_WM_DESKTOP {
+        return Option<BackendEvent>.Some(BackendEvent.ClientMessage {
+            win: ev.win,
+            kind: ClientMsgKind.NetWmDesktop { win: ev.win, desktop: ev.data[1] },
+        })
+    }
+    if kind == WM_CLIENT_MSG_NET_WM_MOVERESIZE {
+        return Option<BackendEvent>.Some(BackendEvent.ClientMessage {
+            win: ev.win,
+            kind: ClientMsgKind.NetWmMoveresize {
+                win: ev.win,
+                x_root: ev.x,
+                y_root: ev.y,
+                direction: ev.data[1].to_u32(),
+                button: ev.data[2].to_u32(),
+            },
+        })
+    }
+    Option<BackendEvent>.None
+}
+
+/// Translate one flat host event into the backend-neutral vocabulary.
+/// Events the Backend service cannot represent are dropped.
+pub fn wmwl_event_to_backend(ev: WmwlEvent, bars: WlBarList) -> Option<BackendEvent> {
+    match ev.kind {
+        WLEV_KEY_PRESS => Option<BackendEvent>.Some(BackendEvent.KeyPress {
+            keysym: ev.keysym, mods: ev.mods.to_u16(), code: ev.code.to_u8(),
+        }),
+        WLEV_KEY_RELEASE => Option<BackendEvent>.Some(BackendEvent.KeyRelease { code: ev.code.to_u8() }),
+        WLEV_BUTTON_PRESS => Option<BackendEvent>.Some(BackendEvent.ButtonPress {
+            target: wmwl_button_target(ev.win, bars),
+            button: x11_button_of(ev.code).to_u8(), x: ev.x, y: ev.y, mods: ev.mods.to_u16(),
+        }),
+        WLEV_BUTTON_RELEASE => Option<BackendEvent>.Some(BackendEvent.ButtonRelease {
+            target: wmwl_button_target(ev.win, bars),
+            button: x11_button_of(ev.code).to_u8(), x: ev.x, y: ev.y,
+        }),
+        WLEV_MOTION => Option<BackendEvent>.Some(BackendEvent.Motion { x: ev.x, y: ev.y }),
+        WLEV_ENTER => Option<BackendEvent>.Some(BackendEvent.Enter { win: ev.win }),
+        WLEV_LEAVE => Option<BackendEvent>.Some(BackendEvent.Leave { win: ev.win }),
+        WLEV_FOCUS_IN => Option<BackendEvent>.Some(BackendEvent.FocusIn { win: ev.win, mode: ev.mode.to_u8() }),
+        WLEV_FOCUS_OUT => Option<BackendEvent>.Some(BackendEvent.FocusOut { win: ev.win, mode: ev.mode.to_u8() }),
+        WLEV_MAP_REQUEST => Option<BackendEvent>.Some(BackendEvent.MapRequest { win: ev.win }),
+        WLEV_CONFIGURE_REQUEST => {
+            if ev.mode == 0u32 {
+                // A plain X11 configure request: the runtime re-asserts the
+                // managed layout, or the backend already granted it.
+                Option<BackendEvent>.Some(BackendEvent.ConfigureRequest {
+                    win: ev.win, x: ev.x, y: ev.y, w: ev.w, h: ev.h, border: 0i32,
+                })
+            } else {
+                wmwl_configure_request(ev)
+            }
+        }
+        WLEV_DESTROY_NOTIFY => Option<BackendEvent>.Some(BackendEvent.Destroy { win: ev.win }),
+        WLEV_UNMAP_NOTIFY => Option<BackendEvent>.Some(BackendEvent.Unmap {
+            win: ev.win, synthetic: ev.mode != 0u32,
+        }),
+        WLEV_PROPERTY_NOTIFY => Option<BackendEvent>.Some(BackendEvent.Property {
+            win: ev.win, atom: wmwl_prop_atom(ev.mode),
+        }),
+        WLEV_CLIENT_MESSAGE => wmwl_client_message(ev),
+        WLEV_RANDR_SCREEN_CHANGE | WLEV_RANDR_NOTIFY => Option<BackendEvent>.Some(BackendEvent.RandrChanged),
+        WLEV_OUTPUTS_APPLIED => Option<BackendEvent>.Some(.OutputsApplied),
+        WLEV_HOST_CLOSED => Option<BackendEvent>.Some(BackendEvent.HostClosed),
+        WLEV_EXPOSE => Option<BackendEvent>.Some(BackendEvent.Expose { win: ev.win }),
+        WLEV_MAPPING_NOTIFY => Option<BackendEvent>.Some(BackendEvent.MappingNotify),
+        WLEV_RAW_MOTION => Option<BackendEvent>.Some(BackendEvent.RawMotion),
+        WLEV_TOUCH_BEGIN => Option<BackendEvent>.Some(BackendEvent.TouchBegin { win: ev.win }),
+        WLEV_TOUCH_END => Option<BackendEvent>.None,
+        _ => Option<BackendEvent>.None,
+    }
+}
+
+/// Window metadata from the host snapshot. Wayland has no WM hints: app_id
+/// stands in for both WM_CLASS parts, a parent means transient/dialog, and
+/// min/max sizes become size hints. PID and startup id are copied from the
+/// host snapshot when present; Wayland surfaces additionally merge peer pid
+/// and activation-token startup id via `read_window_launch_meta`.
+pub fn wmwl_props_to_window_props(raw: WmwlProps) -> WindowProps {
+    let p = WindowProps.new(raw.win)
+    p.title = cstr_at(raw.title)
+    p.class_name = cstr_at(raw.app_id)
+    p.instance = cstr_at(raw.app_id)
+    p.pid = raw.pid
+    let startup = cstr_at(raw.startup_id)
+    if !startup.is_empty() { p.startup_id = Option<str>.Some(startup) }
+    if raw.parent != 0u32 { p.transient_for = Option<u32>.Some(raw.parent) }
+    p.geo = Rect { x: raw.x, y: raw.y, w: raw.w, h: raw.h }
+    p.dialog_type = raw.flags & (WM_PROP_TRANSIENT | WM_PROP_DIALOG) != 0u32
+    if raw.flags & WM_PROP_HAS_DESKTOP != 0u32 {
+        p.desktop_hint = Option<i64>.Some(raw.desktop_hint.to_u64().to_i64())
+    }
+    p.wm_state_iconic = false
+    p.override_redirect = false
+    if raw.min_w > 0i32 || raw.min_h > 0i32 || raw.max_w > 0i32 || raw.max_h > 0i32 {
+        p.size_hints = SizeHints {
+            base_width: 0i32, base_height: 0i32, width_inc: 0i32, height_inc: 0i32,
+            max_width: raw.max_w, max_height: raw.max_h,
+            min_width: raw.min_w, min_height: raw.min_h,
+        }
+        p.size_hints_valid = true
+    }
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Security-context metadata and xdg-toplevel-icon queries
+// ---------------------------------------------------------------------------
+
+/// Maximum icon dimension accepted by `backend/wayland/desktop/toplevel_icon_host.blood`.
+pub const WL_ICON_MAX_DIM: i32 = 512
+
+/// Decode the security-context presence bitmask into the model metadata.
+/// Bits: 1 = sandbox_engine, 2 = app_id, 4 = instance_id.
+pub fn sandbox_meta_from_bits(
+    bits: u32, sandbox_engine: str, app_id: str, instance_id: str,
+) -> SandboxMeta {
+    SandboxMeta {
+        sandbox_engine: if bits & 1u32 != 0u32 {
+            Option<str>.Some(sandbox_engine.clone())
+        } else {
+            Option<str>.None
+        },
+        app_id: if bits & 2u32 != 0u32 {
+            Option<str>.Some(app_id.clone())
+        } else {
+            Option<str>.None
+        },
+        instance_id: if bits & 4u32 != 0u32 {
+            Option<str>.Some(instance_id.clone())
+        } else {
+            Option<str>.None
+        },
+    }
+}
+
+/// Host sandbox metadata for `win` (Wayland surfaces accepted through a
+/// security-context listener). Unsandboxed or unknown windows yield an empty
+/// SandboxMeta.
+pub fn read_window_sandbox_meta(handle: u64, win: u32) -> SandboxMeta needs { WlHost } {
+    if win == 0u32 { return SandboxMeta.none() }
+    let engine: [u8; 256] = [0u8; 256]
+    let app: [u8; 256] = [0u8; 256]
+    let instance: [u8; 256] = [0u8; 256]
+    let bits = WlHost.security_context_window_meta(
+        handle, win, mut engine, mut app, mut instance,
+    )
+    if bits == 0u32 { return SandboxMeta.none() }
+    sandbox_meta_from_bits(bits, cstr_at(engine), cstr_at(app), cstr_at(instance))
+}
+
+/// Query the applied xdg-toplevel-icon image/pixels for `win`. Returns None
+/// when the window has no icon buffer or the query is invalid; the bar then
+/// falls back to the window title text.
+pub fn read_window_icon(handle: u64, win: u32) -> Option<WindowIcon> needs { WlHost } {
+    if win == 0u32 { return Option<WindowIcon>.None }
+    let size: [i32; 3] = [0i32; 3]
+    if WlHost.toplevel_icon_size(handle, win, mut size) != 1i32 {
+        return Option<WindowIcon>.None
+    }
+    let width = size[0]
+    let height = size[1]
+    let scale = size[2]
+    if width <= 0i32 || height <= 0i32 || scale <= 0i32
+        || width > WL_ICON_MAX_DIM || height > WL_ICON_MAX_DIM {
+        return Option<WindowIcon>.None
+    }
+    let length = width.to_u64() * height.to_u64() * 4u64
+    let pixels: Vec<u8> = []
+    std.Vec.resize_u8(mut pixels, length, 0u8)
+    let view = std.Vec.view_of_mut(mut pixels)
+    if WlHost.toplevel_icon_pixels(handle, win, mut view) != length.to_i32() {
+        return Option<WindowIcon>.None
+    }
+    let name_bytes: [u8; 128] = [0u8; 128]
+    let name = if WlHost.toplevel_icon_name(handle, win, mut name_bytes) >= 0i32 {
+        cstr_at(name_bytes)
+    } else {
+        ""
+    }
+    let icon = WindowIcon {
+        name: name, width: width, height: height, scale: scale, rgba: pixels,
+    }
+    if !WindowIcon.is_valid(icon) { return Option<WindowIcon>.None }
+    Option<WindowIcon>.Some(icon)
+}
+
+/// Host launch metadata (peer pid / XWayland _NET_WM_PID and startup id)
+/// for `win`. Returns defaults when the window is unknown to the host.
+pub fn read_window_launch_meta(handle: u64, win: u32) -> WmwlLaunchMeta needs { WlHost } {
+    let meta = WmwlLaunchMeta.zero()
+    if win == 0u32 { return meta }
+    let _ = WlHost.window_launch_meta(handle, win, mut meta)
+    meta
+}
+
+/// Shared Wayland/DRM window-props read: raw host snapshot plus launch
+/// metadata, security-context sandbox metadata and applied toplevel icon.
+/// Nested `WaylandBackend(Nested).read_props` and DRM `WaylandBackend(Drm).read_props`
+/// both use this so DRM-managed Wayland windows get the same metadata.
+pub fn wayland_read_window_props(handle: u64, win: u32) -> WindowProps needs { WlHost } {
+    let raw: WmwlProps = WmwlProps.zero()
+    if WlHost.read_props(handle, win, mut raw) != 1i32 {
+        return WindowProps.new(win)
+    }
+    let p = wmwl_props_to_window_props(raw)
+    // XWayland reports _NET_WM_STATE hints in raw.flags; the shared
+    // conversion does not carry them into adoption hints yet.
+    p.fullscreen_hint = raw.flags & WM_PROP_FULLSCREEN != 0u32
+    p.maximized_hint = raw.flags & WM_PROP_MAXIMIZED != 0u32
+    // Peer pid (SO_PEERCRED) and activation-token startup id live outside the
+    // WmwlProps snapshot; merge them for pending-launch matching.
+    let meta = read_window_launch_meta(handle, win)
+    if meta.pid != 0u32 { p.pid = meta.pid }
+    let startup = cstr_at(meta.startup_id)
+    if !startup.is_empty() { p.startup_id = Option<str>.Some(startup) }
+    // Host-side security-context metadata and applied toplevel icon.
+    p.sandbox = read_window_sandbox_meta(handle, win)
+    p.icon = read_window_icon(handle, win)
+    p
+}
+
+/// Mint a single-use xdg-activation token for a spawned child and return its
+/// launch startup id association. None when the host has no token ring.
+pub fn mint_activation_token(handle: u64, startup_id: str) -> Option<str> needs { WlHost } {
+    let out: [u8; 64] = [0u8; 64]
+    let n = WlHost.activation_token_mint(handle, startup_id, mut out)
+    if n <= 0i32 { return Option<str>.None }
+    let end: u64 = 0
+    while end < out.len() && end < n.to_u64() && out[end] != 0u8 { end += 1 }
+    if end == 0u64 { return Option<str>.None }
+    Option<str>.Some(std.text.from_utf8_lossy(out[0..end]))
+}
+
+/// Spawn-environment pair for a compositor-minted activation token.
+pub fn activation_env_pairs(token: str) -> Vec<(str, str)> {
+    if token.is_empty() { return [] }
+    [("XDG_ACTIVATION_TOKEN", token.clone())]
+}
+
+/// Backend spawn env for nested Wayland/DRM: mints a fresh token tied to
+/// `startup_id` so launched apps' xdg-activation.activate succeeds and carries
+/// launch context back to adoption.
+pub fn wayland_spawn_activation_env(handle: u64, startup_id: str) -> Vec<(str, str)> needs { WlHost } {
+    match mint_activation_token(handle, startup_id) {
+        .Some(token) => activation_env_pairs(token),
+        .None => [],
+    }
+}
+
+/// Mint a batch of activation tokens for the startup spawns that run before
+/// the runtime holds a backend capability (session autostart/exec). Consumed
+/// one per startup spawn by `spawn_runtime_command`.
+pub fn wayland_mint_activation_tokens(handle: u64, count: u64) -> Vec<str> needs { WlHost } {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < count {
+        match mint_activation_token(handle, "") {
+            .Some(token) => out.push(token),
+            .None => break,
+        }
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// xdg_positioner constraint solving (pure)
+// ---------------------------------------------------------------------------
+//
+// Port of the Rust original's popup placement (Smithay
+// `PositionerState::get_unconstrained_geometry`, used by
+// compositor/xdg_shell.rs::unconstrain_popup). The wire enums below are *not*
+// bitfields: xdg-shell defines them as an ordered enum (0..8).
+//
+// old wayland_xdg.c implements the same solver for live protocol dispatch; the
+// native test `wayland positioner solver matches the host` cross-checks both
+// implementations over a grid of cases, so they cannot drift silently.
+
+pub const XDG_ANCHOR_NONE: u32 = 0
+pub const XDG_ANCHOR_TOP: u32 = 1
+pub const XDG_ANCHOR_BOTTOM: u32 = 2
+pub const XDG_ANCHOR_LEFT: u32 = 3
+pub const XDG_ANCHOR_RIGHT: u32 = 4
+pub const XDG_ANCHOR_TOP_LEFT: u32 = 5
+pub const XDG_ANCHOR_BOTTOM_LEFT: u32 = 6
+pub const XDG_ANCHOR_TOP_RIGHT: u32 = 7
+pub const XDG_ANCHOR_BOTTOM_RIGHT: u32 = 8
+
+pub const XDG_GRAVITY_NONE: u32 = 0
+pub const XDG_GRAVITY_TOP: u32 = 1
+pub const XDG_GRAVITY_BOTTOM: u32 = 2
+pub const XDG_GRAVITY_LEFT: u32 = 3
+pub const XDG_GRAVITY_RIGHT: u32 = 4
+pub const XDG_GRAVITY_TOP_LEFT: u32 = 5
+pub const XDG_GRAVITY_BOTTOM_LEFT: u32 = 6
+pub const XDG_GRAVITY_TOP_RIGHT: u32 = 7
+pub const XDG_GRAVITY_BOTTOM_RIGHT: u32 = 8
+
+pub const XDG_CONSTRAINT_NONE: u32 = 0
+pub const XDG_CONSTRAINT_SLIDE_X: u32 = 1
+pub const XDG_CONSTRAINT_SLIDE_Y: u32 = 2
+pub const XDG_CONSTRAINT_FLIP_X: u32 = 4
+pub const XDG_CONSTRAINT_FLIP_Y: u32 = 8
+pub const XDG_CONSTRAINT_RESIZE_X: u32 = 16
+pub const XDG_CONSTRAINT_RESIZE_Y: u32 = 32
+
+/// One xdg_positioner's state, in surface-local coordinates of the parent.
+@derive(Copy)
+pub struct XdgPositioner {
+    pub width: i32,
+    pub height: i32,
+    pub anchor_x: i32,
+    pub anchor_y: i32,
+    pub anchor_w: i32,
+    pub anchor_h: i32,
+    pub anchor: u32,
+    pub gravity: u32,
+    pub constraint: u32,
+    pub offset_x: i32,
+    pub offset_y: i32,
+}
+
+pub fn XdgPositioner.new() -> XdgPositioner {
+    XdgPositioner {
+        width: 0i32, height: 0i32,
+        anchor_x: 0i32, anchor_y: 0i32, anchor_w: 0i32, anchor_h: 0i32,
+        anchor: XDG_ANCHOR_NONE, gravity: XDG_GRAVITY_NONE, constraint: XDG_CONSTRAINT_NONE,
+        offset_x: 0i32, offset_y: 0i32,
+    }
+}
+
+/// Whether a positioner is complete: non-zero size and anchor rectangle and
+/// known enum values. An incomplete positioner is an invalid_positioner error
+/// at get_popup time.
+pub fn XdgPositioner.valid(p: XdgPositioner) -> bool {
+    p.width > 0i32 && p.height > 0i32 && p.anchor_w > 0i32 && p.anchor_h > 0i32
+        && p.anchor <= XDG_ANCHOR_BOTTOM_RIGHT && p.gravity <= XDG_GRAVITY_BOTTOM_RIGHT
+        && (p.constraint & 0xFFFFFFC0u32) == 0u32
+}
+
+/// Does `anchor` (or `gravity`, same enum) include `edge`?
+pub fn xdg_has_edge(value: u32, edge: u32) -> bool {
+    match edge {
+        XDG_ANCHOR_TOP => value == XDG_ANCHOR_TOP || value == XDG_ANCHOR_TOP_LEFT || value == XDG_ANCHOR_TOP_RIGHT,
+        XDG_ANCHOR_BOTTOM => value == XDG_ANCHOR_BOTTOM || value == XDG_ANCHOR_BOTTOM_LEFT || value == XDG_ANCHOR_BOTTOM_RIGHT,
+        XDG_ANCHOR_LEFT => value == XDG_ANCHOR_LEFT || value == XDG_ANCHOR_TOP_LEFT || value == XDG_ANCHOR_BOTTOM_LEFT,
+        XDG_ANCHOR_RIGHT => value == XDG_ANCHOR_RIGHT || value == XDG_ANCHOR_TOP_RIGHT || value == XDG_ANCHOR_BOTTOM_RIGHT,
+        _ => false,
+    }
+}
+
+pub fn xdg_invert_x(value: u32) -> u32 {
+    match value {
+        XDG_ANCHOR_LEFT => XDG_ANCHOR_RIGHT,
+        XDG_ANCHOR_RIGHT => XDG_ANCHOR_LEFT,
+        XDG_ANCHOR_TOP_LEFT => XDG_ANCHOR_TOP_RIGHT,
+        XDG_ANCHOR_TOP_RIGHT => XDG_ANCHOR_TOP_LEFT,
+        XDG_ANCHOR_BOTTOM_LEFT => XDG_ANCHOR_BOTTOM_RIGHT,
+        XDG_ANCHOR_BOTTOM_RIGHT => XDG_ANCHOR_BOTTOM_LEFT,
+        _ => value,
+    }
+}
+
+pub fn xdg_invert_y(value: u32) -> u32 {
+    match value {
+        XDG_ANCHOR_TOP => XDG_ANCHOR_BOTTOM,
+        XDG_ANCHOR_BOTTOM => XDG_ANCHOR_TOP,
+        XDG_ANCHOR_TOP_LEFT => XDG_ANCHOR_BOTTOM_LEFT,
+        XDG_ANCHOR_BOTTOM_LEFT => XDG_ANCHOR_TOP_LEFT,
+        XDG_ANCHOR_TOP_RIGHT => XDG_ANCHOR_BOTTOM_RIGHT,
+        XDG_ANCHOR_BOTTOM_RIGHT => XDG_ANCHOR_TOP_RIGHT,
+        _ => value,
+    }
+}
+
+@derive(Copy)
+struct XdgGeo64 {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
+
+fn xdg_positioner_geometry64(p: XdgPositioner) -> XdgGeo64 {
+    let ax: i64 = if xdg_has_edge(p.anchor, XDG_ANCHOR_LEFT) { p.anchor_x.to_i64() }
+        else if xdg_has_edge(p.anchor, XDG_ANCHOR_RIGHT) { p.anchor_x.to_i64() + p.anchor_w.to_i64() }
+        else { p.anchor_x.to_i64() + p.anchor_w.to_i64() / 2i64 }
+    let ay: i64 = if xdg_has_edge(p.anchor, XDG_ANCHOR_TOP) { p.anchor_y.to_i64() }
+        else if xdg_has_edge(p.anchor, XDG_ANCHOR_BOTTOM) { p.anchor_y.to_i64() + p.anchor_h.to_i64() }
+        else { p.anchor_y.to_i64() + p.anchor_h.to_i64() / 2i64 }
+    let geo = XdgGeo64 {
+        x: p.offset_x.to_i64() + ax,
+        y: p.offset_y.to_i64() + ay,
+        w: p.width.to_i64(),
+        h: p.height.to_i64(),
+    }
+    if xdg_has_edge(p.gravity, XDG_ANCHOR_TOP) { geo.y = geo.y - geo.h }
+    else if !xdg_has_edge(p.gravity, XDG_ANCHOR_BOTTOM) { geo.y = geo.y - geo.h / 2i64 }
+    if xdg_has_edge(p.gravity, XDG_ANCHOR_LEFT) { geo.x = geo.x - geo.w }
+    else if !xdg_has_edge(p.gravity, XDG_ANCHOR_RIGHT) { geo.x = geo.x - geo.w / 2i64 }
+    geo
+}
+
+fn xdg_popup_offsets64(target: XdgGeo64, popup: XdgGeo64) -> (i64, i64, i64, i64) {
+    (target.x - popup.x,
+     (popup.x + popup.w) - (target.x + target.w),
+     target.y - popup.y,
+     (popup.y + popup.h) - (target.y + target.h))
+}
+
+/// Popup rectangle for a positioner, before constraint adjustment: the anchor
+/// point on the anchor rectangle shifted by gravity, plus the offset.
+/// Computed in i64 and clamped to int32 for the wire/protocol output.
+pub fn xdg_positioner_geometry(p: XdgPositioner) -> Rect {
+    let g = xdg_positioner_geometry64(p)
+    Rect {
+        x: clamp_i64_to_i32(g.x),
+        y: clamp_i64_to_i32(g.y),
+        w: clamp_i64_to_i32(g.w),
+        h: clamp_i64_to_i32(g.h),
+    }
+}
+
+/// (left, right, top, bottom) overflow of `popup` outside `target`; positive
+/// means the popup sticks out on that side.
+pub fn xdg_popup_offsets(target: Rect, popup: Rect) -> (i32, i32, i32, i32) {
+    let t = XdgGeo64 { x: target.x.to_i64(), y: target.y.to_i64(),
+                       w: target.w.to_i64(), h: target.h.to_i64() }
+    let p = XdgGeo64 { x: popup.x.to_i64(), y: popup.y.to_i64(),
+                       w: popup.w.to_i64(), h: popup.h.to_i64() }
+    let o = xdg_popup_offsets64(t, p)
+    (clamp_i64_to_i32(o.0), clamp_i64_to_i32(o.1),
+     clamp_i64_to_i32(o.2), clamp_i64_to_i32(o.3))
+}
+
+/// Positioner geometry constrained to `target` (the usable area in the same
+/// parent-relative coordinate space): flip, then slide, then resize, each
+/// adjustment only when it is requested and the popup is constrained.
+/// Intermediate arithmetic is i64 so extreme int32 positioner values cannot
+/// wrap; outputs are clamped and width/height stay >= 1.
+pub fn xdg_positioner_solve(p: XdgPositioner, target: Rect) -> Rect {
+    let cur = p
+    let target64 = XdgGeo64 { x: target.x.to_i64(), y: target.y.to_i64(),
+                              w: target.w.to_i64(), h: target.h.to_i64() }
+    let geo = xdg_positioner_geometry64(cur)
+    let offsets = xdg_popup_offsets64(target64, geo)
+    let off_l = offsets.0
+    let off_r = offsets.1
+    let off_t = offsets.2
+    let off_b = offsets.3
+
+    // Flip horizontally, keeping it only when it removes the constraint.
+    if (off_l > 0i64 || off_r > 0i64) && (cur.constraint & XDG_CONSTRAINT_FLIP_X) != 0u32 {
+        let flipped = cur
+        flipped.anchor = xdg_invert_x(cur.anchor)
+        flipped.gravity = xdg_invert_x(cur.gravity)
+        let new_geo = xdg_positioner_geometry64(flipped)
+        let (nl, nr, _, _) = xdg_popup_offsets64(target64, new_geo)
+        if nl <= 0i64 && nr <= 0i64 {
+            cur = flipped
+            geo = new_geo
+            off_l = 0i64
+            off_r = 0i64
+        }
+    }
+
+    // Flip vertically.
+    if (off_t > 0i64 || off_b > 0i64) && (cur.constraint & XDG_CONSTRAINT_FLIP_Y) != 0u32 {
+        let flipped = cur
+        flipped.anchor = xdg_invert_y(cur.anchor)
+        flipped.gravity = xdg_invert_y(cur.gravity)
+        let new_geo = xdg_positioner_geometry64(flipped)
+        let (_, _, nt, nb) = xdg_popup_offsets64(target64, new_geo)
+        if nt <= 0i64 && nb <= 0i64 {
+            cur = flipped
+            geo = new_geo
+            off_t = 0i64
+            off_b = 0i64
+        }
+    }
+
+    // Slide horizontally.
+    if (off_l > 0i64 || off_r > 0i64) && (cur.constraint & XDG_CONSTRAINT_SLIDE_X) != 0u32 {
+        if off_l > 0i64 { geo.x = geo.x + off_l }
+        else if off_r > 0i64 { geo.x = geo.x - min_i64(off_r, -off_l) }
+        let (nl, nr, _, _) = xdg_popup_offsets64(target64, geo)
+        off_l = nl
+        off_r = nr
+    }
+
+    // Slide vertically.
+    if (off_t > 0i64 || off_b > 0i64) && (cur.constraint & XDG_CONSTRAINT_SLIDE_Y) != 0u32 {
+        if off_t > 0i64 { geo.y = geo.y + off_t }
+        else if off_b > 0i64 { geo.y = geo.y - min_i64(off_b, -off_t) }
+        let (_, _, nt, nb) = xdg_popup_offsets64(target64, geo)
+        off_t = nt
+        off_b = nb
+    }
+
+    // Resize horizontally by clamping the overflowing edges.
+    if (cur.constraint & XDG_CONSTRAINT_RESIZE_X) != 0u32 {
+        if off_l > 0i64 && off_l < geo.w { geo.x = geo.x + off_l; geo.w = geo.w - off_l }
+        if off_r > 0i64 && off_r < geo.w { geo.w = geo.w - off_r }
+    }
+
+    // Resize vertically.
+    if (cur.constraint & XDG_CONSTRAINT_RESIZE_Y) != 0u32 {
+        if off_t > 0i64 && off_t < geo.h { geo.y = geo.y + off_t; geo.h = geo.h - off_t }
+        if off_b > 0i64 && off_b < geo.h { geo.h = geo.h - off_b }
+    }
+
+    let out_w = if geo.w < 1i64 { 1i64 } else { geo.w }
+    let out_h = if geo.h < 1i64 { 1i64 } else { geo.h }
+    Rect {
+        x: clamp_i64_to_i32(geo.x),
+        y: clamp_i64_to_i32(geo.y),
+        w: clamp_i64_to_i32(out_w),
+        h: clamp_i64_to_i32(out_h),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layer-shell exclusive zones (pure)
+// ---------------------------------------------------------------------------
+//
+// old wayland_desktop.c tracks live layer surfaces and exposes their reservations;
+// the work area itself is computed here so the policy is testable on the VM
+// engine. Semantics follow wlroots' scene layer-shell configure: only a
+// positive exclusive zone reserves space, and only for one of the eight
+// single-edge/side-panel anchor patterns (top, top+horizontal,
+// bottom, bottom+horizontal, left, left+vertical, right, right+vertical).
+// Surfaces anchored to opposite edges (backgrounds, full-screen overlays)
+// never reserve, and negative exclusive zones (for example -1 "use full
+// output area") do not reserve either.
+
+pub const WM_EDGE_TOP: u32 = 1
+pub const WM_EDGE_BOTTOM: u32 = 2
+pub const WM_EDGE_LEFT: u32 = 4
+pub const WM_EDGE_RIGHT: u32 = 8
+
+/// One layer surface's reservation: the edge it reserves on and how many
+/// logical pixels.
+@repr(C) @derive(Copy)
+pub struct WmwlReserve {
+    pub edge: u32,
+    pub amount: i32,
+}
+
+pub fn WmwlReserve.zero() -> WmwlReserve { WmwlReserve { edge: 0u32, amount: 0i32 } }
+
+/// One mapped layer surface's raw reservation inputs. The host reports these
+/// fields verbatim (anchor bits, exclusive zone, logical size, margins); the
+/// edge priority and amount rule below are the only policy.
+@repr(C) @derive(Copy)
+pub struct WmwlLayerInfo {
+    pub anchor: u32,
+    pub exclusive: i32,
+    pub w: i32,
+    pub h: i32,
+    pub margin_top: i32,
+    pub margin_bottom: i32,
+    pub margin_left: i32,
+    pub margin_right: i32,
+}
+
+pub fn WmwlLayerInfo.zero() -> WmwlLayerInfo {
+    WmwlLayerInfo {
+        anchor: 0u32, exclusive: 0i32, w: 0i32, h: 0i32,
+        margin_top: 0i32, margin_bottom: 0i32, margin_left: 0i32, margin_right: 0i32,
+    }
+}
+
+/// The edge a layer surface reserves on for its current anchor bits. Mirrors
+/// wlroots' `layer_surface_exclusive_zone` switch: an edge must be anchored
+/// without its opposite edge, and any other combination reserves nothing.
+pub fn layer_reserve_edge(anchor: u32) -> u32 {
+    if anchor == WM_EDGE_TOP ||
+        anchor == (WM_EDGE_TOP | WM_EDGE_LEFT | WM_EDGE_RIGHT) {
+        return WM_EDGE_TOP
+    }
+    if anchor == WM_EDGE_BOTTOM ||
+        anchor == (WM_EDGE_BOTTOM | WM_EDGE_LEFT | WM_EDGE_RIGHT) {
+        return WM_EDGE_BOTTOM
+    }
+    if anchor == WM_EDGE_LEFT ||
+        anchor == (WM_EDGE_TOP | WM_EDGE_BOTTOM | WM_EDGE_LEFT) {
+        return WM_EDGE_LEFT
+    }
+    if anchor == WM_EDGE_RIGHT ||
+        anchor == (WM_EDGE_TOP | WM_EDGE_BOTTOM | WM_EDGE_RIGHT) {
+        return WM_EDGE_RIGHT
+    }
+    0u32
+}
+
+/// The reservation one layer surface makes: only a positive exclusive zone
+/// reserves; zero/negative zones (including -1, full-output surfaces such as
+/// swaybg backgrounds) reserve nothing. The amount is the exclusive zone plus
+/// the reserved edge's margin.
+pub fn layer_reserve(info: WmwlLayerInfo) -> WmwlReserve {
+    if info.exclusive <= 0i32 { return WmwlReserve.zero() }
+    let edge = layer_reserve_edge(info.anchor)
+    if edge == WM_EDGE_TOP {
+        return WmwlReserve {
+            edge, amount: clamp_i64_to_i32(info.exclusive.to_i64() + info.margin_top.to_i64()),
+        }
+    }
+    if edge == WM_EDGE_BOTTOM {
+        return WmwlReserve {
+            edge, amount: clamp_i64_to_i32(info.exclusive.to_i64() + info.margin_bottom.to_i64()),
+        }
+    }
+    if edge == WM_EDGE_LEFT {
+        return WmwlReserve {
+            edge, amount: clamp_i64_to_i32(info.exclusive.to_i64() + info.margin_left.to_i64()),
+        }
+    }
+    if edge == WM_EDGE_RIGHT {
+        return WmwlReserve {
+            edge, amount: clamp_i64_to_i32(info.exclusive.to_i64() + info.margin_right.to_i64()),
+        }
+    }
+    WmwlReserve.zero()
+}
+
+/// Collect the reservations of the first `count` infos into `out`, in order,
+/// skipping surfaces that reserve nothing. Returns how many were written.
+pub fn layer_reserves(infos: [WmwlLayerInfo], count: u64, mut out: [WmwlReserve]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < count && i < infos.len() && n < out.len() {
+        let r = layer_reserve(infos[i])
+        if r.edge != 0u32 {
+            out[n] = r
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+/// Apply a sequence of reservations to an output rectangle. The result never
+/// collapses below 1x1.
+pub fn layer_work_area(rect: Rect, reserves: [WmwlReserve], count: u64) -> Rect {
+    let x = rect.x.to_i64()
+    let y = rect.y.to_i64()
+    let w = rect.w.to_i64()
+    let h = rect.h.to_i64()
+    let i: u64 = 0
+    while i < count && i < reserves.len() {
+        let r = reserves[i]
+        let amount = if r.amount > 0i32 { r.amount.to_i64() } else { 0i64 }
+        if r.edge == WM_EDGE_TOP { y += amount; h -= amount }
+        else if r.edge == WM_EDGE_BOTTOM { h -= amount }
+        else if r.edge == WM_EDGE_LEFT { x += amount; w -= amount }
+        else if r.edge == WM_EDGE_RIGHT { w -= amount }
+        i += 1
+    }
+    let out = Rect {
+        x: clamp_i64_to_i32(x),
+        y: clamp_i64_to_i32(y),
+        w: clamp_i64_to_i32(if w < 1i64 { 1i64 } else { w }),
+        h: clamp_i64_to_i32(if h < 1i64 { 1i64 } else { h }),
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Layer-shell keyboard focus policy (pure)
+// ---------------------------------------------------------------------------
+//
+// wlr-layer-shell keyboard interactivity is a policy, not a request. The host
+// applies this decision (its mirror is layer_focus_policy in old wayland_input.c;
+// the native test "wayland layer keyboard focus policy matches the host"
+// compares both over the whole input grid so they cannot drift).
+
+pub const LAYER_KB_NONE: u32 = 0
+pub const LAYER_KB_EXCLUSIVE: u32 = 1
+pub const LAYER_KB_ON_DEMAND: u32 = 2
+
+/// What a layer surface may take: nothing, automatic focus (upper exclusive
+/// layer) or focus from a user click only.
+pub const LAYER_FOCUS_NONE: u32 = 0
+pub const LAYER_FOCUS_AUTO: u32 = 1
+pub const LAYER_FOCUS_USER: u32 = 2
+
+/// Keyboard-focus policy for one layer surface. Upper layers (Top=2,
+/// Overlay=3) with exclusive interactivity take the keyboard automatically
+/// when mapped; any interactive layer accepts a user click; none never takes
+/// it. Mirrors the Rust original's LayerKeyboardPolicy
+/// (compositor/layer_shell/keyboard.rs).
+pub fn layer_focus_policy(layer: u32, interactivity: u32, mapped: bool, user_request: bool) -> u32 {
+    if !mapped || interactivity == LAYER_KB_NONE { return LAYER_FOCUS_NONE }
+    if user_request { return LAYER_FOCUS_USER }
+    if interactivity == LAYER_KB_EXCLUSIVE && layer >= 2u32 { return LAYER_FOCUS_AUTO }
+    LAYER_FOCUS_NONE
+}
+
+// ---------------------------------------------------------------------------
+// Scene bands (pure)
+// ---------------------------------------------------------------------------
+//
+// The compositor's scene order, front to back. Mirrors the Rust original's
+// SceneBand (src/backend/wayland/stacking.rs) so render order, pointer hit
+// testing and layer focus all agree: top and overlay layer surfaces (panels,
+// instantmenu menus) sit in front of the bar, ordinary windows behind it, and
+// only the session-lock safety UI is above the layers.
+
+pub const SCENE_SAFETY_UI: u32 = 0
+pub const SCENE_OVERLAY_LAYER: u32 = 1
+pub const SCENE_WINDOW_OVERLAY: u32 = 2
+pub const SCENE_TOP_LAYER: u32 = 3
+pub const SCENE_BAR: u32 = 4
+pub const SCENE_BORDERS: u32 = 5
+pub const SCENE_WINDOWS: u32 = 6
+pub const SCENE_LOWER_LAYERS: u32 = 7
+
+/// Front-to-back band of one wlr-layer-shell layer (0 background, 1 bottom,
+/// 2 top, 3 overlay).
+pub fn scene_band_of_layer(layer: u32) -> u32 {
+    match layer {
+        3u32 => SCENE_OVERLAY_LAYER,
+        2u32 => SCENE_TOP_LAYER,
+        _ => SCENE_LOWER_LAYERS,
+    }
+}
+
+/// Whether a band is drawn in front of the bar (so it is not hidden by it).
+pub fn scene_band_above_bar(band: u32) -> bool { band < SCENE_BAR }
+
+// ---------------------------------------------------------------------------
+// Idle inhibit / idle notify (pure decision)
+// ---------------------------------------------------------------------------
+//
+// The host owns the timers and protocol objects; this is the decision they
+// apply, kept pure for tests (and for the WM's own idle policy later).
+
+pub const IDLE_ACTION_NONE: u32 = 0
+pub const IDLE_ACTION_NOTIFY: u32 = 1
+pub const IDLE_ACTION_RESUME: u32 = 2
+
+/// What an idle notification should do right now. While inhibited nothing is
+/// sent (the Rust original mirrors inhibitors into the notifier and stops its
+/// timers); activity always resumes an idled notification.
+pub fn idle_step(now_ms: u64, last_activity_ms: u64, timeout_ms: u64, inhibited: bool, idled: bool) -> u32 {
+    if inhibited { return IDLE_ACTION_NONE }
+    let elapsed = if now_ms > last_activity_ms { now_ms - last_activity_ms } else { 0u64 }
+    if elapsed >= timeout_ms {
+        if idled { IDLE_ACTION_NONE } else { IDLE_ACTION_NOTIFY }
+    } else {
+        if idled { IDLE_ACTION_RESUME } else { IDLE_ACTION_NONE }
+    }
+}
+
+/// Milliseconds until the notification would fire (0 when already due).
+pub fn idle_remaining(now_ms: u64, last_activity_ms: u64, timeout_ms: u64) -> u64 {
+    let elapsed = if now_ms > last_activity_ms { now_ms - last_activity_ms } else { 0u64 }
+    if elapsed >= timeout_ms { 0u64 } else { timeout_ms - elapsed }
+}
+
+/// One timer decision packed for the C callback: low 32 bits are the
+/// idle_step action, high 32 bits the idle_remaining milliseconds (0 when
+/// already due, so a caller rearms only when it is > 0).
+pub fn idle_timer_decision(now_ms: u64, last_activity_ms: u64, timeout_ms: u64,
+                           inhibited: bool, idled: bool) -> u64 {
+    let action = idle_step(now_ms, last_activity_ms, timeout_ms, inhibited, idled)
+    let remaining = idle_remaining(now_ms, last_activity_ms, timeout_ms)
+    (remaining << 32) | action.to_u64()
+}
+
+/// C entry point (old wayland_desktop.c): the host reports the raw clock and the
+/// notification's state, Blood decides whether to notify, resume or rearm.
+@c_fn("wmwl_idle_decide")
+pub fn idle_decide(now_ms: u64, last_activity_ms: u64, timeout_ms: u64,
+                   inhibited: u32, idled: u32) -> u64 {
+    idle_timer_decision(now_ms, last_activity_ms, timeout_ms, inhibited != 0u32, idled != 0u32)
+}
+
+// Renderer capabilities published to desktop clients. The low byte is
+// the linux-dmabuf version. Both device IDs refer to render nodes after
+// libdrm resolves primary nodes, never to the KMS card number itself.
+const DMABUF_LEGACY: u32 = 256
+const DMABUF_TIMELINE: u32 = 512
+
+@c_fn("wmwl_dmabuf_plan")
+pub fn wayland_dmabuf_plan(formats: u32, renderer: u64, opened: u64, timeline: u32) -> u32 {
+    if formats == 0u32 { return 0u32 }
+    if renderer == 0u64 || renderer != opened { return 3u32 }
+    let plan = 4u32 | DMABUF_LEGACY
+    if timeline != 0u32 { plan = plan | DMABUF_TIMELINE }
+    plan
+}

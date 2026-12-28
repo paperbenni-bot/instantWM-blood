@@ -1,0 +1,918 @@
+namespace instantwm
+
+// Split modules: `backend/wayland/core/wayland_shell_policy.blood`, `backend/wayland/core/wayland_extra_policy.blood`.
+
+// Wayland host layer: flat Blood declarations over the Blood-owned host
+// modules under backend/wayland/ (shared ABI structs in wayland_host.h) plus
+// the pure translations the backend layer uses.
+//
+// Design notes
+// - WlHost is *not* shareable: the C side keeps one process-global
+//   compositor/connection state (libwayland is single-threaded, like the Rust
+//   original). One nested compositor per process.
+// - The C side owns two Wayland connections: our own wl_display (server) and
+//   the parent compositor connection (client, for the host window). It exposes
+//   only scalars, byte spans and @repr(C) records.
+// - Window ids are 32-bit and assigned by the host: xdg toplevels from a
+//   counter, bars from a separate high range. 0 means root/none.
+// - The output wire record WmwlOutput mirrors wayland_host.h field for
+//   field (position, size, refresh, transform, scale).
+// - The event record mirrors the X11 `WmEvent` vocabulary (same kind numbers
+//   for the shared kinds) so the backend layer can translate it into the same
+//   `BackendEvent` shape. Names are prefixed `WLEV_`/`Wmwl` because the X11
+//   declarations already occupy the unprefixed names in this namespace.
+//
+// Wire structs must match wayland_host.h field for field; change both
+// together.
+//
+// XWayland (nested host): an X11 display (:N) is reserved when the host opens
+// and exported as DISPLAY; the first X11 connection starts Xwayland lazily.
+// The XWM lives in backend/x11/xwayland_*.blood and X11 windows reach the WM as ordinary
+// u32 window ids from the same counter as Wayland surfaces, so the
+// backend-neutral WM manages both. Pure policy (display parsing, window
+// classification, WM_STATE, selection bridging) is in backend/x11/xwayland.blood.
+// Documented gaps: no X11 keyboard-grab protocol, no X11 <-> Wayland
+// drag-and-drop, text-only eager clipboard bridge.
+
+// ---------------------------------------------------------------------------
+// Event kinds (mirror the WM_EVENT_* enum in wayland_host.h)
+// ---------------------------------------------------------------------------
+
+pub const WLEV_NONE: u32 = 0
+pub const WLEV_BUTTON_PRESS: u32 = 1
+pub const WLEV_BUTTON_RELEASE: u32 = 2
+pub const WLEV_MOTION: u32 = 3
+pub const WLEV_KEY_PRESS: u32 = 4
+pub const WLEV_KEY_RELEASE: u32 = 5
+pub const WLEV_MAP_REQUEST: u32 = 6
+pub const WLEV_CONFIGURE_REQUEST: u32 = 7
+pub const WLEV_DESTROY_NOTIFY: u32 = 8
+pub const WLEV_UNMAP_NOTIFY: u32 = 9
+pub const WLEV_PROPERTY_NOTIFY: u32 = 10
+pub const WLEV_CLIENT_MESSAGE: u32 = 11
+pub const WLEV_FOCUS_IN: u32 = 12
+pub const WLEV_FOCUS_OUT: u32 = 13
+pub const WLEV_ENTER: u32 = 14
+pub const WLEV_LEAVE: u32 = 15
+pub const WLEV_EXPOSE: u32 = 16
+pub const WLEV_MAPPING_NOTIFY: u32 = 17
+pub const WLEV_RANDR_SCREEN_CHANGE: u32 = 18
+pub const WLEV_RANDR_NOTIFY: u32 = 19
+pub const WLEV_RAW_MOTION: u32 = 20
+/// Touch focus/begin and end; shared by nested parent wl_touch and DRM.
+pub const WLEV_TOUCH_BEGIN: u32 = 21
+pub const WLEV_TOUCH_END: u32 = 22
+pub const WLEV_TABLET_PAD_PRESS: u32 = 23
+pub const WLEV_HOST_CLOSED: u32 = 24
+pub const WLEV_OUTPUTS_APPLIED: u32 = 25
+
+/// Configure-request kinds carried in `WmwlEvent.mode`.
+pub const WM_CONFIGURE_FULLSCREEN: u32 = 1
+pub const WM_CONFIGURE_MAXIMIZE: u32 = 2
+pub const WM_CONFIGURE_MINIMIZE: u32 = 3
+
+/// Client-message sub-kinds carried in `WmwlEvent.data[0]` for
+/// `WLEV_CLIENT_MESSAGE` (X11 clients through XWayland).
+pub const WM_CLIENT_MSG_NET_WM_STATE: u32 = 1
+pub const WM_CLIENT_MSG_NET_ACTIVE_WINDOW: u32 = 2
+pub const WM_CLIENT_MSG_CLOSE: u32 = 3
+/// ext-workspace-v1 activation: data[1] is the zero-based desktop index.
+pub const WM_CLIENT_MSG_WORKSPACE_ACTIVATE: u32 = 4
+/// X11 root `_NET_CURRENT_DESKTOP` message: data[1] is the desktop index.
+pub const WM_CLIENT_MSG_NET_CURRENT_DESKTOP: u32 = 5
+/// X11 `_NET_WM_DESKTOP` message: data[1] desktop index or u32::MAX.
+pub const WM_CLIENT_MSG_NET_WM_DESKTOP: u32 = 6
+/// X11 `_NET_WM_MOVERESIZE`: x/y carry the root coordinates, data[1] the
+/// direction (0 move, 1..8 edges), data[2] the button (0 -> left).
+pub const WM_CLIENT_MSG_NET_WM_MOVERESIZE: u32 = 7
+
+/// Property ids carried in `WmwlEvent.mode` for WLEV_PROPERTY_NOTIFY.
+pub const WM_PROP_ID_TITLE: u32 = 1
+pub const WM_PROP_ID_APP_ID: u32 = 2
+pub const WM_PROP_ID_PARENT: u32 = 3
+pub const WM_PROP_ID_SIZE: u32 = 4
+/// xdg-toplevel-icon-v1 applied icon changed; query via WlHost.toplevel_icon_*.
+pub const WM_PROP_ID_ICON: u32 = 5
+
+/// Pseudo atom base for translated property events (the runtime ignores the
+/// atom and re-reads the snapshot, but callers may log it).
+pub const WL_PROP_ATOM_BASE: u32 = 0x100
+
+// ---------------------------------------------------------------------------
+// Props flags (mirror WM_PROP_* in wayland_host.h)
+// ---------------------------------------------------------------------------
+
+pub const WM_PROP_MAPPED: u32 = 1
+pub const WM_PROP_CONFIGURED: u32 = 2
+pub const WM_PROP_FULLSCREEN: u32 = 4
+pub const WM_PROP_MAXIMIZED: u32 = 8
+pub const WM_PROP_TRANSIENT: u32 = 16
+pub const WM_PROP_ACTIVATED: u32 = 32
+pub const WM_PROP_DIALOG: u32 = 64
+/// XWayland `_NET_WM_DESKTOP` property was present; value in `desktop_hint`.
+pub const WM_PROP_HAS_DESKTOP: u32 = 128
+
+// Surface roles (mirror the WM_ROLE_* enum in wayland_host.h).
+pub const WM_ROLE_NONE: u32 = 0
+pub const WM_ROLE_TOPLEVEL: u32 = 1
+pub const WM_ROLE_POPUP: u32 = 2
+pub const WM_ROLE_LAYER: u32 = 3
+pub const WM_ROLE_SUBSURFACE: u32 = 4
+pub const WM_ROLE_LOCK: u32 = 5
+
+// ---------------------------------------------------------------------------
+// Wire structs (must match wayland_host.h field for field)
+// ---------------------------------------------------------------------------
+
+/// One flat host event. Field meaning depends on `kind`:
+/// - pointer (button/motion/enter/leave): x/y are output coordinates, `win`
+///   the window (or bar) under the pointer, `code` the evdev button code
+///   (Blood maps it to the X11 detail), `mods`, `serial`.
+/// - key press/release: `keysym` (xkb), `mods` (X11-style mask), `code`
+///   (evdev keycode), `serial`.
+/// - map request: `win`, x/y/w/h initial geometry.
+/// - configure request: `win`, `mode` (WM_CONFIGURE_*), `data[0]` = 1 set /
+///   0 unset.
+/// - destroy/unmap/expose: `win`; unmap `mode` = 1 when WM-initiated.
+/// - property notify: `win`, `mode` = WM_PROP_ID_*.
+/// - RandR notify: w/h = new output size.
+@repr(C) @derive(std.Copy)
+pub struct WmwlEvent {
+    pub kind: u32,
+    pub win: u32,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub keysym: u32,
+    pub code: u32,
+    pub button: u32,
+    pub mods: u32,
+    pub mode: u32,
+    pub serial: u64,
+    pub data: [i64; 4],
+}
+
+pub fn WmwlEvent.zero() -> WmwlEvent {
+    WmwlEvent {
+        kind: 0u32, win: 0u32, x: 0i32, y: 0i32, w: 0i32, h: 0i32,
+        keysym: 0u32, code: 0u32, button: 0u32, mods: 0u32, mode: 0u32,
+        serial: 0u64, data: [0i64; 4],
+    }
+}
+
+/// Human name for an event kind (debugging / logs).
+pub fn wmwl_event_kind_name(kind: u32) -> str {
+    match kind {
+        WLEV_BUTTON_PRESS => "button-press",
+        WLEV_BUTTON_RELEASE => "button-release",
+        WLEV_MOTION => "motion",
+        WLEV_KEY_PRESS => "key-press",
+        WLEV_KEY_RELEASE => "key-release",
+        WLEV_MAP_REQUEST => "map-request",
+        WLEV_CONFIGURE_REQUEST => "configure-request",
+        WLEV_DESTROY_NOTIFY => "destroy-notify",
+        WLEV_UNMAP_NOTIFY => "unmap-notify",
+        WLEV_PROPERTY_NOTIFY => "property-notify",
+        WLEV_CLIENT_MESSAGE => "client-message",
+        WLEV_FOCUS_IN => "focus-in",
+        WLEV_FOCUS_OUT => "focus-out",
+        WLEV_ENTER => "enter",
+        WLEV_LEAVE => "leave",
+        WLEV_EXPOSE => "expose",
+        WLEV_MAPPING_NOTIFY => "mapping-notify",
+        WLEV_RANDR_SCREEN_CHANGE => "randr-screen-change",
+        WLEV_RANDR_NOTIFY => "randr-notify",
+        WLEV_HOST_CLOSED => "host-closed",
+        WLEV_OUTPUTS_APPLIED => "outputs-applied",
+        WLEV_RAW_MOTION => "raw-motion",
+        WLEV_TOUCH_BEGIN => "touch-begin",
+        WLEV_TOUCH_END => "touch-end",
+        _ => "none",
+    }
+}
+
+@repr(C) @derive(Copy)
+pub struct WmwlScreen {
+    pub width: i32,
+    pub height: i32,
+}
+
+/// One nested output as reported by the host (mirrors WmwlOutput in
+/// wayland_host.h).
+@repr(C) @derive(Copy)
+pub struct WmwlOutput {
+    pub name: [u8; 32],
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub connected: u8,
+    pub active: u8,
+    pub primary: u8,
+    pub pad: u8,
+    pub refresh_milli: u32,
+    pub transform: i32,
+    pub scale_milli: u32,
+}
+
+pub fn WmwlOutput.zero() -> WmwlOutput {
+    WmwlOutput {
+        name: [0u8; 32], x: 0i32, y: 0i32, w: 0i32, h: 0i32,
+        connected: 0u8, active: 0u8, primary: 0u8, pad: 0u8,
+        refresh_milli: 0u32, transform: 0i32, scale_milli: 0u32,
+    }
+}
+
+pub fn wl_transform_name(transform: i32) -> str {
+    match transform {
+        1i32 => "90".clone(),
+        2i32 => "180".clone(),
+        3i32 => "270".clone(),
+        4i32 => "flipped".clone(),
+        5i32 => "flipped-90".clone(),
+        6i32 => "flipped-180".clone(),
+        7i32 => "flipped-270".clone(),
+        _ => "normal".clone(),
+    }
+}
+
+pub fn wl_transform_from_name(name: str) -> i32 {
+    match name {
+        "90" => 1i32,
+        "180" => 2i32,
+        "270" => 3i32,
+        "flipped" => 4i32,
+        "flipped-90" => 5i32,
+        "flipped-180" => 6i32,
+        "flipped-270" => 7i32,
+        _ => 0i32,
+    }
+}
+
+pub fn WmwlOutput.to_output(raw: WmwlOutput) -> Output {
+    Output {
+        name: output_name(raw.name),
+        rect: Rect { x: raw.x, y: raw.y, w: raw.w, h: raw.h },
+        connected: raw.connected != 0u8,
+        active: raw.active != 0u8,
+        primary: raw.primary != 0u8,
+        refresh: raw.refresh_milli,
+        transform: wl_transform_name(raw.transform),
+        scale: if raw.scale_milli > 0u32 { raw.scale_milli.to_f64() / 1000.0 } else { 1.0 },
+    }
+}
+
+@repr(C) @derive(Copy)
+pub struct WmwlPoint {
+    pub x: i32,
+    pub y: i32,
+}
+
+@repr(C) @derive(Copy)
+pub struct WmwlRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+@repr(C) @derive(Copy)
+pub struct WmwlBorderInfo {
+    pub width: i32,
+    pub argb: u32,
+}
+
+pub fn WmwlBorderInfo.zero() -> WmwlBorderInfo {
+    WmwlBorderInfo { width: 0i32, argb: 0u32 }
+}
+
+/// Backend-supplied window snapshot. All strings are NUL-padded fixed fields.
+@repr(C) @derive(Copy)
+pub struct WmwlProps {
+    pub win: u32,
+    pub parent: u32,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub min_w: i32,
+    pub min_h: i32,
+    pub max_w: i32,
+    pub max_h: i32,
+    pub flags: u32,
+    pub pid: u32,
+    pub title: [u8; 256],
+    pub app_id: [u8; 128],
+    pub startup_id: [u8; 256],
+    pub desktop_hint: u32,
+}
+
+pub fn WmwlProps.zero() -> WmwlProps {
+    WmwlProps {
+        win: 0u32, parent: 0u32, x: 0i32, y: 0i32, w: 0i32, h: 0i32,
+        min_w: 0i32, min_h: 0i32, max_w: 0i32, max_h: 0i32,
+        flags: 0u32, pid: 0u32,
+        title: [0u8; 256], app_id: [0u8; 128], startup_id: [0u8; 256],
+        desktop_hint: 0u32,
+    }
+}
+
+/// Host launch metadata for one window: peer pid (SO_PEERCRED on Wayland,
+/// _NET_WM_PID on XWayland) and startup id (_NET_STARTUP_ID or the
+/// DESKTOP_STARTUP_ID carried by the xdg-activation token that activated it).
+@repr(C) @derive(Copy)
+pub struct WmwlLaunchMeta {
+    pub pid: u32,
+    pub startup_id: [u8; 256],
+}
+
+pub fn WmwlLaunchMeta.zero() -> WmwlLaunchMeta {
+    WmwlLaunchMeta { pid: 0u32, startup_id: [0u8; 256] }
+}
+
+// ---------------------------------------------------------------------------
+// Bar windows created by this layer
+// ---------------------------------------------------------------------------
+
+// The Wayland bar list (WlBarList) now lives in backend/wayland/core/wayland_bar_list.blood
+// as a thin wrapper over the shared BarList.
+
+pub extern service WlHost {
+    // Lifecycle. open returns 0 when no parent compositor is reachable;
+    // open_headless always works and is what tests use.
+    fn open(name: [u8]) -> u64 = "wmwl_open"
+    fn open_headless(name: [u8], width: i32, height: i32) -> u64 = "wmwl_open_headless"
+    fn close(handle: u64) = "wmwl_close"
+    fn fd(handle: u64) -> i32 = "wmwl_fd"
+    fn flush(handle: u64) -> i32 = "wmwl_flush"
+    /// The name of our display socket (empty when none could be created).
+    fn socket_name(handle: u64, mut out: [u8]) -> i32 = "wmwl_socket_name"
+    fn screen(handle: u64, mut out: WmwlScreen) -> i32 = "wmwl_screen"
+
+    // XWayland: the reserved X11 display (:N, -1 when none), whether the
+    // XWM connection is up, and explicit start/stop. The first X11
+    // connection on the reserved sockets starts Xwayland on its own.
+    fn x11_display(handle: u64) -> i32 = "wmwl_x11_display"
+    fn x11_ready(handle: u64) -> i32 = "wmwl_x11_ready"
+    fn x11_start(handle: u64) -> i32 = "wmwl_x11_start"
+    fn x11_stop(handle: u64) -> i32 = "wmwl_x11_stop"
+
+    // Event pump: dispatch both connections, render if dirty, then pop one
+    // queued event. Returns 1 when `ev` was filled, 0 when the queue is empty.
+    fn poll_event(handle: u64, mut ev: WmwlEvent) -> i32 = "wmwl_poll_event"
+
+    // Window management (win = id from a MapRequest or a bar).
+    fn animate_surface(handle: u64, win: u32, x: i32, y: i32, w: i32, h: i32,
+        target_w: i32, target_h: i32, far_x: i32, far_y: i32) -> i32 = "wmwl_animate_surface"
+    fn configure(handle: u64, win: u32, x: i32, y: i32, w: i32, h: i32) -> i32 = "wmwl_configure"
+    fn map(handle: u64, win: u32) -> i32 = "wmwl_map"
+    fn unmap(handle: u64, win: u32) -> i32 = "wmwl_unmap"
+    /// Presentation-only visibility (tag switches): hides/shows the surface
+    /// without a protocol unmap, minimized state, or X server unmap.
+    fn set_presented(handle: u64, win: u32, visible: i32) -> i32 = "wmwl_set_presented"
+    fn raise(handle: u64, win: u32) -> i32 = "wmwl_raise"
+    fn focus(handle: u64, win: u32) -> i32 = "wmwl_focus"
+    fn kill(handle: u64, win: u32) -> i32 = "wmwl_kill"
+    fn close_win(handle: u64, win: u32) -> i32 = "wmwl_close_win"
+    fn set_fullscreen(handle: u64, win: u32, on: i32) -> i32 = "wmwl_set_fullscreen"
+    fn set_maximized(handle: u64, win: u32, vert: i32, horz: i32) -> i32 = "wmwl_set_maximized"
+    fn set_tiled(handle: u64, win: u32, on: i32) -> i32 = "wmwl_set_tiled"
+    fn set_cursor_config(handle: u64, @ptr theme: [u8], size: i32) -> i32 = "wmwl_set_cursor_config"
+    fn set_border(handle: u64, win: u32, width: i32, argb: u32) -> i32 = "wmwl_set_border"
+    fn read_props(handle: u64, win: u32, mut out: WmwlProps) -> i32 = "wmwl_read_props"
+    /// Peer pid / XWayland _NET_WM_PID + startup id for one window.
+    fn window_launch_meta(handle: u64, win: u32, mut out: WmwlLaunchMeta) -> i32 = "wmwl_window_launch_meta"
+    /// Mint a single-use xdg-activation token for a spawned child; returns
+    /// token length (0 on failure) into `out`.
+    fn activation_token_mint(handle: u64, startup_id: [u8], mut out: [u8]) -> i32 = "wmwl_activation_token_mint"
+    /// Cache/publish the EWMH snapshot on the XWayland XWM root window.
+    fn xwl_sync_ewmh(handle: u64, desktop_count: u32, current_desktop: u32,
+                     names: [u8], desktop_w: u32, desktop_h: u32,
+                     workareas: [u32], clients: [WmwlEwmhClient],
+                     active_window: u32) -> i32 = "wmwl_xwl_sync_ewmh"
+    /// Add/remove `_NET_WM_STATE_MODAL` on an XWayland client window.
+    fn x11_set_modal_atom(handle: u64, win: u32, modal: i32) -> i32 = "wmwl_xwl_set_modal_atom"
+
+    // Outputs (one nested output covering the host window).
+    fn outputs(handle: u64, mut out: [WmwlOutput]) -> u32 = "wmwl_outputs"
+    /// Apply the `[monitors]` output configuration to the nested head.
+    fn apply_output_config(handle: u64, enabled: i32, width: i32, height: i32,
+                           refresh_milli: i32, x: i32, y: i32,
+                           transform: i32, scale: i32) -> i32 = "wmwl_apply_output_config"
+    /// Mirror projection for the single nested head: source content fitted
+    /// with contain (fit != 1) or cover (fit == 1). Disabled clears it.
+    fn set_output_mirror(handle: u64, enabled: i32, content_w: i32,
+                         content_h: i32, fit: i32) -> i32 = "wmwl_set_output_mirror"
+
+    // Pointer.
+    fn pointer_location(handle: u64, mut out: WmwlPoint) -> i32 = "wmwl_pointer_location"
+    fn numlock_mask(handle: u64) -> u32 = "wmwl_numlock_mask"
+    /// Unsupported: Wayland cannot warp the host pointer. Returns 0.
+    fn warp_pointer(handle: u64, x: i32, y: i32) -> i32 = "wmwl_warp_pointer"
+    fn set_cursor(handle: u64, shape: u32) -> i32 = "wmwl_set_cursor"
+    /// Apply the configured pointer scroll factor (x10000 fixed-point) to
+    /// parent/virtual-pointer axis events forwarded to inner clients.
+    fn set_scroll_factor(handle: u64, factor_x10000: i32) -> i32 = "wmwl_set_scroll_factor"
+    /// Apply the configured XKB keyboard layout (rules/layout/variant/
+    /// options/model), rebuild the host keymap and re-send
+    /// wl_keyboard.keymap to every keyboard client. 1 on success.
+    fn set_keyboard_layout(handle: u64, rules: [u8], layout: [u8], variant: [u8], options: [u8], model: [u8]) -> i32 = "wmwl_set_keyboard_layout"
+    /// Enable deferred key forwarding + submit the WM verdict for the oldest
+    /// pending key (0 overrides key_policy to forward unbound keys, 1 consumed).
+    fn set_key_policy(handle: u64, enabled: i32) -> i32 = "wmwl_set_key_policy"
+    fn key_result(handle: u64, consumed: i32) -> i32 = "wmwl_key_result"
+    /// Enable deferred pointer-button forwarding + submit the WM verdict for
+    /// the pending press (0 forwards to the focused client, 1 consumed).
+    fn set_pointer_policy(handle: u64, enabled: i32) -> i32 = "wmwl_set_pointer_policy"
+    fn pointer_button_result(handle: u64, consumed: i32) -> i32 = "wmwl_pointer_button_result"
+    /// Window protocol family: 0 unknown, 1 X11, 2 Wayland, 3 XWayland.
+    fn window_protocol(handle: u64, win: u32) -> i32 = "wmwl_window_protocol"
+
+    // Compositor-drawn bar overlay (ARGB buffer above all windows).
+    fn create_bar(handle: u64, x: i32, y: i32, w: i32, h: i32) -> u32 = "wmwl_create_bar"
+    fn draw_begin(handle: u64, bar: u32, w: i32, h: i32) -> i32 = "wmwl_draw_begin"
+    fn draw_rect(handle: u64, x: i32, y: i32, w: i32, h: i32, argb: u32) -> i32 = "wmwl_draw_rect"
+    fn draw_text(handle: u64, x: i32, baseline: i32, text: [u8], argb: u32, role: u32, clip_w: i32) -> i32 = "wmwl_draw_text"
+    fn draw_image(handle: u64, rgba: [u8], x: i32, y: i32, w: i32, h: i32) -> i32 = "wmwl_draw_image"
+    fn draw_present(handle: u64, bar: u32) -> i32 = "wmwl_draw_present"
+    fn fonts_load(handle: u64, text_family: [u8], text_size_x10: i32, icon_family: [u8], icon_size_x10: i32) -> i32 = "wmwl_fonts_load"
+    fn text_width(handle: u64, text: [u8], role: u32) -> i32 = "wmwl_text_width"
+    fn font_height(handle: u64, role: u32) -> i32 = "wmwl_font_height"
+    fn font_ascent(handle: u64, role: u32) -> i32 = "wmwl_font_ascent"
+
+    // Clipboard / selection, WM side. Clients use wl_data_device_manager and
+    // wp_primary_selection; these expose the selection to the WM (IPC later).
+    /// Who owns the selection: 0 none, 1 a client source, 2 the WM.
+    fn selection_owner(handle: u64, primary: i32) -> u32 = "wmwl_selection_owner"
+    /// MIME types offered by the current selection as NUL-separated text;
+    /// returns the number of bytes written.
+    fn selection_mimes(handle: u64, primary: i32, mut out: [u8]) -> i32 = "wmwl_selection_mimes"
+    /// Read the selection for `mime` into `out`, pumping the client that
+    /// serves the transfer; returns bytes read or -1.
+    fn selection_read(handle: u64, primary: i32, mime: [u8], mut out: [u8]) -> i32 = "wmwl_selection_read"
+    /// Offer `data` as the selection: the WM becomes the source.
+    fn selection_write(handle: u64, primary: i32, mime: [u8], data: [u8]) -> i32 = "wmwl_selection_write"
+
+    // Compositor state the WM can query.
+    /// Mapped layer surfaces in stacking order with their raw reservation
+    /// inputs; feed them to `layer_reserves` + `layer_work_area`.
+    fn layer_infos(handle: u64, mut out: [WmwlLayerInfo]) -> u32 = "wmwl_layer_infos"
+    /// Raw scene snapshot (bars, layers, stack, popups in host list order)
+    /// for the Blood hit-test model in backend/wayland/core/wayland_scene.blood.
+    fn scene_snapshot(handle: u64, mut out: [WmwlSceneItem]) -> u32 = "wmwl_scene_snapshot"
+    /// Live C hit test at a point, compared with scene_window_hit/scene_surface_hit.
+    fn test_scene_window_at(handle: u64, x: i32, y: i32) -> u32 = "wmwl_test_scene_window_at"
+    fn test_scene_surface_at(handle: u64, x: i32, y: i32) -> u32 = "wmwl_test_scene_surface_at"
+    /// Output scale advertised to clients (>= 1).
+    fn output_scale(handle: u64) -> i32 = "wmwl_output_scale"
+    /// 1 while a session lock client holds the session.
+    fn session_locked(handle: u64) -> i32 = "wmwl_session_locked"
+    /// 1 while any idle inhibitor is active.
+    fn idle_inhibited(handle: u64) -> i32 = "wmwl_idle_inhibited"
+    /// Composite the scene, or the given region of it, into top-down RGBA
+    /// (width*height*4 bytes). This is the WM's screenshot path.
+    fn capture_rgba(handle: u64, x: i32, y: i32, w: i32, h: i32, mut out: [u8]) -> i32 = "wmwl_capture_rgba"
+
+    // Test hooks: drive input and a client roundtrip without a parent
+    // compositor (headless mode).
+    fn selftest(handle: u64) -> i32 = "wmwl_selftest"
+    /// Addresses of the C-callable hooks below, for host_hooks_install.
+    @c_symbol("wmwl_fractional_scale")
+    fn fractional_scale_ref() -> std.ffi.CFn<fn(i32) -> i32>
+    @c_symbol("wmwl_buffer_draw_mode")
+    fn buffer_mode_ref() -> std.ffi.CFn<fn(u32, u32, u32) -> u32>
+    @c_symbol("wmwl_idle_decide")
+    fn idle_ref() -> std.ffi.CFn<fn(u64, u64, u64, u32, u32) -> u64>
+    /// Install the Blood hooks the C host calls back for (process-global and
+    /// idempotent). Until installed, the host uses its documented fallback.
+    fn set_hooks(buffer_mode: std.ffi.CFn<fn(u32, u32, u32) -> u32>,
+                 idle: std.ffi.CFn<fn(u64, u64, u64, u32, u32) -> u64>,
+                 fractional: std.ffi.CFn<fn(i32) -> i32>) = "wmwl_set_hooks"
+    @c_symbol("wmwl_mods_mask")
+    fn mods_mask_ref() -> std.ffi.CFn<fn(u32, u32, u32, u32, u32, u32, u32, u32) -> u32>
+    fn set_mod_hooks(mods: std.ffi.CFn<fn(u32, u32, u32, u32, u32, u32, u32, u32) -> u32>) = "wmwl_set_mod_hooks"
+    @c_symbol("wmwl_lock_focus")
+    fn lock_focus_ref() -> std.ffi.CFn<fn(u32, u32, u32) -> u32>
+    fn set_lock_hooks(lock: std.ffi.CFn<fn(u32, u32, u32) -> u32>) = "wmwl_set_lock_hooks"
+    @c_symbol("wmwl_popup_within_grab")
+    fn popup_member_ref() -> std.ffi.CFn<fn(u32, u32, [WmwlPopupNode]) -> u32>
+    fn set_popup_hooks(popup: std.ffi.CFn<fn(u32, u32, [WmwlPopupNode]) -> u32>) = "wmwl_set_popup_hooks"
+    @c_symbol("wmwl_xdg_configure_track")
+    fn configure_track_ref() -> std.ffi.CFn<fn(mut [u32], u32, u32) -> u32>
+    @c_symbol("wmwl_xdg_configure_consume")
+    fn configure_consume_ref() -> std.ffi.CFn<fn(mut [u32], u32, u32) -> i32>
+    fn set_configure_hooks(track: std.ffi.CFn<fn(mut [u32], u32, u32) -> u32>,
+                           consume: std.ffi.CFn<fn(mut [u32], u32, u32) -> i32>) = "wmwl_set_configure_hooks"
+    @c_symbol("wmwl_cursor_shape")
+    fn cursor_shape_ref() -> std.ffi.CFn<fn(u32) -> u32>
+    @c_symbol("wmwl_cursor_kind")
+    fn cursor_kind_ref() -> std.ffi.CFn<fn(u32) -> u32>
+    @c_symbol("wmwl_cursor_kind_builtin")
+    fn cursor_kind_builtin_ref() -> std.ffi.CFn<fn(u32) -> u32>
+    @c_symbol("wmwl_cursor_name")
+    fn cursor_name_ref() -> std.ffi.CFn<fn(u32, u32, mut [u8]) -> i32>
+    fn set_cursor_hooks(shape: std.ffi.CFn<fn(u32) -> u32>,
+                        kind: std.ffi.CFn<fn(u32) -> u32>,
+                        kind_builtin: std.ffi.CFn<fn(u32) -> u32>,
+                        name: std.ffi.CFn<fn(u32, u32, mut [u8]) -> i32>) = "wmwl_set_cursor_hooks"
+    /// Selection / clipboard / DnD hooks (backend/common/selection.blood).
+    @c_symbol("wmwl_selection_step")
+    fn selection_step_ref() -> std.ffi.CFn<fn(u32, u32) -> u64>
+    @c_symbol("wmwl_selection_owner_step")
+    fn selection_owner_ref() -> std.ffi.CFn<fn(u32, u32, u32) -> u64>
+    @c_symbol("wmwl_selection_device_receives")
+    fn selection_receives_ref() -> std.ffi.CFn<fn(u32, u32) -> u32>
+    @c_symbol("wmwl_selection_mime_match")
+    fn selection_mime_ref() -> std.ffi.CFn<fn([u8], [u8]) -> i32>
+    @c_symbol("wmwl_dnd_focus_step")
+    fn dnd_focus_ref() -> std.ffi.CFn<fn(u32, u32) -> u64>
+    @c_symbol("wmwl_dnd_drop_step")
+    fn dnd_drop_ref() -> std.ffi.CFn<fn(u32, u32) -> u32>
+    fn set_selection_hooks(step: std.ffi.CFn<fn(u32, u32) -> u64>,
+                           owner: std.ffi.CFn<fn(u32, u32, u32) -> u64>,
+                           receives: std.ffi.CFn<fn(u32, u32) -> u32>,
+                           mime: std.ffi.CFn<fn([u8], [u8]) -> i32>,
+                           dnd_focus: std.ffi.CFn<fn(u32, u32) -> u64>,
+                           dnd_drop: std.ffi.CFn<fn(u32, u32) -> u32>) = "wmwl_set_selection_hooks"
+    /// Native cross-checks for the selection/DnD model hooks and fallbacks.
+    fn test_selection_owner_step(owner: u32, ev: u32, primary: u32) -> u64 = "wmwl_test_selection_owner_step"
+    fn test_selection_owner_step_fallback(owner: u32, ev: u32, primary: u32) -> u64 = "wmwl_test_selection_owner_step_fallback"
+    fn test_selection_device_receives(primary: u32, kind: u32) -> u32 = "wmwl_test_selection_device_receives"
+    fn test_selection_device_receives_fallback(primary: u32, kind: u32) -> u32 = "wmwl_test_selection_device_receives_fallback"
+    fn test_selection_mime_match(offered: [u8], requested: [u8]) -> i32 = "wmwl_test_selection_mime_match"
+    fn test_selection_mime_match_fallback(offered: [u8], requested: [u8]) -> i32 = "wmwl_test_selection_mime_match_fallback"
+    fn test_dnd_focus_step(current: u32, target: u32) -> u64 = "wmwl_test_dnd_focus_step"
+    fn test_dnd_focus_step_fallback(current: u32, target: u32) -> u64 = "wmwl_test_dnd_focus_step_fallback"
+    fn test_dnd_drop_step(has_target: u32, has_source: u32) -> u32 = "wmwl_test_dnd_drop_step"
+    fn test_dnd_drop_step_fallback(has_target: u32, has_source: u32) -> u32 = "wmwl_test_dnd_drop_step_fallback"
+    fn inject_key(handle: u64, keycode: u32, pressed: i32) -> i32 = "wmwl_test_inject_key"
+    fn inject_key_at(handle: u64, keycode: u32, pressed: i32, time: u32) -> i32 = "wmwl_test_inject_key_at"
+    fn inject_pointer(handle: u64, x: i32, y: i32, button: u32, pressed: i32) -> i32 = "wmwl_test_inject_pointer"
+    /// Focused-keyboard test client lifecycle/counters for key policy tests.
+    fn test_key_client_open(handle: u64) -> i32 = "wmwl_test_key_client_open"
+    fn test_key_client_count(handle: u64) -> i32 = "wmwl_test_key_client_count"
+    fn test_key_burst(handle: u64) -> i32 = "wmwl_test_key_burst"
+    fn test_key_modifier_order(handle: u64) -> i32 = "wmwl_test_key_modifier_order"
+    fn test_key_source_timestamps(handle: u64) -> i32 = "wmwl_test_key_source_timestamps"
+    fn test_key_client_reset(handle: u64) -> i32 = "wmwl_test_key_client_reset"
+    fn test_key_client_inhibit(handle: u64, on: i32) -> i32 = "wmwl_test_key_client_inhibit"
+    fn test_key_client_close(handle: u64) = "wmwl_test_key_client_close"
+    /// Parent pointer axis batches delivered to v1/v5/v8/v9 inner pointers
+    /// (source/stop/relative/value120/discrete/frame gating + scroll factor).
+    fn test_axis_forward(handle: u64) -> i32 = "wmwl_test_axis_forward"
+    /// Virtual-pointer axis batching/frame order across inner pointer versions.
+    fn test_axis_vptr(handle: u64) -> i32 = "wmwl_test_axis_vptr"
+    /// Wheel over bar/root emits X11 buttons 4/5 for WM bindings; wheel over a
+    /// client surface does not.
+    fn test_axis_wheel_buttons(handle: u64) -> i32 = "wmwl_test_axis_wheel_buttons"
+    /// Capabilities the parent seat announced (WL_SEAT_CAPABILITY_* bits).
+    fn seat_caps(handle: u64) -> u32 = "wmwl_test_seat_caps"
+    /// Glyph index the draw path resolves for `cp` (0 = .notdef, no face).
+    fn glyph_index(handle: u64, role: u32, cp: u32) -> u32 = "wmwl_test_glyph_index"
+    /// Whether any installed scalable font covers `cp` (test skip helper).
+    fn font_available(cp: u32) -> i32 = "wmwl_test_font_available"
+    /// Composite the current scene into `out` (top-down RGBA, width*height*4
+    /// bytes) and return 1, or 0 when GL is unavailable. Headless-safe: it
+    /// creates a surfaceless EGL context when the host has no parent window.
+    fn test_capture(handle: u64, mut out: [u8]) -> i32 = "wmwl_test_capture"
+    /// Bar overlay lifecycle: configure/map/unmap/kill must update geometry,
+    /// hit testing and reuse slots (menus and insertion previews are bars).
+    fn test_bar_lifecycle(handle: u64) -> i32 = "wmwl_test_bar_lifecycle"
+    /// Native window border placement: outer rect and border ring align with
+    /// the X11 convention, and transparent content does not show the border
+    /// fill through the whole window.
+    fn test_border_layout(handle: u64) -> i32 = "wmwl_test_border_layout"
+    /// Current WM-drawn border width/ARGB of a tracked window (test query).
+    fn test_border_get(handle: u64, win: u32, mut out: WmwlBorderInfo) -> i32 = "wmwl_test_border_get"
+    // Per-feature protocol roundtrips driven by real in-process clients.
+    /// Two clients exchange a clipboard selection through the server.
+    fn test_clipboard(handle: u64) -> i32 = "wmwl_test_clipboard"
+    /// Pure C cursor-shape mapping, cross-checked against
+    /// cursor_shape_to_host in the native test.
+    fn test_cursor_shape(shape: u32) -> i32 = "wmwl_test_cursor_shape"
+    /// Semantic cursor kind; compared against cursor_kind in the native test.
+    fn test_cursor_kind(shape: u32) -> u32 = "wmwl_test_cursor_kind"
+    /// Semantic cursor kind for a WM CURSOR_* value (builtin table).
+    fn test_cursor_kind_builtin(shape: u32) -> u32 = "wmwl_test_cursor_kind_builtin"
+    /// Primary xcursor name the host tries for `shape`, NUL-terminated.
+    fn test_cursor_name(shape: u32, mut out: [u8]) -> i32 = "wmwl_test_cursor_name"
+    /// Paint the built-in fallback cursor bitmap for a WM/fallback shape.
+    fn test_cursor_pixels(shape: u32, mut out: [u32]) -> i32 = "wmwl_test_cursor_pixels"
+    /// Load the user's cursor theme and check left_ptr/text resolve to real
+    /// images; -1 when nested-less or no theme is installed.
+    fn test_cursor_theme(handle: u64) -> i32 = "wmwl_test_cursor_theme"
+    /// Pure C positioner solver (no host needed); compared against
+    /// xdg_positioner_solve in the native test.
+    fn test_positioner_solve(width: i32, height: i32,
+                             ax: i32, ay: i32, aw: i32, ah: i32,
+                             anchor: u32, gravity: u32, constraint: u32,
+                             ox: i32, oy: i32,
+                             tx: i32, ty: i32, tw: i32, th: i32,
+                             mut out: WmwlRect) -> i32 = "wmwl_test_positioner_solve"
+    /// Pure C shm buffer bounds check; compared against shm_buffer_fits.
+    fn test_shm_buffer_bounds(offset: i32, stride: i32, height: i32, pool_size: i32) -> i32 = "wmwl_test_shm_buffer_bounds"
+    /// Pure C draw-mode mapping (buffer kind, format, solid colour) -> mode;
+    /// checks that dmabuf textures skip the shader's red/blue swap.
+    fn test_buffer_mode(kind: i32, format: u32, solid_argb: u32) -> i32 = "wmwl_test_buffer_mode"
+    /// A shm client drawing known opaque colors must composite them unchanged.
+    fn test_color_capture(handle: u64) -> i32 = "wmwl_test_color_capture"
+    /// Same through an advertised linear dmabuf (EGLImage path); -1 when the
+    /// environment has no importable linear RGBA format.
+    fn test_dmabuf_capture(handle: u64) -> i32 = "wmwl_test_dmabuf_capture"
+    /// Pure C window geometry selection; compared against wm_logical_size.
+    fn test_geometry_select(has_geometry: i32, geo: i32, buffer_len: i32, scale: i32, fallback: i32) -> i32 = "wmwl_test_geometry_select"
+    /// Popup placement through a real client: the solved geometry the popup
+    /// was configured with.
+    fn test_popup_placement(handle: u64, mut out: WmwlRect) -> i32 = "wmwl_test_popup_placement"
+    /// A client maps top/bottom exclusive layer surfaces; returns their raw
+    /// reservation inputs (count) for Blood's layer_reserve/layer_work_area.
+    fn test_layer_zone(handle: u64, mut out: [WmwlLayerInfo]) -> i32 = "wmwl_test_layer_zone"
+    /// A menu-like layer surface with exclusive keyboard interactivity must
+    /// receive wl_keyboard.enter (and keys); on-demand only after a click.
+    fn test_layer_focus(handle: u64) -> i32 = "wmwl_test_layer_focus"
+    /// Pure C layer focus policy; compared against layer_focus_policy.
+    fn test_layer_focus_policy(layer: u32, interactivity: u32, mapped: i32, user: i32) -> i32 = "wmwl_test_layer_focus_policy"
+    /// A menu layer surface plus a later fullscreen shield: the pointer and a
+    /// click must reach the menu inside its rectangle, the shield outside.
+    fn test_layer_menu_pointer(handle: u64) -> i32 = "wmwl_test_layer_menu_pointer"
+    /// A mapped layer surface asking for a new size gets a fresh configure.
+    fn test_layer_resize(handle: u64) -> i32 = "wmwl_test_layer_resize"
+    /// A shutdown-menu-style layer client maps and is composited (capture).
+    fn test_layer_menu_capture(handle: u64) -> i32 = "wmwl_test_layer_menu_capture"
+    /// A client re-attaching the buffer it already drew into is re-uploaded.
+    fn test_reattach_redraw(handle: u64) -> i32 = "wmwl_test_reattach_redraw"
+    /// Idle inhibitor + idle notification lifecycle (needs a short real wait).
+    fn test_idle_cycle(handle: u64) -> i32 = "wmwl_test_idle_cycle"
+    /// Session lock: lock, lock surface configure, focus lockdown, unlock.
+    fn test_session_lock(handle: u64) -> i32 = "wmwl_test_session_lock"
+    /// wlr-screencopy capture into a client shm buffer, with pixel checks.
+    fn test_screencopy(handle: u64) -> i32 = "wmwl_test_screencopy"
+    /// linux-dmabuf feedback and params state machine.
+    fn test_dmabuf(handle: u64) -> i32 = "wmwl_test_dmabuf"
+    /// Every advertised single-plane RGB dmabuf entry must import; -1 when
+    /// the environment cannot check (nothing advertised / software EGL).
+    fn test_dmabuf_import(handle: u64) -> i32 = "wmwl_test_dmabuf_import"
+    /// linux-dmabuf v4 per-surface feedback + scanout/render tranches.
+    fn test_dmabuf_feedback_v4(handle: u64) -> i32 = "wmwl_test_dmabuf_feedback_v4"
+    /// Force-enable the legacy wl_drm global for its native protocol test.
+    fn test_wl_drm_enable(handle: u64) -> i32 = "wmwl_test_wl_drm_enable"
+    /// wl_drm device/format/authenticate/create_prime_buffer roundtrip.
+    fn test_wl_drm(handle: u64) -> i32 = "wmwl_test_wl_drm"
+    /// Explicit sync: acquire gates presentation, release is signalled after.
+    fn test_explicit_sync(handle: u64) -> i32 = "wmwl_test_explicit_sync"
+    /// Relative pointer, confine/lock constraints, shortcuts inhibit and
+    /// virtual keyboard/pointer injection.
+    fn test_input_protocols(handle: u64) -> i32 = "wmwl_test_input_protocols"
+    /// presentation-time feedback is answered at the next present.
+    fn test_presentation(handle: u64) -> i32 = "wmwl_test_presentation"
+    /// viewporter destination + single-pixel buffer + alpha modifier reach
+    /// the renderer (capture-checked; -1 without GL).
+    fn test_viewport(handle: u64) -> i32 = "wmwl_test_viewport"
+    /// xdg-output reports the output's logical size and name.
+    fn test_xdg_output(handle: u64) -> i32 = "wmwl_test_xdg_output"
+    /// xdg-foreign export/import makes the imported surface a child.
+    fn test_xdg_foreign(handle: u64) -> i32 = "wmwl_test_xdg_foreign"
+    /// ext-data-control source serves a plain wl_data_device client.
+    fn test_data_control(handle: u64) -> i32 = "wmwl_test_data_control"
+    /// wlr-foreign-toplevel-management announces a mapped toplevel.
+    fn test_foreign_toplevel(handle: u64) -> i32 = "wmwl_test_foreign_toplevel"
+    /// fifo barrier + commit-timing timestamp hold a commit until cleared.
+    fn test_fifo(handle: u64) -> i32 = "wmwl_test_fifo"
+    /// Destroying a wl_buffer still shown keeps its pixels composed until replaced.
+    fn test_orphan_buffer(handle: u64) -> i32 = "wmwl_test_orphan_buffer"
+    /// CSD subsurfaces follow the parent's window geometry and root clip.
+    fn test_csd_subsurface(handle: u64) -> i32 = "wmwl_test_csd_subsurface"
+    /// Shift+2 gives WM binding keysym 2 (not '@') while the modifier mask stays Shift.
+    fn test_raw_keysym(handle: u64) -> i32 = "wmwl_test_raw_keysym"
+    /// Raw level-0 keysym for an evdev keycode resolved through the host keymap.
+    fn test_keyboard_raw_keysym(handle: u64, evdev: u32) -> i32 = "wmwl_test_keyboard_raw_keysym"
+    /// Real focused client + layout switch: keymap event and WM keysym update.
+    fn test_keyboard_layout(handle: u64) -> i32 = "wmwl_test_keyboard_layout"
+    /// wlr-output-management: head announce + custom mode resizes the output.
+    fn test_output_management(handle: u64) -> i32 = "wmwl_test_output_management"
+    /// wlr-output-power-management: "off" blanks the output (capture-checked).
+    fn test_output_power(handle: u64) -> i32 = "wmwl_test_output_power"
+    /// Output scale/transform pixel projection and pointer round trip.
+    fn test_render_output_projection(handle: u64) -> i32 = "wmwl_test_render_output_projection"
+    fn test_render_output_raw_to_logical_scaled(handle: u64) -> i32 = "wmwl_test_output_raw_to_logical_scaled"
+    /// Mirror contain/cover projection pixels (letterbox/crop).
+    fn test_render_mirror_projection(handle: u64) -> i32 = "wmwl_test_render_mirror_projection"
+    /// wl_surface buffer transform rendering pixel tests.
+    fn test_render_buffer_transform(handle: u64) -> i32 = "wmwl_test_render_buffer_transform"
+    /// A mapped shm client whose buffer sits at a nonzero pool offset: the
+    /// captured pixels must come from that offset (not the zeroed pool base).
+    fn test_offset_buffer(handle: u64) -> i32 = "wmwl_test_offset_buffer"
+    /// set_window_geometry drives logical props, composition offset and
+    /// pointer coordinate translation.
+    fn test_window_geometry(handle: u64) -> i32 = "wmwl_test_window_geometry"
+    /// Destroying a focused surface sends exactly one leave per device, with
+    /// a real surface (never NULL).
+    fn test_leave_once(handle: u64) -> i32 = "wmwl_test_leave_once"
+    /// Build/tear down a small multi-layer/toplevel/popup scene for the
+    /// hit-test model test.
+    fn test_scene_build(handle: u64) -> i32 = "wmwl_test_scene_build"
+    fn test_scene_release(handle: u64) = "wmwl_test_scene_release"
+    /// Presentation-only visibility hides real rendered pixels and restores
+    /// them without minimizing or protocol-unmapping the client.
+    fn test_presentation_hide(handle: u64) -> i32 = "wmwl_test_presentation_hide"
+    /// Drive attach/commit/fifo-hold permutations through a real client and
+    /// return the live surface snapshots for backend/wayland/core/wayland_commit.blood.
+    fn test_commit_trace(handle: u64, mut out: [WmwlCommitSnapshot]) -> i32 = "wmwl_test_commit_trace"
+    /// Pure C modifier table reference (bit flags are the eight booleans).
+    fn test_mods_mask(flags: u32) -> u32 = "wmwl_test_mods_mask"
+    fn test_mods_mask_fallback(flags: u32) -> u32 = "wmwl_test_mods_mask_fallback"
+    /// Pure C lock-focus reference and hook path.
+    fn test_lock_focus(locked: u32, lock_surface: u32, requested: u32) -> u32 = "wmwl_test_lock_focus"
+    fn test_lock_focus_fallback(locked: u32, lock_surface: u32, requested: u32) -> u32 = "wmwl_test_lock_focus_fallback"
+    /// Pure C popup-membership reference and hook path over a node table.
+    fn test_popup_member(grab: u32, target: u32, nodes: [WmwlPopupNode]) -> i32 = "wmwl_test_popup_member"
+    fn test_popup_member_fallback(grab: u32, target: u32, nodes: [WmwlPopupNode]) -> i32 = "wmwl_test_popup_member_fallback"
+    /// The parent-compositor environment for spawned clients: WAYLAND_DISPLAY
+    /// is this host's socket and DISPLAY is cleared while the host is open.
+    fn test_child_env(handle: u64) -> i32 = "wmwl_test_child_env"
+    /// Run weston-simple-shm from this process's environment and check that it
+    /// maps in *our* display (nested only; -1 when not nested).
+    fn test_spawn_client(handle: u64) -> i32 = "wmwl_test_spawn_client"
+    /// Bitmask of advertised compatibility globals (bit 0 xwayland-shell,
+    /// 1 xdg-decoration, 2 xdg-activation, 3 cursor-shape, 4 fractional-scale,
+    /// 5 text-input-v3, 6 xdg-toplevel-icon).
+    fn test_extra_globals(handle: u64) -> i32 = "wmwl_test_extra_globals"
+    // Extra protocols (ext-workspace-v1, xdg-toplevel-icon-v1,
+    // ext-transient-seat-v1): host state queries for the WM/bar.
+    /// Number of ext-workspace workspaces currently advertised.
+    fn workspaces_count(handle: u64) -> u32 = "wmwl_workspaces_count"
+    /// Active workspace mask (instantWM tag-mask bit layout).
+    fn workspaces_state(handle: u64) -> u32 = "wmwl_workspaces_state"
+    /// Sync workspace count/active/urgent masks from instantWM tag state;
+    /// pushes name/state/coordinates updates + done to bound clients.
+    fn workspaces_sync(handle: u64, count: u32, active_mask: u32, urgent_mask: u32) -> i32 = "wmwl_workspaces_sync"
+    /// Rename one workspace by index and notify clients.
+    fn workspace_set_name(handle: u64, index: u32, name: [u8]) -> i32 = "wmwl_workspace_set_name"
+    /// Pure C reference for workspace_state_bits (native cross-check).
+    fn test_workspace_state_bits(active_mask: u32, urgent_mask: u32, index: u32) -> i32 = "wmwl_test_workspace_state_bits"
+    /// Applied xdg-toplevel-icon name for `win`, or -1 when unset.
+    fn toplevel_icon_name(handle: u64, win: u32, mut out: [u8]) -> i32 = "wmwl_toplevel_icon_name"
+    /// Applied icon dimensions/scale ([w, h, scale]); 0 when no buffer.
+    fn toplevel_icon_size(handle: u64, win: u32, mut out: [i32]) -> i32 = "wmwl_toplevel_icon_size"
+    /// Applied icon pixels as RGBA8; returns bytes copied or -1.
+    fn toplevel_icon_pixels(handle: u64, win: u32, mut out: [u8]) -> i32 = "wmwl_toplevel_icon_pixels"
+    fn test_icon_is_empty(has_name: i32, buffer_count: u32) -> i32 = "wmwl_test_icon_is_empty"
+    /// Bitmask of the new protocol globals (bit 0 ext_workspace_manager_v1,
+    /// 1 ext_transient_seat_manager_v1, 2 xdg_toplevel_icon_manager_v1).
+    fn test_protocol_globals(handle: u64) -> i32 = "wmwl_test_protocol_globals"
+    /// Input protocol globals (bit 0 pointer gestures, 1 tablet-v2,
+    /// 2 text-input-v3, 3 input-method-v2).
+    fn test_input_protocol_globals(handle: u64) -> i32 = "wmwl_test_input_protocol_globals"
+    /// Touch delivery/version gating/focus + pointer emulation roundtrip.
+    fn test_touch(handle: u64) -> i32 = "wmwl_test_touch"
+    fn test_gestures(handle: u64) -> i32 = "wmwl_test_gestures"
+    fn test_tablet(handle: u64) -> i32 = "wmwl_test_tablet"
+    fn test_text_input(handle: u64) -> i32 = "wmwl_test_text_input"
+    /// Roleless surface destroy must not send cross-client text-input leave.
+    fn test_text_input_isolation(handle: u64) -> i32 = "wmwl_test_text_input_isolation"
+    /// Bitmask of the remaining parity globals (bit 0 ext-image-copy-capture,
+    /// 1 ext-output-image-capture-source, 2 ext-foreign-toplevel-image-capture-source,
+    /// 3 wlr-gamma-control, 4 wp_drm_lease_device, 5 wp_security_context).
+    fn test_more_protocol_globals(handle: u64) -> i32 = "wmwl_test_more_protocol_globals"
+    /// Input-method popup surface composited at the text-input cursor rect.
+    fn test_im_popup(handle: u64) -> i32 = "wmwl_test_im_popup"
+    /// ext-image-copy-capture output/foreign-toplevel/cursor frames + pixels.
+    fn test_image_capture(handle: u64) -> i32 = "wmwl_test_image_capture"
+    /// wlr-gamma-control validation, exclusive ownership, state + GL shader.
+    fn test_gamma(handle: u64) -> i32 = "wmwl_test_gamma"
+    /// wp_drm_lease_v1 handshake, empty list, offer/denial, release.
+    fn test_drm_lease(handle: u64) -> i32 = "wmwl_test_drm_lease"
+    /// wp_security_context_manager_v1 listener handshake + sandbox filtering.
+    fn test_security_context(handle: u64) -> i32 = "wmwl_test_security_context"
+    /// wlr-gamma-control cached state queries for policy/tests.
+    fn gamma_active(handle: u64) -> i32 = "wmwl_gamma_active"
+    fn gamma_table(handle: u64, mut out: [u16]) -> i32 = "wmwl_gamma_table"
+    /// Number of clients accepted through security-context listeners.
+    fn security_context_accepted(handle: u64) -> u32 = "wmwl_security_context_accepted"
+    fn security_context_clients(handle: u64) -> u32 = "wmwl_security_context_clients"
+    /// Sandbox metadata for a window (backend/wayland/protocol/security_context.blood): presence
+    /// bitmask 1=sandbox_engine, 2=app_id, 4=instance_id plus NUL-terminated
+    /// strings; 0 when unsandboxed or unknown.
+    fn security_context_window_meta(handle: u64, win: u32, mut sandbox_engine: [u8],
+                                    mut app_id: [u8], mut instance_id: [u8]) -> u32 = "wmwl_security_context_window_meta"
+    /// linux-dmabuf feedback wire encoding (table entry / dev_t array bytes).
+    fn test_dmabuf_encode_entry(format: u32, modifier: u64, mut out: [u8]) -> i32 = "wmwl_test_dmabuf_encode_entry"
+    fn test_dmabuf_encode_device(device: u64, mut out: [u8]) -> i32 = "wmwl_test_dmabuf_encode_device"
+    /// Priority selection keeps ARGB8888/XRGB8888 and DRM_FORMAT_MOD_LINEAR
+    /// inside the fixed dmabuf tables even when drivers advertise more entries.
+    fn test_dmabuf_select_priority() -> i32 = "wmwl_test_dmabuf_select_priority"
+    /// Real client-side Wayland EGL eglInitialize against this host.
+    fn test_egl_client_init(handle: u64) -> i32 = "wmwl_test_egl_client_init"
+    /// In-process client roundtrips for the extra protocols (1 ok, 0 fail,
+    /// -1 no socket).
+    fn test_workspace(handle: u64) -> i32 = "wmwl_test_workspace"
+    /// Query a synced workspace name through an ext-workspace client.
+    fn test_workspace_name(handle: u64, index: u32, mut out: [u8]) -> i32 = "wmwl_test_workspace_name"
+    fn test_toplevel_icon(handle: u64) -> i32 = "wmwl_test_toplevel_icon"
+    fn test_transient_seat(handle: u64) -> i32 = "wmwl_test_transient_seat"
+    /// Clipboard bridge roundtrip X11 <-> Wayland (needs Xwayland + xclip);
+    /// -1 when unavailable, 0 on mismatch, 1 on success.
+    fn test_xwayland_clipboard(handle: u64) -> i32 = "wmwl_test_xwayland_clipboard"
+    /// Seat routing to an X11 client (xev): 1 when EnterNotify and KeyPress
+    /// arrive, 0 when not, -1 when Xwayland is unavailable.
+    fn test_xwayland_input(handle: u64) -> i32 = "wmwl_test_xwayland_input"
+    /// An override-redirect X11 menu takes the keyboard (X focus + wl_keyboard)
+    /// and releases it on destroy.
+    fn test_xwayland_overlay(handle: u64) -> i32 = "wmwl_test_xwayland_overlay"
+    /// Stop and restart Xwayland on the same reservation: 1 when the second
+    /// instance is ready on the same display, 0 otherwise, -1 without one.
+    fn test_xwayland_restart(handle: u64) -> i32 = "wmwl_test_xwayland_restart"
+
+    // --- DRM/KMS session host (backend/drm/wayland_drm.blood; C in old wayland_drm.c) ---
+    /// Open the bare-metal session: $SEAT seat -> udev DRM device -> KMS/GBM/
+    /// EGL -> libinput. Returns a host handle, or 0 when no seat/GPU exists.
+    fn drm_open(seat_name: [u8]) -> u64 = "wmwl_drm_open"
+    fn drm_close(handle: u64) = "wmwl_drm_close"
+    /// Poll fd: the wl_event_loop fd (seat, DRM and libinput fds are sources).
+    fn drm_fd(handle: u64) -> i32 = "wmwl_drm_fd"
+    fn drm_flush(handle: u64) -> i32 = "wmwl_drm_flush"
+    fn drm_poll_event(handle: u64, mut ev: WmwlEvent) -> i32 = "wmwl_drm_poll_event"
+    fn drm_screen(handle: u64, mut out: WmwlScreen) -> i32 = "wmwl_drm_screen"
+    fn drm_outputs(handle: u64, mut out: [WmDrmOutput]) -> u32 = "wmwl_drm_outputs"
+    /// Next queued VT event (DRM_SESSION_EVENT_*), 0 when none is pending.
+    fn drm_take_session_event(handle: u64) -> u32 = "wmwl_drm_take_session_event"
+    /// Current session state: 1 active, 0 paused.
+    fn drm_session_state(handle: u64) -> u32 = "wmwl_drm_session_state"
+    fn drm_repaint(handle: u64) -> i32 = "wmwl_drm_repaint"
+    fn drm_reprobe(handle: u64) -> i32 = "wmwl_drm_reprobe"
+    fn drm_input_devices(handle: u64, mut out: [WmDrmInputDevice]) -> u32 = "wmwl_drm_input_devices"
+    fn drm_input_config(handle: u64, index: u32, tap: i32, natural: i32, profile: i32, speed_x1000: i32, speed_set: i32, left_handed: i32) -> i32 = "wmwl_drm_input_config"
+    /// Lid switch: -1 none, 0 open, 1 closed.
+    fn drm_lid_state(handle: u64) -> i32 = "wmwl_drm_lid_state"
+    fn drm_modes(handle: u64, index: u32, mut modes: [WmDrmModeInfo]) -> u32 = "wmwl_drm_modes"
+    fn drm_set_mode(handle: u64, index: u32, mode: u32) -> i32 = "wmwl_drm_set_mode"
+    fn drm_set_projection(handle: u64, index: u32, x: i32, y: i32, transform: i32, scale_milli: u32, source_w: i32, source_h: i32, cover: i32) -> i32 = "wmwl_drm_set_projection"
+    fn drm_set_output_enabled(handle: u64, index: u32, enabled: i32) -> i32 = "wmwl_drm_set_output_enabled"
+
+    // Round-trip accounting for benchmarks/tests: awaited event-loop
+    // dispatches plus explicit wl_display_roundtrip calls since the last
+    // reset (process-global counter, no protocol calls of its own).
+    fn round_trips() -> u64 = "wmwl_round_trips"
+    fn reset_round_trips() = "wmwl_reset_round_trips"
+}
+
+/// Wrap a Wayland `Backend` provider with the host-side key policy verdict
+/// and per-window protocol query. The runtime's `Backend.key_policy` outcome
+/// is forwarded to the C host so keys consumed by the WM (bindings, menus,
+/// overview, gestures) never reach the focused client, while unbound keys do.
+pub fn wayland_key_policy_enable(handle: u64) needs { WlHost } {
+    let _ = WlHost.set_key_policy(handle, 1i32)
+}
+
+/// Enable deferred pointer-button forwarding: the host holds each client
+/// button press until the runtime reports whether the WM consumed it.
+pub fn wayland_pointer_policy_enable(handle: u64) needs { WlHost } {
+    let _ = WlHost.set_pointer_policy(handle, 1i32)
+}
+
+pub layer WaylandBackendPolicy(handle: u64): Backend needs { Backend, WlHost } {
+    fn key_policy(consumed: bool) {
+        let _ = WlHost.key_result(handle, if consumed { 1i32 } else { 0i32 })
+    }
+
+    fn pointer_button_policy(consumed: bool) {
+        let _ = WlHost.pointer_button_result(handle, if consumed { 1i32 } else { 0i32 })
+    }
+
+    fn window_protocol(win: u32) -> WindowProtocol {
+        match WlHost.window_protocol(handle, win) {
+            1i32 => WindowProtocol.X11,
+            2i32 => WindowProtocol.Wayland,
+            3i32 => WindowProtocol.XWayland,
+            _ => WindowProtocol.Unknown,
+        }
+    }
+
+    ..
+}
+
+/// Install the Blood hooks the C host calls back for (buffer draw mode, idle
+/// timer decision, fractional scale). The slots are process-global, so one
+/// call per process is enough; the Wayland backend constructor does it in
+/// production and host-driven tests do it after opening. Returns 1.
+pub fn host_hooks_install() -> u64 needs { WlHost } {
+    WlHost.set_hooks(WlHost.buffer_mode_ref(), WlHost.idle_ref(),
+                     WlHost.fractional_scale_ref())
+    WlHost.set_cursor_hooks(WlHost.cursor_shape_ref(), WlHost.cursor_kind_ref(),
+                            WlHost.cursor_kind_builtin_ref(), WlHost.cursor_name_ref())
+    WlHost.set_mod_hooks(WlHost.mods_mask_ref())
+    WlHost.set_lock_hooks(WlHost.lock_focus_ref())
+    WlHost.set_popup_hooks(WlHost.popup_member_ref())
+    WlHost.set_configure_hooks(WlHost.configure_track_ref(),
+                               WlHost.configure_consume_ref())
+    WlHost.set_selection_hooks(
+        WlHost.selection_step_ref(),
+        WlHost.selection_owner_ref(),
+        WlHost.selection_receives_ref(),
+        WlHost.selection_mime_ref(),
+        WlHost.dnd_focus_ref(),
+        WlHost.dnd_drop_ref(),
+    )
+    1u64
+}

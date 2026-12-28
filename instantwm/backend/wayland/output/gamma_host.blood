@@ -1,0 +1,578 @@
+namespace instantwm
+
+// zwlr_gamma_control_manager_v1 / zwlr_gamma_control_v1 protocol host, owned
+// by Blood through direct libwayland-server/libc FFI. The shared transition
+// policy lives in backend/wayland/output/gamma.blood; this module owns the manager/control
+// resources, the single control slot, the 3x256 u16 table and the publish /
+// restore actions.
+//
+// State and static dispatch tables are C-allocated through WlHeap. The state
+// pointer lives in BLOOD_SLOT_GAMMA and is freed and cleared by
+// wmwl_gamma_teardown (called after wl_display_destroy_clients). Output
+// validity uses the Blood-side live output registry in backend/wayland/output/output_registry.blood.
+//
+// Layout bounds (no production _Static_assert remains):
+//   GammaControlState: 16 bytes (owner u64, phase u32, pad u32)
+//   GammaRampState:     8 bytes (generation u32, pad u32)
+//   GammaHostState:    64 bytes (host, ready/pad, control, ramp, table pointer,
+//                               control_impl pointer, manager_impl pointer)
+//   GammaStatx:       256 bytes Linux UAPI statx layout
+//   GammaControlImpl:  16 bytes (two CFn pointers)
+//   GammaManagerImpl:  16 bytes (two CFn pointers)
+// backend/wayland/output/gamma_tests.blood checks these sizes.
+
+pub const GAMMA_STATX_SIZE_MASK: u32 = 0x200u32
+pub const GAMMA_AT_EMPTY_PATH: i32 = 0x1000i32
+
+@repr(C) @derive(std.Copy)
+pub struct GammaHostState {
+    pub host: u64,
+    pub ready: u32,
+    pub pad: u32,
+    pub control: GammaControlState,
+    pub ramp: GammaRampState,
+    pub table: u64,
+    pub control_impl: u64,
+    pub manager_impl: u64,
+}
+
+// Linux UAPI statx is 256 bytes on both supported 64-bit architectures.
+// Only stx_size (offset 40) is read; all other fields keep the layout exact.
+@repr(C) @derive(std.Copy)
+pub struct GammaStatx {
+    pub mask: u32,
+    pub block_size: u32,
+    pub attributes: u64,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u16,
+    pub spare0: u16,
+    pub inode: u64,
+    pub size: u64,
+    pub blocks: u64,
+    pub attributes_mask: u64,
+    pub atime: [u64; 2],
+    pub btime: [u64; 2],
+    pub ctime: [u64; 2],
+    pub mtime: [u64; 2],
+    pub rdev_major: u32,
+    pub rdev_minor: u32,
+    pub dev_major: u32,
+    pub dev_minor: u32,
+    pub mnt_id: u64,
+    pub dio_mem_align: u32,
+    pub dio_offset_align: u32,
+    pub subvol: u64,
+    pub atomic_write_unit_min: u32,
+    pub atomic_write_unit_max: u32,
+    pub atomic_write_segments_max: u32,
+    pub spare1: u32,
+    pub spare3: [u64; 9],
+}
+
+fn GammaStatx.empty() -> GammaStatx {
+    GammaStatx {
+        mask: 0u32, block_size: 0u32, attributes: 0u64,
+        nlink: 0u32, uid: 0u32, gid: 0u32, mode: 0u16, spare0: 0u16,
+        inode: 0u64, size: 0u64, blocks: 0u64, attributes_mask: 0u64,
+        atime: [0u64; 2], btime: [0u64; 2], ctime: [0u64; 2], mtime: [0u64; 2],
+        rdev_major: 0u32, rdev_minor: 0u32, dev_major: 0u32, dev_minor: 0u32,
+        mnt_id: 0u64, dio_mem_align: 0u32, dio_offset_align: 0u32, subvol: 0u64,
+        atomic_write_unit_min: 0u32, atomic_write_unit_max: 0u32,
+        atomic_write_segments_max: 0u32, spare1: 0u32, spare3: [0u64; 9],
+    }
+}
+
+@repr(C) @derive(std.Copy)
+pub struct GammaControlImpl {
+    pub set_gamma: std.ffi.CFn<fn(WireClient, WireResource, i32)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct GammaManagerImpl {
+    pub get_gamma_control: std.ffi.CFn<fn(WireClient, WireResource, u32, WireResource)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+extern service GammaSymbols {
+    @c_symbol("wmwl_gamma_get")
+    fn get() -> std.ffi.CFn<fn(WireClient, WireResource, u32, WireResource)>
+    @c_symbol("wmwl_gamma_set")
+    fn set() -> std.ffi.CFn<fn(WireClient, WireResource, i32)>
+    @c_symbol("wmwl_gamma_destroy")
+    fn destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_gamma_manager_bind")
+    fn manager_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_resource_release")
+    fn release() -> std.ffi.CFn<fn(WireClient, WireResource)>
+}
+
+extern service GammaCHost {
+    fn host_of(handle: u64) -> u64 = "host_of"
+    fn mark_dirty(host: u64) = "mark_dirty"
+}
+
+extern service GammaLibc {
+    fn statx(dirfd: i32, path: std.ffi.CStr, flags: i32, mask: u32,
+             mut info: GammaStatx) -> i32 fails { std.os.Errno } = "statx"
+    fn read(fd: i32, mut data: [u8], offset: i64) -> i64 fails { std.os.Errno } = "pread"
+    fn close(fd: i32) -> i32 = "close"
+}
+
+fn gamma_state_raw() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_GAMMA)
+}
+
+fn gamma_state_with_control(
+    state: GammaHostState, control: GammaControlState,
+) -> GammaHostState {
+    GammaHostState {
+        host: state.host,
+        ready: state.ready,
+        pad: state.pad,
+        control: control,
+        ramp: state.ramp,
+        table: state.table,
+        control_impl: state.control_impl,
+        manager_impl: state.manager_impl,
+    }
+}
+
+fn gamma_state_with_ramp(
+    state: GammaHostState, ramp: GammaRampState,
+) -> GammaHostState {
+    GammaHostState {
+        host: state.host,
+        ready: state.ready,
+        pad: state.pad,
+        control: state.control,
+        ramp: ramp,
+        table: state.table,
+        control_impl: state.control_impl,
+        manager_impl: state.manager_impl,
+    }
+}
+
+fn gamma_fd_size(fd: i32) -> i64 needs { GammaLibc } {
+    let info = GammaStatx.empty()
+    let _ = try {
+        GammaLibc.statx(fd, c"", GAMMA_AT_EMPTY_PATH, GAMMA_STATX_SIZE_MASK, mut info)?
+    } catch {
+        std.os.Errno { .. } => return -1i64,
+    }
+    info.size.to_i64()
+}
+
+@c_fn("wmwl_gamma_size")
+pub fn gamma_fd_size_host(fd: i32) -> i64 {
+    provide { GammaLibc } { gamma_fd_size(fd) }
+}
+
+fn gamma_read(fd: i32, mut table: [u8]) -> bool needs { GammaLibc } {
+    if gamma_fd_size(fd) != table.len().to_i64() { return false }
+    let at = 0u64
+    while at < table.len() {
+        let n = try { GammaLibc.read(fd, mut table[at..], at.to_i64())? } catch {
+            std.os.Errno { code } => {
+                if code == 4i32 { continue } // EINTR
+                return false
+            },
+        }
+        if n <= 0i64 || n.to_u64() > table.len() - at { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+fn gamma_fill_identity_raw(table: u64) needs { std.Unsafe } {
+    if table == 0u64 { return }
+    let dst = std.ffi.MutPtr.from_raw<u16>(table)
+    let i: u64 = 0u64
+    while i < GAMMA_TABLE_COUNT {
+        dst.write_at(i, gamma_identity_value(i))
+        i += 1u64
+    }
+}
+
+fn gamma_table_copy_from(table: u64, data: [u8]) needs { std.Unsafe } {
+    if table == 0u64 { return }
+    let dst = std.ffi.MutPtr.from_raw<u8>(table)
+    let max = if data.len() < GAMMA_TABLE_SIZE { data.len() } else { GAMMA_TABLE_SIZE }
+    let i: u64 = 0u64
+    while i < max {
+        dst.write_at(i, data[i])
+        i += 1u64
+    }
+}
+
+fn gamma_table_copy_to(table: u64, mut out: [u16]) needs { std.Unsafe } {
+    let src = std.ffi.MutPtr.from_raw<u16>(table)
+    let i: u64 = 0u64
+    while i < GAMMA_TABLE_COUNT {
+        out[i] = src.read_at(i)
+        i += 1u64
+    }
+}
+
+fn gamma_publish_actions(data: [u8]) needs { GammaCHost, BloodGlobals, std.Unsafe } {
+    let raw = gamma_state_raw()
+    if raw == 0u64 { return }
+    let ptr = std.ffi.MutPtr.from_raw<GammaHostState>(raw)
+    let state = ptr.read()
+    if state.ready == 0u32 { return }
+    let (next_ramp, actions) = gamma_ramp_transition(
+        state.ramp, GAMMA_RAMP_EV_PUBLISH, data.len(),
+    )
+    if (actions & GAMMA_RAMP_ACT_COPY_TABLE) != 0u32 {
+        gamma_table_copy_from(state.table, data)
+    }
+    ptr.write(gamma_state_with_ramp(state, next_ramp))
+    if (actions & GAMMA_RAMP_ACT_MARK_DIRTY) != 0u32 && state.host != 0u64 {
+        GammaCHost.mark_dirty(state.host)
+    }
+}
+
+fn gamma_restore_actions() needs { GammaCHost, BloodGlobals, std.Unsafe } {
+    let raw = gamma_state_raw()
+    if raw == 0u64 { return }
+    let ptr = std.ffi.MutPtr.from_raw<GammaHostState>(raw)
+    let state = ptr.read()
+    if state.ready == 0u32 { return }
+    let (next_ramp, actions) = gamma_ramp_transition(
+        state.ramp, GAMMA_RAMP_EV_RESTORE, 0u64,
+    )
+    ptr.write(gamma_state_with_ramp(state, next_ramp))
+    if (actions & GAMMA_RAMP_ACT_FILL_IDENTITY) != 0u32 {
+        gamma_fill_identity_raw(state.table)
+    }
+    if (actions & GAMMA_RAMP_ACT_MARK_DIRTY) != 0u32 && state.host != 0u64 {
+        GammaCHost.mark_dirty(state.host)
+    }
+}
+
+@c_fn("wmwl_gamma_publish")
+pub fn gamma_publish_host(data: [u8]) {
+    provide { GammaCHost, BloodGlobals, std.Unsafe } {
+        gamma_publish_actions(data)
+    }
+}
+
+@c_fn("wmwl_gamma_restore")
+pub fn gamma_restore_host() {
+    provide { GammaCHost, BloodGlobals, std.Unsafe } {
+        gamma_restore_actions()
+    }
+}
+
+fn gamma_post_invalid(r: WireResource) needs { WlServerDirect } {
+    WlServerDirect.resource_post_error(
+        r, 1u32, c"expected three complete gamma ramps",
+    )
+}
+
+@c_fn("wmwl_gamma_invalid")
+pub fn gamma_invalid_host(r: WireResource) {
+    provide { WlServerDirect } { gamma_post_invalid(r) }
+}
+
+fn gamma_output_valid(client: WireClient, output: WireResource) -> bool
+    needs { BloodGlobals, WlServerDirect, std.Unsafe } {
+    let raw = gamma_state_raw()
+    if raw == 0u64 { return false }
+    let state = std.ffi.MutPtr.from_raw<GammaHostState>(raw).read()
+    if state.ready == 0u32 || state.host == 0u64 { return false }
+    let client_raw = wire_client_identity(client)
+    let output_raw = wire_resource_identity(output)
+    if client_raw == 0u64 || output_raw == 0u64 { return false }
+    if WlServerDirect.resource_get_client(output) != client_raw { return false }
+    output_registry_contains_live(output_raw)
+}
+
+@c_fn("wmwl_gamma_output_valid")
+pub fn gamma_output_valid_host(client: WireClient, output: WireResource) -> i32 {
+    provide { BloodGlobals, WlServerDirect, std.Unsafe } {
+        if gamma_output_valid(client, output) { 1i32 } else { 0i32 }
+    }
+}
+
+@c_fn("wmwl_gamma_get")
+pub fn gamma_get_host(
+    client: WireClient, manager: WireResource, id: u32, output: WireResource,
+) {
+    provide { WlServerDirect, WaylandEvents, GammaSymbols, BloodGlobals, std.Unsafe } {
+        let raw = gamma_state_raw()
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state = std.ffi.MutPtr.from_raw<GammaHostState>(raw).read()
+        if state.ready == 0u32 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let version = WlServerDirect.resource_get_version(manager)
+        let iface = WlServerDirect.zwlr_gamma_control_v1_interface().raw()
+        let created = WlServerDirect.resource_create(client, iface, version, id)
+        if created == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let r = wire_resource_of(created)
+        WlServerDirect.resource_set_implementation(
+            r, state.control_impl, 0u64, GammaSymbols.destroy().raw(),
+        )
+        let valid = gamma_output_valid(client, output)
+        let token = wire_resource_identity(r)
+        let (next_control, actions) = gamma_transition(
+            state.control, GammaEvent.Request(token, valid),
+        )
+        std.ffi.MutPtr.from_raw<GammaHostState>(raw).write(
+            gamma_state_with_control(state, next_control),
+        )
+        if (actions & GAMMA_ACT_REJECT) != 0u32 {
+            zwlr_gamma_control_v1_failed(r)
+            return
+        }
+        if (actions & GAMMA_ACT_GRANT) != 0u32 &&
+            (actions & GAMMA_ACT_SEND_SIZE) != 0u32 {
+            zwlr_gamma_control_v1_gamma_size(r, GAMMA_RAMP_SIZE)
+        }
+    }
+}
+
+@c_fn("wmwl_gamma_destroy")
+pub fn gamma_control_destroyed_host(r: WireResource) {
+    provide { BloodGlobals, std.Unsafe, GammaCHost } {
+        let raw = gamma_state_raw()
+        if raw == 0u64 { return }
+        let ptr = std.ffi.MutPtr.from_raw<GammaHostState>(raw)
+        let state = ptr.read()
+        if state.ready == 0u32 { return }
+        let token = wire_resource_identity(r)
+        let (next_control, actions) = gamma_transition(
+            state.control, GammaEvent.Destroy(token),
+        )
+        ptr.write(gamma_state_with_control(state, next_control))
+        if (actions & GAMMA_ACT_RESTORE) != 0u32 {
+            gamma_restore_actions()
+        }
+    }
+}
+
+@c_fn("wmwl_gamma_set")
+pub fn gamma_set_host(client: WireClient, r: WireResource, fd: i32) {
+    provide { GammaLibc, WlServerDirect, WaylandEvents, BloodGlobals, GammaCHost, std.Unsafe } {
+        defer { if fd >= 0i32 { let _ = GammaLibc.close(fd) } }
+        let raw = gamma_state_raw()
+        if raw == 0u64 { return }
+        let ptr = std.ffi.MutPtr.from_raw<GammaHostState>(raw)
+        let state = ptr.read()
+        if state.ready == 0u32 { return }
+        let token = wire_resource_identity(r)
+        if !gamma_owns(state.control, token) { return }
+        // Never expose a partial ramp to the renderer.
+        let table: [u8; 1536] = [0u8; 1536]
+        if fd < 0i32 || !gamma_read(fd, mut table) {
+            let (next_control, actions) = gamma_transition(
+                state.control, GammaEvent.InvalidRead(token),
+            )
+            ptr.write(gamma_state_with_control(state, next_control))
+            if (actions & GAMMA_ACT_RESTORE) != 0u32 {
+                gamma_restore_actions()
+            }
+            gamma_post_invalid(r)
+            return
+        }
+        let (next_control, actions) = gamma_transition(
+            state.control, GammaEvent.Publish(token),
+        )
+        ptr.write(gamma_state_with_control(state, next_control))
+        if (actions & GAMMA_ACT_PUBLISH) != 0u32 {
+            gamma_publish_actions(table)
+        }
+    }
+}
+
+@c_fn("wmwl_gamma_manager_bind")
+pub fn gamma_manager_bind_host(client: WireClient, _data: u64, version: u32, id: u32) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let bind_version = extension_bind_version(
+            version, extension_protocol_version(EXT_PROTO_GAMMA),
+        )
+        if bind_version == 0u32 { return }
+        let raw = gamma_state_raw()
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state = std.ffi.MutPtr.from_raw<GammaHostState>(raw).read()
+        if state.ready == 0u32 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let iface = WlServerDirect.zwlr_gamma_control_manager_v1_interface().raw()
+        let created = WlServerDirect.resource_create(
+            client, iface, bind_version.to_i32(), id,
+        )
+        if created == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let r = wire_resource_of(created)
+        WlServerDirect.resource_set_implementation(r, state.manager_impl, 0u64, 0u64)
+    }
+}
+
+@c_fn("wmwl_gamma_register")
+pub fn gamma_register_host(host: u64, display: u64) {
+    provide { WlServerDirect, WlHeap, GammaSymbols, BloodGlobals, std.Unsafe } {
+        if display == 0u64 { return }
+        let state_ptr = match wl_alloc_zeroed<GammaHostState>(std.mem.size_of<GammaHostState>()) {
+            .None => return,
+            .Some(p) => p,
+        }
+        let table_ptr = match wl_alloc_zeroed<u16>(GAMMA_TABLE_SIZE) {
+            .None => {
+                wl_free_raw(state_ptr.raw())
+                return
+            },
+            .Some(p) => p,
+        }
+        let control_impl_ptr = match wl_alloc_zeroed<GammaControlImpl>(std.mem.size_of<GammaControlImpl>()) {
+            .None => {
+                wl_free_raw(table_ptr.raw())
+                wl_free_raw(state_ptr.raw())
+                return
+            },
+            .Some(p) => p,
+        }
+        let manager_impl_ptr = match wl_alloc_zeroed<GammaManagerImpl>(std.mem.size_of<GammaManagerImpl>()) {
+            .None => {
+                wl_free_raw(control_impl_ptr.raw())
+                wl_free_raw(table_ptr.raw())
+                wl_free_raw(state_ptr.raw())
+                return
+            },
+            .Some(p) => p,
+        }
+        control_impl_ptr.write(GammaControlImpl {
+            set_gamma: GammaSymbols.set(),
+            destroy: GammaSymbols.release(),
+        })
+        manager_impl_ptr.write(GammaManagerImpl {
+            get_gamma_control: GammaSymbols.get(),
+            destroy: GammaSymbols.release(),
+        })
+        let (next_ramp, actions) = gamma_ramp_transition(
+            GammaRampState.empty(), GAMMA_RAMP_EV_INIT, 0u64,
+        )
+        if (actions & GAMMA_RAMP_ACT_FILL_IDENTITY) != 0u32 {
+            gamma_fill_identity_raw(table_ptr.raw())
+        }
+        state_ptr.write(GammaHostState {
+            host: host,
+            ready: 1u32,
+            pad: 0u32,
+            control: GammaControlState.empty(),
+            ramp: next_ramp,
+            table: table_ptr.raw(),
+            control_impl: control_impl_ptr.raw(),
+            manager_impl: manager_impl_ptr.raw(),
+        })
+        blood_slot_write(BLOOD_SLOT_GAMMA, state_ptr.raw())
+        let version = extension_protocol_version(EXT_PROTO_GAMMA)
+        let version = if version == 0u32 { 1u32 } else { version }
+        let iface = WlServerDirect.zwlr_gamma_control_manager_v1_interface().raw()
+        let _ = WlServerDirect.global_create(
+            display, iface, version.to_i32(), state_ptr.raw(),
+            GammaSymbols.manager_bind().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_gamma_teardown")
+pub fn gamma_teardown_host(_host: u64) {
+    provide { BloodGlobals, WlHeap, std.Unsafe } {
+        let raw = gamma_state_raw()
+        if raw != 0u64 {
+            let ptr = std.ffi.MutPtr.from_raw<GammaHostState>(raw)
+            let state = ptr.read()
+            wl_free_raw(state.table)
+            wl_free_raw(state.control_impl)
+            wl_free_raw(state.manager_impl)
+            wl_free_raw(raw)
+            blood_slot_write(BLOOD_SLOT_GAMMA, 0u64)
+        }
+        output_registry_reset()
+    }
+}
+
+fn gamma_query_host(handle: u64) -> u64 needs { GammaCHost, BloodGlobals, std.Unsafe } {
+    let h = GammaCHost.host_of(handle)
+    if h == 0u64 { return 0u64 }
+    let raw = gamma_state_raw()
+    if raw == 0u64 { return 0u64 }
+    let state = std.ffi.MutPtr.from_raw<GammaHostState>(raw).read()
+    if state.ready == 0u32 || state.host != h { return 0u64 }
+    raw
+}
+
+@c_fn("wmwl_gamma_active")
+pub fn gamma_active_host(handle: u64) -> i32 {
+    provide { GammaCHost, BloodGlobals, std.Unsafe } {
+        let raw = gamma_query_host(handle)
+        if raw == 0u64 { return 0i32 }
+        let state = std.ffi.MutPtr.from_raw<GammaHostState>(raw).read()
+        if state.control.phase == GAMMA_PHASE_ACTIVE { 1i32 } else { 0i32 }
+    }
+}
+
+@c_fn("wmwl_gamma_generation")
+pub fn gamma_generation_query_host(handle: u64) -> i32 {
+    provide { GammaCHost, BloodGlobals, std.Unsafe } {
+        let raw = gamma_query_host(handle)
+        if raw == 0u64 { return -1i32 }
+        let state = std.ffi.MutPtr.from_raw<GammaHostState>(raw).read()
+        state.ramp.generation.to_i32()
+    }
+}
+
+@c_fn("wmwl_gamma_table")
+pub fn gamma_table_query_host(handle: u64, mut out: [u16]) -> i32 {
+    provide { GammaCHost, BloodGlobals, std.Unsafe } {
+        if out.len() < GAMMA_TABLE_COUNT { return -1i32 }
+        let raw = gamma_query_host(handle)
+        if raw == 0u64 { return -1i32 }
+        let state = std.ffi.MutPtr.from_raw<GammaHostState>(raw).read()
+        if state.table == 0u64 { return -1i32 }
+        gamma_table_copy_to(state.table, mut out)
+        GAMMA_TABLE_COUNT.to_i32()
+    }
+}
+
+@c_fn("gamma_table_current")
+pub fn gamma_table_current_host(host: u64) -> Option<std.ffi.Ptr<u16>> {
+    provide { BloodGlobals, std.Unsafe } {
+        let raw = gamma_state_raw()
+        if raw == 0u64 { return Option<std.ffi.Ptr<u16>>.None }
+        let state = std.ffi.MutPtr.from_raw<GammaHostState>(raw).read()
+        if state.ready == 0u32 || state.host != host ||
+            state.control.phase != GAMMA_PHASE_ACTIVE || state.table == 0u64 {
+            return Option<std.ffi.Ptr<u16>>.None
+        }
+        Option<std.ffi.Ptr<u16>>.Some(std.ffi.Ptr.from_raw<u16>(state.table))
+    }
+}
+
+@c_fn("gamma_generation")
+pub fn gamma_generation_render_host(host: u64) -> u32 {
+    provide { BloodGlobals, std.Unsafe } {
+        let raw = gamma_state_raw()
+        if raw == 0u64 { return 0u32 }
+        let state = std.ffi.MutPtr.from_raw<GammaHostState>(raw).read()
+        if state.ready == 0u32 || state.host != host { return 0u32 }
+        state.ramp.generation
+    }
+}

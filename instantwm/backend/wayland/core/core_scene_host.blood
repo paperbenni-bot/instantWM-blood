@@ -1,0 +1,606 @@
+namespace instantwm
+
+// Core host lookups, scene hit testing and scene snapshot helpers (shared state/helpers live in core_host.blood).
+
+// ---------------------------------------------------------------------------
+// Lookups and scene hit testing
+// ---------------------------------------------------------------------------
+
+fn core_surface_by_id_impl(h: u64, id: u32) -> u64 needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    if h == 0u64 || id == 0u32 { return 0u64 }
+    let head = hostfield_addr_WmwlHost_surfaces(h)
+    let link_off = hostfield_addr_WmwlSurface_link(0u64)
+    let link = core_list_first(head)
+    while link != head && link != 0u64 {
+        let s = link - link_off
+        if core_u32(hostfield_get_WmwlSurface_id(s)) == id { return s }
+        link = core_list_next(link)
+    }
+    0u64
+}
+
+fn core_bar_by_id_impl(h: u64, id: u32) -> u64 needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    if h == 0u64 { return 0u64 }
+    let count = core_i32(hostfield_get_WmwlHost_bar_count(h))
+    let bars = hostfield_addr_WmwlHost_bars(h)
+    let bar_size = hostfield_size_WmwlBar()
+    let i: i32 = 0i32
+    while i < count {
+        let b = bars + i.to_u64() * bar_size
+        if core_u32(hostfield_get_WmwlBar_id(b)) == id && id != 0u32 {
+            return b
+        }
+        i += 1i32
+    }
+    0u64
+}
+
+fn core_surface_client_impl(s: u64) -> u64 needs {
+    HostFieldAccessors, WlServerDirect, std.Unsafe,
+} {
+    if s == 0u64 { return 0u64 }
+    let res = hostfield_get_WmwlSurface_resource(s)
+    if res == 0u64 { return 0u64 }
+    WlServerDirect.resource_get_client(wire_resource_of(res))
+}
+
+fn core_scene_mapped_bits(s: u64) -> u32 needs { HostFieldAccessors } {
+    let bits: u32 = 0u32
+    if hostfield_get_WmwlSurface_wm_mapped(s).to_u32() != 0u32 {
+        bits = bits | WM_SCENE_MAPPED_WM
+    }
+    if hostfield_get_WmwlSurface_layer_mapped(s).to_u32() != 0u32 {
+        bits = bits | WM_SCENE_MAPPED_LAYER
+    }
+    if hostfield_get_WmwlSurface_buffer(s) != 0u64 {
+        bits = bits | WM_SCENE_HAS_BUFFER
+    }
+    bits
+}
+
+fn core_bar_at_point_impl(h: u64, x: i32, y: i32) -> u64 needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    let count_raw = core_i32(hostfield_get_WmwlHost_bar_count(h))
+    if count_raw <= 0i32 { return 0u64 }
+    let count = if count_raw > CORE_MAX_BARS { CORE_MAX_BARS } else { count_raw }
+    let items: [WmwlSceneItem; 16] = [
+        WmwlSceneItem.zero(), WmwlSceneItem.zero(), WmwlSceneItem.zero(),
+        WmwlSceneItem.zero(), WmwlSceneItem.zero(), WmwlSceneItem.zero(),
+        WmwlSceneItem.zero(), WmwlSceneItem.zero(), WmwlSceneItem.zero(),
+        WmwlSceneItem.zero(), WmwlSceneItem.zero(), WmwlSceneItem.zero(),
+        WmwlSceneItem.zero(), WmwlSceneItem.zero(), WmwlSceneItem.zero(),
+        WmwlSceneItem.zero(),
+    ]
+    let bars = hostfield_addr_WmwlHost_bars(h)
+    let bar_size = hostfield_size_WmwlBar()
+    let i: i32 = 0i32
+    while i < count {
+        let b = bars + i.to_u64() * bar_size
+        let it = items[i.to_u64()]
+        it.id = core_u32(hostfield_get_WmwlBar_id(b))
+        it.kind = WM_SCENE_BAR
+        it.order = i.to_u32()
+        it.sx = core_i32(hostfield_get_WmwlBar_x(b))
+        it.sy = core_i32(hostfield_get_WmwlBar_y(b))
+        it.sw = core_i32(hostfield_get_WmwlBar_w(b))
+        it.sh = core_i32(hostfield_get_WmwlBar_h(b))
+        items[i.to_u64()] = it
+        i += 1i32
+    }
+    let idx = scene_bar_pick(items, count.to_u64(), x, y)
+    if idx < 0i64 { return 0u64 }
+    bars + idx.to_u64() * bar_size
+}
+
+// The displayed clip and border follow the animated frame. The actual
+// buffer origin (sx, sy) and requested size (sw, sh) can both differ.
+fn core_surface_frame(s: u64) -> Rect needs { HostFieldAccessors } {
+    let w = core_i32(hostfield_get_WmwlSurface_resize_frame_w(s))
+    if w > 0 {
+        let h = core_i32(hostfield_get_WmwlSurface_resize_frame_h(s))
+        return Rect {
+            x: core_i32(hostfield_get_WmwlSurface_resize_right(s)) - w,
+            y: core_i32(hostfield_get_WmwlSurface_resize_bottom(s)) - h,
+            w, h,
+        }
+    }
+    Rect {
+        x: core_i32(hostfield_get_WmwlSurface_sx(s)),
+        y: core_i32(hostfield_get_WmwlSurface_sy(s)),
+        w: core_i32(hostfield_get_WmwlSurface_sw(s)),
+        h: core_i32(hostfield_get_WmwlSurface_sh(s)),
+    }
+}
+
+fn core_surface_visible_at(s: u64, x: i32, y: i32) -> bool needs { HostFieldAccessors } {
+    let frame = core_surface_frame(s)
+    scene_surface_visible_fields(
+        core_u32(hostfield_get_WmwlSurface_role(s)),
+        core_scene_mapped_bits(s),
+        frame.x,
+        frame.y,
+        frame.w,
+        frame.h,
+        core_i32(hostfield_get_WmwlSurface_bw(s)),
+        core_i32(hostfield_get_WmwlSurface_bh(s)),
+        x, y,
+    )
+}
+
+pub fn core_surface_tree_root_ready(s: u64) -> bool needs { HostFieldAccessors } {
+    if s == 0u64 { return false }
+    scene_root_ready(
+        core_u32(hostfield_get_WmwlSurface_role(s)),
+        core_scene_mapped_bits(s),
+    )
+}
+
+fn core_surface_tree_hit_at(
+    h: u64, s: u64, ox: i32, oy: i32,
+    clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32,
+    x: i32, y: i32, skip_drag_target: bool,
+) -> u64 needs {
+    HostFieldAccessors, CoreHostBridge, std.Unsafe,
+} {
+    if s == 0u64 || hostfield_get_WmwlSurface_buffer(s) == 0u64 ||
+        clip_w <= 0i32 || clip_h <= 0i32 { return 0u64 }
+    if x < clip_x || y < clip_y ||
+        x.to_i64() >= clip_x.to_i64() + clip_w.to_i64() ||
+        y.to_i64() >= clip_y.to_i64() + clip_h.to_i64() { return 0u64 }
+    let head = hostfield_addr_WmwlSurface_subsurfaces(s)
+    let link_off = hostfield_addr_WmwlSurface_link_sub(0u64)
+    let count: i32 = 0i32
+    let link0 = core_list_first(head)
+    let mut_link = link0
+    while mut_link != head && mut_link != 0u64 {
+        count += 1i32
+        mut_link = core_list_next(mut_link)
+    }
+    let below_raw = core_i32(hostfield_get_WmwlSurface_sub_parent_below(s))
+    let below = if below_raw < 0i32 { 0i32 } else { below_raw }
+    let below_clamped = if below > count { count } else { below }
+    let mut_idx = count
+    let mut_link2 = core_list_prev(head)
+    while true {
+        if mut_idx == below_clamped {
+            let role = core_u32(hostfield_get_WmwlSurface_role(s))
+            let parent = hostfield_get_WmwlSurface_parent(s)
+            if role == CORE_WM_ROLE_SUBSURFACE && parent != 0u64 {
+                let lx = x.to_i64() - ox.to_i64()
+                let ly = y.to_i64() - oy.to_i64()
+                let w_box = HostI32Box { value: 1i32 }
+                let ht_box = HostI32Box { value: 1i32 }
+                CoreHostBridge.surface_render_size(s, mut w_box, mut ht_box)
+                if lx >= 0i64 && lx < w_box.value.to_i64() &&
+                    ly >= 0i64 && ly < ht_box.value.to_i64() &&
+                    CoreHostBridge.surface_accepts_input_local(
+                        s, lx.to_i32(), ly.to_i32(),
+                    ) != 0i32 {
+                    return s
+                }
+            } else {
+                if core_surface_visible_at(s, x, y) &&
+                    CoreHostBridge.surface_accepts_input(s, x, y) != 0i32 {
+                    return s
+                }
+            }
+        }
+        if mut_idx == 0i32 { break }
+        let child = mut_link2 - link_off
+        mut_link2 = core_list_prev(mut_link2)
+        mut_idx -= 1i32
+        if hostfield_get_WmwlSurface_buffer(child) == 0u64 { continue }
+        let cox = CoreHostBridge.layer_clamp_coord(
+            ox.to_i64() + core_i32(hostfield_get_WmwlSurface_sub_x(child)).to_i64(),
+        )
+        let coy = CoreHostBridge.layer_clamp_coord(
+            oy.to_i64() + core_i32(hostfield_get_WmwlSurface_sub_y(child)).to_i64(),
+        )
+        hostfield_set_WmwlSurface_sx(child, host_i32_bits(cox))
+        hostfield_set_WmwlSurface_sy(child, host_i32_bits(coy))
+        let hit = core_surface_tree_hit_at(
+            h, child, cox, coy, clip_x, clip_y, clip_w, clip_h,
+            x, y, skip_drag_target,
+        )
+        if hit != 0u64 { return hit }
+    }
+    0u64
+}
+
+fn core_surface_tree_hit_root(
+    h: u64, s: u64, x: i32, y: i32, skip_drag_target: bool,
+) -> u64 needs {
+    HostFieldAccessors, CoreHostBridge, std.Unsafe,
+} {
+    if !core_surface_tree_root_ready(s) { return 0u64 }
+    if skip_drag_target &&
+        CoreHostBridge.toplevel_drag_surface_excluded(h, s) != 0i32 {
+        return 0u64
+    }
+    let ox_box = HostI32Box { value: 0i32 }
+    let oy_box = HostI32Box { value: 0i32 }
+    CoreHostBridge.surface_origin(s, mut ox_box, mut oy_box)
+    let frame = core_surface_frame(s)
+    let sw = frame.w
+    let sh = frame.h
+    let mut_cw = if sw > 0i32 { sw } else { core_i32(hostfield_get_WmwlSurface_bw(s)) }
+    let mut_ch = if sh > 0i32 { sh } else { core_i32(hostfield_get_WmwlSurface_bh(s)) }
+    if sw <= 0i32 || sh <= 0i32 {
+        let rw_box = HostI32Box { value: 1i32 }
+        let rh_box = HostI32Box { value: 1i32 }
+        CoreHostBridge.surface_render_size(s, mut rw_box, mut rh_box)
+        if sw <= 0i32 { mut_cw = rw_box.value }
+        if sh <= 0i32 { mut_ch = rh_box.value }
+    }
+    let sx = frame.x
+    let sy = frame.y
+    core_surface_tree_hit_at(
+        h, s, ox_box.value, oy_box.value, sx, sy, mut_cw, mut_ch,
+        x, y, skip_drag_target,
+    )
+}
+
+fn core_scene_content_at(
+    h: u64, s: u64, x: i32, y: i32, query: u32,
+) -> u64 needs {
+    HostFieldAccessors, CoreHostBridge, std.Unsafe,
+} {
+    if query == CORE_QUERY_BORDER {
+        if core_surface_visible_at(s, x, y) { s } else { 0u64 }
+    } else {
+        core_surface_tree_hit_root(h, s, x, y, query == CORE_QUERY_DRAG)
+    }
+}
+
+fn core_surface_at_filtered(h: u64, x: i32, y: i32, query: u32) -> u64 needs {
+    HostFieldAccessors, CoreHostBridge, std.Unsafe,
+} {
+    if h == 0u64 { return 0u64 }
+    if core_bar_at_point_impl(h, x, y) != 0u64 { return 0u64 }
+    let mut_step: u32 = 0u32
+    while true {
+        let band = scene_band_step(mut_step)
+        mut_step += 1u32
+        if band == CORE_SCENE_BAND_NONE { break }
+        let kind = band & CORE_SCENE_BAND_KIND_MASK
+        let layer = (band >> CORE_SCENE_BAND_LAYER_SHIFT) & CORE_SCENE_BAND_LAYER_MASK
+        let reverse = (band & CORE_SCENE_BAND_REVERSE) != 0u32
+        if kind == CORE_SCENE_BAND_LAYER {
+            if layer >= 4u32 { continue }
+            let head = hostfield_addr_WmwlHost_layers(h) + layer.to_u64() * 16u64
+            let link_off = hostfield_addr_WmwlSurface_link_layer(0u64)
+            if reverse {
+                let mut_link = core_list_prev(head)
+                while mut_link != head && mut_link != 0u64 {
+                    let s = mut_link - link_off
+                    let hit = core_scene_content_at(h, s, x, y, query)
+                    if hit != 0u64 {
+                        return if query == CORE_QUERY_BORDER { 0u64 } else { hit }
+                    }
+                    mut_link = core_list_prev(mut_link)
+                }
+            } else {
+                let mut_link = core_list_first(head)
+                while mut_link != head && mut_link != 0u64 {
+                    let s = mut_link - link_off
+                    let hit = core_scene_content_at(h, s, x, y, query)
+                    if hit != 0u64 {
+                        return if query == CORE_QUERY_BORDER { 0u64 } else { hit }
+                    }
+                    mut_link = core_list_next(mut_link)
+                }
+            }
+        } else if kind == CORE_SCENE_BAND_POPUP {
+            let head = hostfield_addr_WmwlHost_popups(h)
+            let link_off = hostfield_addr_WmwlSurface_link_popup(0u64)
+            if reverse {
+                let mut_link = core_list_prev(head)
+                while mut_link != head && mut_link != 0u64 {
+                    let s = mut_link - link_off
+                    let hit = core_scene_content_at(h, s, x, y, query)
+                    if hit != 0u64 {
+                        return if query == CORE_QUERY_BORDER { 0u64 } else { hit }
+                    }
+                    mut_link = core_list_prev(mut_link)
+                }
+            } else {
+                let mut_link = core_list_first(head)
+                while mut_link != head && mut_link != 0u64 {
+                    let s = mut_link - link_off
+                    let hit = core_scene_content_at(h, s, x, y, query)
+                    if hit != 0u64 {
+                        return if query == CORE_QUERY_BORDER { 0u64 } else { hit }
+                    }
+                    mut_link = core_list_next(mut_link)
+                }
+            }
+        } else if kind == CORE_SCENE_BAND_STACK {
+            let head = hostfield_addr_WmwlHost_stack(h)
+            let link_off = hostfield_addr_WmwlSurface_link_stack(0u64)
+            if reverse {
+                let mut_link = core_list_prev(head)
+                while mut_link != head && mut_link != 0u64 {
+                    let s = mut_link - link_off
+                    let hit = core_scene_content_at(h, s, x, y, query)
+                    if hit != 0u64 {
+                        return if query == CORE_QUERY_BORDER { 0u64 } else { hit }
+                    }
+                    mut_link = core_list_prev(mut_link)
+                }
+            } else {
+                let mut_link = core_list_first(head)
+                while mut_link != head && mut_link != 0u64 {
+                    let s = mut_link - link_off
+                    let hit = core_scene_content_at(h, s, x, y, query)
+                    if hit != 0u64 {
+                        return if query == CORE_QUERY_BORDER { 0u64 } else { hit }
+                    }
+                    if query == CORE_QUERY_BORDER && core_stack_border_ring_contains(s, x, y) {
+                        return s
+                    }
+                    mut_link = core_list_next(mut_link)
+                }
+            }
+        }
+    }
+    0u64
+}
+
+/// Stack-band border ring test, matching core_surface_at_filtered's
+/// CORE_QUERY_BORDER ring branch.
+fn core_stack_border_ring_contains(s: u64, x: i32, y: i32) -> bool needs { HostFieldAccessors } {
+    if hostfield_get_WmwlSurface_wm_mapped(s).to_u32() == 0u32 { return false }
+    if hostfield_get_WmwlSurface_buffer(s) == 0u64 { return false }
+    let border = core_i32(hostfield_get_WmwlSurface_border_w(s)).to_i64()
+    if border <= 0i64 { return false }
+    let frame = core_surface_frame(s)
+    let dx = x.to_i64() - frame.x.to_i64()
+    let dy = y.to_i64() - frame.y.to_i64()
+    let sw = frame.w
+    let sh = frame.h
+    let width = if sw > 0i32 { sw } else {
+        core_i32(hostfield_get_WmwlSurface_bw(s))
+    }
+    let height = if sh > 0i32 { sh } else {
+        core_i32(hostfield_get_WmwlSurface_bh(s))
+    }
+    dx >= -border && dx < width.to_i64() + border &&
+        dy >= -border && dy < height.to_i64() + border
+}
+
+/// One scene walk for the pointer path: returns (border_ring_surface,
+/// pointer_surface, window_id). `window_id` is the bar id under the point or
+/// the root surface id of the pointer surface, matching window_at. When a
+/// border ring is hit, `pointer_surface` stays 0: the ring routes pointer
+/// input to the WM, and callers use the ring surface as the hover window.
+/// This replaces the separate border-ring and window_at walks done for every
+/// pointer motion and button press.
+pub fn core_pointer_scene_hit(h: u64, x: i32, y: i32) -> (u64, u64, u32) needs {
+    HostFieldAccessors, CoreHostBridge, std.Unsafe,
+} {
+    if h == 0u64 { return (0u64, 0u64, 0u32) }
+    let bar = core_bar_at_point_impl(h, x, y)
+    if bar != 0u64 { return (0u64, 0u64, core_u32(hostfield_get_WmwlBar_id(bar))) }
+    let hit: u64 = 0u64
+    let ring: u64 = 0u64
+    let border_blocked = false
+    let mut_step: u32 = 0u32
+    while true {
+        if hit != 0u64 && border_blocked { break }
+        let band = scene_band_step(mut_step)
+        mut_step += 1u32
+        if band == CORE_SCENE_BAND_NONE { break }
+        let kind = band & CORE_SCENE_BAND_KIND_MASK
+        let layer = (band >> CORE_SCENE_BAND_LAYER_SHIFT) & CORE_SCENE_BAND_LAYER_MASK
+        let reverse = (band & CORE_SCENE_BAND_REVERSE) != 0u32
+        if kind == CORE_SCENE_BAND_LAYER {
+            if layer >= 4u32 { continue }
+            let head = hostfield_addr_WmwlHost_layers(h) + layer.to_u64() * 16u64
+            let link_off = hostfield_addr_WmwlSurface_link_layer(0u64)
+            let mut_link = if reverse { core_list_prev(head) } else { core_list_first(head) }
+            while mut_link != head && mut_link != 0u64 {
+                let s = mut_link - link_off
+                if !border_blocked && core_surface_visible_at(s, x, y) {
+                    border_blocked = true
+                }
+                if hit == 0u64 {
+                    let sub = core_surface_tree_hit_root(h, s, x, y, false)
+                    if sub != 0u64 { hit = sub }
+                }
+                if hit != 0u64 && border_blocked { break }
+                mut_link = if reverse { core_list_prev(mut_link) } else { core_list_next(mut_link) }
+            }
+            if hit != 0u64 && border_blocked { break }
+        } else if kind == CORE_SCENE_BAND_POPUP {
+            let head = hostfield_addr_WmwlHost_popups(h)
+            let link_off = hostfield_addr_WmwlSurface_link_popup(0u64)
+            let mut_link = if reverse { core_list_prev(head) } else { core_list_first(head) }
+            while mut_link != head && mut_link != 0u64 {
+                let s = mut_link - link_off
+                if !border_blocked && core_surface_visible_at(s, x, y) {
+                    border_blocked = true
+                }
+                if hit == 0u64 {
+                    let sub = core_surface_tree_hit_root(h, s, x, y, false)
+                    if sub != 0u64 { hit = sub }
+                }
+                if hit != 0u64 && border_blocked { break }
+                mut_link = if reverse { core_list_prev(mut_link) } else { core_list_next(mut_link) }
+            }
+            if hit != 0u64 && border_blocked { break }
+        } else if kind == CORE_SCENE_BAND_STACK {
+            let head = hostfield_addr_WmwlHost_stack(h)
+            let link_off = hostfield_addr_WmwlSurface_link_stack(0u64)
+            let mut_link = if reverse { core_list_prev(head) } else { core_list_first(head) }
+            while mut_link != head && mut_link != 0u64 {
+                let s = mut_link - link_off
+                if hit == 0u64 {
+                    let sub = core_surface_tree_hit_root(h, s, x, y, false)
+                    if sub != 0u64 { hit = sub }
+                }
+                if ring == 0u64 && !border_blocked {
+                    if core_surface_visible_at(s, x, y) {
+                        border_blocked = true
+                    } else if core_stack_border_ring_contains(s, x, y) {
+                        ring = s
+                        break
+                    }
+                }
+                if hit != 0u64 && border_blocked { break }
+                mut_link = if reverse { core_list_prev(mut_link) } else { core_list_next(mut_link) }
+            }
+            if ring != 0u64 || hit != 0u64 { break }
+        }
+    }
+    if ring != 0u64 { return (ring, 0u64, 0u32) }
+    let wid: u32 = 0u32
+    if hit != 0u64 {
+        let root = CoreHostBridge.surface_root(hit)
+        if root != 0u64 { wid = core_u32(hostfield_get_WmwlSurface_id(root)) }
+    }
+    (0u64, hit, wid)
+}
+
+fn core_window_at_impl(h: u64, x: i32, y: i32) -> u32 needs {
+    HostFieldAccessors, CoreHostBridge, std.Unsafe,
+} {
+    if h == 0u64 { return 0u32 }
+    let b = core_bar_at_point_impl(h, x, y)
+    if b != 0u64 { return core_u32(hostfield_get_WmwlBar_id(b)) }
+    let s = CoreHostBridge.surface_root(
+        core_surface_at_filtered(h, x, y, CORE_QUERY_POINTER),
+    )
+    if s != 0u64 { core_u32(hostfield_get_WmwlSurface_id(s)) } else { 0u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Scene snapshot
+// ---------------------------------------------------------------------------
+
+fn core_scene_item_zero(addr: u64) needs {
+    HostFieldAccessors, CoreHostLibc, std.Unsafe,
+} {
+    core_zero_bytes(addr, hostfield_size_WmwlSceneItem())
+}
+
+fn core_scene_item_set(
+    addr: u64, id: u32, kind: u32, layer: u32, order: u32,
+    role: u32, mapped: u32,
+    sx: i32, sy: i32, sw: i32, sh: i32, bw: i32, bh: i32,
+) needs { HostFieldAccessors } {
+    hostfield_set_WmwlSceneItem_id(addr, id.to_u64())
+    hostfield_set_WmwlSceneItem_kind(addr, kind.to_u64())
+    hostfield_set_WmwlSceneItem_layer(addr, layer.to_u64())
+    hostfield_set_WmwlSceneItem_order(addr, order.to_u64())
+    hostfield_set_WmwlSceneItem_role(addr, role.to_u64())
+    hostfield_set_WmwlSceneItem_mapped(addr, mapped.to_u64())
+    hostfield_set_WmwlSceneItem_sx(addr, host_i32_bits(sx))
+    hostfield_set_WmwlSceneItem_sy(addr, host_i32_bits(sy))
+    hostfield_set_WmwlSceneItem_sw(addr, host_i32_bits(sw))
+    hostfield_set_WmwlSceneItem_sh(addr, host_i32_bits(sh))
+    hostfield_set_WmwlSceneItem_bw(addr, host_i32_bits(bw))
+    hostfield_set_WmwlSceneItem_bh(addr, host_i32_bits(bh))
+}
+
+fn core_scene_item_surface(
+    addr: u64, s: u64, kind: u32, layer: u32, order: u32,
+) needs { HostFieldAccessors, CoreHostLibc, std.Unsafe } {
+    let frame = core_surface_frame(s)
+    core_scene_item_zero(addr)
+    core_scene_item_set(
+        addr,
+        core_u32(hostfield_get_WmwlSurface_id(s)),
+        kind, layer, order,
+        core_u32(hostfield_get_WmwlSurface_role(s)),
+        core_scene_mapped_bits(s),
+        frame.x,
+        frame.y,
+        frame.w,
+        frame.h,
+        core_i32(hostfield_get_WmwlSurface_bw(s)),
+        core_i32(hostfield_get_WmwlSurface_bh(s)),
+    )
+}
+
+fn core_scene_snapshot_impl(handle: u64, out: u64, out_len: u64) -> u32 needs {
+    BloodGlobals, HostFieldAccessors, CoreHostLibc, std.Unsafe,
+} {
+    let h = core_host_of_impl(handle)
+    if h == 0u64 || out == 0u64 || out_len == 0u64 { return 0u32 }
+    let item_size = hostfield_size_WmwlSceneItem()
+    let n: u32 = 0u32
+    let bar_count = core_i32(hostfield_get_WmwlHost_bar_count(h))
+    let bars = hostfield_addr_WmwlHost_bars(h)
+    let bar_size = hostfield_size_WmwlBar()
+    let i: i32 = 0i32
+    while i < bar_count && n.to_u64() < out_len {
+        let b = bars + i.to_u64() * bar_size
+        let it = out + n.to_u64() * item_size
+        core_scene_item_zero(it)
+        hostfield_set_WmwlSceneItem_id(it, hostfield_get_WmwlBar_id(b))
+        hostfield_set_WmwlSceneItem_kind(it, WM_SCENE_BAR.to_u64())
+        hostfield_set_WmwlSceneItem_order(it, i.to_u64())
+        hostfield_set_WmwlSceneItem_sx(it, hostfield_get_WmwlBar_x(b))
+        hostfield_set_WmwlSceneItem_sy(it, hostfield_get_WmwlBar_y(b))
+        hostfield_set_WmwlSceneItem_sw(it, hostfield_get_WmwlBar_w(b))
+        hostfield_set_WmwlSceneItem_sh(it, hostfield_get_WmwlBar_h(b))
+        n += 1u32
+        i += 1i32
+    }
+    let l: u64 = 0u64
+    while l < 4u64 && n.to_u64() < out_len {
+        let head = hostfield_addr_WmwlHost_layers(h) + l * 16u64
+        let link_off = hostfield_addr_WmwlSurface_link_layer(0u64)
+        let mut_order: u32 = 0u32
+        let mut_link = core_list_first(head)
+        while mut_link != head && mut_link != 0u64 && n.to_u64() < out_len {
+            let s = mut_link - link_off
+            core_scene_item_surface(
+                out + n.to_u64() * item_size, s, WM_SCENE_LAYER,
+                l.to_u32(), mut_order,
+            )
+            n += 1u32
+            mut_order += 1u32
+            mut_link = core_list_next(mut_link)
+        }
+        l += 1u64
+    }
+    if n.to_u64() < out_len {
+        let head = hostfield_addr_WmwlHost_stack(h)
+        let link_off = hostfield_addr_WmwlSurface_link_stack(0u64)
+        let mut_order: u32 = 0u32
+        let mut_link = core_list_first(head)
+        while mut_link != head && mut_link != 0u64 && n.to_u64() < out_len {
+            let s = mut_link - link_off
+            core_scene_item_surface(
+                out + n.to_u64() * item_size, s, WM_SCENE_TOPLEVEL,
+                0u32, mut_order,
+            )
+            n += 1u32
+            mut_order += 1u32
+            mut_link = core_list_next(mut_link)
+        }
+    }
+    if n.to_u64() < out_len {
+        let head = hostfield_addr_WmwlHost_popups(h)
+        let link_off = hostfield_addr_WmwlSurface_link_popup(0u64)
+        let mut_order: u32 = 0u32
+        let mut_link = core_list_first(head)
+        while mut_link != head && mut_link != 0u64 && n.to_u64() < out_len {
+            let s = mut_link - link_off
+            core_scene_item_surface(
+                out + n.to_u64() * item_size, s, WM_SCENE_POPUP,
+                0u32, mut_order,
+            )
+            n += 1u32
+            mut_order += 1u32
+            mut_link = core_list_next(mut_link)
+        }
+    }
+    n
+}

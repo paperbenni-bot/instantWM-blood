@@ -1,0 +1,213 @@
+namespace instantwm
+
+// wlr-gamma-control ownership and table validation. wl_resource references
+// are borrowed during dispatch. backend/wayland/output/gamma_host.blood owns the C-allocated
+// table memory and live output validation; this module owns the shared
+// single-control slot, ramp generation and decides grant, reject, publish,
+// invalid-read and identity-restore transitions. The finite model and policy
+// tests live in backend/wayland/output/gamma_tests.blood.
+
+pub const GAMMA_RAMP_SIZE: u32 = 256u32
+pub const GAMMA_TABLE_COUNT: u64 = 768u64
+pub const GAMMA_TABLE_SIZE: u64 = 1536u64
+
+pub const GAMMA_PHASE_FREE: u32 = 0u32
+pub const GAMMA_PHASE_OWNED: u32 = 1u32
+pub const GAMMA_PHASE_ACTIVE: u32 = 2u32
+
+pub const GAMMA_ACT_NONE: u32 = 0u32
+pub const GAMMA_ACT_REJECT: u32 = 1u32
+pub const GAMMA_ACT_GRANT: u32 = 2u32
+pub const GAMMA_ACT_SEND_SIZE: u32 = 4u32
+pub const GAMMA_ACT_PUBLISH: u32 = 8u32
+pub const GAMMA_ACT_INVALID: u32 = 16u32
+pub const GAMMA_ACT_RESTORE: u32 = 32u32
+
+// Mirrors the control field of GammaHostState in backend/wayland/output/gamma_host.blood. The owner
+// token is an opaque resource identity; 0 means the control slot is free.
+// Layout: 16 bytes (owner u64 at 0, phase u32 at 8, pad u32 at 12).
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct GammaControlState {
+    pub owner: u64,
+    pub phase: u32,
+    pub pad: u32,
+}
+
+pub fn GammaControlState.empty() -> GammaControlState {
+    GammaControlState { owner: 0u64, phase: GAMMA_PHASE_FREE, pad: 0u32 }
+}
+
+// Host ramp publication/restoration policy. backend/wayland/output/gamma_host.blood owns the 3x256
+// table memory and GL upload; this transition owns generation bumps and
+// decides when to copy a complete ramp, refill the identity ramp and mark the
+// host dirty. An invalid publish length leaves the ramp and generation
+// untouched.
+pub const GAMMA_RAMP_EV_INIT: u32 = 1u32
+pub const GAMMA_RAMP_EV_PUBLISH: u32 = 2u32
+pub const GAMMA_RAMP_EV_RESTORE: u32 = 3u32
+
+pub const GAMMA_RAMP_ACT_NONE: u32 = 0u32
+pub const GAMMA_RAMP_ACT_FILL_IDENTITY: u32 = 1u32
+pub const GAMMA_RAMP_ACT_COPY_TABLE: u32 = 2u32
+pub const GAMMA_RAMP_ACT_MARK_DIRTY: u32 = 4u32
+
+// Layout: 8 bytes (generation u32 at 0, pad u32 at 4).
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct GammaRampState {
+    pub generation: u32,
+    pub pad: u32,
+}
+
+pub fn GammaRampState.empty() -> GammaRampState {
+    GammaRampState { generation: 0u32, pad: 0u32 }
+}
+
+// One u16 entry of the identity ramp: each of the three 256-entry channels is
+// (i * 257), matching the original 16-bit full-scale identity table.
+pub fn gamma_identity_value(index: u64) -> u16 {
+    ((index % GAMMA_RAMP_SIZE.to_u64()) * 257u64).to_u16()
+}
+
+pub fn gamma_ramp_transition(
+    state: GammaRampState, event: u32, len: u64,
+) -> (GammaRampState, u32) {
+    match event {
+        GAMMA_RAMP_EV_INIT => {
+            let next = state
+            next.generation = state.generation.wrapping_add(1u32)
+            (next, GAMMA_RAMP_ACT_FILL_IDENTITY)
+        },
+        GAMMA_RAMP_EV_PUBLISH => {
+            if len != GAMMA_TABLE_SIZE { return (state, GAMMA_RAMP_ACT_NONE) }
+            let next = state
+            next.generation = state.generation.wrapping_add(1u32)
+            (next, GAMMA_RAMP_ACT_COPY_TABLE | GAMMA_RAMP_ACT_MARK_DIRTY)
+        },
+        GAMMA_RAMP_EV_RESTORE => {
+            let next = state
+            next.generation = state.generation.wrapping_add(1u32)
+            (next, GAMMA_RAMP_ACT_FILL_IDENTITY | GAMMA_RAMP_ACT_MARK_DIRTY)
+        },
+        _ => (state, GAMMA_RAMP_ACT_NONE),
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum GammaEvent {
+    Request(u64, bool),
+    Publish(u64),
+    InvalidRead(u64),
+    Destroy(u64),
+}
+
+pub fn gamma_owns(state: GammaControlState, token: u64) -> bool {
+    token != 0u64 && state.phase != GAMMA_PHASE_FREE && state.owner == token
+}
+
+// The shared transition used by dispatch and the finite model. Actions are a
+// bit mask for the host side: a request is either granted with gamma_size or
+// rejected with failed; an invalid read posts invalid_gamma and ends the
+// owner's control; releasing an active owner restores the identity ramp once.
+pub fn gamma_transition(state: GammaControlState, event: GammaEvent) -> (GammaControlState, u32) {
+    match event {
+        .Request(token, output_valid) => {
+            if output_valid && token != 0u64 && state.phase == GAMMA_PHASE_FREE {
+                let next = GammaControlState {
+                    owner: token, phase: GAMMA_PHASE_OWNED, pad: 0u32,
+                }
+                (next, GAMMA_ACT_GRANT | GAMMA_ACT_SEND_SIZE)
+            } else {
+                (state, GAMMA_ACT_REJECT)
+            }
+        },
+        .Publish(token) => {
+            if gamma_owns(state, token) {
+                let next = GammaControlState {
+                    owner: token, phase: GAMMA_PHASE_ACTIVE, pad: 0u32,
+                }
+                (next, GAMMA_ACT_PUBLISH)
+            } else {
+                (state, GAMMA_ACT_NONE)
+            }
+        },
+        .InvalidRead(token) => {
+            if gamma_owns(state, token) {
+                let restore = if state.phase == GAMMA_PHASE_ACTIVE {
+                    GAMMA_ACT_RESTORE
+                } else {
+                    GAMMA_ACT_NONE
+                }
+                (GammaControlState.empty(), GAMMA_ACT_INVALID | restore)
+            } else {
+                (state, GAMMA_ACT_NONE)
+            }
+        },
+        .Destroy(token) => {
+            if gamma_owns(state, token) {
+                let restore = if state.phase == GAMMA_PHASE_ACTIVE {
+                    GAMMA_ACT_RESTORE
+                } else {
+                    GAMMA_ACT_NONE
+                }
+                (GammaControlState.empty(), restore)
+            } else {
+                (state, GAMMA_ACT_NONE)
+            }
+        },
+    }
+}
+
+// C-callable pure policy entry points kept for compatibility with the old
+// C host shims and policy tests. The live protocol callbacks in
+// backend/wayland/output/gamma_host.blood call gamma_transition/gamma_ramp_transition directly.
+@c_fn("wmwl_gamma_identity")
+pub fn gamma_identity_host(mut table: [u16]) {
+    let i = 0u64
+    while i < table.len() {
+        table[i] = gamma_identity_value(i)
+        i += 1u64
+    }
+}
+
+fn gamma_state_store(mut state: GammaControlState, next: GammaControlState) {
+    state.owner = next.owner
+    state.phase = next.phase
+    state.pad = next.pad
+}
+
+@c_fn("wmwl_gamma_reset")
+pub fn gamma_reset_host(mut state: GammaControlState) {
+    gamma_state_store(mut state, GammaControlState.empty())
+}
+
+fn gamma_ramp_store(mut state: GammaRampState, next: GammaRampState) {
+    state.generation = next.generation
+    state.pad = next.pad
+}
+
+@c_fn("wmwl_gamma_ramp_init")
+pub fn gamma_ramp_init_host(mut state: GammaRampState) -> u32 {
+    let (next, actions) = gamma_ramp_transition(
+        state, GAMMA_RAMP_EV_INIT, 0u64,
+    )
+    gamma_ramp_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_gamma_ramp_publish")
+pub fn gamma_ramp_publish_host(mut state: GammaRampState, len: u64) -> u32 {
+    let (next, actions) = gamma_ramp_transition(
+        state, GAMMA_RAMP_EV_PUBLISH, len,
+    )
+    gamma_ramp_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_gamma_ramp_restore")
+pub fn gamma_ramp_restore_host(mut state: GammaRampState) -> u32 {
+    let (next, actions) = gamma_ramp_transition(
+        state, GAMMA_RAMP_EV_RESTORE, 0u64,
+    )
+    gamma_ramp_store(mut state, next)
+    actions
+}

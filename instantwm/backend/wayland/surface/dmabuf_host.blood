@@ -1,0 +1,968 @@
+namespace instantwm
+
+// Split modules: `backend/wayland/surface/dmabuf_probe_host.blood`, `backend/wayland/surface/dmabuf_params_host.blood`, `backend/wayland/surface/dmabuf_syncobj_host.blood`, `backend/wayland/surface/dmabuf_wl_drm_host.blood`.
+
+// linux-dmabuf-v1, wl_drm and linux-drm-syncobj-v1 protocol/buffer host,
+// ported from old wayland_dmabuf.c to Blood with direct libwayland/libc/libdrm/
+// EGL/GL FFI. Shared policy transitions live in backend/wayland/surface/dmabuf_policy.blood;
+// this module owns live wl_resources, fds, DRM syncobj handles, EGLImages,
+// GL textures, ioctls, wire sends and legacy C host field updates.
+//
+// State and lifetime rules:
+// - BLOOD_SLOT_DMABUF holds one C-allocated DmabufHostState pointer
+//   (WlHeap.calloc, zeroed). It owns the seven static dispatch tables
+//   (feedback/params/dmabuf/wl_drm/timeline/syncobj-surface/syncobj-manager)
+//   and the EGL extension function pointers loaded through eglGetProcAddress.
+//   dmabuf_teardown frees every table and the state after wl_display_destroy
+//   and clears the slot.
+// - Per-params records (WmwlDmabufParams mirror), per-timeline records and
+//   WmwlBuffer records are C-allocated through WlHeap; resource destroy
+//   callbacks close owned fds and free records. Buffer records are the legacy
+//   C host buffers, inserted into host->buffers and freed by render.c as
+//   before.
+// - Legacy WmwlHost/WmwlSurface/WmwlBuffer fields are read/written through the
+//   generated field accessors; array fields use hostfield_addr_* and the
+//   documented C layout. WmwlSyncState is mirrored field-for-field below
+//   (88 bytes: DmabufSyncState 80-byte prefix + acquire_source u64 at 80).
+// - EGL extension entry points are stored in DmabufHostState and invoked via
+//   the @indirect DmabufIndirect service (the raw C function pointer is the
+//   first argument, ABI-equivalent to a direct C call). Core egl/gl symbols
+//   are linked directly; no handwritten C GL wrappers are used.
+// - All raw pointer casts, C-string accesses and manual struct loads/stores
+//   are confined to documented std.Unsafe helpers below.
+
+// ---------------------------------------------------------------------------
+// Constants and ABI mirrors
+// ---------------------------------------------------------------------------
+
+const DMABUF_VERSION_MASK: u32 = 255u32
+const DMABUF_HOST_LEGACY: u32 = 256u32
+const DMABUF_HOST_TIMELINE: u32 = 512u32
+
+const EGL_WIDTH: i32 = 0x3057i32
+const EGL_HEIGHT: i32 = 0x3056i32
+const EGL_EXTENSIONS: i32 = 0x3055i32
+const EGL_DEVICE_EXT: i32 = 0x322Ci32
+const EGL_DRM_DEVICE_FILE_EXT: i32 = 0x3233i32
+const EGL_DRM_RENDER_NODE_FILE_EXT: i32 = 0x3377i32
+const EGL_LINUX_DMA_BUF_EXT: u32 = 0x3270u32
+const EGL_LINUX_DRM_FOURCC_EXT: i32 = 0x3271i32
+const EGL_DMA_BUF_PLANE0_FD_EXT: i32 = 0x3272i32
+const EGL_DMA_BUF_PLANE1_FD_EXT: i32 = 0x3275i32
+const EGL_DMA_BUF_PLANE2_FD_EXT: i32 = 0x3278i32
+const EGL_DMA_BUF_PLANE3_FD_EXT: i32 = 0x3440i32
+const EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT: i32 = 0x3443i32
+const EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT: i32 = 0x3444i32
+const EGL_NONE: i32 = 0x3038i32
+
+const GL_TEXTURE_2D: u32 = 0x0DE1u32
+const GL_TEXTURE_MIN_FILTER: u32 = 0x2801u32
+const GL_TEXTURE_MAG_FILTER: u32 = 0x2800u32
+const GL_NEAREST: i32 = 0x2600i32
+const GL_TEXTURE_WRAP_S: u32 = 0x2802u32
+const GL_TEXTURE_WRAP_T: u32 = 0x2803u32
+const GL_CLAMP_TO_EDGE: i32 = 0x812Fi32
+
+const DRM_FORMAT_MOD_INVALID: u64 = 0x00FFFFFFFFFFFFFFu64
+const DRM_NODE_RENDER: i32 = 2i32
+const DRM_CAP_SYNCOBJ_TIMELINE: u64 = 0x14u64
+const DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL: u32 = 1u32
+
+const DMABUF_WM_BUF_DMABUF: u64 = 1u64
+
+const DMABUF_MFD_CLOEXEC: u32 = 1u32
+const DMABUF_O_RDWR: i32 = 2i32
+const DMABUF_F_DUPFD_CLOEXEC: i32 = 1030i32
+const DMABUF_PROT_READ_WRITE: i32 = 3i32
+const DMABUF_MAP_SHARED: i32 = 1i32
+
+// Protocol error/event values.
+const DMABUF_FEEDBACK_EV_DONE: u32 = 0u32
+const DMABUF_FEEDBACK_EV_FORMAT_TABLE: u32 = 1u32
+const DMABUF_FEEDBACK_EV_MAIN_DEVICE: u32 = 2u32
+const DMABUF_FEEDBACK_EV_TRANCHE_DONE: u32 = 3u32
+const DMABUF_FEEDBACK_EV_TRANCHE_TARGET_DEVICE: u32 = 4u32
+const DMABUF_FEEDBACK_EV_TRANCHE_FORMATS: u32 = 5u32
+const DMABUF_FEEDBACK_EV_TRANCHE_FLAGS: u32 = 6u32
+const DMABUF_FEEDBACK_TRANCHE_FLAGS_SCANOUT: u32 = 1u32
+
+const DMABUF_EV_FORMAT: u32 = 0u32
+const DMABUF_EV_MODIFIER: u32 = 1u32
+const DMABUF_PARAMS_EV_CREATED: u32 = 0u32
+const DMABUF_PARAMS_EV_FAILED: u32 = 1u32
+
+const DMABUF_ERR_ALREADY_USED: u32 = 0u32
+const DMABUF_ERR_PLANE_IDX: u32 = 1u32
+const DMABUF_ERR_PLANE_SET: u32 = 2u32
+const DMABUF_ERR_INCOMPLETE: u32 = 3u32
+const DMABUF_ERR_INVALID_FORMAT: u32 = 4u32
+const DMABUF_ERR_INVALID_DIMENSIONS: u32 = 5u32
+
+const WL_DRM_EV_DEVICE: u32 = 0u32
+const WL_DRM_EV_FORMAT: u32 = 1u32
+const WL_DRM_EV_AUTHENTICATED: u32 = 2u32
+const WL_DRM_EV_CAPABILITIES: u32 = 3u32
+const WL_DRM_CAPABILITY_PRIME: u32 = 1u32
+
+const SYNC_ERROR_SURFACE_EXISTS: u32 = 0u32
+const SYNC_ERROR_NO_BUFFER: u32 = 3u32
+const SYNC_ERROR_NO_ACQUIRE_POINT: u32 = 4u32
+const SYNC_RETRY_MS: i32 = 1i32
+
+@repr(C) @derive(std.Copy)
+pub struct DmabufI64Box {
+    pub value: i64,
+}
+
+// libdrm struct _drmDevice layout on 64-bit Linux (32 bytes).
+@repr(C) @derive(std.Copy)
+pub struct DmabufDrmDevice {
+    pub nodes: u64,
+    pub available_nodes: i32,
+    pub bustype: i32,
+    pub businfo: u64,
+    pub deviceinfo: u64,
+}
+
+// Mirrors WmwlSyncState from wayland_host.h. The modeled 80-byte prefix is
+// DmabufSyncState; syncobj_res doubles as the policy syncobj_token pointer
+// identity and acquire_source trails at offset 80.
+@repr(C) @derive(std.Copy)
+pub struct DmabufSyncMirror {
+    pub syncobj_res: u64,
+    pub acquire_point: u64,
+    pub release_point: u64,
+    pub pending_acquire_point: u64,
+    pub pending_release_point: u64,
+    pub acquire_handle: i32,
+    pub release_handle: i32,
+    pub pending_acquire_handle: i32,
+    pub pending_release_handle: i32,
+    pub acquire_set: u32,
+    pub acquire_blocked: u32,
+    pub release_set: u32,
+    pub pending_acquire_set: u32,
+    pub pending_release_set: u32,
+    pub pad: u32,
+    pub acquire_source: u64,
+}
+
+// Mirrors WmwlDmabufParams in old wayland_dmabuf.c (96 bytes).
+@repr(C) @derive(std.Copy)
+pub struct DmabufParamsRecord {
+    pub resource: u64,
+    pub state: DmabufParamsState,
+    pub fds: [i32; 4],
+    pub offsets: [u32; 4],
+    pub strides: [u32; 4],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DmabufTimelineRecord {
+    pub fd: i32,
+    pub pad: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DmabufHostState {
+    pub p_egl_create_image: u64,
+    pub p_egl_destroy_image: u64,
+    pub p_gl_egl_image_target_texture: u64,
+    pub p_egl_query_dmabuf_formats: u64,
+    pub p_egl_query_dmabuf_modifiers: u64,
+    pub p_egl_query_display_attrib: u64,
+    pub p_egl_query_device_string: u64,
+    pub feedback_impl: u64,
+    pub params_impl: u64,
+    pub dmabuf_impl: u64,
+    pub wl_drm_impl: u64,
+    pub timeline_impl: u64,
+    pub syncobj_surface_impl: u64,
+    pub syncobj_manager_impl: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DmabufFeedbackImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DmabufParamsImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub add: std.ffi.CFn<fn(WireClient, WireResource, i32, u32, u32, u32, u32, u32)>,
+    pub create: std.ffi.CFn<fn(WireClient, WireResource, i32, i32, u32, u32)>,
+    pub create_immed: std.ffi.CFn<fn(WireClient, WireResource, u32, i32, i32, u32, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DmabufManagerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub create_params: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub get_default_feedback: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub get_surface_feedback: std.ffi.CFn<fn(WireClient, WireResource, u32, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DmabufWlDrmImpl {
+    pub authenticate: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub create_buffer: std.ffi.CFn<fn(WireClient, WireResource, u32, u32, i32, i32, u32, u32)>,
+    pub create_planar_buffer: std.ffi.CFn<fn(
+        WireClient, WireResource, u32, u32, i32, i32, u32,
+        i32, i32, i32, i32, i32, i32,
+    )>,
+    pub create_prime_buffer: std.ffi.CFn<fn(
+        WireClient, WireResource, u32, i32, i32, i32, u32,
+        i32, i32, i32, i32, i32, i32,
+    )>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DmabufTimelineImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DmabufSyncSurfaceImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_acquire_point: std.ffi.CFn<fn(WireClient, WireResource, u64, u32, u32)>,
+    pub set_release_point: std.ffi.CFn<fn(WireClient, WireResource, u64, u32, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DmabufSyncManagerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub get_surface: std.ffi.CFn<fn(WireClient, WireResource, u32, WireResource)>,
+    pub import_timeline: std.ffi.CFn<fn(WireClient, WireResource, u32, i32)>,
+}
+
+// ---------------------------------------------------------------------------
+// FFI services
+// ---------------------------------------------------------------------------
+
+extern service DmabufHostSymbols {
+    @c_symbol("wmwl_resource_release")
+    fn release() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("buffer_impl")
+    fn buffer_impl() -> std.ffi.Ptr<u8>
+    @c_symbol("buffer_resource_destroy")
+    fn buffer_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("dmabuf_bind")
+    fn bind_dmabuf() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wl_drm_bind")
+    fn bind_wl_drm() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("syncobj_bind")
+    fn bind_syncobj() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_dmabuf_host_params_add")
+    fn params_add() -> std.ffi.CFn<fn(WireClient, WireResource, i32, u32, u32, u32, u32, u32)>
+    @c_symbol("wmwl_dmabuf_host_params_create")
+    fn params_create() -> std.ffi.CFn<fn(WireClient, WireResource, i32, i32, u32, u32)>
+    @c_symbol("wmwl_dmabuf_host_params_create_immed")
+    fn params_create_immed() -> std.ffi.CFn<fn(WireClient, WireResource, u32, i32, i32, u32, u32)>
+    @c_symbol("wmwl_dmabuf_host_params_destroy")
+    fn params_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_dmabuf_host_create_params")
+    fn create_params() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_dmabuf_host_get_default_feedback")
+    fn get_default_feedback() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_dmabuf_host_get_surface_feedback")
+    fn get_surface_feedback() -> std.ffi.CFn<fn(WireClient, WireResource, u32, WireResource)>
+    @c_symbol("wmwl_dmabuf_host_wl_drm_authenticate")
+    fn wl_drm_authenticate() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_dmabuf_host_wl_drm_create_buffer")
+    fn wl_drm_create_buffer() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u32, i32, i32, u32, u32)>
+    @c_symbol("wmwl_dmabuf_host_wl_drm_create_planar_buffer")
+    fn wl_drm_create_planar_buffer() -> std.ffi.CFn<fn(
+        WireClient, WireResource, u32, u32, i32, i32, u32,
+        i32, i32, i32, i32, i32, i32,
+    )>
+    @c_symbol("wmwl_dmabuf_host_wl_drm_create_prime_buffer")
+    fn wl_drm_create_prime_buffer() -> std.ffi.CFn<fn(
+        WireClient, WireResource, u32, i32, i32, i32, u32,
+        i32, i32, i32, i32, i32, i32,
+    )>
+    @c_symbol("wmwl_dmabuf_host_timeline_destroy")
+    fn timeline_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_dmabuf_host_syncobj_import_timeline")
+    fn syncobj_import_timeline() -> std.ffi.CFn<fn(WireClient, WireResource, u32, i32)>
+    @c_symbol("wmwl_dmabuf_host_syncobj_surface_destroy")
+    fn syncobj_surface_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_dmabuf_host_syncobj_set_acquire")
+    fn syncobj_set_acquire() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u32, u32)>
+    @c_symbol("wmwl_dmabuf_host_syncobj_set_release")
+    fn syncobj_set_release() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u32, u32)>
+    @c_symbol("wmwl_dmabuf_host_syncobj_get_surface")
+    fn syncobj_get_surface() -> std.ffi.CFn<fn(WireClient, WireResource, u32, WireResource)>
+    @c_symbol("wmwl_sync_acquire_cb")
+    fn sync_acquire_cb() -> std.ffi.CFn<fn(u64) -> i32>
+}
+
+extern service DmabufBridge {
+    fn mark_dirty(host: u64) = "mark_dirty"
+    fn gl_ensure(host: u64) -> i32 = "gl_ensure"
+    fn surface_by_id(host: u64, id: u32) -> u64 = "surface_by_id"
+    fn surface_client(surface: u64) -> u64 = "surface_client"
+    fn host_handle() -> u64 = "host_handle"
+}
+
+extern service DmabufLibc {
+    fn close(fd: i32) -> i32 = "close"
+    fn open_raw(path: u64, flags: i32) -> i32 = "open"
+    fn dup(fd: i32) -> i32 = "dup"
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32 = "fcntl"
+    fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 = "fstat"
+    fn stat_raw(path: u64, mut st: std.sys.CStat) -> i32 = "stat"
+    fn getenv_raw(name: u64) -> u64 = "getenv"
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create"
+    fn ftruncate(fd: i32, length: i64) -> i32 = "ftruncate"
+    fn mmap(addr: u64, length: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> i64 = "mmap"
+    fn munmap(addr: u64, length: u64) -> i32 = "munmap"
+}
+
+extern service DmabufEgl {
+    fn query_string(dpy: u64, name: i32) -> u64 = "eglQueryString"
+    fn get_error() -> i32 = "eglGetError"
+    fn get_proc_address(name: std.ffi.CStr) -> u64 = "eglGetProcAddress"
+}
+
+extern service DmabufGl {
+    fn gen_textures(n: i32, mut out: HostU32Box) = "glGenTextures"
+    fn bind_texture(target: u32, texture: u32) = "glBindTexture"
+    fn tex_parameter_i(target: u32, pname: u32, param: i32) = "glTexParameteri"
+}
+
+extern service DmabufDrm {
+    fn get_device_from_dev_id(
+        dev_id: u64, flags: u32, mut device: HostU64Box,
+    ) -> i32 = "drmGetDeviceFromDevId"
+    fn free_device(mut device: HostU64Box) = "drmFreeDevice"
+    fn get_node_type_from_fd(fd: i32) -> i32 = "drmGetNodeTypeFromFd"
+    fn get_cap(fd: i32, capability: u64, mut value: HostU64Box) -> i32 = "drmGetCap"
+    fn get_version(fd: i32) -> u64 = "drmGetVersion"
+    fn free_version(version: u64) = "drmFreeVersion"
+    fn syncobj_destroy(fd: i32, handle: u32) -> i32 = "drmSyncobjDestroy"
+    fn syncobj_fd_to_handle(fd: i32, obj_fd: i32, mut handle: HostU32Box) -> i32 =
+        "drmSyncobjFDToHandle"
+    fn syncobj_timeline_wait(
+        fd: i32, mut handles: HostU32Box, mut points: HostU64Box,
+        num_handles: u32, timeout_nsec: i64, flags: u32, first_signaled: u64,
+    ) -> i32 = "drmSyncobjTimelineWait"
+    fn syncobj_timeline_signal(
+        fd: i32, mut handles: HostU32Box, mut points: HostU64Box,
+        handle_count: u32,
+    ) -> i32 = "drmSyncobjTimelineSignal"
+}
+
+// Dynamic EGL extension entry points loaded through eglGetProcAddress.
+// @indirect invokes the raw C function pointer passed as the first argument;
+// remaining arguments follow the C ABI directly.
+extern service DmabufIndirect {
+    @indirect
+    fn create_image(
+        fp: u64, dpy: u64, ctx: u64, target: u32, buffer: u64, attrs: u64,
+    ) -> u64
+    @indirect
+    fn destroy_image(fp: u64, dpy: u64, image: u64) -> u32
+    @indirect
+    fn gl_egl_image_target_texture(fp: u64, target: u32, image: u64)
+    @indirect
+    fn query_dmabuf_formats(
+        fp: u64, dpy: u64, max_formats: i32, formats: u64,
+        mut num_formats: HostI32Box,
+    ) -> u32
+    @indirect
+    fn query_dmabuf_modifiers(
+        fp: u64, dpy: u64, format: i32, max_modifiers: i32,
+        modifiers: u64, external_only: u64, mut num_modifiers: HostI32Box,
+    ) -> u32
+    @indirect
+    fn query_display_attrib(
+        fp: u64, dpy: u64, attribute: i32, mut value: DmabufI64Box,
+    ) -> u32
+    @indirect
+    fn query_device_string(fp: u64, dev: u64, name: i32) -> u64
+}
+
+// ---------------------------------------------------------------------------
+// Generic allocation, list, string and scalar helpers
+// ---------------------------------------------------------------------------
+
+fn dmabuf_alloc(size: u64) -> u64 needs { WlHeap, std.Unsafe } {
+    match wl_alloc_zeroed<u8>(size) {
+        .None => 0u64,
+        .Some(p) => p.raw(),
+    }
+}
+
+fn dmabuf_table_write<T: std.Copy>(ptr: u64, move value: T) needs { std.Unsafe } {
+    if ptr == 0u64 { return }
+    std.ffi.MutPtr.from_raw<T>(ptr).write(value)
+}
+
+fn dmabuf_state_raw() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_DMABUF)
+}
+
+fn dmabuf_state_load(raw: u64) -> DmabufHostState needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DmabufHostState>(raw).read()
+}
+
+fn dmabuf_state_store(raw: u64, state: DmabufHostState) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DmabufHostState>(raw).write(state)
+}
+
+
+fn dmabuf_u64_i32(value: u64) -> i32 {
+    value.to_u32().to_i32()
+}
+
+fn dmabuf_cstr_first(ptr: u64) -> u8 needs { std.Unsafe } {
+    if ptr == 0u64 { return 0u8 }
+    std.ffi.Ptr.from_raw<u8>(ptr).read_at(0u64)
+}
+
+fn dmabuf_copy_cstr(ptr: u64, dst: u64, cap: u64) needs { std.Unsafe } {
+    if ptr == 0u64 || dst == 0u64 || cap == 0u64 { return }
+    let src = std.ffi.Ptr.from_raw<u8>(ptr)
+    let out = std.ffi.MutPtr.from_raw<u8>(dst)
+    let i: u64 = 0u64
+    while i + 1u64 < cap {
+        let b = src.read_at(i)
+        if b == 0u8 { break }
+        out.write_at(i, b)
+        i += 1u64
+    }
+    out.write_at(i, 0u8)
+}
+
+fn dmabuf_cstr_bytes(ptr: u64) -> Vec<u8> needs { std.Unsafe } { ffi_cstr_bytes(ptr) }
+
+fn dmabuf_write_stderr(bytes: [u8]) needs { std.os.Libc } {
+    std.os.write_stderr(bytes)
+}
+
+fn dmabuf_write_signed_buf(mut dst: [u8], value: i64, start: u64) -> u64 {
+    if value < 0i64 {
+        if start >= dst.len() { return dst.len() }
+        dst[start] = 45u8
+        return ffi_write_decimal_buf(mut dst, (-value).to_u64(), start + 1u64)
+    }
+    ffi_write_decimal_buf(mut dst, value.to_u64(), start)
+}
+
+fn dmabuf_post_error_formatted(
+    res: WireResource, code: u32, prefix: str, suffix: str,
+    value: i64, second: bool, value2: i64,
+) needs { WlServerDirect } {
+    let buf: [u8; 128] = [0u8; 128]
+    let pos = ffi_write_str_buf(mut buf, prefix, 0u64)
+    pos = dmabuf_write_signed_buf(mut buf, value, pos)
+    if second {
+        pos = ffi_write_str_buf(mut buf, suffix, pos)
+        pos = dmabuf_write_signed_buf(mut buf, value2, pos)
+    } else if suffix.len() > 0u64 {
+        pos = ffi_write_str_buf(mut buf, suffix, pos)
+    }
+    let end = if pos < 127u64 { pos } else { 127u64 }
+    buf[end] = 0u8
+    WlServerDirect.resource_post_error_buf(res, code, buf)
+}
+
+// ---------------------------------------------------------------------------
+// Host field table helpers (WmwlHost dmabuf tables and WmwlBuffer fields)
+// ---------------------------------------------------------------------------
+
+fn dmabuf_host_format_count(h: u64) -> i32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlHost_dmabuf_format_count(h).to_u32().to_i32()
+}
+
+fn dmabuf_host_set_format_count(h: u64, count: i32) needs { HostFieldAccessors } {
+    hostfield_set_WmwlHost_dmabuf_format_count(h, host_i32_bits(count))
+}
+
+fn dmabuf_host_format_at(h: u64, index: i32) -> u32 needs { HostFieldAccessors, std.Unsafe } {
+    let base = hostfield_addr_WmwlHost_dmabuf_formats(h)
+    std.ffi.MutPtr.from_raw<u32>(base).read_at(index.to_i64().to_u64())
+}
+
+fn dmabuf_host_set_format(h: u64, index: i32, fmt: u32) needs { HostFieldAccessors, std.Unsafe } {
+    let base = hostfield_addr_WmwlHost_dmabuf_formats(h)
+    std.ffi.MutPtr.from_raw<u32>(base).write_at(index.to_i64().to_u64(), fmt)
+}
+
+fn dmabuf_host_mod_count_at(h: u64, index: i32) -> i32 needs { HostFieldAccessors, std.Unsafe } {
+    let base = hostfield_addr_WmwlHost_dmabuf_mod_counts(h)
+    std.ffi.MutPtr.from_raw<i32>(base).read_at(index.to_i64().to_u64())
+}
+
+fn dmabuf_host_set_mod_count(h: u64, index: i32, count: i32) needs { HostFieldAccessors, std.Unsafe } {
+    let base = hostfield_addr_WmwlHost_dmabuf_mod_counts(h)
+    std.ffi.MutPtr.from_raw<i32>(base).write_at(index.to_i64().to_u64(), count)
+}
+
+fn dmabuf_host_mod_at(h: u64, index: i32, m: i32) -> u64 needs { HostFieldAccessors, std.Unsafe } {
+    let base = hostfield_addr_WmwlHost_dmabuf_mods(h)
+    let at = index.to_i64().to_u64() * 16u64 + m.to_i64().to_u64()
+    std.ffi.MutPtr.from_raw<u64>(base).read_at(at)
+}
+
+fn dmabuf_host_set_mod(h: u64, index: i32, m: i32, modifier: u64) needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    let base = hostfield_addr_WmwlHost_dmabuf_mods(h)
+    let at = index.to_i64().to_u64() * 16u64 + m.to_i64().to_u64()
+    std.ffi.MutPtr.from_raw<u64>(base).write_at(at, modifier)
+}
+
+fn dmabuf_wmwl_buffer_size() -> u64 needs { HostFieldAccessors } {
+    // WmwlBuffer ends with `struct wl_list link` (2 * u64, alignment 8).
+    hostfield_addr_WmwlBuffer_link(0u64) + 16u64
+}
+
+fn dmabuf_buffer_plane_fd_at(b: u64, index: i32) -> i32 needs { HostFieldAccessors, std.Unsafe } {
+    let base = hostfield_addr_WmwlBuffer_plane_fd(b)
+    std.ffi.MutPtr.from_raw<i32>(base).read_at(index.to_i64().to_u64())
+}
+
+fn dmabuf_buffer_set_plane_fd(b: u64, index: i32, fd: i32) needs { HostFieldAccessors, std.Unsafe } {
+    let base = hostfield_addr_WmwlBuffer_plane_fd(b)
+    std.ffi.MutPtr.from_raw<i32>(base).write_at(index.to_i64().to_u64(), fd)
+}
+
+fn dmabuf_buffer_set_plane_offset(b: u64, index: i32, offset: u32) needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    let base = hostfield_addr_WmwlBuffer_plane_offset(b)
+    std.ffi.MutPtr.from_raw<u32>(base).write_at(index.to_i64().to_u64(), offset)
+}
+
+fn dmabuf_buffer_plane_offset_at(b: u64, index: i32) -> u32 needs { HostFieldAccessors, std.Unsafe } {
+    let base = hostfield_addr_WmwlBuffer_plane_offset(b)
+    std.ffi.MutPtr.from_raw<u32>(base).read_at(index.to_i64().to_u64())
+}
+
+fn dmabuf_buffer_set_plane_stride(b: u64, index: i32, stride: u32) needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    let base = hostfield_addr_WmwlBuffer_plane_stride(b)
+    std.ffi.MutPtr.from_raw<u32>(base).write_at(index.to_i64().to_u64(), stride)
+}
+
+fn dmabuf_buffer_plane_stride_at(b: u64, index: i32) -> u32 needs { HostFieldAccessors, std.Unsafe } {
+    let base = hostfield_addr_WmwlBuffer_plane_stride(b)
+    std.ffi.MutPtr.from_raw<u32>(base).read_at(index.to_i64().to_u64())
+}
+
+fn dmabuf_proc_egl_create_image() -> u64 needs {
+    WlHeap, BloodGlobals, DmabufEgl, DmabufHostSymbols, std.Unsafe,
+} {
+    let raw = dmabuf_state_ensure()
+    if raw == 0u64 { return 0u64 }
+    let st = dmabuf_state_load(raw)
+    if st.p_egl_create_image != 0u64 { return st.p_egl_create_image }
+    let p = DmabufEgl.get_proc_address(c"eglCreateImageKHR")
+    if p != 0u64 {
+        let next = st
+        next.p_egl_create_image = p
+        dmabuf_state_store(raw, next)
+    }
+    p
+}
+
+fn dmabuf_proc_egl_destroy_image() -> u64 needs {
+    WlHeap, BloodGlobals, DmabufEgl, DmabufHostSymbols, std.Unsafe,
+} {
+    let raw = dmabuf_state_ensure()
+    if raw == 0u64 { return 0u64 }
+    let st = dmabuf_state_load(raw)
+    if st.p_egl_destroy_image != 0u64 { return st.p_egl_destroy_image }
+    let p = DmabufEgl.get_proc_address(c"eglDestroyImageKHR")
+    if p != 0u64 {
+        let next = st
+        next.p_egl_destroy_image = p
+        dmabuf_state_store(raw, next)
+    }
+    p
+}
+
+fn dmabuf_proc_gl_target_texture() -> u64 needs {
+    WlHeap, BloodGlobals, DmabufEgl, DmabufHostSymbols, std.Unsafe,
+} {
+    let raw = dmabuf_state_ensure()
+    if raw == 0u64 { return 0u64 }
+    let st = dmabuf_state_load(raw)
+    if st.p_gl_egl_image_target_texture != 0u64 { return st.p_gl_egl_image_target_texture }
+    let p = DmabufEgl.get_proc_address(c"glEGLImageTargetTexture2DOES")
+    if p != 0u64 {
+        let next = st
+        next.p_gl_egl_image_target_texture = p
+        dmabuf_state_store(raw, next)
+    }
+    p
+}
+
+fn dmabuf_proc_query_formats() -> u64 needs {
+    WlHeap, BloodGlobals, DmabufEgl, DmabufHostSymbols, std.Unsafe,
+} {
+    let raw = dmabuf_state_ensure()
+    if raw == 0u64 { return 0u64 }
+    let st = dmabuf_state_load(raw)
+    if st.p_egl_query_dmabuf_formats != 0u64 { return st.p_egl_query_dmabuf_formats }
+    let p = DmabufEgl.get_proc_address(c"eglQueryDmaBufFormatsEXT")
+    if p != 0u64 {
+        let next = st
+        next.p_egl_query_dmabuf_formats = p
+        dmabuf_state_store(raw, next)
+    }
+    p
+}
+
+fn dmabuf_proc_query_modifiers() -> u64 needs {
+    WlHeap, BloodGlobals, DmabufEgl, DmabufHostSymbols, std.Unsafe,
+} {
+    let raw = dmabuf_state_ensure()
+    if raw == 0u64 { return 0u64 }
+    let st = dmabuf_state_load(raw)
+    if st.p_egl_query_dmabuf_modifiers != 0u64 { return st.p_egl_query_dmabuf_modifiers }
+    let p = DmabufEgl.get_proc_address(c"eglQueryDmaBufModifiersEXT")
+    if p != 0u64 {
+        let next = st
+        next.p_egl_query_dmabuf_modifiers = p
+        dmabuf_state_store(raw, next)
+    }
+    p
+}
+
+fn dmabuf_proc_query_display_attrib() -> u64 needs {
+    WlHeap, BloodGlobals, DmabufEgl, DmabufHostSymbols, std.Unsafe,
+} {
+    let raw = dmabuf_state_ensure()
+    if raw == 0u64 { return 0u64 }
+    let st = dmabuf_state_load(raw)
+    if st.p_egl_query_display_attrib != 0u64 { return st.p_egl_query_display_attrib }
+    let p = DmabufEgl.get_proc_address(c"eglQueryDisplayAttribEXT")
+    if p != 0u64 {
+        let next = st
+        next.p_egl_query_display_attrib = p
+        dmabuf_state_store(raw, next)
+    }
+    p
+}
+
+fn dmabuf_proc_query_device_string() -> u64 needs {
+    WlHeap, BloodGlobals, DmabufEgl, DmabufHostSymbols, std.Unsafe,
+} {
+    let raw = dmabuf_state_ensure()
+    if raw == 0u64 { return 0u64 }
+    let st = dmabuf_state_load(raw)
+    if st.p_egl_query_device_string != 0u64 { return st.p_egl_query_device_string }
+    let p = DmabufEgl.get_proc_address(c"eglQueryDeviceStringEXT")
+    if p != 0u64 {
+        let next = st
+        next.p_egl_query_device_string = p
+        dmabuf_state_store(raw, next)
+    }
+    p
+}
+
+fn dmabuf_state_ensure() -> u64 needs {
+    WlHeap, BloodGlobals, DmabufHostSymbols, std.Unsafe,
+} {
+    let raw = dmabuf_state_raw()
+    if raw != 0u64 { return raw }
+    let state_ptr = match wl_alloc_zeroed<DmabufHostState>(std.mem.size_of<DmabufHostState>()) {
+        .None => return 0u64,
+        .Some(p) => p,
+    }
+    let feedback = dmabuf_alloc(std.mem.size_of<DmabufFeedbackImpl>())
+    let params = dmabuf_alloc(std.mem.size_of<DmabufParamsImpl>())
+    let manager = dmabuf_alloc(std.mem.size_of<DmabufManagerImpl>())
+    let wl_drm = dmabuf_alloc(std.mem.size_of<DmabufWlDrmImpl>())
+    let timeline = dmabuf_alloc(std.mem.size_of<DmabufTimelineImpl>())
+    let sync_surface = dmabuf_alloc(std.mem.size_of<DmabufSyncSurfaceImpl>())
+    let sync_manager = dmabuf_alloc(std.mem.size_of<DmabufSyncManagerImpl>())
+    if feedback == 0u64 || params == 0u64 || manager == 0u64 || wl_drm == 0u64 ||
+        timeline == 0u64 || sync_surface == 0u64 || sync_manager == 0u64 {
+        wl_free_raw(feedback)
+        wl_free_raw(params)
+        wl_free_raw(manager)
+        wl_free_raw(wl_drm)
+        wl_free_raw(timeline)
+        wl_free_raw(sync_surface)
+        wl_free_raw(sync_manager)
+        wl_free_raw(state_ptr.raw())
+        return 0u64
+    }
+    dmabuf_table_write<DmabufFeedbackImpl>(feedback, DmabufFeedbackImpl {
+        destroy: DmabufHostSymbols.release(),
+    })
+    dmabuf_table_write<DmabufParamsImpl>(params, DmabufParamsImpl {
+        destroy: DmabufHostSymbols.release(),
+        add: DmabufHostSymbols.params_add(),
+        create: DmabufHostSymbols.params_create(),
+        create_immed: DmabufHostSymbols.params_create_immed(),
+    })
+    dmabuf_table_write<DmabufManagerImpl>(manager, DmabufManagerImpl {
+        destroy: DmabufHostSymbols.release(),
+        create_params: DmabufHostSymbols.create_params(),
+        get_default_feedback: DmabufHostSymbols.get_default_feedback(),
+        get_surface_feedback: DmabufHostSymbols.get_surface_feedback(),
+    })
+    dmabuf_table_write<DmabufWlDrmImpl>(wl_drm, DmabufWlDrmImpl {
+        authenticate: DmabufHostSymbols.wl_drm_authenticate(),
+        create_buffer: DmabufHostSymbols.wl_drm_create_buffer(),
+        create_planar_buffer: DmabufHostSymbols.wl_drm_create_planar_buffer(),
+        create_prime_buffer: DmabufHostSymbols.wl_drm_create_prime_buffer(),
+    })
+    dmabuf_table_write<DmabufTimelineImpl>(timeline, DmabufTimelineImpl {
+        destroy: DmabufHostSymbols.release(),
+    })
+    dmabuf_table_write<DmabufSyncSurfaceImpl>(sync_surface, DmabufSyncSurfaceImpl {
+        destroy: DmabufHostSymbols.release(),
+        set_acquire_point: DmabufHostSymbols.syncobj_set_acquire(),
+        set_release_point: DmabufHostSymbols.syncobj_set_release(),
+    })
+    dmabuf_table_write<DmabufSyncManagerImpl>(sync_manager, DmabufSyncManagerImpl {
+        destroy: DmabufHostSymbols.release(),
+        get_surface: DmabufHostSymbols.syncobj_get_surface(),
+        import_timeline: DmabufHostSymbols.syncobj_import_timeline(),
+    })
+    state_ptr.write(DmabufHostState {
+        p_egl_create_image: 0u64,
+        p_egl_destroy_image: 0u64,
+        p_gl_egl_image_target_texture: 0u64,
+        p_egl_query_dmabuf_formats: 0u64,
+        p_egl_query_dmabuf_modifiers: 0u64,
+        p_egl_query_display_attrib: 0u64,
+        p_egl_query_device_string: 0u64,
+        feedback_impl: feedback,
+        params_impl: params,
+        dmabuf_impl: manager,
+        wl_drm_impl: wl_drm,
+        timeline_impl: timeline,
+        syncobj_surface_impl: sync_surface,
+        syncobj_manager_impl: sync_manager,
+    })
+    blood_slot_write(BLOOD_SLOT_DMABUF, state_ptr.raw())
+    state_ptr.raw()
+}
+
+// ---------------------------------------------------------------------------
+// Device discovery, registration and teardown
+// ---------------------------------------------------------------------------
+
+fn dmabuf_open_validated_drm_node(path: u64, h: u64) -> i32 needs {
+    DmabufLibc, DmabufDrm, HostFieldAccessors, std.Unsafe,
+} {
+    if path == 0u64 || dmabuf_cstr_first(path) == 0u8 { return -1i32 }
+    let fd = DmabufLibc.open_raw(path, DMABUF_O_RDWR | HOST_O_CLOEXEC)
+    if fd < 0i32 { return -1i32 }
+    let ver = DmabufDrm.get_version(fd)
+    if ver == 0u64 {
+        let _ = DmabufLibc.close(fd)
+        return -1i32
+    }
+    DmabufDrm.free_version(ver)
+    let out = hostfield_addr_WmwlHost_drm_node_path(h)
+    dmabuf_copy_cstr(path, out, 128u64)
+    fd
+}
+
+fn dmabuf_open_renderer(h: u64, device: u64) -> u64 needs {
+    HostFieldAccessors, DmabufLibc, DmabufDrm, std.Unsafe,
+} {
+    let gpu_box = HostU64Box { value: 0u64 }
+    let override_ptr = DmabufLibc.getenv_raw(
+        std.ffi.CStr.as_ptr(c"INSTANTWM_DRM_NODE"),
+    )
+    let path = override_ptr
+    if device != 0u64 {
+        if DmabufDrm.get_device_from_dev_id(device, 0u32, mut gpu_box) != 0i32 ||
+            gpu_box.value == 0u64 {
+            return 0u64
+        }
+        let gpu = std.ffi.MutPtr.from_raw<DmabufDrmDevice>(gpu_box.value).read()
+        if (gpu.available_nodes & (1i32 << DRM_NODE_RENDER)) == 0i32 {
+            DmabufDrm.free_device(mut gpu_box)
+            return 0u64
+        }
+        let nodes = std.ffi.MutPtr.from_raw<u64>(gpu.nodes)
+        path = nodes.read_at(DRM_NODE_RENDER.to_i64().to_u64())
+    }
+    let renderer = dmabuf_drm_node(path)
+    if renderer != 0u64 && override_ptr != 0u64 &&
+        dmabuf_cstr_first(override_ptr) != 0u8 &&
+        dmabuf_drm_node(override_ptr) == renderer {
+        path = override_ptr
+    }
+    let fd = if renderer != 0u64 {
+        dmabuf_open_validated_drm_node(path, h)
+    } else {
+        -1i32
+    }
+    if gpu_box.value != 0u64 { DmabufDrm.free_device(mut gpu_box) }
+    if fd < 0i32 { return renderer }
+    let st = std.sys.zero_stat()
+    if DmabufDrm.get_node_type_from_fd(fd) != DRM_NODE_RENDER ||
+        DmabufLibc.fstat(fd, mut st) != 0i32 {
+        let _ = DmabufLibc.close(fd)
+        let path_base = hostfield_addr_WmwlHost_drm_node_path(h)
+        std.ffi.MutPtr.from_raw<u8>(path_base).write_at(0u64, 0u8)
+        return renderer
+    }
+    hostfield_set_WmwlHost_drm_fd(h, host_i32_bits(fd))
+    hostfield_set_WmwlHost_dmabuf_main_device(h, std.sys.stat_rdev(st))
+    renderer
+}
+
+fn dmabuf_syncobj_init_impl(h: u64) needs {
+    HostFieldAccessors, DmabufLibc, DmabufDrm, std.Unsafe,
+} {
+    hostfield_set_WmwlHost_drm_fd(h, host_i32_bits(-1i32))
+    let path_base = hostfield_addr_WmwlHost_drm_node_path(h)
+    std.ffi.MutPtr.from_raw<u8>(path_base).write_at(0u64, 0u8)
+    let path = DmabufLibc.getenv_raw(std.ffi.CStr.as_ptr(c"INSTANTWM_DRM_NODE"))
+    if path == 0u64 || dmabuf_cstr_first(path) == 0u8 {
+        path = std.ffi.CStr.as_ptr(c"/dev/dri/renderD128")
+    }
+    let fd = dmabuf_open_validated_drm_node(path, h)
+    if fd >= 0i32 && DmabufDrm.get_node_type_from_fd(fd) != DRM_NODE_RENDER {
+        let _ = DmabufLibc.close(fd)
+        std.ffi.MutPtr.from_raw<u8>(path_base).write_at(0u64, 0u8)
+        fd = -1i32
+    }
+    hostfield_set_WmwlHost_drm_fd(h, host_i32_bits(fd))
+}
+
+@c_fn("syncobj_init")
+pub fn syncobj_init_host(h: u64) {
+    provide { HostFieldAccessors, DmabufLibc, DmabufDrm, std.Unsafe } {
+        dmabuf_syncobj_init_impl(h)
+    }
+}
+
+@c_fn("syncobj_teardown")
+pub fn syncobj_teardown_host(h: u64) {
+    provide { HostFieldAccessors, DmabufLibc, std.Unsafe } {
+        let fd = hostfield_get_WmwlHost_drm_fd(h).to_u32().to_i32()
+        if fd >= 0i32 { let _ = DmabufLibc.close(fd) }
+        hostfield_set_WmwlHost_drm_fd(h, host_i32_bits(-1i32))
+    }
+}
+
+fn dmabuf_publish_globals(h: u64, plan: u32) needs {
+    WlServerDirect, WlHeap, HostFieldAccessors, DmabufHostSymbols,
+    DmabufBridge, DmabufEgl, DmabufIndirect, BloodGlobals, std.Unsafe,
+    std.os.Libc,
+} {
+    let version = plan & DMABUF_VERSION_MASK
+    if version == 0u32 { return }
+    let display = hostfield_get_WmwlHost_display(h)
+    if display == 0u64 { return }
+    if dmabuf_state_ensure() == 0u64 { return }
+    let iface = WlServerDirect.zwp_linux_dmabuf_v1_interface().raw()
+    let global = WlServerDirect.global_create(
+        display, iface, version.to_i32(), h,
+        DmabufHostSymbols.bind_dmabuf().raw(),
+    )
+    hostfield_set_WmwlHost_dmabuf_global(h, global)
+    if (plan & DMABUF_HOST_TIMELINE) != 0u32 {
+        let sync_iface = WlServerDirect.wp_linux_drm_syncobj_manager_v1_interface().raw()
+        let sync_global = WlServerDirect.global_create(
+            display, sync_iface, 1i32, h,
+            DmabufHostSymbols.bind_syncobj().raw(),
+        )
+        hostfield_set_WmwlHost_syncobj_global(h, sync_global)
+    }
+    if (plan & DMABUF_HOST_LEGACY) != 0u32 {
+        let path = hostfield_addr_WmwlHost_drm_node_path(h)
+        dmabuf_wl_drm_register(h, path)
+    }
+}
+
+@c_fn("dmabuf_register")
+pub fn dmabuf_register_host(h: u64) {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, DmabufHostSymbols,
+        DmabufBridge, DmabufEgl, DmabufIndirect, DmabufLibc, DmabufDrm,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        dmabuf_syncobj_init_impl(h)
+        let dev = dmabuf_node_device(h)
+        hostfield_set_WmwlHost_dmabuf_main_device(h, dev)
+        let version: u32 = if dev != 0u64 { 4u32 } else { 3u32 }
+        dmabuf_publish_globals(h, version | DMABUF_HOST_TIMELINE)
+    }
+}
+}
+
+@c_fn("dmabuf_register_for_card")
+pub fn dmabuf_register_for_card_host(
+    h: u64, card_fd: i32, card_path: Option<std.ffi.CStr>,
+) {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, DmabufHostSymbols,
+        DmabufBridge, DmabufEgl, DmabufIndirect, DmabufLibc, DmabufDrm,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        dmabuf_probe_impl(h)
+        let device = dmabuf_egl_device(h)
+        let st = std.sys.zero_stat()
+        if device == 0u64 && card_fd >= 0i32 &&
+            DmabufLibc.fstat(card_fd, mut st) == 0i32 &&
+            (std.sys.stat_mode(st).to_u32() & 0xF000u32) == 0x2000u32 {
+            device = std.sys.stat_rdev(st)
+        }
+        let renderer = if dmabuf_host_format_count(h) > 0i32 {
+            dmabuf_open_renderer(h, device)
+        } else {
+            0u64
+        }
+        let timeline = HostU64Box { value: 0u64 }
+        let drm_fd = hostfield_get_WmwlHost_drm_fd(h).to_u32().to_i32()
+        let sync = drm_fd >= 0i32 &&
+            DmabufDrm.get_cap(drm_fd, DRM_CAP_SYNCOBJ_TIMELINE, mut timeline) == 0i32 &&
+            timeline.value != 0u64
+        let main_dev = hostfield_get_WmwlHost_dmabuf_main_device(h)
+        let plan = wayland_dmabuf_plan(
+            dmabuf_host_format_count(h).to_u32(), renderer, main_dev,
+            if sync { 1u32 } else { 0u32 },
+        )
+        if (plan & DMABUF_HOST_LEGACY) == 0u32 {
+            syncobj_teardown_host(h)
+            let path_base = hostfield_addr_WmwlHost_drm_node_path(h)
+            std.ffi.MutPtr.from_raw<u8>(path_base).write_at(0u64, 0u8)
+            hostfield_set_WmwlHost_dmabuf_main_device(h, 0u64)
+            match card_path {
+                .Some(v) => {
+                    dmabuf_write_stderr(b"instantwm: no usable render node for ")
+                    let path_bytes = dmabuf_cstr_bytes(std.ffi.CStr.as_ptr(v))
+                    dmabuf_write_stderr(path_bytes.view_of())
+                    dmabuf_write_stderr(b"; omitting wl_drm\n")
+                },
+                .None => {},
+            }
+        }
+        dmabuf_publish_globals(h, plan)
+    }
+}
+}
+
+@c_fn("dmabuf_teardown")
+pub fn dmabuf_teardown_host(_h: u64) {
+    provide { WlHeap, BloodGlobals, std.Unsafe } {
+        let raw = dmabuf_state_raw()
+        if raw == 0u64 { return }
+        let st = dmabuf_state_load(raw)
+        wl_free_raw(st.feedback_impl)
+        wl_free_raw(st.params_impl)
+        wl_free_raw(st.dmabuf_impl)
+        wl_free_raw(st.wl_drm_impl)
+        wl_free_raw(st.timeline_impl)
+        wl_free_raw(st.syncobj_surface_impl)
+        wl_free_raw(st.syncobj_manager_impl)
+        wl_free_raw(raw)
+        blood_slot_write(BLOOD_SLOT_DMABUF, 0u64)
+    }
+}

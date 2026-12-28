@@ -1,0 +1,443 @@
+namespace instantwm
+
+// Scene render, bar upload and frame presentation for the Wayland renderer (shared state/helpers live in render_host.blood).
+
+// ---------------------------------------------------------------------------
+// Scene render and frame presentation
+
+// Upload dirty bars before drawing client surfaces. Redefining a texture
+// mid-scene can force the driver to flush the preceding draws. Keep the
+// actual bar quads above the client and overlay layers.
+fn rl_prepare_bars(h: u64) needs { HostFieldAccessors, RenderGl } {
+    let bar_count = hostfield_get_WmwlHost_bar_count(h).to_u32().to_i32()
+    let bars_base = hostfield_addr_WmwlHost_bars(h)
+    let i = 0i32
+    while i < bar_count {
+        let bar = bars_base + i.to_u64() * RL_WMWL_BAR_SIZE
+        let pixels = hostfield_get_WmwlBar_pixels(bar)
+        let bw = hostfield_get_WmwlBar_w(bar).to_u32().to_i32()
+        let bh = hostfield_get_WmwlBar_h(bar).to_u32().to_i32()
+        if pixels == 0u64 || bw <= 0i32 || bh <= 0i32 {
+            i += 1i32
+            continue
+        }
+        let tex = hostfield_get_WmwlBar_tex(bar).to_u32()
+        if hostfield_get_WmwlBar_tex_valid(bar).to_u32() == 0u32 {
+            if tex == 0u32 {
+                let box = HostU32Box { value: 0u32 }
+                RenderGl.gen_textures(1i32, mut box)
+                tex = box.value
+                hostfield_set_WmwlBar_tex(bar, tex.to_u64())
+            }
+            RenderGl.active_texture(RL_GL_TEXTURE0)
+            RenderGl.bind_texture(RL_GL_TEXTURE_2D, tex)
+            RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MIN_FILTER, RL_GL_NEAREST)
+            RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MAG_FILTER, RL_GL_NEAREST)
+            RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_WRAP_S, RL_GL_CLAMP_TO_EDGE)
+            RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_WRAP_T, RL_GL_CLAMP_TO_EDGE)
+            RenderGl.pixel_store_i(RL_GL_UNPACK_ALIGNMENT, 1i32)
+            RenderGl.tex_image_2d(
+                RL_GL_TEXTURE_2D, 0i32, RL_GL_RGBA.to_i32(), bw, bh,
+                0i32, RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, pixels,
+            )
+            hostfield_set_WmwlBar_tex_valid(bar, 1u64)
+        }
+        i += 1i32
+    }
+}
+
+fn rl_render_scene_run(
+    h: u64, p: RenderProjection, cursors: i32,
+) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let vp_w = if p.active != 0i32 { p.mode_w } else {
+        hostfield_get_WmwlHost_width(h).to_u32().to_i32()
+    }
+    let vp_h = if p.active != 0i32 { p.mode_h } else {
+        hostfield_get_WmwlHost_height(h).to_u32().to_i32()
+    }
+    RenderGl.viewport(0i32, 0i32, vp_w, vp_h)
+    if hostfield_get_WmwlHost_output_power_off(h).to_u32() != 0u32 ||
+        hostfield_get_WmwlHost_output_enabled(h).to_u32() == 0u32 {
+        hostfield_set_WmwlHost_gamma_draw_enabled(h, 0u64)
+        RenderGl.clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        RenderGl.clear(RL_GL_COLOR_BUFFER_BIT)
+        return
+    }
+    let gamma_on = rl_gamma_prepare(h)
+    if gamma_on != 0i32 {
+        RenderGl.clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        RenderGl.clear(RL_GL_COLOR_BUFFER_BIT)
+        rl_draw_raw_solid(h, p, 0i32, 0i32, vp_w, vp_h, 0xFF171A21u32)
+    } else {
+        RenderGl.clear_color(0.09f32, 0.10f32, 0.13f32, 1.0f32)
+        RenderGl.clear(RL_GL_COLOR_BUFFER_BIT)
+    }
+    let lock = hostfield_get_WmwlHost_session_lock(h)
+    if lock != 0u64 && hostfield_get_WmwlSessionLock_active(lock).to_u32() != 0u32 {
+        let head = hostfield_addr_WmwlSessionLock_surfaces(lock)
+        let link_off = hostfield_addr_WmwlLockSurface_link(0u64)
+        let link = ffi_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let next = ffi_list_read(link, 1u64)
+            let ls = link - link_off
+            let ls_surf = hostfield_get_WmwlLockSurface_surface(ls)
+            if ls_surf != 0u64 &&
+                hostfield_get_WmwlSurface_buffer(ls_surf) != 0u64 &&
+                hostfield_get_WmwlLockSurface_configured(ls).to_u32() != 0u32 {
+                rl_draw_surface_quad(h, p, ls_surf, 0i32, 0i32)
+            }
+            link = next
+        }
+        rl_draw_scene_cursor(h, p, cursors)
+        return
+    }
+    rl_prepare_bars(h)
+    let layers_base = hostfield_addr_WmwlHost_layers(h)
+    let surface_layer_off = hostfield_addr_WmwlSurface_link_layer(0u64)
+    let l = 0i32
+    while l <= 1i32 {
+        let head = layers_base + l.to_u64() * 16u64
+        let link = ffi_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let next = ffi_list_read(link, 1u64)
+            rl_draw_surface_tree_impl(h, p, link - surface_layer_off)
+            link = next
+        }
+        l += 1i32
+    }
+    let stack_head = hostfield_addr_WmwlHost_stack(h)
+    let surface_stack_off = hostfield_addr_WmwlSurface_link_stack(0u64)
+    let slink = ffi_list_read(stack_head, 0u64)
+    while slink != 0u64 && slink != stack_head {
+        let prev = ffi_list_read(slink, 0u64)
+        rl_draw_surface_tree_impl(h, p, slink - surface_stack_off)
+        slink = prev
+    }
+    let popup_head = hostfield_addr_WmwlHost_popups(h)
+    let surface_popup_off = hostfield_addr_WmwlSurface_link_popup(0u64)
+    let plink = ffi_list_read(popup_head, 1u64)
+    while plink != 0u64 && plink != popup_head {
+        let next = ffi_list_read(plink, 1u64)
+        rl_draw_surface_tree_impl(h, p, plink - surface_popup_off)
+        plink = next
+    }
+    l = 2i32
+    while l <= 3i32 {
+        let head = layers_base + l.to_u64() * 16u64
+        let link = ffi_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let next = ffi_list_read(link, 1u64)
+            rl_draw_surface_tree_impl(h, p, link - surface_layer_off)
+            link = next
+        }
+        l += 1i32
+    }
+    let bar_count = hostfield_get_WmwlHost_bar_count(h).to_u32().to_i32()
+    let bars_base = hostfield_addr_WmwlHost_bars(h)
+    let i = 0i32
+    while i < bar_count {
+        let bar = bars_base + i.to_u64() * RL_WMWL_BAR_SIZE
+        let pixels = hostfield_get_WmwlBar_pixels(bar)
+        let bw = hostfield_get_WmwlBar_w(bar).to_u32().to_i32()
+        let bh = hostfield_get_WmwlBar_h(bar).to_u32().to_i32()
+        if pixels == 0u64 || bw <= 0i32 || bh <= 0i32 {
+            i += 1i32
+            continue
+        }
+        let tex = hostfield_get_WmwlBar_tex(bar).to_u32()
+        let bx = hostfield_get_WmwlBar_x(bar).to_u32().to_i32()
+        let by = hostfield_get_WmwlBar_y(bar).to_u32().to_i32()
+        rl_draw_quad_proj(
+            h, p, bx.to_f32(), by.to_f32(), bw.to_f32(), bh.to_f32(),
+            tex, RL_WM_DRAW_SWAP.to_i32(), 1.0f32, 1.0f32, 1.0f32, 1.0f32,
+            0i32, 0i32, 0i32, 0i32, 0i32,
+        )
+        i += 1i32
+    }
+    rl_draw_scene_cursor(h, p, cursors)
+}
+
+fn rl_render_output_scene_impl(
+    h: u64, width: i32, height: i32, x: i32, y: i32,
+    transform: i32, scale: f64, mirror: WmwlMirror, cursors: i32,
+) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    RenderBridge.cursor_surface_sync(h, 0i32)
+    rl_set_proj(RenderProjection.empty())
+    let p = render_projection_build(
+        width, height, x, y, transform, scale,
+        mirror.enabled != 0i32, mirror.content_w, mirror.content_h, mirror.fit,
+    )
+    rl_set_proj(p)
+    rl_render_scene_run(h, p, cursors)
+    rl_set_proj(RenderProjection.empty())
+}
+
+@c_fn("render_output_scene")
+pub fn rl_render_output_scene_export(
+    h: u64, width: i32, height: i32, x: i32, y: i32,
+    transform: i32, scale: f64, move mirror: WmwlMirror, cursors: i32,
+) {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+        RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        rl_render_output_scene_impl(
+            h, width, height, x, y, transform, scale, mirror, cursors,
+        )
+    }
+    }
+}
+
+@c_fn("wmwl_output_mirror_reset")
+pub fn rl_output_mirror_reset_export() {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+        RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        let raw = rl_state_raw()
+        if raw == 0u64 { return }
+        let st = rl_state_load(raw)
+        st.mirror = WmwlMirror.zero()
+        rl_state_store(raw, st)
+    }
+    }
+}
+
+@c_fn("wmwl_set_output_mirror")
+pub fn rl_set_output_mirror_export(
+    handle: u64, enabled: i32, content_w: i32, content_h: i32, fit: i32,
+) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+        RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        let h = RenderBridge.host_of(handle)
+        if h == 0u64 { return 0i32 }
+        let valid = render_mirror_valid_host(
+            if enabled != 0i32 { 1u32 } else { 0u32 }, content_w, content_h,
+        ) != 0i32
+        if !valid {
+            let m = rl_get_mirror()
+            m.enabled = 0i32
+            rl_set_mirror(m)
+            RenderBridge.mark_dirty(h)
+            return 1i32
+        }
+        let m = rl_get_mirror()
+        m.enabled = 1i32
+        m.content_w = content_w
+        m.content_h = content_h
+        m.fit = if fit != 0i32 { 1i32 } else { 0i32 }
+        rl_set_mirror(m)
+        RenderBridge.mark_dirty(h)
+        1i32
+    }
+    }
+}
+
+fn rl_render_scene_impl(h: u64, cursors: i32) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let m = rl_get_mirror()
+    rl_render_output_scene_impl(
+        h,
+        hostfield_get_WmwlHost_width(h).to_u32().to_i32(),
+        hostfield_get_WmwlHost_height(h).to_u32().to_i32(),
+        hostfield_get_WmwlHost_output_x(h).to_u32().to_i32(),
+        hostfield_get_WmwlHost_output_y(h).to_u32().to_i32(),
+        hostfield_get_WmwlHost_output_transform(h).to_u32().to_i32(),
+        RenderBridge.output_scale_of(h),
+        m,
+        cursors,
+    )
+}
+
+fn rl_buffer_send_release_impl(b: u64) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderGl,
+    RenderEgl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    if b == 0u64 { return }
+    if hostfield_get_WmwlBuffer_busy(b).to_u32() == 0u32 {
+        rl_buffer_maybe_free(b)
+        return
+    }
+    hostfield_set_WmwlBuffer_busy(b, 0u64)
+    let res = hostfield_get_WmwlBuffer_resource(b)
+    if res != 0u64 {
+        rl_send_release_event(res)
+    } else {
+        rl_buffer_maybe_free(b)
+    }
+}
+
+@c_fn("frame_presented")
+pub fn rl_frame_presented_export(h: u64) {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+        RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        if h == 0u64 { return }
+        let sync_blocked = hostfield_get_WmwlHost_sync_blocked(h).to_u32() != 0u32
+        let (dirty, pending_sync) = render_present_begin(sync_blocked)
+        hostfield_set_WmwlHost_dirty(h, if dirty { 1u64 } else { 0u64 })
+        hostfield_set_WmwlHost_sync_blocked(
+            h, if pending_sync { 1u64 } else { 0u64 },
+        )
+        let time = RenderBridge.now_ms()
+        RenderBridge.presentation_present(h)
+        let head = hostfield_addr_WmwlHost_surfaces(h)
+        let link_off = hostfield_addr_WmwlSurface_link(0u64)
+        let link = ffi_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let next = ffi_list_read(link, 1u64)
+            let s = link - link_off
+            RenderBridge.sync_surface_presented(s)
+            let buffer = hostfield_get_WmwlSurface_buffer(s)
+            let has_buffer = buffer != 0u64
+            let is_pending = buffer != 0u64 &&
+                buffer == hostfield_get_WmwlSurface_pending_buffer(s)
+            let attached = buffer != 0u64 &&
+                hostfield_get_WmwlBuffer_attached_to(buffer) == s
+            let busy = buffer != 0u64 &&
+                hostfield_get_WmwlBuffer_busy(buffer).to_u32() != 0u32
+            let sync_ptr = hostfield_addr_WmwlSurface_sync(s)
+            let acquire_set = hostfield_get_WmwlSyncState_acquire_set(
+                sync_ptr,
+            ).to_u32() != 0u32
+            let plan = render_present_surface_plan(
+                acquire_set, has_buffer, is_pending, attached, busy,
+            )
+            if (plan & RENDER_PRESENT_ACT_RETRY_DIRTY) != 0u32 {
+                RenderBridge.mark_dirty(h)
+            } else {
+                if (plan & RENDER_PRESENT_ACT_SEND_DONE) != 0u32 {
+                    RenderBridge.surface_send_frame_done(s, time)
+                }
+                if (plan & RENDER_PRESENT_ACT_RELEASE_BUFFER) != 0u32 &&
+                    buffer != 0u64 {
+                    rl_buffer_send_release_impl(buffer)
+                }
+                if (plan & RENDER_PRESENT_ACT_EXT_PRESENTED) != 0u32 {
+                    RenderBridge.surface_ext_presented(s)
+                }
+            }
+            link = next
+        }
+    }
+    }
+}
+
+@c_fn("render")
+pub fn rl_render_export(h: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+        RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        if h == 0u64 { return 0i32 }
+        if hostfield_get_WmwlHost_host_display(h) == 0u64 { return 1i32 }
+        if hostfield_get_WmwlHost_egl_surface(h) == 0u64 ||
+            hostfield_get_WmwlHost_gl_ready(h).to_u32() == 0u32 {
+            return 0i32
+        }
+        let now = RenderBridge.now_ns()
+        let tearing = hostfield_get_WmwlHost_tearing_async(h).to_u32() != 0u32
+        let pending = hostfield_get_WmwlHost_host_frame_pending(h).to_u32() != 0u32
+        let requested_age = now - hostfield_get_WmwlHost_host_frame_requested_ns(h)
+        let last_present = hostfield_get_WmwlHost_last_present_ns(h)
+        let present_age = now - last_present
+        let gate = render_frame_gate(
+            tearing, pending, requested_age, last_present, present_age,
+        )
+        if (gate & RENDER_FRAME_ACT_CLEAR_PENDING) != 0u32 {
+            hostfield_set_WmwlHost_host_frame_pending(h, 0u64)
+        }
+        if (gate & RENDER_FRAME_ACT_PRESENT) == 0u32 { return 0i32 }
+        let host_surface = hostfield_get_WmwlHost_host_surface(h)
+        if host_surface != 0u64 {
+            let version = WlProxyDirect.proxy_get_version(host_surface)
+            let args = WlArgumentQuad {
+                first: WlArgumentWord { word: 0u64 },
+                second: WlArgumentWord { word: 0u64 },
+                third: WlArgumentWord { word: 0u64 },
+                fourth: WlArgumentWord { word: 0u64 },
+            }
+            let cb = WlProxyDirect.proxy_marshal_array_flags(
+                host_surface,
+                RL_WL_SURFACE_REQ_FRAME,
+                WlServerDirect.wl_callback_interface().raw(),
+                version,
+                0u32,
+                mut args,
+            )
+            if cb != 0u64 {
+                let state_raw = rl_state_ensure()
+                if state_raw != 0u64 {
+                    let st = rl_state_load(state_raw)
+                    let _ = WlProxyDirect.proxy_add_listener(
+                        cb, st.frame_listener, h,
+                    )
+                }
+                hostfield_set_WmwlHost_host_frame_pending(h, 1u64)
+                hostfield_set_WmwlHost_host_frame_requested_ns(h, now)
+            }
+        }
+        hostfield_set_WmwlHost_sync_blocked(h, 0u64)
+        rl_render_scene_impl(h, RL_CURSOR_PASS_CLIENT)
+        if hostfield_get_WmwlHost_sync_blocked(h).to_u32() != 0u32 {
+            // A surface's explicit-sync acquire point was not ready. Keep the
+            // previous host frame instead of presenting a background-only
+            // partial scene; host dirty stays set and sync_pump retries.
+            return 0i32
+        }
+        let dpy = hostfield_get_WmwlHost_egl_display(h)
+        let surf = hostfield_get_WmwlHost_egl_surface(h)
+        if RenderEgl.swap_buffers(dpy, surf) == 0u32 {
+            hostfield_set_WmwlHost_host_frame_pending(h, 0u64)
+            return 0i32
+        }
+        // Presentation completes (frame callbacks + wl_buffer.release) right
+        // after this submit, so the GPU must have finished sampling every
+        // client buffer first.
+        RenderGl.finish()
+        hostfield_set_WmwlHost_last_present_ns(h, now)
+        1i32
+    }
+    }
+}
+
+@c_fn("wmwl_rl_host_frame_done")
+pub fn rl_host_frame_done_export(data: u64, cb: u64, _time: u32) {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+        RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        if cb != 0u64 { WlProxyDirect.proxy_destroy(cb) }
+        if data != 0u64 {
+            hostfield_set_WmwlHost_host_frame_pending(data, 0u64)
+        }
+    }
+    }
+}

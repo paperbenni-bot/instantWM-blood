@@ -1,0 +1,226 @@
+namespace instantwm
+
+// Selection query/transfer and WM clipboard API exported to the runtime (shared state/helpers live in data_host.blood).
+
+// ---------------------------------------------------------------------------
+// Selection query / transfer / WM clipboard API
+// ---------------------------------------------------------------------------
+
+fn data_selection_mimes_impl(
+    handle: u64, primary: i32, out_ptr: u64, cap: u64,
+) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let h = DataHostCHost.host_of(handle)
+    if h == 0u64 || out_ptr == 0u64 || cap == 0u64 { return 0i32 }
+    let n = 0u64
+    let src_raw = if primary != 0i32 {
+        hostfield_get_WmwlHost_primary_source(h)
+    } else {
+        hostfield_get_WmwlHost_selection_source(h)
+    }
+    if src_raw != 0u64 {
+        let src = data_source_load(src_raw)
+        let i: i32 = 0i32
+        while i < src.mime_count {
+            let mime_ptr = data_read_u64(src.mimes, i.to_u64())
+            let l = data_cstr_len(mime_ptr)
+            if n + l + 1u64 > cap { break }
+            data_copy_bytes(out_ptr + n, mime_ptr, l)
+            n += l
+            data_write_u8(out_ptr, n, 0u8)
+            n += 1u64
+            i += 1i32
+        }
+    } else if primary == 0i32 &&
+        hostfield_get_WmwlHost_wm_clip_owned(h) != 0u64 {
+        let mime_ptr = hostfield_get_WmwlHost_wm_clip_mime(h)
+        if mime_ptr != 0u64 {
+            let l = data_cstr_len(mime_ptr)
+            if l + 1u64 <= cap {
+                data_copy_bytes(out_ptr, mime_ptr, l)
+                data_write_u8(out_ptr, l, 0u8)
+                n = l + 1u64
+            }
+        }
+    }
+    n.to_i32()
+}
+
+fn data_selection_transfer_impl(
+    h: u64, src_raw: u64, mime_ptr: u64, out_ptr: u64, cap: u64,
+) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    if h == 0u64 { return -1i32 }
+    let fds: [i32; 2] = [0i32, 0i32]
+    if DataHostLibc.pipe2(fds, HOST_O_CLOEXEC) != 0i32 {
+        return -1i32
+    }
+    let rfd = fds[0u64]
+    let wfd = fds[1u64]
+    data_source_send(src_raw, mime_ptr, wfd)
+    DataHostLibc.close(wfd)
+    let display = hostfield_get_WmwlHost_display(h)
+    WlServerDirect.display_flush_clients(display)
+    let evloop = hostfield_get_WmwlHost_loop(h)
+    let got = 0u64
+    let deadline = DataHostCHost.now_ms().to_u64() + DATA_POLL_TIMEOUT_MS.to_u64()
+    let pfds: [HostPollFd; 2] = [
+        HostPollFd { fd: rfd, events: HOST_POLLIN, revents: 0i16 },
+        HostPollFd { fd: 0i32, events: HOST_POLLIN, revents: 0i16 },
+    ]
+    while got < cap {
+        let now = DataHostCHost.now_ms().to_u64()
+        if now >= deadline { break }
+        let loop_fd = WlServerDirect.event_loop_get_fd(evloop)
+        pfds[0u64] = HostPollFd {
+            fd: rfd, events: HOST_POLLIN, revents: 0i16,
+        }
+        pfds[1u64] = HostPollFd {
+            fd: loop_fd, events: HOST_POLLIN, revents: 0i16,
+        }
+        let remaining = deadline - now
+        let timeout = if remaining > 2147483647u64 {
+            2147483647i32
+        } else {
+            remaining.to_i32()
+        }
+        let pr = DataHostLibc.poll(pfds, 2u64, timeout)
+        if pr <= 0i32 { break }
+        let loop_revents = pfds[1u64].revents
+        if (loop_revents & HOST_POLLIN) != 0i16 {
+            let _ = WlServerDirect.event_loop_dispatch(evloop, 0i32)
+        }
+        let fd_revents = pfds[0u64].revents
+        if (fd_revents & (HOST_POLLIN | HOST_POLLHUP)) != 0i16 {
+            let n = DataHostLibc.read(rfd, out_ptr + got, cap - got)
+            if n <= 0i64 { break }
+            got += n.to_u64()
+        }
+    }
+    DataHostLibc.close(rfd)
+    got.to_i32()
+}
+
+fn data_selection_read_impl(
+    handle: u64, primary: i32,
+    mime_ptr_in: u64, mime_len_in: u64,
+    out_ptr: u64, out_len: u64,
+) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let h = DataHostCHost.host_of(handle)
+    if h == 0u64 || mime_ptr_in == 0u64 || out_ptr == 0u64 ||
+        out_len == 0u64 {
+        return -1i32
+    }
+    let mime_buf = data_cstr_from_arg(mime_ptr_in, mime_len_in)
+    if mime_buf == 0u64 { return -1i32 }
+    let primary_flag = primary != 0i32
+    let src_raw = if primary_flag {
+        hostfield_get_WmwlHost_primary_source(h)
+    } else {
+        hostfield_get_WmwlHost_selection_source(h)
+    }
+    let src_alive = 0u32
+    let src_has_resource = 0u32
+    if src_raw != 0u64 {
+        let src = data_source_load(src_raw)
+        if src.alive != 0i32 { src_alive = 1u32 }
+        if src.resource != 0u64 { src_has_resource = 1u32 }
+    }
+    let wm_mime = hostfield_get_WmwlHost_wm_clip_mime(h)
+    let wm_match = wm_mime != 0u64 && data_cstr_eq(wm_mime, mime_buf)
+    let action = data_selection_read_step(
+        primary_flag,
+        src_alive != 0u32,
+        src_has_resource != 0u32,
+        hostfield_get_WmwlHost_wm_clip_owned(h) != 0u64,
+        wm_match,
+        hostfield_get_WmwlHost_wm_clip_data(h) != 0u64,
+    )
+    let result = -1i32
+    if action == DATA_READ_SOURCE {
+        result = data_selection_transfer_impl(
+            h, src_raw, mime_buf, out_ptr, out_len,
+        )
+    } else if action == DATA_READ_WM {
+        let data_ptr = hostfield_get_WmwlHost_wm_clip_data(h)
+        let data_len = hostfield_get_WmwlHost_wm_clip_len(h)
+        let n = if data_len < out_len { data_len } else { out_len }
+        data_copy_bytes(out_ptr, data_ptr, n)
+        result = n.to_i32()
+    }
+    data_free_raw(mime_buf)
+    result
+}
+
+fn data_cstr_from_arg(ptr: u64, len: u64) -> u64 needs {
+    WlHeap, DataHostLibc, std.Unsafe,
+} {
+    if ptr == 0u64 || len == 0u64 { return 0u64 }
+    let buf = data_alloc_zeroed_bytes(256u64)
+    if buf == 0u64 { return 0u64 }
+    let n = if len < 255u64 { len } else { 255u64 }
+    data_copy_bytes(buf, ptr, n)
+    data_write_u8(buf, n, 0u8)
+    buf
+}
+
+fn data_selection_write_impl(
+    handle: u64, primary: i32,
+    mime_ptr_in: u64, mime_len_in: u64,
+    data_ptr: u64, data_len: u64,
+) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let h = DataHostCHost.host_of(handle)
+    if h == 0u64 || mime_ptr_in == 0u64 || mime_len_in == 0u64 { return 0i32 }
+    let mime_buf = data_cstr_from_arg(mime_ptr_in, mime_len_in)
+    if mime_buf == 0u64 { return 0i32 }
+    let (_, flags, accepted) = wm_clipboard_write_step(
+        data_selection_owner_code_of(h, false), primary != 0i32,
+    )
+    if !accepted {
+        data_free_raw(mime_buf)
+        return 0i32
+    }
+    if (flags & WLSEL_ACT_CLEAR_WM) != 0u32 {
+        data_wm_selection_clear_impl(h)
+    }
+    let mime_dup = data_cstr_dup(mime_buf)
+    hostfield_set_WmwlHost_wm_clip_mime(h, mime_dup)
+    if data_ptr != 0u64 && data_len > 0u64 {
+        let alloc = data_alloc_zeroed_bytes(data_len)
+        if alloc == 0u64 {
+            data_wm_selection_clear_impl(h)
+            data_free_raw(mime_buf)
+            return 0i32
+        }
+        data_copy_bytes(alloc, data_ptr, data_len)
+        hostfield_set_WmwlHost_wm_clip_data(h, alloc)
+        hostfield_set_WmwlHost_wm_clip_len(h, data_len)
+    }
+    hostfield_set_WmwlHost_wm_clip_owned(h, 1u64)
+    if (flags & WLSEL_ACT_CANCEL_OLD) != 0u32 {
+        let old = hostfield_get_WmwlHost_selection_source(h)
+        if old != 0u64 {
+            hostfield_set_WmwlHost_selection_source(h, 0u64)
+            data_source_cancelled_if_alive(old)
+        }
+    }
+    if hostfield_get_Xwl_sel_syncing(hostfield_addr_WmwlHost_xwl(h)) == 0u64 {
+        if (flags & WLSEL_ACT_PUSH_XWL) != 0u32 { data_set_xwl_push(h) }
+        DataHostCHost.xwl_selection_notify_wayland(h, 0i32)
+    }
+    if (flags & WLSEL_ACT_BROADCAST) != 0u32 {
+        data_selection_broadcast_impl(h, false, 0u64)
+    }
+    data_free_raw(mime_buf)
+    1i32
+}

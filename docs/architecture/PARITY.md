@@ -20,7 +20,7 @@ implementation to inspect when checking a regression.
 | H10–H11 reload and configuration | `config_load.blood`, `config/`, `runtime/loop.blood` |
 | H12 monitor policy | `backend/common/monitor_policy.blood`, `runtime/monitors.blood`, `backend/drm/wayland_drm.blood`, `backend/drm/drm_host_impl.blood` |
 | H13 keyboard layout | `core/keyboard.blood` and the three backend implementations of `set_keyboard_layout` |
-| H14 Wayland input | [Protocol coverage](PROTOCOLS.md), `backend/wayland/input_host.blood`, `backend/wayland/input_ext_host.blood`, `backend/wayland/touch_host.blood`, `backend/drm/drm_host_impl.blood` |
+| H14 Wayland input | [Protocol coverage](PROTOCOLS.md), `backend/wayland/input/input_host.blood`, `backend/wayland/input/input_ext_host.blood`, `backend/wayland/touch/touch_host.blood`, `backend/drm/drm_host_impl.blood` |
 | H15 tray | `backend/x11/systray.blood`, `runtime/tray.blood`, `services/sni.blood`, `backend/x11/x11_tray_host.blood` |
 
 ## Behavior worth preserving

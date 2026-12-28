@@ -1,0 +1,1260 @@
+namespace instantwm
+
+// tablet-v2 protocol state shared by old wayland_tablet.c and the finite models
+// in backend/wayland/tablet/tablet_state_tests.blood. The C host keeps live wl_resource/wl_client
+// pointers, wl_lists, libinput device handles, coordinates, serials and wire
+// event sends; Blood owns the lifecycle, binding, proximity/focus, cursor,
+// pad axis/source and version-gating decisions.
+
+pub const TABLET_PROTOCOL_VERSION: u32 = 2u32
+pub const TABLET_MAX_DEVICES: u32 = 4u32
+pub const TABLET_MAX_TOOLS: u32 = 8u32
+pub const TABLET_MAX_PADS: u32 = 4u32
+pub const TABLET_MAX_GROUP_BUTTONS: u32 = 32u32
+pub const TABLET_MAX_TOOL_CAPS: u32 = 6u32
+pub const TABLET_MAX_TOOL_CAP_BIT: u32 = 32u32
+
+// ---------------------------------------------------------------------------
+// Version gates and fixed capacities
+// ---------------------------------------------------------------------------
+
+pub fn tablet_manager_version(version: u32) -> u32 {
+    if version > TABLET_PROTOCOL_VERSION {
+        TABLET_PROTOCOL_VERSION
+    } else {
+        version
+    }
+}
+
+@c_fn("wmwl_tablet_manager_version")
+pub fn tablet_manager_version_host(version: u32) -> u32 {
+    tablet_manager_version(version)
+}
+
+pub fn tablet_parent_version(version: u32) -> u32 {
+    if version > TABLET_PROTOCOL_VERSION {
+        TABLET_PROTOCOL_VERSION
+    } else if version < 1u32 {
+        1u32
+    } else {
+        version
+    }
+}
+
+@c_fn("wmwl_tablet_parent_version")
+pub fn tablet_parent_version_host(version: u32) -> u32 {
+    tablet_parent_version(version)
+}
+
+/// Bound tablet/tool/pad/group/ring/strip/dial objects inherit the seat
+/// version, capped at the protocol revision implemented by this host.
+pub fn tablet_child_version(seat_version: u32) -> u32 {
+    if seat_version > TABLET_PROTOCOL_VERSION {
+        TABLET_PROTOCOL_VERSION
+    } else {
+        seat_version
+    }
+}
+
+@c_fn("wmwl_tablet_child_version")
+pub fn tablet_child_version_host(seat_version: u32) -> u32 {
+    tablet_child_version(seat_version)
+}
+
+pub fn tablet_bustype_visible(version: u32) -> bool {
+    version >= 2u32
+}
+
+@c_fn("wmwl_tablet_bustype_visible")
+pub fn tablet_bustype_visible_host(version: u32) -> u32 {
+    if tablet_bustype_visible(version) { 1u32 } else { 0u32 }
+}
+
+pub fn tablet_dial_visible(has_dial: bool, version: u32) -> bool {
+    has_dial && version >= 2u32
+}
+
+@c_fn("wmwl_tablet_dial_visible")
+pub fn tablet_dial_visible_host(has_dial: u32, version: u32) -> u32 {
+    if tablet_dial_visible(has_dial != 0u32, version) { 1u32 } else { 0u32 }
+}
+
+pub fn tablet_slot_index(count: u32, limit: u32) -> i32 {
+    if count < limit { count.to_i32() } else { -1i32 }
+}
+
+@c_fn("wmwl_tablet_slot_index")
+pub fn tablet_slot_index_host(count: u32, limit: u32) -> i32 {
+    tablet_slot_index(count, limit)
+}
+
+pub fn tablet_group_button_slot(count: u32) -> i32 {
+    if count < TABLET_MAX_GROUP_BUTTONS { count.to_i32() } else { -1i32 }
+}
+
+@c_fn("wmwl_tablet_group_button_slot")
+pub fn tablet_group_button_slot_host(count: u32) -> i32 {
+    tablet_group_button_slot(count)
+}
+
+pub const TABLET_BUTTON_RELEASED: u32 = 0u32
+pub const TABLET_BUTTON_PRESSED: u32 = 1u32
+
+pub fn tablet_button_state(pressed: bool) -> u32 {
+    if pressed { TABLET_BUTTON_PRESSED } else { TABLET_BUTTON_RELEASED }
+}
+
+@c_fn("wmwl_tablet_button_state")
+pub fn tablet_button_state_host(pressed: u32) -> u32 {
+    tablet_button_state(pressed != 0u32)
+}
+
+fn tablet_clamp_index(index: i32) -> i32 {
+    if index >= 0i32 && index < TABLET_MAX_DEVICES.to_i32() { index } else { 0i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Device/tool/pad object lifecycle and seat binding
+// ---------------------------------------------------------------------------
+
+pub const TABLET_OBJ_EV_INIT: u32 = 1u32
+pub const TABLET_OBJ_EV_ANNOUNCE: u32 = 2u32
+pub const TABLET_OBJ_EV_DONE: u32 = 3u32
+pub const TABLET_OBJ_EV_REMOVE: u32 = 4u32
+
+pub const TABLET_OBJ_ACT_NONE: u32 = 0u32
+pub const TABLET_OBJ_ACT_LIST: u32 = 1u32
+pub const TABLET_OBJ_ACT_SEND_DONE: u32 = 2u32
+pub const TABLET_OBJ_ACT_SEND_REMOVED: u32 = 4u32
+
+// First four fields are shared by every tablet object record. The C host
+// stores this sub-record at the-start of its live device/tool/pad structs.
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct TabletLifecycleState {
+    pub used: u32,
+    pub announced: u32,
+    pub removed: u32,
+    pub pad: u32,
+}
+
+pub fn TabletLifecycleState.empty() -> TabletLifecycleState {
+    TabletLifecycleState { used: 0u32, announced: 0u32, removed: 0u32, pad: 0u32 }
+}
+
+fn tablet_lifecycle_store(mut state: TabletLifecycleState, next: TabletLifecycleState) {
+    state.used = next.used
+    state.announced = next.announced
+    state.removed = next.removed
+    state.pad = next.pad
+}
+
+pub fn tablet_lifecycle_transition(
+    state: TabletLifecycleState, event: u32, added_only: bool,
+) -> (TabletLifecycleState, u32) {
+    match event {
+        TABLET_OBJ_EV_INIT => {
+            let next = TabletLifecycleState.empty()
+            next.used = 1u32
+            (next, TABLET_OBJ_ACT_NONE)
+        },
+        TABLET_OBJ_EV_ANNOUNCE => {
+            if state.used == 0u32 || state.removed != 0u32 {
+                return (state, TABLET_OBJ_ACT_NONE)
+            }
+            let next = state
+            if !added_only { next.announced = 1u32 }
+            (next, TABLET_OBJ_ACT_LIST)
+        },
+        TABLET_OBJ_EV_DONE => {
+            if state.used == 0u32 || state.removed != 0u32 {
+                return (state, TABLET_OBJ_ACT_NONE)
+            }
+            let next = state
+            let actions = TABLET_OBJ_ACT_SEND_DONE
+            if next.announced == 0u32 {
+                next.announced = 1u32
+                actions |= TABLET_OBJ_ACT_LIST
+            }
+            (next, actions)
+        },
+        TABLET_OBJ_EV_REMOVE => {
+            if state.used == 0u32 || state.removed != 0u32 {
+                return (state, TABLET_OBJ_ACT_NONE)
+            }
+            let next = state
+            next.removed = 1u32
+            (next, TABLET_OBJ_ACT_SEND_REMOVED)
+        },
+        _ => (state, TABLET_OBJ_ACT_NONE),
+    }
+}
+
+@c_fn("wmwl_tablet_lifecycle_step")
+pub fn tablet_lifecycle_step_host(
+    mut state: TabletLifecycleState, event: u32, added_only: u32,
+) -> u32 {
+    let (next, actions) = tablet_lifecycle_transition(
+        state, event, added_only != 0u32,
+    )
+    tablet_lifecycle_store(mut state, next)
+    actions
+}
+
+pub const TABLET_BIND_ACT_NONE: u32 = 0u32
+pub const TABLET_BIND_ACT_CREATE: u32 = 1u32
+pub const TABLET_BIND_ACT_ADDED: u32 = 2u32
+pub const TABLET_BIND_ACT_DESCRIPTOR: u32 = 4u32
+
+/// Whether a seat binding creates a new per-client object. Already announced
+/// clients and removed objects are skipped, so repeated get_tablet_seat calls
+/// do not duplicate tablet/tool/pad objects.
+pub fn tablet_seat_bind(
+    obj: TabletLifecycleState, already_bound: bool, added_only: bool,
+) -> u32 {
+    if obj.used == 0u32 || obj.removed != 0u32 || already_bound {
+        return TABLET_BIND_ACT_NONE
+    }
+    if !added_only && obj.announced == 0u32 {
+        return TABLET_BIND_ACT_NONE
+    }
+    if added_only {
+        TABLET_BIND_ACT_CREATE | TABLET_BIND_ACT_ADDED
+    } else {
+        TABLET_BIND_ACT_CREATE | TABLET_BIND_ACT_ADDED | TABLET_BIND_ACT_DESCRIPTOR
+    }
+}
+
+@c_fn("wmwl_tablet_seat_bind")
+pub fn tablet_seat_bind_host(
+    obj: TabletLifecycleState, already_bound: u32, added_only: u32,
+) -> u32 {
+    tablet_seat_bind(obj, already_bound != 0u32, added_only != 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Tablet device descriptors and attributes
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct TabletDeviceState {
+    pub obj: TabletLifecycleState,
+    pub has_name: u32,
+    pub has_vid: u32,
+    pub has_path: u32,
+    pub has_bustype: u32,
+}
+
+pub fn TabletDeviceState.empty() -> TabletDeviceState {
+    TabletDeviceState {
+        obj: TabletLifecycleState.empty(),
+        has_name: 0u32, has_vid: 0u32, has_path: 0u32, has_bustype: 0u32,
+    }
+}
+
+fn tablet_device_store(mut state: TabletDeviceState, next: TabletDeviceState) {
+    tablet_lifecycle_store(mut state.obj, next.obj)
+    state.has_name = next.has_name
+    state.has_vid = next.has_vid
+    state.has_path = next.has_path
+    state.has_bustype = next.has_bustype
+}
+
+pub fn tablet_device_init(
+    state: TabletDeviceState, has_name: u32, has_vid: u32,
+    has_path: u32, has_bustype: u32,
+) -> TabletDeviceState {
+    let _ = state
+    let next = TabletDeviceState.empty()
+    let lifecycle = TabletLifecycleState.empty()
+    lifecycle.used = 1u32
+    next.obj = lifecycle
+    next.has_name = if has_name != 0u32 { 1u32 } else { 0u32 }
+    next.has_vid = if has_vid != 0u32 { 1u32 } else { 0u32 }
+    next.has_path = if has_path != 0u32 { 1u32 } else { 0u32 }
+    next.has_bustype = if has_bustype != 0u32 { 1u32 } else { 0u32 }
+    next
+}
+
+@c_fn("wmwl_tablet_device_init")
+pub fn tablet_device_init_host(
+    mut state: TabletDeviceState, has_name: u32, has_vid: u32,
+    has_path: u32, has_bustype: u32,
+) {
+    let next = tablet_device_init(
+        state, has_name, has_vid, has_path, has_bustype,
+    )
+    tablet_device_store(mut state, next)
+}
+
+pub const TABLET_DEV_DESC_NAME: u32 = 1u32
+pub const TABLET_DEV_DESC_ID: u32 = 2u32
+pub const TABLET_DEV_DESC_PATH: u32 = 4u32
+pub const TABLET_DEV_DESC_BUSTYPE: u32 = 8u32
+pub const TABLET_DEV_DESC_DONE: u32 = 16u32
+
+pub fn tablet_device_descriptor_plan(
+    state: TabletDeviceState, resource_version: u32,
+) -> u32 {
+    if state.obj.used == 0u32 || state.obj.removed != 0u32 { return 0u32 }
+    let plan = TABLET_DEV_DESC_DONE
+    if state.has_name != 0u32 { plan |= TABLET_DEV_DESC_NAME }
+    if state.has_vid != 0u32 { plan |= TABLET_DEV_DESC_ID }
+    if state.has_path != 0u32 { plan |= TABLET_DEV_DESC_PATH }
+    if state.has_bustype != 0u32 && tablet_bustype_visible(resource_version) {
+        plan |= TABLET_DEV_DESC_BUSTYPE
+    }
+    plan
+}
+
+@c_fn("wmwl_tablet_device_descriptor_plan")
+pub fn tablet_device_descriptor_plan_host(
+    state: TabletDeviceState, resource_version: u32,
+) -> u32 {
+    tablet_device_descriptor_plan(state, resource_version)
+}
+
+pub const TABLET_DEV_ATTR_NAME: u32 = 1u32
+pub const TABLET_DEV_ATTR_ID: u32 = 2u32
+pub const TABLET_DEV_ATTR_PATH: u32 = 3u32
+pub const TABLET_DEV_ATTR_BUSTYPE: u32 = 4u32
+
+pub fn tablet_device_set_attr(
+    state: TabletDeviceState, attr: u32,
+) -> (TabletDeviceState, u32) {
+    if state.obj.used == 0u32 || state.obj.removed != 0u32 {
+        return (state, 0u32)
+    }
+    let next = state
+    match attr {
+        TABLET_DEV_ATTR_NAME => next.has_name = 1u32,
+        TABLET_DEV_ATTR_ID => next.has_vid = 1u32,
+        TABLET_DEV_ATTR_PATH => next.has_path = 1u32,
+        TABLET_DEV_ATTR_BUSTYPE => next.has_bustype = 1u32,
+        _ => return (state, 0u32),
+    }
+    (next, 1u32)
+}
+
+@c_fn("wmwl_tablet_device_set_attr")
+pub fn tablet_device_set_attr_host(mut state: TabletDeviceState, attr: u32) -> u32 {
+    let (next, ok) = tablet_device_set_attr(state, attr)
+    if ok != 0u32 { tablet_device_store(mut state, next) }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Tablet tool state: descriptors, capabilities, proximity/focus, buttons
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct TabletToolState {
+    pub obj: TabletLifecycleState,
+    pub focus_client: u64,
+    pub caps_mask: u32,
+    pub has_type: u32,
+    pub has_serial: u32,
+    pub has_wacom: u32,
+    pub proximity: u32,
+    pub proximity_pending: u32,
+    pub tip_down: u32,
+    pub tablet_idx: i32,
+    pub focus_surface_id: u32,
+    pub proximity_serial: u32,
+    pub cursor_active: u32,
+    pub cursor_surface_id: u32,
+    pub cursor_hot_x: i32,
+    pub cursor_hot_y: i32,
+    pub pad: u32,
+}
+
+pub fn TabletToolState.empty() -> TabletToolState {
+    TabletToolState {
+        obj: TabletLifecycleState.empty(),
+        focus_client: 0u64, caps_mask: 0u32, has_type: 0u32,
+        has_serial: 0u32, has_wacom: 0u32, proximity: 0u32,
+        proximity_pending: 0u32, tip_down: 0u32, tablet_idx: 0i32,
+        focus_surface_id: 0u32, proximity_serial: 0u32,
+        cursor_active: 0u32, cursor_surface_id: 0u32,
+        cursor_hot_x: 0i32, cursor_hot_y: 0i32, pad: 0u32,
+    }
+}
+
+fn tablet_tool_store(mut state: TabletToolState, next: TabletToolState) {
+    tablet_lifecycle_store(mut state.obj, next.obj)
+    state.focus_client = next.focus_client
+    state.caps_mask = next.caps_mask
+    state.has_type = next.has_type
+    state.has_serial = next.has_serial
+    state.has_wacom = next.has_wacom
+    state.proximity = next.proximity
+    state.proximity_pending = next.proximity_pending
+    state.tip_down = next.tip_down
+    state.tablet_idx = next.tablet_idx
+    state.focus_surface_id = next.focus_surface_id
+    state.proximity_serial = next.proximity_serial
+    state.cursor_active = next.cursor_active
+    state.cursor_surface_id = next.cursor_surface_id
+    state.cursor_hot_x = next.cursor_hot_x
+    state.cursor_hot_y = next.cursor_hot_y
+    state.pad = next.pad
+}
+
+pub fn tablet_tool_init(
+    state: TabletToolState, flags: u32, caps_mask: u32,
+) -> TabletToolState {
+    let _ = state
+    let next = TabletToolState.empty()
+    let lifecycle = TabletLifecycleState.empty()
+    lifecycle.used = 1u32
+    next.obj = lifecycle
+    next.has_type = if (flags & 1u32) != 0u32 { 1u32 } else { 0u32 }
+    next.has_serial = if (flags & 2u32) != 0u32 { 1u32 } else { 0u32 }
+    next.has_wacom = if (flags & 4u32) != 0u32 { 1u32 } else { 0u32 }
+    next.caps_mask = caps_mask
+    next
+}
+
+@c_fn("wmwl_tablet_tool_init")
+pub fn tablet_tool_init_host(
+    mut state: TabletToolState, flags: u32, caps_mask: u32,
+) {
+    let next = tablet_tool_init(state, flags, caps_mask)
+    tablet_tool_store(mut state, next)
+}
+
+pub const TABLET_TOOL_DESC_TYPE: u32 = 1u32
+pub const TABLET_TOOL_DESC_SERIAL: u32 = 2u32
+pub const TABLET_TOOL_DESC_WACOM: u32 = 4u32
+pub const TABLET_TOOL_DESC_DONE: u32 = 8u32
+pub const TABLET_TOOL_DESC_CAP_SHIFT: u32 = 8u32
+
+pub fn tablet_tool_descriptor_plan(state: TabletToolState) -> u32 {
+    if state.obj.used == 0u32 || state.obj.removed != 0u32 { return 0u32 }
+    let plan = TABLET_TOOL_DESC_DONE
+    if state.has_type != 0u32 { plan |= TABLET_TOOL_DESC_TYPE }
+    if state.has_serial != 0u32 { plan |= TABLET_TOOL_DESC_SERIAL }
+    if state.has_wacom != 0u32 { plan |= TABLET_TOOL_DESC_WACOM }
+    let cap = 1u32
+    while cap <= TABLET_MAX_TOOL_CAPS {
+        if (state.caps_mask & (1u32 << cap)) != 0u32 {
+            plan |= 1u32 << (TABLET_TOOL_DESC_CAP_SHIFT + cap)
+        }
+        cap += 1u32
+    }
+    plan
+}
+
+@c_fn("wmwl_tablet_tool_descriptor_plan")
+pub fn tablet_tool_descriptor_plan_host(state: TabletToolState) -> u32 {
+    tablet_tool_descriptor_plan(state)
+}
+
+pub const TABLET_TOOL_EV_ANNOUNCE: u32 = 1u32
+pub const TABLET_TOOL_EV_DONE: u32 = 2u32
+pub const TABLET_TOOL_EV_REMOVE: u32 = 3u32
+pub const TABLET_TOOL_EV_PROXIMITY_IN: u32 = 4u32
+pub const TABLET_TOOL_EV_PROXIMITY_OUT: u32 = 5u32
+pub const TABLET_TOOL_EV_MOTION: u32 = 6u32
+pub const TABLET_TOOL_EV_PARENT_PROX_IN: u32 = 7u32
+pub const TABLET_TOOL_EV_DOWN: u32 = 8u32
+pub const TABLET_TOOL_EV_UP: u32 = 9u32
+pub const TABLET_TOOL_EV_EVENT: u32 = 10u32
+pub const TABLET_TOOL_EV_FOCUS_GONE: u32 = 11u32
+pub const TABLET_TOOL_EV_RESOURCE_GONE: u32 = 12u32
+pub const TABLET_TOOL_EV_SET_SERIAL: u32 = 13u32
+pub const TABLET_TOOL_EV_SET_ATTR: u32 = 14u32
+pub const TABLET_TOOL_EV_ADD_CAP: u32 = 15u32
+
+pub const TABLET_TOOL_ACT_NONE: u32 = 0u32
+pub const TABLET_TOOL_ACT_LIST: u32 = 1u32
+pub const TABLET_TOOL_ACT_SEND_DONE: u32 = 2u32
+pub const TABLET_TOOL_ACT_SEND_REMOVED: u32 = 4u32
+pub const TABLET_TOOL_ACT_SEND_PROX_OUT: u32 = 8u32
+pub const TABLET_TOOL_ACT_SEND_PROX_IN: u32 = 16u32
+pub const TABLET_TOOL_ACT_SEND_MOTION: u32 = 32u32
+pub const TABLET_TOOL_ACT_SEND_DOWN: u32 = 64u32
+pub const TABLET_TOOL_ACT_SEND_UP: u32 = 128u32
+pub const TABLET_TOOL_ACT_SEND_EVENT: u32 = 256u32
+pub const TABLET_TOOL_ACT_SEND_ACTIVE_WINDOW: u32 = 512u32
+pub const TABLET_TOOL_ACT_SEND_ATTR: u32 = 1024u32
+pub const TABLET_TOOL_ACT_SEND_CAP: u32 = 2048u32
+pub const TABLET_TOOL_ACT_CLEAR_FOCUS: u32 = 4096u32
+
+pub const TABLET_TOOL_ATTR_TYPE: u32 = 1u32
+pub const TABLET_TOOL_ATTR_SERIAL: u32 = 2u32
+pub const TABLET_TOOL_ATTR_WACOM: u32 = 3u32
+
+// flags meanings per event:
+//   PROXIMITY_IN / MOTION: bit0 target_valid
+//   PARENT_PROX_IN: bit0 unused (arg holds tablet index)
+//   DOWN: bit0 session_unlocked (allow WM active-window message)
+//   FOCUS_GONE: arg holds surface id
+//   RESOURCE_GONE: target_client is the client token; bit0 means another
+//                  resource for that client remains
+//   ANNOUNCE: bit0 added_only
+//   REMOVE clears proximity/focus before the removed event.
+pub fn tablet_tool_transition(
+    state: TabletToolState, event: u32, arg: u32,
+    target_id: u32, target_client: u64, flags: u32,
+) -> (TabletToolState, u32) {
+    let active = state.obj.used != 0u32 && state.obj.removed == 0u32
+    match event {
+        TABLET_TOOL_EV_ANNOUNCE => {
+            let (lifecycle, actions) = tablet_lifecycle_transition(
+                state.obj, TABLET_OBJ_EV_ANNOUNCE, (flags & 1u32) != 0u32,
+            )
+            if (actions & TABLET_OBJ_ACT_LIST) == 0u32 {
+                return (state, TABLET_TOOL_ACT_NONE)
+            }
+            let next = state
+            next.obj = lifecycle
+            (next, TABLET_TOOL_ACT_LIST)
+        },
+        TABLET_TOOL_EV_DONE => {
+            let (lifecycle, actions) = tablet_lifecycle_transition(
+                state.obj, TABLET_OBJ_EV_DONE, false,
+            )
+            if actions == TABLET_OBJ_ACT_NONE {
+                return (state, TABLET_TOOL_ACT_NONE)
+            }
+            let next = state
+            next.obj = lifecycle
+            let out = TABLET_TOOL_ACT_SEND_DONE
+            if (actions & TABLET_OBJ_ACT_LIST) != 0u32 {
+                (next, out | TABLET_TOOL_ACT_LIST)
+            } else {
+                (next, out)
+            }
+        },
+        TABLET_TOOL_EV_REMOVE => {
+            let (lifecycle, actions) = tablet_lifecycle_transition(
+                state.obj, TABLET_OBJ_EV_REMOVE, false,
+            )
+            if (actions & TABLET_OBJ_ACT_SEND_REMOVED) == 0u32 {
+                return (state, TABLET_TOOL_ACT_NONE)
+            }
+            let next = state
+            next.obj = lifecycle
+            let out = TABLET_TOOL_ACT_SEND_REMOVED
+            let had_proximity = state.proximity != 0u32
+            if had_proximity {
+                out |= TABLET_TOOL_ACT_SEND_PROX_OUT
+            }
+            next.proximity = 0u32
+            next.proximity_pending = 0u32
+            next.tip_down = 0u32
+            next.focus_surface_id = 0u32
+            next.focus_client = 0u64
+            next.proximity_serial = 0u32
+            next.cursor_active = 0u32
+            next.cursor_surface_id = 0u32
+            next.cursor_hot_x = 0i32
+            next.cursor_hot_y = 0i32
+            (next, out)
+        },
+        TABLET_TOOL_EV_PROXIMITY_IN => {
+            if !active { return (state, TABLET_TOOL_ACT_NONE) }
+            let next = state
+            next.tablet_idx = tablet_clamp_index(arg.to_i32())
+            let valid = (flags & 1u32) != 0u32
+            if !valid {
+                let out = TABLET_TOOL_ACT_NONE
+                if state.proximity != 0u32 { out |= TABLET_TOOL_ACT_SEND_PROX_OUT }
+                next.proximity = 0u32
+                next.proximity_pending = 1u32
+                next.tip_down = 0u32
+                next.focus_surface_id = 0u32
+                next.focus_client = 0u64
+                next.proximity_serial = 0u32
+                return (next, out)
+            }
+            let same_focus = state.proximity != 0u32
+                && state.focus_surface_id == target_id
+                && state.focus_client == target_client
+            let out = TABLET_TOOL_ACT_SEND_PROX_IN
+            if state.proximity != 0u32 && !same_focus {
+                out |= TABLET_TOOL_ACT_SEND_PROX_OUT
+            }
+            next.proximity = 1u32
+            next.proximity_pending = 0u32
+            next.focus_surface_id = target_id
+            next.focus_client = target_client
+            if !same_focus { next.tip_down = 0u32 }
+            (next, out)
+        },
+        TABLET_TOOL_EV_PROXIMITY_OUT => {
+            if !active { return (state, TABLET_TOOL_ACT_NONE) }
+            if state.proximity != 0u32 {
+                let next = state
+                next.proximity = 0u32
+                next.proximity_pending = 0u32
+                next.tip_down = 0u32
+                next.focus_surface_id = 0u32
+                next.focus_client = 0u64
+                next.proximity_serial = 0u32
+                (next, TABLET_TOOL_ACT_SEND_PROX_OUT)
+            } else if state.proximity_pending != 0u32 {
+                let next = state
+                next.proximity_pending = 0u32
+                (next, TABLET_TOOL_ACT_NONE)
+            } else {
+                (state, TABLET_TOOL_ACT_NONE)
+            }
+        },
+        TABLET_TOOL_EV_MOTION => {
+            if !active { return (state, TABLET_TOOL_ACT_NONE) }
+            let valid = (flags & 1u32) != 0u32
+            if state.proximity_pending != 0u32 {
+                if !valid { return (state, TABLET_TOOL_ACT_NONE) }
+                let next = state
+                next.proximity_pending = 0u32
+                next.proximity = 1u32
+                next.focus_surface_id = target_id
+                next.focus_client = target_client
+                next.tip_down = 0u32
+                return (next, TABLET_TOOL_ACT_SEND_PROX_IN)
+            }
+            if state.proximity == 0u32 { return (state, TABLET_TOOL_ACT_NONE) }
+            if !valid {
+                let next = state
+                next.proximity = 0u32
+                next.proximity_pending = 0u32
+                next.tip_down = 0u32
+                next.focus_surface_id = 0u32
+                next.focus_client = 0u64
+                next.proximity_serial = 0u32
+                return (next, TABLET_TOOL_ACT_SEND_PROX_OUT)
+            }
+            if state.focus_surface_id != target_id
+                || state.focus_client != target_client {
+                let next = state
+                next.proximity = 1u32
+                next.proximity_pending = 0u32
+                next.tip_down = 0u32
+                next.focus_surface_id = target_id
+                next.focus_client = target_client
+                return (next,
+                    TABLET_TOOL_ACT_SEND_PROX_OUT | TABLET_TOOL_ACT_SEND_PROX_IN)
+            }
+            (state, TABLET_TOOL_ACT_SEND_MOTION)
+        },
+        TABLET_TOOL_EV_PARENT_PROX_IN => {
+            if !active { return (state, TABLET_TOOL_ACT_NONE) }
+            let next = state
+            next.tablet_idx = tablet_clamp_index(arg.to_i32())
+            let out = TABLET_TOOL_ACT_NONE
+            if state.proximity != 0u32 {
+                out |= TABLET_TOOL_ACT_SEND_PROX_OUT
+                next.tip_down = 0u32
+                next.focus_surface_id = 0u32
+                next.focus_client = 0u64
+                next.proximity_serial = 0u32
+            }
+            next.proximity = 0u32
+            next.proximity_pending = 1u32
+            (next, out)
+        },
+        TABLET_TOOL_EV_DOWN => {
+            if !active || state.proximity == 0u32 {
+                return (state, TABLET_TOOL_ACT_NONE)
+            }
+            let next = state
+            next.tip_down = 1u32
+            let out = TABLET_TOOL_ACT_SEND_DOWN
+            if (flags & 1u32) != 0u32 {
+                out |= TABLET_TOOL_ACT_SEND_ACTIVE_WINDOW
+            }
+            (next, out)
+        },
+        TABLET_TOOL_EV_UP => {
+            if !active || state.proximity == 0u32 {
+                return (state, TABLET_TOOL_ACT_NONE)
+            }
+            let next = state
+            next.tip_down = 0u32
+            (next, TABLET_TOOL_ACT_SEND_UP)
+        },
+        TABLET_TOOL_EV_EVENT => {
+            if !active || state.proximity == 0u32 {
+                return (state, TABLET_TOOL_ACT_NONE)
+            }
+            (state, TABLET_TOOL_ACT_SEND_EVENT)
+        },
+        TABLET_TOOL_EV_FOCUS_GONE => {
+            if !active { return (state, TABLET_TOOL_ACT_NONE) }
+            let next = state
+            let out = TABLET_TOOL_ACT_NONE
+            if state.cursor_active != 0u32 && state.cursor_surface_id == arg {
+                next.cursor_active = 0u32
+                next.cursor_surface_id = 0u32
+                next.cursor_hot_x = 0i32
+                next.cursor_hot_y = 0i32
+            }
+            if state.proximity != 0u32 && state.focus_surface_id == arg {
+                next.proximity = 0u32
+                next.proximity_pending = 0u32
+                next.tip_down = 0u32
+                next.focus_surface_id = 0u32
+                next.focus_client = 0u64
+                next.proximity_serial = 0u32
+                out = TABLET_TOOL_ACT_SEND_PROX_OUT
+            }
+            (next, out)
+        },
+        TABLET_TOOL_EV_RESOURCE_GONE => {
+            if !active { return (state, TABLET_TOOL_ACT_NONE) }
+            let remaining = (flags & 1u32) != 0u32
+            if state.proximity != 0u32 && state.focus_client == target_client
+                && !remaining {
+                let next = state
+                next.proximity = 0u32
+                next.proximity_pending = 0u32
+                next.tip_down = 0u32
+                next.focus_surface_id = 0u32
+                next.focus_client = 0u64
+                next.proximity_serial = 0u32
+                return (next, TABLET_TOOL_ACT_CLEAR_FOCUS)
+            }
+            (state, TABLET_TOOL_ACT_NONE)
+        },
+        TABLET_TOOL_EV_SET_SERIAL => {
+            if !active { return (state, TABLET_TOOL_ACT_NONE) }
+            let next = state
+            next.proximity_serial = arg
+            (next, TABLET_TOOL_ACT_NONE)
+        },
+        TABLET_TOOL_EV_SET_ATTR => {
+            if !active { return (state, TABLET_TOOL_ACT_NONE) }
+            let next = state
+            match arg {
+                TABLET_TOOL_ATTR_TYPE => next.has_type = 1u32,
+                TABLET_TOOL_ATTR_SERIAL => next.has_serial = 1u32,
+                TABLET_TOOL_ATTR_WACOM => next.has_wacom = 1u32,
+                _ => return (state, TABLET_TOOL_ACT_NONE),
+            }
+            (next, TABLET_TOOL_ACT_SEND_ATTR)
+        },
+        TABLET_TOOL_EV_ADD_CAP => {
+            if !active || arg >= TABLET_MAX_TOOL_CAP_BIT {
+                return (state, TABLET_TOOL_ACT_NONE)
+            }
+            let next = state
+            next.caps_mask |= 1u32 << arg
+            (next, TABLET_TOOL_ACT_SEND_CAP)
+        },
+        _ => (state, TABLET_TOOL_ACT_NONE),
+    }
+}
+
+@c_fn("wmwl_tablet_tool_step")
+pub fn tablet_tool_step_host(
+    mut state: TabletToolState, event: u32, arg: u32,
+    target_id: u32, target_client: u64, flags: u32,
+) -> u32 {
+    let (next, actions) = tablet_tool_transition(
+        state, event, arg, target_id, target_client, flags,
+    )
+    tablet_tool_store(mut state, next)
+    actions
+}
+
+// Cursor request gating for zwp_tablet_tool_v2.set_cursor. The serial must
+// match the latest proximity_in serial, the tool must be in proximity on the
+// requesting client's surface (or the surface is the current pointer surface),
+// and the surface must not already have another role or belong to a different
+// tool. The host performs the role assignment and protocol error.
+pub const TABLET_CURSOR_ACT_NONE: u32 = 0u32
+pub const TABLET_CURSOR_ACT_ERROR_ROLE: u32 = 1u32
+pub const TABLET_CURSOR_ACT_SET: u32 = 2u32
+pub const TABLET_CURSOR_ACT_CLEAR: u32 = 4u32
+
+pub fn tablet_tool_cursor_transition(
+    state: TabletToolState, client: u64, serial: u32,
+    surface_present: bool, surface_id: u32,
+    owner_ok: bool, role_ok: bool, other_tool: bool, pointer_current: bool,
+    hot_x: i32, hot_y: i32,
+) -> (TabletToolState, u32) {
+    if state.obj.used == 0u32 || state.obj.removed != 0u32 {
+        return (state, TABLET_CURSOR_ACT_NONE)
+    }
+    let in_proximity = state.proximity != 0u32 && state.focus_client == client
+    if !in_proximity && !pointer_current {
+        return (state, TABLET_CURSOR_ACT_NONE)
+    }
+    if serial == 0u32 || serial != state.proximity_serial {
+        return (state, TABLET_CURSOR_ACT_NONE)
+    }
+    if !surface_present {
+        let next = state
+        next.cursor_active = 0u32
+        next.cursor_surface_id = 0u32
+        next.cursor_hot_x = 0i32
+        next.cursor_hot_y = 0i32
+        return (next, TABLET_CURSOR_ACT_CLEAR)
+    }
+    if !owner_ok { return (state, TABLET_CURSOR_ACT_NONE) }
+    if !role_ok || other_tool {
+        return (state, TABLET_CURSOR_ACT_ERROR_ROLE)
+    }
+    let next = state
+    next.cursor_active = 1u32
+    next.cursor_surface_id = surface_id
+    next.cursor_hot_x = hot_x
+    next.cursor_hot_y = hot_y
+    (next, TABLET_CURSOR_ACT_SET)
+}
+
+@c_fn("wmwl_tablet_tool_cursor_step")
+pub fn tablet_tool_cursor_step_host(
+    mut state: TabletToolState, client: u64, serial: u32,
+    surface_present: u32, surface_id: u32, owner_ok: u32, role_ok: u32,
+    other_tool: u32, pointer_current: u32, hot_x: i32, hot_y: i32,
+) -> u32 {
+    let (next, actions) = tablet_tool_cursor_transition(
+        state, client, serial, surface_present != 0u32, surface_id,
+        owner_ok != 0u32, role_ok != 0u32, other_tool != 0u32,
+        pointer_current != 0u32, hot_x, hot_y,
+    )
+    tablet_tool_store(mut state, next)
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// Tablet pad state: descriptors, focus, buttons/modes and ring/strip/dial
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct TabletPadState {
+    pub obj: TabletLifecycleState,
+    pub focus_client: u64,
+    pub has_path: u32,
+    pub has_buttons: u32,
+    pub has_ring: u32,
+    pub has_strip: u32,
+    pub has_dial: u32,
+    pub buttons: u32,
+    pub modes_count: u32,
+    pub group_button_count: u32,
+    pub mode: u32,
+    pub tablet_idx: i32,
+    pub focus_surface_id: u32,
+    pub ring_source: u32,
+    pub strip_source: u32,
+    pub ring_active: u32,
+    pub strip_active: u32,
+    pub dial_active: u32,
+    pub pad: u32,
+}
+
+pub fn TabletPadState.empty() -> TabletPadState {
+    TabletPadState {
+        obj: TabletLifecycleState.empty(),
+        focus_client: 0u64, has_path: 0u32, has_buttons: 0u32,
+        has_ring: 0u32, has_strip: 0u32, has_dial: 0u32,
+        buttons: 0u32, modes_count: 0u32, group_button_count: 0u32,
+        mode: 0u32, tablet_idx: 0i32, focus_surface_id: 0u32,
+        ring_source: 0u32, strip_source: 0u32, ring_active: 0u32,
+        strip_active: 0u32, dial_active: 0u32, pad: 0u32,
+    }
+}
+
+fn tablet_pad_store(mut state: TabletPadState, next: TabletPadState) {
+    tablet_lifecycle_store(mut state.obj, next.obj)
+    state.focus_client = next.focus_client
+    state.has_path = next.has_path
+    state.has_buttons = next.has_buttons
+    state.has_ring = next.has_ring
+    state.has_strip = next.has_strip
+    state.has_dial = next.has_dial
+    state.buttons = next.buttons
+    state.modes_count = next.modes_count
+    state.group_button_count = next.group_button_count
+    state.mode = next.mode
+    state.tablet_idx = next.tablet_idx
+    state.focus_surface_id = next.focus_surface_id
+    state.ring_source = next.ring_source
+    state.strip_source = next.strip_source
+    state.ring_active = next.ring_active
+    state.strip_active = next.strip_active
+    state.dial_active = next.dial_active
+    state.pad = next.pad
+}
+
+pub fn tablet_pad_init(
+    state: TabletPadState, has_path: u32, has_buttons: u32, buttons: u32,
+    has_ring: u32, has_strip: u32, has_dial: u32,
+) -> TabletPadState {
+    let _ = state
+    let next = TabletPadState.empty()
+    let lifecycle = TabletLifecycleState.empty()
+    lifecycle.used = 1u32
+    next.obj = lifecycle
+    next.has_path = if has_path != 0u32 { 1u32 } else { 0u32 }
+    next.has_buttons = if has_buttons != 0u32 { 1u32 } else { 0u32 }
+    next.buttons = buttons
+    next.has_ring = if has_ring != 0u32 { 1u32 } else { 0u32 }
+    next.has_strip = if has_strip != 0u32 { 1u32 } else { 0u32 }
+    next.has_dial = if has_dial != 0u32 { 1u32 } else { 0u32 }
+    next
+}
+
+@c_fn("wmwl_tablet_pad_init")
+pub fn tablet_pad_init_host(
+    mut state: TabletPadState, has_path: u32, has_buttons: u32, buttons: u32,
+    has_ring: u32, has_strip: u32, has_dial: u32,
+) {
+    let next = tablet_pad_init(
+        state, has_path, has_buttons, buttons, has_ring, has_strip, has_dial,
+    )
+    tablet_pad_store(mut state, next)
+}
+
+pub const TABLET_PAD_ATTR_PATH: u32 = 1u32
+pub const TABLET_PAD_ATTR_RING: u32 = 2u32
+pub const TABLET_PAD_ATTR_STRIP: u32 = 3u32
+pub const TABLET_PAD_ATTR_DIAL: u32 = 4u32
+
+pub fn tablet_pad_set_attr(
+    state: TabletPadState, attr: u32,
+) -> (TabletPadState, u32) {
+    if state.obj.used == 0u32 || state.obj.removed != 0u32 {
+        return (state, 0u32)
+    }
+    let next = state
+    match attr {
+        TABLET_PAD_ATTR_PATH => next.has_path = 1u32,
+        TABLET_PAD_ATTR_RING => next.has_ring = 1u32,
+        TABLET_PAD_ATTR_STRIP => next.has_strip = 1u32,
+        TABLET_PAD_ATTR_DIAL => next.has_dial = 1u32,
+        _ => return (state, 0u32),
+    }
+    (next, 1u32)
+}
+
+@c_fn("wmwl_tablet_pad_set_attr")
+pub fn tablet_pad_set_attr_host(mut state: TabletPadState, attr: u32) -> u32 {
+    let (next, ok) = tablet_pad_set_attr(state, attr)
+    if ok != 0u32 { tablet_pad_store(mut state, next) }
+    ok
+}
+
+pub fn tablet_pad_set_buttons(
+    state: TabletPadState, buttons: u32,
+) -> (TabletPadState, u32) {
+    if state.obj.used == 0u32 || state.obj.removed != 0u32 {
+        return (state, 0u32)
+    }
+    let next = state
+    next.has_buttons = 1u32
+    next.buttons = buttons
+    (next, 1u32)
+}
+
+@c_fn("wmwl_tablet_pad_set_buttons")
+pub fn tablet_pad_set_buttons_host(mut state: TabletPadState, buttons: u32) -> u32 {
+    let (next, ok) = tablet_pad_set_buttons(state, buttons)
+    if ok != 0u32 { tablet_pad_store(mut state, next) }
+    ok
+}
+
+pub fn tablet_pad_set_modes(
+    state: TabletPadState, modes: u32,
+) -> (TabletPadState, u32) {
+    if state.obj.used == 0u32 || state.obj.removed != 0u32 {
+        return (state, 0u32)
+    }
+    let next = state
+    next.modes_count = modes
+    (next, 1u32)
+}
+
+@c_fn("wmwl_tablet_pad_set_modes")
+pub fn tablet_pad_set_modes_host(mut state: TabletPadState, modes: u32) -> u32 {
+    let (next, ok) = tablet_pad_set_modes(state, modes)
+    if ok != 0u32 { tablet_pad_store(mut state, next) }
+    ok
+}
+
+pub fn tablet_pad_reset_group_buttons(state: TabletPadState) -> TabletPadState {
+    if state.obj.used == 0u32 || state.obj.removed != 0u32 { return state }
+    let next = state
+    next.group_button_count = 0u32
+    next
+}
+
+@c_fn("wmwl_tablet_pad_reset_group_buttons")
+pub fn tablet_pad_reset_group_buttons_host(mut state: TabletPadState) {
+    let next = tablet_pad_reset_group_buttons(state)
+    tablet_pad_store(mut state, next)
+}
+
+pub fn tablet_pad_add_group_button(
+    state: TabletPadState,
+) -> (TabletPadState, i32) {
+    if state.obj.used == 0u32 || state.obj.removed != 0u32 {
+        return (state, -1i32)
+    }
+    let slot = tablet_group_button_slot(state.group_button_count)
+    if slot < 0i32 { return (state, -1i32) }
+    let next = state
+    next.group_button_count += 1u32
+    (next, slot)
+}
+
+@c_fn("wmwl_tablet_pad_add_group_button")
+pub fn tablet_pad_add_group_button_host(mut state: TabletPadState) -> i32 {
+    let (next, slot) = tablet_pad_add_group_button(state)
+    if slot >= 0i32 { tablet_pad_store(mut state, next) }
+    slot
+}
+
+pub const TABLET_PAD_DESC_PATH: u32 = 1u32
+pub const TABLET_PAD_DESC_BUTTONS: u32 = 2u32
+pub const TABLET_PAD_DESC_GROUP: u32 = 4u32
+pub const TABLET_PAD_DESC_RING: u32 = 8u32
+pub const TABLET_PAD_DESC_STRIP: u32 = 16u32
+pub const TABLET_PAD_DESC_DIAL: u32 = 32u32
+pub const TABLET_PAD_DESC_GROUP_DONE: u32 = 64u32
+pub const TABLET_PAD_DESC_PAD_DONE: u32 = 128u32
+
+pub fn tablet_pad_descriptor_plan(
+    state: TabletPadState, resource_version: u32,
+) -> u32 {
+    if state.obj.used == 0u32 || state.obj.removed != 0u32 { return 0u32 }
+    let plan = TABLET_PAD_DESC_GROUP | TABLET_PAD_DESC_GROUP_DONE | TABLET_PAD_DESC_PAD_DONE
+    if state.has_path != 0u32 { plan |= TABLET_PAD_DESC_PATH }
+    if state.has_buttons != 0u32 { plan |= TABLET_PAD_DESC_BUTTONS }
+    if state.has_ring != 0u32 { plan |= TABLET_PAD_DESC_RING }
+    if state.has_strip != 0u32 { plan |= TABLET_PAD_DESC_STRIP }
+    if tablet_dial_visible(state.has_dial != 0u32, resource_version) {
+        plan |= TABLET_PAD_DESC_DIAL
+    }
+    plan
+}
+
+@c_fn("wmwl_tablet_pad_descriptor_plan")
+pub fn tablet_pad_descriptor_plan_host(
+    state: TabletPadState, resource_version: u32,
+) -> u32 {
+    tablet_pad_descriptor_plan(state, resource_version)
+}
+
+pub const TABLET_PAD_EV_ANNOUNCE: u32 = 1u32
+pub const TABLET_PAD_EV_REMOVE: u32 = 2u32
+pub const TABLET_PAD_EV_ENTER: u32 = 3u32
+pub const TABLET_PAD_EV_LEAVE: u32 = 4u32
+pub const TABLET_PAD_EV_FOCUS_GONE: u32 = 5u32
+pub const TABLET_PAD_EV_RESOURCE_GONE: u32 = 6u32
+pub const TABLET_PAD_EV_BUTTON: u32 = 7u32
+pub const TABLET_PAD_EV_MODE: u32 = 8u32
+
+pub const TABLET_PAD_ACT_NONE: u32 = 0u32
+pub const TABLET_PAD_ACT_LIST: u32 = 1u32
+pub const TABLET_PAD_ACT_SEND_REMOVED: u32 = 2u32
+pub const TABLET_PAD_ACT_SEND_ENTER: u32 = 4u32
+pub const TABLET_PAD_ACT_SEND_LEAVE: u32 = 8u32
+pub const TABLET_PAD_ACT_SEND_BUTTON: u32 = 16u32
+pub const TABLET_PAD_ACT_SEND_MODE: u32 = 32u32
+pub const TABLET_PAD_ACT_CLEAR_FOCUS: u32 = 64u32
+
+// flags:
+//   ENTER: bit0 tablet resource exists for the target client
+//   LEAVE: bit0 focused surface resource is still live
+//   RESOURCE_GONE: target_client is the client token; bit0 means another
+//                  pad resource for that client remains
+pub fn tablet_pad_transition(
+    state: TabletPadState, event: u32, arg: u32,
+    target_id: u32, target_client: u64, flags: u32,
+) -> (TabletPadState, u32) {
+    let active = state.obj.used != 0u32 && state.obj.removed == 0u32
+    if !active { return (state, TABLET_PAD_ACT_NONE) }
+    match event {
+        TABLET_PAD_EV_ANNOUNCE => {
+            if state.obj.announced != 0u32 { return (state, TABLET_PAD_ACT_NONE) }
+            let next = state
+            next.obj.announced = 1u32
+            (next, TABLET_PAD_ACT_LIST)
+        },
+        TABLET_PAD_EV_REMOVE => {
+            let next = state
+            next.obj.removed = 1u32
+            next.focus_surface_id = 0u32
+            next.focus_client = 0u64
+            next.ring_active = 0u32
+            next.strip_active = 0u32
+            next.dial_active = 0u32
+            next.ring_source = 0u32
+            next.strip_source = 0u32
+            (next, TABLET_PAD_ACT_SEND_REMOVED)
+        },
+        TABLET_PAD_EV_ENTER => {
+            if target_id == 0u32 { return (state, TABLET_PAD_ACT_NONE) }
+            if state.focus_surface_id == target_id
+                && state.focus_client == target_client {
+                return (state, TABLET_PAD_ACT_NONE)
+            }
+            let next = state
+            let out = TABLET_PAD_ACT_NONE
+            if state.focus_surface_id != 0u32 {
+                out |= TABLET_PAD_ACT_SEND_LEAVE
+            }
+            next.focus_surface_id = target_id
+            next.focus_client = target_client
+            if (flags & 1u32) != 0u32 {
+                out |= TABLET_PAD_ACT_SEND_ENTER
+            }
+            (next, out)
+        },
+        TABLET_PAD_EV_LEAVE => {
+            let had_surface = state.focus_surface_id != 0u32
+            let next = state
+            next.focus_surface_id = 0u32
+            next.focus_client = 0u64
+            if had_surface && (flags & 1u32) != 0u32 {
+                (next, TABLET_PAD_ACT_SEND_LEAVE)
+            } else {
+                (next, TABLET_PAD_ACT_NONE)
+            }
+        },
+        TABLET_PAD_EV_FOCUS_GONE => {
+            if state.focus_surface_id == 0u32 || state.focus_surface_id != arg {
+                return (state, TABLET_PAD_ACT_NONE)
+            }
+            let next = state
+            next.focus_surface_id = 0u32
+            next.focus_client = 0u64
+            (next, TABLET_PAD_ACT_SEND_LEAVE)
+        },
+        TABLET_PAD_EV_RESOURCE_GONE => {
+            let remaining = (flags & 1u32) != 0u32
+            if state.focus_client != 0u64 && state.focus_client == target_client
+                && !remaining {
+                let next = state
+                next.focus_surface_id = 0u32
+                next.focus_client = 0u64
+                return (next, TABLET_PAD_ACT_CLEAR_FOCUS)
+            }
+            (state, TABLET_PAD_ACT_NONE)
+        },
+        TABLET_PAD_EV_BUTTON => (state, TABLET_PAD_ACT_SEND_BUTTON),
+        TABLET_PAD_EV_MODE => {
+            let next = state
+            next.mode = arg
+            (next, TABLET_PAD_ACT_SEND_MODE)
+        },
+        _ => (state, TABLET_PAD_ACT_NONE),
+    }
+}
+
+@c_fn("wmwl_tablet_pad_step")
+pub fn tablet_pad_step_host(
+    mut state: TabletPadState, event: u32, arg: u32,
+    target_id: u32, target_client: u64, flags: u32,
+) -> u32 {
+    let (next, actions) = tablet_pad_transition(
+        state, event, arg, target_id, target_client, flags,
+    )
+    tablet_pad_store(mut state, next)
+    actions
+}
+
+pub const TABLET_PAD_AXIS_RING: u32 = 0u32
+pub const TABLET_PAD_AXIS_STRIP: u32 = 1u32
+pub const TABLET_PAD_AXIS_DIAL: u32 = 2u32
+
+pub const TABLET_PAD_AXIS_EV_SOURCE: u32 = 1u32
+pub const TABLET_PAD_AXIS_EV_POSITION: u32 = 2u32
+pub const TABLET_PAD_AXIS_EV_STOP: u32 = 3u32
+pub const TABLET_PAD_AXIS_EV_FRAME: u32 = 4u32
+pub const TABLET_PAD_AXIS_EV_DIAL_DELTA: u32 = 5u32
+
+pub const TABLET_PAD_AXIS_ACT_NONE: u32 = 0u32
+pub const TABLET_PAD_AXIS_ACT_SOURCE: u32 = 1u32
+pub const TABLET_PAD_AXIS_ACT_POSITION: u32 = 2u32
+pub const TABLET_PAD_AXIS_ACT_STOP: u32 = 4u32
+pub const TABLET_PAD_AXIS_ACT_FRAME: u32 = 8u32
+pub const TABLET_PAD_AXIS_ACT_DIAL_DELTA: u32 = 16u32
+
+// Ring/strip duplicate source events are suppressed while the same finger
+// interaction is active; stop only follows an active source. Dial delta zero
+// is invalid and suppressed while the frame still brackets the group.
+pub fn tablet_pad_axis_transition(
+    state: TabletPadState, axis: u32, event: u32, value: i32,
+) -> (TabletPadState, u32) {
+    if state.obj.used == 0u32 || state.obj.removed != 0u32 {
+        return (state, TABLET_PAD_AXIS_ACT_NONE)
+    }
+    if axis == TABLET_PAD_AXIS_DIAL {
+        let next = state
+        if event == TABLET_PAD_AXIS_EV_DIAL_DELTA {
+            if value == 0i32 { return (state, TABLET_PAD_AXIS_ACT_NONE) }
+            next.dial_active = 1u32
+            return (next, TABLET_PAD_AXIS_ACT_DIAL_DELTA)
+        }
+        if event == TABLET_PAD_AXIS_EV_FRAME {
+            return (next, TABLET_PAD_AXIS_ACT_FRAME)
+        }
+        return (state, TABLET_PAD_AXIS_ACT_NONE)
+    }
+    if axis == TABLET_PAD_AXIS_RING {
+        let next = state
+        if event == TABLET_PAD_AXIS_EV_SOURCE {
+            if state.ring_active != 0u32 && state.ring_source == value.to_u32() {
+                return (state, TABLET_PAD_AXIS_ACT_NONE)
+            }
+            next.ring_active = 1u32
+            next.ring_source = value.to_u32()
+            return (next, TABLET_PAD_AXIS_ACT_SOURCE)
+        }
+        if event == TABLET_PAD_AXIS_EV_POSITION {
+            return (state, TABLET_PAD_AXIS_ACT_POSITION)
+        }
+        if event == TABLET_PAD_AXIS_EV_STOP {
+            if state.ring_active == 0u32 {
+                return (state, TABLET_PAD_AXIS_ACT_NONE)
+            }
+            next.ring_active = 0u32
+            next.ring_source = 0u32
+            return (next, TABLET_PAD_AXIS_ACT_STOP)
+        }
+        if event == TABLET_PAD_AXIS_EV_FRAME {
+            return (state, TABLET_PAD_AXIS_ACT_FRAME)
+        }
+        return (state, TABLET_PAD_AXIS_ACT_NONE)
+    }
+    if axis == TABLET_PAD_AXIS_STRIP {
+        let next = state
+        if event == TABLET_PAD_AXIS_EV_SOURCE {
+            if state.strip_active != 0u32 && state.strip_source == value.to_u32() {
+                return (state, TABLET_PAD_AXIS_ACT_NONE)
+            }
+            next.strip_active = 1u32
+            next.strip_source = value.to_u32()
+            return (next, TABLET_PAD_AXIS_ACT_SOURCE)
+        }
+        if event == TABLET_PAD_AXIS_EV_POSITION {
+            return (state, TABLET_PAD_AXIS_ACT_POSITION)
+        }
+        if event == TABLET_PAD_AXIS_EV_STOP {
+            if state.strip_active == 0u32 {
+                return (state, TABLET_PAD_AXIS_ACT_NONE)
+            }
+            next.strip_active = 0u32
+            next.strip_source = 0u32
+            return (next, TABLET_PAD_AXIS_ACT_STOP)
+        }
+        if event == TABLET_PAD_AXIS_EV_FRAME {
+            return (state, TABLET_PAD_AXIS_ACT_FRAME)
+        }
+    }
+    (state, TABLET_PAD_AXIS_ACT_NONE)
+}
+
+@c_fn("wmwl_tablet_pad_axis_step")
+pub fn tablet_pad_axis_step_host(
+    mut state: TabletPadState, axis: u32, event: u32, value: i32,
+) -> u32 {
+    let (next, actions) = tablet_pad_axis_transition(state, axis, event, value)
+    tablet_pad_store(mut state, next)
+    actions
+}

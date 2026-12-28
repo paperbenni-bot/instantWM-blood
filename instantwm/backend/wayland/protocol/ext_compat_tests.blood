@@ -1,0 +1,350 @@
+namespace instantwm
+
+// Finite verification models and direct tests for backend/wayland/protocol/ext_compat.blood and
+// the activation ring/target helpers in backend/wayland/protocol/activation.blood.
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct CompatVersionState {
+    pub version: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum CompatVersionAction {
+    Clamp(u32, u32),
+}
+
+@derive(std.Copy)
+pub struct CompatVersionModel {}
+
+impl verify.Model<CompatVersionState, CompatVersionAction> for CompatVersionModel {
+    fn init(_model: Self, mut out: Vec<CompatVersionState>) {
+        out.push(CompatVersionState { version: 1u32, invalid: false })
+    }
+
+    fn actions(_model: Self, _state: CompatVersionState, mut out: Vec<CompatVersionAction>) {
+        for requested in 0u32..4u32 {
+            for max_version in 1u32..3u32 {
+                out.push(CompatVersionAction.Clamp(requested, max_version))
+            }
+        }
+    }
+
+    fn step(
+        _model: Self, state: CompatVersionState, action: CompatVersionAction,
+    ) -> Option<CompatVersionState> {
+        let CompatVersionAction.Clamp(requested, max_version) = action
+        let actual = compat_version_clamp(requested, max_version)
+        let expected = if requested == 0u32 {
+            1u32
+        } else if requested > max_version {
+            max_version
+        } else {
+            requested
+        }
+        Option<CompatVersionState>.Some(CompatVersionState {
+            version: expected,
+            invalid: state.invalid || actual != expected,
+        })
+    }
+
+    fn check(_model: Self, state: CompatVersionState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "compat_version", verify.FailureKind.Custom("bind-version-clamp"),
+            ))
+        }
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct FractionalPlanState {
+    pub value: u32,
+    pub source: u32,
+    pub error_exists: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum FractionalPlanAction {
+    Preferred(u32),
+    Check(u32),
+}
+
+@derive(std.Copy)
+pub struct FractionalPlanModel {}
+
+fn fractional_action_args(pattern: u32) -> (i32, i32, u32) {
+    if pattern == 0u32 {
+        (1500i32, 2i32, 0u32)
+    } else if pattern == 1u32 {
+        (0i32, 2i32, 1u32)
+    } else if pattern == 2u32 {
+        (0i32, 2i32, 0u32)
+    } else {
+        (-5i32, 0i32, 1u32)
+    }
+}
+
+fn fractional_expected(milli: i32, scale_int: i32, hook: u32) -> (u32, u32) {
+    if milli > 0i32 {
+        let value = ((milli.to_i64() * 120i64 + 500i64) / 1000i64).to_u32()
+        return (value, FRACTIONAL_SRC_MILLI)
+    }
+    if hook != 0u32 {
+        let s = if scale_int > 0i32 { scale_int.to_i64() } else { 1i64 }
+        let raw = s * 120i64
+        let value = if raw > 2147483647i64 { 2147483647i64.to_u32() } else { raw.to_u32() }
+        return (value, FRACTIONAL_SRC_HOOK)
+    }
+    (0u32, FRACTIONAL_SRC_NONE)
+}
+
+impl verify.Model<FractionalPlanState, FractionalPlanAction> for FractionalPlanModel {
+    fn init(_model: Self, mut out: Vec<FractionalPlanState>) {
+        out.push(FractionalPlanState {
+            value: 0u32, source: FRACTIONAL_SRC_NONE,
+            error_exists: false, invalid: false,
+        })
+    }
+
+    fn actions(_model: Self, _state: FractionalPlanState, mut out: Vec<FractionalPlanAction>) {
+        for pattern in 0u32..4u32 {
+            out.push(FractionalPlanAction.Preferred(pattern))
+        }
+        for pattern in 0u32..4u32 {
+            out.push(FractionalPlanAction.Check(pattern))
+        }
+    }
+
+    fn step(
+        _model: Self, state: FractionalPlanState, action: FractionalPlanAction,
+    ) -> Option<FractionalPlanState> {
+        let expected = state
+        let mismatch = false
+        match action {
+            .Preferred(pattern) => {
+                let (milli, scale_int, hook) = fractional_action_args(pattern)
+                let plan = fractional_scale_preferred_plan(milli, scale_int, hook)
+                let actual_value = (plan & 0xFFFFFFFFu64).to_u32()
+                let actual_source = (plan >> 32u64).to_u32()
+                let (want_value, want_source) = fractional_expected(milli, scale_int, hook)
+                if actual_value != want_value || actual_source != want_source {
+                    mismatch = true
+                }
+                expected.value = want_value
+                expected.source = want_source
+            },
+            .Check(pattern) => {
+                let has_surface = (pattern & 1u32) != 0u32
+                let has_existing = (pattern & 2u32) != 0u32
+                let actual = fractional_scale_get_check(
+                    if has_surface { 1u32 } else { 0u32 },
+                    if has_existing { 1u32 } else { 0u32 },
+                )
+                let want = has_surface && has_existing
+                let actual_exists = actual == COMPAT_ACT_FRACTIONAL_ERROR_EXISTS
+                if actual_exists != want { mismatch = true }
+                expected.error_exists = want
+            },
+        }
+        Option<FractionalPlanState>.Some(FractionalPlanState {
+            value: expected.value,
+            source: expected.source,
+            error_exists: expected.error_exists,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: FractionalPlanState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "fractional_plan", verify.FailureKind.Custom("preferred-get-check"),
+            ))
+        }
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct CompatCompatActivationRingModelState {
+    pub index: u32,
+    pub next_out: u32,
+    pub counter_out: u64,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum CompatCompatActivationRingModelAction {
+    Reserve(u32),
+}
+
+@derive(std.Copy)
+pub struct CompatActivationRingModel {}
+
+fn activation_ring_args(pattern: u32) -> (u32, u64) {
+    if pattern == 0u32 {
+        (0u32, 0u64)
+    } else if pattern == 1u32 {
+        (1u32, 0u64)
+    } else if pattern == 2u32 {
+        (2u32, 1u64)
+    } else {
+        (3u32, 2u64)
+    }
+}
+
+impl verify.Model<CompatCompatActivationRingModelState, CompatCompatActivationRingModelAction> for CompatActivationRingModel {
+    fn init(_model: Self, mut out: Vec<CompatCompatActivationRingModelState>) {
+        out.push(CompatCompatActivationRingModelState {
+            index: 0u32, next_out: 0u32, counter_out: 0u64, invalid: false,
+        })
+    }
+
+    fn actions(_model: Self, _state: CompatCompatActivationRingModelState, mut out: Vec<CompatCompatActivationRingModelAction>) {
+        for pattern in 0u32..4u32 {
+            out.push(CompatCompatActivationRingModelAction.Reserve(pattern))
+        }
+    }
+
+    fn step(
+        _model: Self, state: CompatCompatActivationRingModelState, action: CompatCompatActivationRingModelAction,
+    ) -> Option<CompatCompatActivationRingModelState> {
+        let CompatCompatActivationRingModelAction.Reserve(pattern) = action
+        let (next, counter) = activation_ring_args(pattern)
+        let cap = 2u32
+        let plan = activation_ring_reserve(next, counter, cap)
+        let want_index = next % cap
+        let want_next = next + 1u32
+        let want_counter = counter + 1u64
+        let mismatch = plan.index != want_index || plan.next != want_next ||
+            plan.counter != want_counter
+        Option<CompatCompatActivationRingModelState>.Some(CompatCompatActivationRingModelState {
+            index: want_index,
+            next_out: want_next,
+            counter_out: want_counter,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: CompatCompatActivationRingModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "activation_ring", verify.FailureKind.Custom("reserve-wrap-counter"),
+            ))
+        }
+    }
+}
+
+test "compat protocol version clamps requested binds" {
+    let spec = verify.spec<CompatVersionModel, CompatVersionState, CompatVersionAction>(
+        CompatVersionModel {},
+    )
+    let space = spec.explore(.{ name: "compat_bind_version" })
+    assert space.is_exhausted() && space.states_len() > 0u64
+
+    assert compat_version_clamp(0u32, 1u32) == 1u32
+    assert compat_version_clamp(1u32, 1u32) == 1u32
+    assert compat_version_clamp(2u32, 1u32) == 1u32
+    assert compat_version_clamp(3u32, 4u32) == 3u32
+    assert compat_version_clamp(5u32, 4u32) == 4u32
+    assert compat_version_clamp(1u32, 0u32) == 0u32
+    assert cursor_shape_device_version(0u32) == 1u32
+    assert cursor_shape_device_version(2u32) == 1u32
+}
+
+test "compat decoration and cursor globals reuse Blood policy" {
+    assert decoration_mode_host(0u32) == XDG_DECORATION_MODE_CLIENT_SIDE
+    assert decoration_mode_host(XDG_DECORATION_MODE_CLIENT_SIDE) ==
+        XDG_DECORATION_MODE_CLIENT_SIDE
+    assert decoration_mode_host(XDG_DECORATION_MODE_SERVER_SIDE) ==
+        XDG_DECORATION_MODE_CLIENT_SIDE
+    assert decoration_mode_host(999u32) == XDG_DECORATION_MODE_CLIENT_SIDE
+    let shape: u32 = 0u32
+    while shape <= 36u32 {
+        let packed = cursor_shape_defaults(shape)
+        assert (packed & 0xFFFFFFFFu64).to_u32() == cursor_shape_to_host(shape)
+        assert (packed >> 32u64).to_u32() == cursor_kind(shape)
+        shape += 1u32
+    }
+}
+
+test "fractional scale preferred selection and duplicate get validation" {
+    let spec = verify.spec<FractionalPlanModel, FractionalPlanState, FractionalPlanAction>(
+        FractionalPlanModel {},
+    )
+    let space = spec.explore(.{ name: "fractional_preferred_check" })
+    assert space.is_exhausted() && space.states_len() > 0u64
+
+    let milli = fractional_scale_preferred_plan(1500i32, 2i32, 1u32)
+    assert (milli & 0xFFFFFFFFu64).to_u32() == 180u32
+    assert (milli >> 32u64).to_u32() == FRACTIONAL_SRC_MILLI
+    let hook = fractional_scale_preferred_plan(0i32, 2i32, 1u32)
+    assert (hook & 0xFFFFFFFFu64).to_u32() == 240u32
+    assert (hook >> 32u64).to_u32() == FRACTIONAL_SRC_HOOK
+    let none = fractional_scale_preferred_plan(0i32, 2i32, 0u32)
+    assert none == 0u64
+    let clamp = fractional_scale_preferred_plan(0i32, 0i32, 1u32)
+    assert (clamp & 0xFFFFFFFFu64).to_u32() == 120u32
+    assert fractional_scale_get_check(0u32, 1u32) == COMPAT_ACT_FRACTIONAL_NONE
+    assert fractional_scale_get_check(1u32, 0u32) == COMPAT_ACT_FRACTIONAL_NONE
+    assert fractional_scale_get_check(1u32, 1u32) == COMPAT_ACT_FRACTIONAL_ERROR_EXISTS
+}
+
+test "activation ring reserve wraps slots and increments sequence" {
+    let spec = verify.spec<CompatActivationRingModel, CompatCompatActivationRingModelState, CompatCompatActivationRingModelAction>(
+        CompatActivationRingModel {},
+    )
+    let space = spec.explore(.{ name: "activation_ring_reserve" })
+    assert space.is_exhausted() && space.states_len() > 0u64
+
+    let p0 = activation_ring_reserve(0u32, 0u64, 64u32)
+    assert p0.index == 0u32 && p0.next == 1u32 && p0.counter == 1u64
+    let p63 = activation_ring_reserve(63u32, 9u64, 64u32)
+    assert p63.index == 63u32 && p63.next == 64u32 && p63.counter == 10u64
+    let p64 = activation_ring_reserve(64u32, 10u64, 64u32)
+    assert p64.index == 0u32 && p64.next == 65u32 && p64.counter == 11u64
+    let pz = activation_ring_reserve(7u32, 3u64, 0u32)
+    assert pz.index == 0u32 && pz.next == 7u32 && pz.counter == 3u64
+    assert activation_target_surface_id(0u32, 42u32) == 42u32
+    assert activation_target_surface_id(1u32, 42u32) == 0u32
+    assert activation_target_surface_id(0u32, 0u32) == 0u32
+}
+
+
+
+test "wayland extra host ABI records and event mirror sizes" {
+    assert std.mem.size_of<WmwlEvent>() == 88u64
+    assert std.mem.size_of<ExtraHostState>() == 112u64
+    assert std.mem.size_of<ExtraDecorationRecord>() == 24u64
+    assert std.mem.size_of<ExtraActivationTokenRecord>() == 32u64
+    assert std.mem.size_of<ExtraFractionalRecord>() == 24u64
+    assert std.mem.size_of<ExtraDecorationManagerImpl>() == 16u64
+    assert std.mem.size_of<ExtraDecorationImpl>() == 24u64
+    assert std.mem.size_of<ExtraActivationImpl>() == 24u64
+    assert std.mem.size_of<ExtraActivationTokenImpl>() == 40u64
+    assert std.mem.size_of<ExtraCursorShapeManagerImpl>() == 24u64
+    assert std.mem.size_of<ExtraCursorShapeDeviceImpl>() == 16u64
+    assert std.mem.size_of<ExtraFractionalScaleManagerImpl>() == 16u64
+    assert std.mem.size_of<ExtraFractionalScaleImpl>() == 8u64
+}
+
+@tag("integration")
+test "wayland decoration cursor fractional and activation compat run natively" {
+    provide { WlHost, testclients.CompatMiscNativeHost } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        assert h != 0u64
+        defer { WlHost.close(h) }
+        assert testclients.CompatMiscNativeHost.compat_policy(h) == 1i32
+    }
+}
+
+@tag("integration")
+test "wayland compatibility protocols follow installed Blood hooks" {
+    provide { WlHost, testclients.CompatMiscNativeHost } {
+        let _ = host_hooks_install()
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        assert h != 0u64
+        defer { WlHost.close(h) }
+        assert testclients.CompatMiscNativeHost.compat_policy(h) == 1i32
+    }
+}

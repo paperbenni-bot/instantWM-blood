@@ -1,0 +1,532 @@
+namespace instantwm
+
+// GLES2 context, shader/program setup, surface sizing/UV mapping and buffer textures (shared state/helpers live in render_host.blood).
+
+// ---------------------------------------------------------------------------
+// GLES2 context, shaders and program setup
+
+fn rl_vs_src() -> std.ffi.CStr {
+    c"attribute vec2 a_pos;\nattribute vec2 a_uv;\nuniform vec2 u_size;\nvarying vec2 v_uv;\nvoid main() {\n  vec2 p = a_pos / u_size * 2.0 - 1.0;\n  gl_Position = vec4(p.x, -p.y, 0.0, 1.0);\n  v_uv = a_uv;\n}\n"
+}
+
+fn rl_fs_src() -> std.ffi.CStr {
+    c"precision mediump float;\nvarying vec2 v_uv;\nuniform sampler2D u_tex;\nuniform sampler2D u_lut;\nuniform vec4 u_color;\nuniform int u_mode;\nuniform int u_gamma;\nvoid main() {\n  vec4 rgba;\n  if (u_mode == 0) { rgba = u_color; }\n  else {\n    vec4 c = texture2D(u_tex, v_uv);\n    rgba = c;\n    if (u_mode == 1 || u_mode == 2) rgba = vec4(c.b, c.g, c.r, c.a);\n    if (u_mode == 2 || u_mode == 4) rgba.a = 1.0;\n    rgba = rgba * u_color;\n  }\n  if (u_gamma == 1) {\n    vec3 c = clamp(rgba.rgb, 0.0, 1.0);\n    float u = c.r * 0.99609375 + 0.001953125;\n    float v = c.g * 0.99609375 + 0.001953125;\n    float w = c.b * 0.99609375 + 0.001953125;\n    vec3 g = vec3(texture2D(u_lut, vec2(u, 0.16666667)).r,\n                  texture2D(u_lut, vec2(v, 0.5)).g,\n                  texture2D(u_lut, vec2(w, 0.83333333)).b);\n    rgba.rgb = g;\n  }\n  gl_FragColor = rgba;\n}\n"
+}
+
+fn rl_compile_shader(kind: u32, src: std.ffi.CStr) -> u32 needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let sh = RenderGl.create_shader(kind)
+    let src_box = HostU64Box { value: std.ffi.CStr.as_ptr(src) }
+    RenderGl.shader_source(sh, 1i32, mut src_box, 0u64)
+    RenderGl.compile_shader(sh)
+    let ok = HostI32Box { value: 0i32 }
+    RenderGl.get_shader_iv(sh, RL_GL_COMPILE_STATUS, mut ok)
+    if ok.value == 0i32 {
+        let log_ptr = rl_alloc(RL_LOG_BYTES)
+        if log_ptr != 0u64 {
+            RenderGl.get_shader_info_log(sh, RL_LOG_BYTES.to_i32(), 0u64, log_ptr)
+            rl_log_shader_error(b"instantwm: wayland shader compile failed: ", log_ptr)
+            rl_free(log_ptr)
+        } else {
+            rl_write_stderr(b"instantwm: wayland shader compile failed: \n")
+        }
+        RenderGl.delete_shader(sh)
+        return 0u32
+    }
+    sh
+}
+
+fn rl_gl_init_impl(h: u64) -> i32 needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    if h == 0u64 { return 0i32 }
+    let vs = rl_compile_shader(RL_GL_VERTEX_SHADER, rl_vs_src())
+    let fs = rl_compile_shader(RL_GL_FRAGMENT_SHADER, rl_fs_src())
+    if vs == 0u32 || fs == 0u32 {
+        if vs != 0u32 { RenderGl.delete_shader(vs) }
+        if fs != 0u32 { RenderGl.delete_shader(fs) }
+        return 0i32
+    }
+    let program = RenderGl.create_program()
+    hostfield_set_WmwlHost_program(h, program.to_u64())
+    RenderGl.attach_shader(program, vs)
+    RenderGl.attach_shader(program, fs)
+    RenderGl.link_program(program)
+    RenderGl.delete_shader(vs)
+    RenderGl.delete_shader(fs)
+    let ok = HostI32Box { value: 0i32 }
+    RenderGl.get_program_iv(program, RL_GL_LINK_STATUS, mut ok)
+    if ok.value == 0i32 {
+        let log_ptr = rl_alloc(RL_LOG_BYTES)
+        if log_ptr != 0u64 {
+            RenderGl.get_program_info_log(program, RL_LOG_BYTES.to_i32(), 0u64, log_ptr)
+            rl_log_shader_error(b"instantwm: wayland shader link failed: ", log_ptr)
+            rl_free(log_ptr)
+        } else {
+            rl_write_stderr(b"instantwm: wayland shader link failed: \n")
+        }
+        RenderGl.delete_program(program)
+        hostfield_set_WmwlHost_program(h, 0u64)
+        return 0i32
+    }
+    let attr_pos = RenderGl.get_attrib_location(program, c"a_pos")
+    let attr_uv = RenderGl.get_attrib_location(program, c"a_uv")
+    hostfield_set_WmwlHost_attr_pos(h, host_i32_bits(attr_pos))
+    hostfield_set_WmwlHost_attr_uv(h, host_i32_bits(attr_uv))
+    hostfield_set_WmwlHost_uni_size(
+        h, host_i32_bits(RenderGl.get_uniform_location(program, c"u_size")),
+    )
+    hostfield_set_WmwlHost_uni_color(
+        h, host_i32_bits(RenderGl.get_uniform_location(program, c"u_color")),
+    )
+    hostfield_set_WmwlHost_uni_tex(
+        h, host_i32_bits(RenderGl.get_uniform_location(program, c"u_tex")),
+    )
+    hostfield_set_WmwlHost_uni_mode(
+        h, host_i32_bits(RenderGl.get_uniform_location(program, c"u_mode")),
+    )
+    hostfield_set_WmwlHost_uni_lut(
+        h, host_i32_bits(RenderGl.get_uniform_location(program, c"u_lut")),
+    )
+    hostfield_set_WmwlHost_uni_gamma(
+        h, host_i32_bits(RenderGl.get_uniform_location(program, c"u_gamma")),
+    )
+    let vbo_box = HostU32Box { value: 0u32 }
+    RenderGl.gen_buffers(1i32, mut vbo_box)
+    hostfield_set_WmwlHost_vbo(h, vbo_box.value.to_u64())
+    RenderGl.enable(RL_GL_BLEND)
+    RenderGl.blend_func(RL_GL_SRC_ALPHA, RL_GL_ONE_MINUS_SRC_ALPHA)
+    hostfield_set_WmwlHost_gl_ready(h, 1u64)
+    1i32
+}
+
+@c_fn("gl_init")
+pub fn rl_gl_init_export(h: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+        RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        rl_gl_init_impl(h)
+    }
+    }
+}
+
+fn rl_gl_init_headless_impl(h: u64) -> i32 needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    if h == 0u64 { return 0i32 }
+    if hostfield_get_WmwlHost_gl_ready(h).to_u32() != 0u32 { return 1i32 }
+    let fp = RenderEgl.get_proc_address(c"eglGetPlatformDisplayEXT")
+    let dpy_platform = if fp != 0u64 {
+        RenderIndirect.get_platform_display(
+            fp, RL_EGL_PLATFORM_SURFACELESS_MESA, 0u64, 0u64,
+        )
+    } else {
+        0u64
+    }
+    let dpy = dpy_platform
+    if dpy == 0u64 { dpy = RenderEgl.get_display(0u64) }
+    if dpy == 0u64 { return 0i32 }
+    let major = HostI32Box { value: 0i32 }
+    let minor = HostI32Box { value: 0i32 }
+    if RenderEgl.initialize(dpy, mut major, mut minor) == 0u32 { return 0i32 }
+    if RenderEgl.bind_api(RL_EGL_OPENGL_ES_API.to_u32()) == 0u32 {
+        let _ = RenderEgl.terminate(dpy)
+        return 0i32
+    }
+    let cfg_attrs = RenderEglConfigAttribs {
+        a0: RL_EGL_SURFACE_TYPE,
+        a1: RL_EGL_PBUFFER_BIT,
+        a2: RL_EGL_RENDERABLE_TYPE,
+        a3: RL_EGL_OPENGL_ES2_BIT,
+        a4: RL_EGL_RED_SIZE,
+        a5: 8i32,
+        a6: RL_EGL_GREEN_SIZE,
+        a7: 8i32,
+        a8: RL_EGL_BLUE_SIZE,
+        a9: 8i32,
+        a10: RL_EGL_ALPHA_SIZE,
+        a11: 8i32,
+        a12: RL_EGL_NONE,
+    }
+    let cfg = HostU64Box { value: 0u64 }
+    let ncfg = HostI32Box { value: 0i32 }
+    if RenderEgl.choose_config(
+        dpy, mut cfg_attrs, mut cfg, 1i32, mut ncfg,
+    ) == 0u32 || ncfg.value < 1i32 {
+        let _ = RenderEgl.terminate(dpy)
+        return 0i32
+    }
+    let ctx_attrs = RenderEglCtxAttribs {
+        a0: RL_EGL_CONTEXT_CLIENT_VERSION,
+        a1: 2i32,
+        a2: RL_EGL_NONE,
+    }
+    let ctx = RenderEgl.create_context(
+        dpy, cfg.value, 0u64, mut ctx_attrs,
+    )
+    if ctx == 0u64 {
+        let _ = RenderEgl.terminate(dpy)
+        return 0i32
+    }
+    let pb_attrs = RenderEglPbufferAttribs {
+        a0: RL_EGL_WIDTH,
+        a1: 1i32,
+        a2: RL_EGL_HEIGHT,
+        a3: 1i32,
+        a4: RL_EGL_NONE,
+    }
+    let pb = RenderEgl.create_pbuffer_surface(dpy, cfg.value, mut pb_attrs)
+    if pb == 0u64 {
+        let _ = RenderEgl.destroy_context(dpy, ctx)
+        let _ = RenderEgl.terminate(dpy)
+        return 0i32
+    }
+    if RenderEgl.make_current(dpy, pb, pb, ctx) == 0u32 {
+        let _ = RenderEgl.destroy_surface(dpy, pb)
+        let _ = RenderEgl.destroy_context(dpy, ctx)
+        let _ = RenderEgl.terminate(dpy)
+        return 0i32
+    }
+    hostfield_set_WmwlHost_egl_display(h, dpy)
+    hostfield_set_WmwlHost_egl_context(h, ctx)
+    hostfield_set_WmwlHost_egl_surface(h, pb)
+    hostfield_set_WmwlHost_egl_config(h, cfg.value)
+    rl_gl_init_impl(h)
+}
+
+@c_fn("gl_ensure")
+pub fn rl_gl_ensure_export(h: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+        RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        if h == 0u64 { return 0i32 }
+        if hostfield_get_WmwlHost_gl_ready(h).to_u32() != 0u32 { return 1i32 }
+        if hostfield_get_WmwlHost_host_display(h) != 0u64 { return 0i32 }
+        rl_gl_init_headless_impl(h)
+    }
+    }
+}
+
+fn rl_render_gamma_release_impl(h: u64) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderGl, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let tex = hostfield_get_WmwlHost_gamma_lut_tex(h).to_u32()
+    if tex != 0u32 && hostfield_get_WmwlHost_gl_ready(h).to_u32() != 0u32 {
+        let box = HostU32Box { value: tex }
+        RenderGl.delete_textures(1i32, mut box)
+    }
+    hostfield_set_WmwlHost_gamma_lut_tex(h, 0u64)
+    hostfield_set_WmwlHost_gamma_lut_ready(h, 0u64)
+    hostfield_set_WmwlHost_gamma_draw_enabled(h, 0u64)
+    hostfield_set_WmwlHost_gamma_lut_gen(h, 0u64)
+}
+
+@c_fn("render_gamma_release")
+pub fn rl_render_gamma_release_export(h: u64) {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+        RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        rl_render_gamma_release_impl(h)
+    }
+    }
+}
+
+fn rl_gamma_prepare(h: u64) -> i32 needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let tab = RenderBridge.gamma_table_current(h)
+    if tab == 0u64 {
+        hostfield_set_WmwlHost_gamma_draw_enabled(h, 0u64)
+        return 0i32
+    }
+    let gen = RenderBridge.gamma_generation(h)
+    let lut_ready = hostfield_get_WmwlHost_gamma_lut_ready(h).to_u32() != 0u32
+    let lut_gen = hostfield_get_WmwlHost_gamma_lut_gen(h).to_u32()
+    if !lut_ready || lut_gen != gen {
+        let tex = hostfield_get_WmwlHost_gamma_lut_tex(h).to_u32()
+        if tex == 0u32 {
+            let box = HostU32Box { value: 0u32 }
+            RenderGl.gen_textures(1i32, mut box)
+            tex = box.value
+            hostfield_set_WmwlHost_gamma_lut_tex(h, tex.to_u64())
+        }
+        RenderGl.bind_texture(RL_GL_TEXTURE_2D, tex)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MIN_FILTER, RL_GL_LINEAR)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MAG_FILTER, RL_GL_LINEAR)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_WRAP_S, RL_GL_CLAMP_TO_EDGE)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_WRAP_T, RL_GL_CLAMP_TO_EDGE)
+        let lut_ptr = rl_alloc(RL_LUT_BYTES)
+        if lut_ptr == 0u64 {
+            hostfield_set_WmwlHost_gamma_draw_enabled(h, 0u64)
+            return 0i32
+        }
+        let c: u32 = 0u32
+        while c < 3u32 {
+            let i: u32 = 0u32
+            while i < 256u32 {
+                let idx = c.to_u64() * 256u64 + i.to_u64()
+                let v = rl_u16_read(tab + idx * 2u64).to_u32()
+                let lv = ((v * 255u32 + 32767u32) / 65535u32).to_u8()
+                let off = idx * 4u64
+                rl_u8_write(lut_ptr, off, lv)
+                rl_u8_write(lut_ptr, off + 1u64, lv)
+                rl_u8_write(lut_ptr, off + 2u64, lv)
+                rl_u8_write(lut_ptr, off + 3u64, 255u8)
+                i += 1u32
+            }
+            c += 1u32
+        }
+        RenderGl.pixel_store_i(RL_GL_UNPACK_ALIGNMENT, 1i32)
+        RenderGl.tex_image_2d(
+            RL_GL_TEXTURE_2D, 0i32, RL_GL_RGBA.to_i32(), 256i32, 3i32,
+            0i32, RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, lut_ptr,
+        )
+        rl_free(lut_ptr)
+        hostfield_set_WmwlHost_gamma_lut_gen(h, gen.to_u64())
+        hostfield_set_WmwlHost_gamma_lut_ready(h, 1u64)
+    }
+    hostfield_set_WmwlHost_gamma_draw_enabled(h, 1u64)
+    1i32
+}
+
+// ---------------------------------------------------------------------------
+// Surface sizing, UV mapping and buffer textures
+
+fn rl_i32_write(addr: u64, value: i32) needs { std.Unsafe } {
+    if addr == 0u64 { return }
+    std.ffi.MutPtr.from_raw<i32>(addr).write(value)
+}
+
+fn rl_buffer_draw_mode(b: u64) -> i32 needs { HostFieldAccessors } {
+    if b == 0u64 { return RL_WM_DRAW_SWAP.to_i32() }
+    let kind = hostfield_get_WmwlBuffer_kind(b).to_u32()
+    let format = hostfield_get_WmwlBuffer_format(b).to_u32()
+    let solid = hostfield_get_WmwlBuffer_solid_argb(b).to_u32()
+    wl_buffer_draw_mode(kind, format, solid).to_i32()
+}
+
+fn rl_surface_opaque_region_covers(s: u64, w: i32, h: i32) -> bool needs {
+    HostFieldAccessors,
+} {
+    if s == 0u64 || w <= 0i32 || h <= 0i32 { return false }
+    if hostfield_get_WmwlSurface_opaque_region_set(s).to_u32() == 0u32 {
+        return false
+    }
+    let count = rl_u64_i32(hostfield_get_WmwlSurface_opaque_count(s))
+    let rects = hostfield_get_WmwlSurface_opaque_rects(s)
+    if count <= 0i32 || rects == 0u64 { return false }
+    let i: i32 = 0i32
+    while i < count {
+        let rect = rects + i.to_u64() * 16u64
+        let rx = rl_u64_i32(hostfield_get_WmwlRegionRect_x(rect))
+        let ry = rl_u64_i32(hostfield_get_WmwlRegionRect_y(rect))
+        let rw = rl_u64_i32(hostfield_get_WmwlRegionRect_w(rect))
+        let rh = rl_u64_i32(hostfield_get_WmwlRegionRect_h(rect))
+        if render_opaque_rect_covers(rx, ry, rw, rh, w, h) { return true }
+        i += 1i32
+    }
+    false
+}
+
+fn rl_surface_content_size(s: u64) -> (i32, i32) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let bw_raw = hostfield_get_WmwlSurface_bw(s).to_u32().to_i32()
+    let bh_raw = hostfield_get_WmwlSurface_bh(s).to_u32().to_i32()
+    let bw = if bw_raw > 0i32 { bw_raw } else { 0i32 }
+    let bh = if bh_raw > 0i32 { bh_raw } else { 0i32 }
+    let transform = hostfield_get_WmwlSurface_buffer_transform(s).to_u32().to_i32()
+    let scale = RenderBridge.surface_scale(s)
+    render_content_size(bw, bh, transform, scale)
+}
+
+fn rl_surface_uv_at(s: u64, nx: f64, ny: f64) -> (f64, f64) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let bw_raw = hostfield_get_WmwlSurface_bw(s).to_u32().to_i32()
+    let bh_raw = hostfield_get_WmwlSurface_bh(s).to_u32().to_i32()
+    let buf = hostfield_get_WmwlSurface_buffer(s)
+    let bw = if bw_raw > 0i32 {
+        bw_raw
+    } else if buf != 0u64 {
+        hostfield_get_WmwlBuffer_w(buf).to_u32().to_i32()
+    } else {
+        1i32
+    }
+    let bh = if bh_raw > 0i32 {
+        bh_raw
+    } else if buf != 0u64 {
+        hostfield_get_WmwlBuffer_h(buf).to_u32().to_i32()
+    } else {
+        1i32
+    }
+    let transform = hostfield_get_WmwlSurface_buffer_transform(s).to_u32().to_i32()
+    let scale = RenderBridge.surface_scale(s)
+    let vp_set = hostfield_get_WmwlSurface_vp_src_set(s).to_u32() != 0u32
+    let vx = rl_f64_read(hostfield_addr_WmwlSurface_vp_src_x(s))
+    let vy = rl_f64_read(hostfield_addr_WmwlSurface_vp_src_y(s))
+    let vw = rl_f64_read(hostfield_addr_WmwlSurface_vp_src_w(s))
+    let vh = rl_f64_read(hostfield_addr_WmwlSurface_vp_src_h(s))
+    render_surface_uv_at(nx, ny, bw, bh, transform, scale, vp_set, vx, vy, vw, vh)
+}
+
+fn rl_surface_render_size(s: u64) -> (i32, i32) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let buf = hostfield_get_WmwlSurface_buffer(s)
+    let solid = buf != 0u64 &&
+        hostfield_get_WmwlBuffer_kind(buf).to_u32() == RL_WM_BUF_SOLID
+    render_surface_render_size(
+        hostfield_get_WmwlSurface_bw(s).to_u32().to_i32(),
+        hostfield_get_WmwlSurface_bh(s).to_u32().to_i32(),
+        hostfield_get_WmwlSurface_buffer_transform(s).to_u32().to_i32(),
+        RenderBridge.surface_scale(s),
+        solid,
+        hostfield_get_WmwlSurface_sw(s).to_u32().to_i32(),
+        hostfield_get_WmwlSurface_sh(s).to_u32().to_i32(),
+        hostfield_get_WmwlSurface_vp_dst_set(s).to_u32() != 0u32,
+        hostfield_get_WmwlSurface_vp_dst_w(s).to_u32().to_i32(),
+        hostfield_get_WmwlSurface_vp_dst_h(s).to_u32().to_i32(),
+    )
+}
+
+@c_fn("surface_render_size")
+pub fn rl_surface_render_size_export(s: u64, ow: u64, oh: u64) {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+        RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        if s == 0u64 { return }
+        let (w, ht) = rl_surface_render_size(s)
+        if ow != 0u64 { rl_i32_write(ow, w) }
+        if oh != 0u64 { rl_i32_write(oh, ht) }
+    }
+    }
+}
+
+fn rl_buffer_texture(b: u64) -> u32 needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    if b == 0u64 { return 0u32 }
+    let kind = hostfield_get_WmwlBuffer_kind(b).to_u32()
+    if kind == RL_WM_BUF_DMABUF {
+        return RenderBridge.dmabuf_texture(b)
+    }
+    if kind == RL_WM_BUF_SOLID {
+        if hostfield_get_WmwlBuffer_tex_valid(b).to_u32() != 0u32 {
+            return hostfield_get_WmwlBuffer_tex(b).to_u32()
+        }
+        let tex = hostfield_get_WmwlBuffer_tex(b).to_u32()
+        if tex == 0u32 {
+            let box = HostU32Box { value: 0u32 }
+            RenderGl.gen_textures(1i32, mut box)
+            tex = box.value
+            hostfield_set_WmwlBuffer_tex(b, tex.to_u64())
+        }
+        RenderGl.bind_texture(RL_GL_TEXTURE_2D, tex)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MIN_FILTER, RL_GL_NEAREST)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MAG_FILTER, RL_GL_NEAREST)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_WRAP_S, RL_GL_CLAMP_TO_EDGE)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_WRAP_T, RL_GL_CLAMP_TO_EDGE)
+        RenderGl.pixel_store_i(RL_GL_UNPACK_ALIGNMENT, 1i32)
+        let state_raw = rl_state_ensure()
+        if state_raw == 0u64 { return 0u32 }
+        let st = rl_state_load(state_raw)
+        let px = st.pixel_scratch
+        let solid = hostfield_get_WmwlBuffer_solid_argb(b).to_u32()
+        rl_u8_write(px, 0u64, (solid & 0xFFu32).to_u8())
+        rl_u8_write(px, 1u64, ((solid >> 8u32) & 0xFFu32).to_u8())
+        rl_u8_write(px, 2u64, ((solid >> 16u32) & 0xFFu32).to_u8())
+        rl_u8_write(px, 3u64, ((solid >> 24u32) & 0xFFu32).to_u8())
+        RenderGl.tex_image_2d(
+            RL_GL_TEXTURE_2D, 0i32, RL_GL_RGBA.to_i32(), 1i32, 1i32,
+            0i32, RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, px,
+        )
+        hostfield_set_WmwlBuffer_tex_valid(b, 1u64)
+        return tex
+    }
+    let pool = hostfield_get_WmwlBuffer_pool(b)
+    if pool == 0u64 { return 0u32 }
+    let pool_data = hostfield_get_WmwlShmPool_data(pool)
+    if pool_data == 0u64 { return 0u32 }
+    let bw = hostfield_get_WmwlBuffer_w(b).to_u32().to_i32()
+    let bh = hostfield_get_WmwlBuffer_h(b).to_u32().to_i32()
+    let offset = hostfield_get_WmwlBuffer_offset(b).to_u32().to_i32()
+    let stride = hostfield_get_WmwlBuffer_stride(b).to_u32().to_i32()
+    let pool_size = hostfield_get_WmwlShmPool_size(pool).to_i64()
+    let tex_valid = hostfield_get_WmwlBuffer_tex_valid(b).to_u32() != 0u32
+    let plan = render_shm_sample_plan(
+        bw, bh, offset, stride, pool_size, true, tex_valid,
+    )
+    if plan == RENDER_SAMPLE_INVALID { return 0u32 }
+    if plan == RENDER_SAMPLE_CACHED {
+        return hostfield_get_WmwlBuffer_tex(b).to_u32()
+    }
+    let tex = hostfield_get_WmwlBuffer_tex(b).to_u32()
+    if tex == 0u32 {
+        let box = HostU32Box { value: 0u32 }
+        RenderGl.gen_textures(1i32, mut box)
+        tex = box.value
+        hostfield_set_WmwlBuffer_tex(b, tex.to_u64())
+    }
+    RenderGl.bind_texture(RL_GL_TEXTURE_2D, tex)
+    RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MIN_FILTER, RL_GL_NEAREST)
+    RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MAG_FILTER, RL_GL_NEAREST)
+    RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_WRAP_S, RL_GL_CLAMP_TO_EDGE)
+    RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_WRAP_T, RL_GL_CLAMP_TO_EDGE)
+    RenderGl.pixel_store_i(RL_GL_UNPACK_ALIGNMENT, 1i32)
+    let base = (pool_data.to_i64() + offset.to_i64()).to_u64()
+    if plan == RENDER_SAMPLE_DIRECT {
+        RenderGl.tex_image_2d(
+            RL_GL_TEXTURE_2D, 0i32, RL_GL_RGBA.to_i32(), bw, bh,
+            0i32, RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, base,
+        )
+    } else {
+        let row_bytes = bw.to_u64() * 4u64
+        let packed = rl_malloc_bytes(bw.to_u64() * bh.to_u64() * 4u64)
+        if packed == 0u64 { return 0u32 }
+        let row: i32 = 0i32
+        while row < bh {
+            let dst = packed + row.to_u64() * row_bytes
+            let src = base + row.to_u64() * stride.to_u64()
+            RenderLibc.memcpy_raw(dst, src, row_bytes)
+            row += 1i32
+        }
+        RenderGl.tex_image_2d(
+            RL_GL_TEXTURE_2D, 0i32, RL_GL_RGBA.to_i32(), bw, bh,
+            0i32, RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, packed,
+        )
+        WlHeap.free(packed)
+    }
+    hostfield_set_WmwlBuffer_tex_valid(b, 1u64)
+    tex
+}

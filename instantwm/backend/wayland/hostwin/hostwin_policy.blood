@@ -1,0 +1,656 @@
+namespace instantwm
+
+// Parent (outer compositor) host window policy split out of
+// backend/wayland/hostwin/hostwin_host.blood. The Blood host keeps live wl_display/wl_output/wl_surface/
+// wl_seat/wl_pointer/wl_keyboard/wl_client pointers, wl_lists, XKB state,
+// event queues, EGL/GL resources, cursor pixel/theme loading and all wire
+// sends. This module owns the decisions around them: parent output membership
+// and scale selection, host xdg configure size/close state, window protocol
+// classification, parent seat capability/device planning, host keyboard/
+// shortcut/pointer event routing, and cursor config/cache/export eligibility.
+//
+// Shared helpers from neighbouring modules are reused rather than copied:
+// shm_buffer_fits, WM_BUF_*, WL_SHM_FORMAT_XRGB8888 and wm_logical_size live
+// in backend/wayland/core/wayland.blood; deferred key delivery stays in
+// backend/wayland/core/wayland_keys.blood; focus target precedence stays in
+// backend/common/input_target.blood; x11_mods_mask/fractional scale stay in
+// backend/wayland/core/wayland.blood.
+
+// ---------------------------------------------------------------------------
+// Parent output scale selection and membership
+// ---------------------------------------------------------------------------
+
+// Matches WM_MAX_OUTPUT_SCALE in wayland_host.h.
+pub const HOSTWIN_MAX_OUTPUT_SCALE: i32 = 1024i32
+
+pub fn hostwin_scale_valid(factor: i32) -> bool {
+    factor >= 1i32 && factor <= HOSTWIN_MAX_OUTPUT_SCALE
+}
+
+@c_fn("wmwl_hostwin_scale_valid")
+pub fn hostwin_scale_valid_host(factor: i32) -> u32 {
+    if hostwin_scale_valid(factor) { 1u32 } else { 0u32 }
+}
+
+// Fold one parent output into the selected scale factor. Before the host
+// surface exists only the first output is considered (the parent compositor's
+// initial output); afterwards the largest scale among outputs the host surface
+// has entered wins. Once `seen` is true the pre-map first-output choice is
+// locked, matching the C `break` in host_refresh_scale.
+pub fn hostwin_scale_admit(
+    has_surface: bool, seen: bool, entered: bool, scale: i32, factor: i32,
+) -> (i32, bool) {
+    let next_factor = factor
+    let next_seen = seen
+    if !has_surface {
+        if !seen {
+            next_factor = scale
+            next_seen = true
+        }
+    } else if entered && scale > next_factor {
+        next_factor = scale
+        next_seen = true
+    }
+    (next_factor, next_seen)
+}
+
+@c_fn("wmwl_hostwin_scale_admit")
+pub fn hostwin_scale_admit_host(
+    has_surface: u32, seen: u32, entered: u32, scale: i32, factor: i32,
+) -> u64 {
+    let (next_factor, next_seen) = hostwin_scale_admit(
+        has_surface != 0u32, seen != 0u32, entered != 0u32, scale, factor,
+    )
+    // Factors here are positive output scales; the low word is the i32 bit
+    // pattern so C can cast it back without sign loss.
+    next_factor.to_u32().to_u64() |
+        ((if next_seen { 1u64 } else { 0u64 }) << 32u64)
+}
+
+// Compare a selected factor against the advertised output scale.
+pub fn hostwin_scale_commit(current_milli: i32, factor: i32) -> (i32, bool) {
+    if factor <= 0i32 { return (current_milli, false) }
+    let next = factor * 1000i32
+    (next, next != current_milli)
+}
+
+@c_fn("wmwl_hostwin_scale_commit")
+pub fn hostwin_scale_commit_host(current_milli: i32, factor: i32) -> u64 {
+    let (next_milli, changed) = hostwin_scale_commit(current_milli, factor)
+    next_milli.to_u32().to_u64() |
+        ((if changed { 1u64 } else { 0u64 }) << 32u64)
+}
+
+// ---------------------------------------------------------------------------
+// Host xdg_toplevel configure size and close lifecycle
+// ---------------------------------------------------------------------------
+
+// Mirrors the C HostWinSizePlan typedef; layout is two i32 words plus a u32
+// changed flag (12 bytes).
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct HostWinSizePlan {
+    pub width: i32,
+    pub height: i32,
+    pub changed: u32,
+}
+
+pub fn HostWinSizePlan.zero() -> HostWinSizePlan {
+    HostWinSizePlan { width: 0i32, height: 0i32, changed: 0u32 }
+}
+
+// Parent xdg_toplevel.configure: positive dimensions win, otherwise keep the
+// current size, otherwise fall back to 1280x720. Both dimensions clamp to a
+// 64px minimum. An already-configured identical size is a no-op.
+pub fn hostwin_size_plan(
+    current_w: i32, current_h: i32, want_w: i32, want_h: i32,
+) -> HostWinSizePlan {
+    let next_w = if want_w > 0i32 {
+        want_w
+    } else if current_w > 0i32 {
+        current_w
+    } else {
+        1280i32
+    }
+    let next_h = if want_h > 0i32 {
+        want_h
+    } else if current_h > 0i32 {
+        current_h
+    } else {
+        720i32
+    }
+    if next_w < 64i32 { next_w = 64i32 }
+    if next_h < 64i32 { next_h = 64i32 }
+    let changed = !(next_w == current_w && next_h == current_h &&
+                    current_w > 0i32)
+    HostWinSizePlan {
+        width: next_w,
+        height: next_h,
+        changed: if changed { 1u32 } else { 0u32 },
+    }
+}
+
+@c_fn("wmwl_hostwin_size_plan")
+pub fn hostwin_size_plan_host(
+    current_w: i32, current_h: i32, want_w: i32, want_h: i32,
+    mut out: HostWinSizePlan,
+) {
+    let plan = hostwin_size_plan(current_w, current_h, want_w, want_h)
+    out.width = plan.width
+    out.height = plan.height
+    out.changed = plan.changed
+}
+
+pub fn hostwin_close_should_emit(closed: bool) -> bool {
+    !closed
+}
+
+@c_fn("wmwl_hostwin_close_step")
+pub fn hostwin_close_step_host(closed: u32) -> u32 {
+    if hostwin_close_should_emit(closed != 0u32) { 1u32 } else { 0u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Window protocol classification (host window lookup query)
+// ---------------------------------------------------------------------------
+
+pub const HOSTWIN_WINDOW_PROTOCOL_UNKNOWN: u32 = 0u32
+pub const HOSTWIN_WINDOW_PROTOCOL_X11: u32 = 1u32
+pub const HOSTWIN_WINDOW_PROTOCOL_WAYLAND: u32 = 2u32
+pub const HOSTWIN_WINDOW_PROTOCOL_XWAYLAND: u32 = 3u32
+
+// XWayland window ids take precedence over Wayland surface ids (they share
+// the host's window id counter); only mapped toplevel surfaces report 2.
+pub fn hostwin_window_protocol_code(
+    host_present: bool, win_nonzero: bool,
+    xwl_match: bool, surface_match: bool, surface_toplevel: bool,
+) -> u32 {
+    if !host_present || !win_nonzero {
+        return HOSTWIN_WINDOW_PROTOCOL_UNKNOWN
+    }
+    if xwl_match { return HOSTWIN_WINDOW_PROTOCOL_XWAYLAND }
+    if surface_match && surface_toplevel { return HOSTWIN_WINDOW_PROTOCOL_WAYLAND }
+    HOSTWIN_WINDOW_PROTOCOL_UNKNOWN
+}
+
+@c_fn("wmwl_hostwin_window_protocol")
+pub fn hostwin_window_protocol_host(
+    host_present: u32, win_nonzero: u32,
+    xwl_match: u32, surface_match: u32, surface_toplevel: u32,
+) -> u32 {
+    hostwin_window_protocol_code(
+        host_present != 0u32, win_nonzero != 0u32,
+        xwl_match != 0u32, surface_match != 0u32,
+        surface_toplevel != 0u32,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Parent seat capability/device planning
+// ---------------------------------------------------------------------------
+
+// wl_seat.capability bits (wayland-server-protocol.h).
+pub const HOSTWIN_SEAT_CAP_POINTER: u32 = 1u32
+pub const HOSTWIN_SEAT_CAP_KEYBOARD: u32 = 2u32
+pub const HOSTWIN_SEAT_CAP_TOUCH: u32 = 4u32
+
+pub const HOSTWIN_SEAT_ACT_TOUCH: u32 = 1u32
+pub const HOSTWIN_SEAT_ACT_CREATE_KEYBOARD: u32 = 2u32
+pub const HOSTWIN_SEAT_ACT_CREATE_POINTER: u32 = 4u32
+pub const HOSTWIN_SEAT_ACT_CREATE_TOUCH: u32 = 8u32
+pub const HOSTWIN_SEAT_ACT_UPDATE_SEAT: u32 = 16u32
+pub const HOSTWIN_SEAT_ACT_ATTACH_GESTURES: u32 = 32u32
+pub const HOSTWIN_SEAT_ACT_ATTACH_TABLET: u32 = 64u32
+
+pub fn hostwin_seat_plan(
+    caps: u32, has_keyboard: bool, has_pointer: bool, has_touch: bool,
+) -> u32 {
+    let actions: u32 = HOSTWIN_SEAT_ACT_UPDATE_SEAT | HOSTWIN_SEAT_ACT_ATTACH_TABLET
+    let touch = (caps & HOSTWIN_SEAT_CAP_TOUCH) != 0u32
+    if touch { actions |= HOSTWIN_SEAT_ACT_TOUCH }
+    if (caps & HOSTWIN_SEAT_CAP_KEYBOARD) != 0u32 && !has_keyboard {
+        actions |= HOSTWIN_SEAT_ACT_CREATE_KEYBOARD
+    }
+    if (caps & HOSTWIN_SEAT_CAP_POINTER) != 0u32 && !has_pointer {
+        actions |= HOSTWIN_SEAT_ACT_CREATE_POINTER
+    }
+    if touch && !has_touch {
+        actions |= HOSTWIN_SEAT_ACT_CREATE_TOUCH
+    }
+    // host_seat_capabilities attaches gestures after creating the pointer
+    // proxy (whenever a pointer exists) and always refreshes the tablet host.
+    if has_pointer || (caps & HOSTWIN_SEAT_CAP_POINTER) != 0u32 {
+        actions |= HOSTWIN_SEAT_ACT_ATTACH_GESTURES
+    }
+    actions
+}
+
+@c_fn("wmwl_hostwin_seat_plan")
+pub fn hostwin_seat_plan_host(
+    caps: u32, has_keyboard: u32, has_pointer: u32, has_touch: u32,
+) -> u32 {
+    hostwin_seat_plan(
+        caps, has_keyboard != 0u32, has_pointer != 0u32, has_touch != 0u32,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Host keyboard event routing
+// ---------------------------------------------------------------------------
+
+// Inputs describing the host state after xkb_state_update_key/mods/idle but
+// before the event is published or forwarded.
+pub const HOSTWIN_KEY_IN_HAS_XKB: u32 = 1u32
+pub const HOSTWIN_KEY_IN_PRESSED: u32 = 2u32
+pub const HOSTWIN_KEY_IN_ESCAPE: u32 = 4u32
+pub const HOSTWIN_KEY_IN_IM_GRAB: u32 = 8u32
+pub const HOSTWIN_KEY_IN_SESSION_LOCK: u32 = 16u32
+pub const HOSTWIN_KEY_IN_POPUP_GRAB: u32 = 32u32
+pub const HOSTWIN_KEY_IN_SHORTCUTS_INHIBITED: u32 = 64u32
+pub const HOSTWIN_KEY_IN_LAYER_EXCLUSIVE: u32 = 128u32
+
+pub const HOSTWIN_KEY_PRE_IM_GRAB: u32 = 1u32
+pub const HOSTWIN_KEY_PRE_SEND_FOCUS: u32 = 2u32
+pub const HOSTWIN_KEY_PRE_POPUP_DISMISS: u32 = 4u32
+pub const HOSTWIN_KEY_PRE_DROP: u32 = 8u32
+pub const HOSTWIN_KEY_PRE_RESERVE: u32 = 16u32
+
+// Early host_key gates: input-method grab, session lock, popup grab
+// (Escape dismisses on press; otherwise keys stay with the grab), focused
+// shortcuts inhibitor or exclusive layer-shell menu. Only the remaining path
+// may reserve a WM event slot.
+pub fn hostwin_key_pre_route(flags: u32) -> u32 {
+    if (flags & HOSTWIN_KEY_IN_HAS_XKB) == 0u32 {
+        return HOSTWIN_KEY_PRE_DROP
+    }
+    if (flags & HOSTWIN_KEY_IN_IM_GRAB) != 0u32 {
+        return HOSTWIN_KEY_PRE_IM_GRAB
+    }
+    if (flags & HOSTWIN_KEY_IN_SESSION_LOCK) != 0u32 {
+        return HOSTWIN_KEY_PRE_SEND_FOCUS
+    }
+    if (flags & HOSTWIN_KEY_IN_POPUP_GRAB) != 0u32 {
+        if (flags & HOSTWIN_KEY_IN_PRESSED) != 0u32 &&
+            (flags & HOSTWIN_KEY_IN_ESCAPE) != 0u32 {
+            return HOSTWIN_KEY_PRE_POPUP_DISMISS
+        }
+        return HOSTWIN_KEY_PRE_SEND_FOCUS
+    }
+    if (flags & (HOSTWIN_KEY_IN_SHORTCUTS_INHIBITED |
+                 HOSTWIN_KEY_IN_LAYER_EXCLUSIVE)) != 0u32 {
+        return HOSTWIN_KEY_PRE_SEND_FOCUS
+    }
+    HOSTWIN_KEY_PRE_RESERVE
+}
+
+@c_fn("wmwl_hostwin_key_pre_route")
+pub fn hostwin_key_pre_route_host(flags: u32) -> u32 {
+    hostwin_key_pre_route(flags)
+}
+
+pub const HOSTWIN_KEY_POST_DROP: u32 = 1u32
+pub const HOSTWIN_KEY_POST_PUBLISH: u32 = 2u32
+pub const HOSTWIN_KEY_POST_DEFER: u32 = 4u32
+pub const HOSTWIN_KEY_POST_FORWARD: u32 = 8u32
+
+// After reserving (or failing to reserve) the event slot: a dropped key is
+// only forwarded when WM key policy is disabled; a published key is deferred
+// to the policy verdict when enabled, otherwise forwarded immediately.
+pub fn hostwin_key_post_route(key_policy: bool, reserve_ok: bool) -> u32 {
+    if !reserve_ok {
+        return HOSTWIN_KEY_POST_DROP |
+            (if key_policy { 0u32 } else { HOSTWIN_KEY_POST_FORWARD })
+    }
+    HOSTWIN_KEY_POST_PUBLISH |
+        (if key_policy { HOSTWIN_KEY_POST_DEFER } else { HOSTWIN_KEY_POST_FORWARD })
+}
+
+@c_fn("wmwl_hostwin_key_post_route")
+pub fn hostwin_key_post_route_host(key_policy: u32, reserve_ok: u32) -> u32 {
+    hostwin_key_post_route(key_policy != 0u32, reserve_ok != 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Host shortcut repeat routing
+// ---------------------------------------------------------------------------
+
+// Preconditions before reserve_event(h, 1) in shortcut_repeat.
+pub const HOSTWIN_REPEAT_IN_CODE: u32 = 1u32
+pub const HOSTWIN_REPEAT_IN_KEY_POLICY: u32 = 2u32
+pub const HOSTWIN_REPEAT_IN_HAS_XKB: u32 = 4u32
+pub const HOSTWIN_REPEAT_IN_REPEAT_RATE: u32 = 8u32
+pub const HOSTWIN_REPEAT_IN_SESSION_LOCK: u32 = 16u32
+pub const HOSTWIN_REPEAT_IN_POPUP_GRAB: u32 = 32u32
+pub const HOSTWIN_REPEAT_IN_IM_GRAB: u32 = 64u32
+pub const HOSTWIN_REPEAT_IN_LAYER_EXCLUSIVE: u32 = 128u32
+pub const HOSTWIN_REPEAT_IN_SHORTCUTS_INHIBITED: u32 = 256u32
+pub const HOSTWIN_REPEAT_IN_MODS_MATCH: u32 = 512u32
+pub const HOSTWIN_REPEAT_IN_KEYSYM_MATCH: u32 = 1024u32
+
+pub const HOSTWIN_REPEAT_REQUIRED: u32 =
+    HOSTWIN_REPEAT_IN_CODE | HOSTWIN_REPEAT_IN_KEY_POLICY |
+    HOSTWIN_REPEAT_IN_HAS_XKB | HOSTWIN_REPEAT_IN_REPEAT_RATE |
+    HOSTWIN_REPEAT_IN_MODS_MATCH | HOSTWIN_REPEAT_IN_KEYSYM_MATCH
+
+pub const HOSTWIN_REPEAT_BLOCKED: u32 =
+    HOSTWIN_REPEAT_IN_SESSION_LOCK | HOSTWIN_REPEAT_IN_POPUP_GRAB |
+    HOSTWIN_REPEAT_IN_IM_GRAB | HOSTWIN_REPEAT_IN_LAYER_EXCLUSIVE |
+    HOSTWIN_REPEAT_IN_SHORTCUTS_INHIBITED
+
+pub fn hostwin_shortcut_repeat_ready(flags: u32) -> bool {
+    (flags & HOSTWIN_REPEAT_REQUIRED) == HOSTWIN_REPEAT_REQUIRED &&
+        (flags & HOSTWIN_REPEAT_BLOCKED) == 0u32
+}
+
+@c_fn("wmwl_hostwin_shortcut_repeat_ready")
+pub fn hostwin_shortcut_repeat_ready_host(flags: u32) -> u32 {
+    if hostwin_shortcut_repeat_ready(flags) { 1u32 } else { 0u32 }
+}
+
+pub const HOSTWIN_REPEAT_ACT_CANCEL: u32 = 1u32
+pub const HOSTWIN_REPEAT_ACT_REQUEUE: u32 = 2u32
+pub const HOSTWIN_REPEAT_ACT_DEFER: u32 = 4u32
+
+// The caller checks reserve_event only after ready is true, matching the
+// original && short-circuit; a failed reservation cancels the shortcut, while
+// a successful requeue publishes the saved press and defers its verdict.
+pub fn hostwin_shortcut_repeat_action(ready: bool, reserve_ok: bool) -> u32 {
+    if ready && reserve_ok {
+        return HOSTWIN_REPEAT_ACT_REQUEUE | HOSTWIN_REPEAT_ACT_DEFER
+    }
+    HOSTWIN_REPEAT_ACT_CANCEL
+}
+
+@c_fn("wmwl_hostwin_shortcut_repeat_action")
+pub fn hostwin_shortcut_repeat_action_host(ready: u32, reserve_ok: u32) -> u32 {
+    hostwin_shortcut_repeat_action(ready != 0u32, reserve_ok != 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Host pointer event routing
+// ---------------------------------------------------------------------------
+
+pub const HOSTWIN_MOTION_IN_LOCKED: u32 = 1u32
+pub const HOSTWIN_MOTION_IN_SESSION_LOCK: u32 = 2u32
+pub const HOSTWIN_MOTION_IN_QUEUE_EMPTY: u32 = 4u32
+pub const HOSTWIN_MOTION_IN_LAST_MOTION: u32 = 8u32
+pub const HOSTWIN_MOTION_IN_CURSOR_PRESENTED: u32 = 16u32
+pub const HOSTWIN_MOTION_IN_DRAG_ACTIVE: u32 = 32u32
+pub const HOSTWIN_MOTION_IN_HOVER_NONZERO: u32 = 64u32
+pub const HOSTWIN_MOTION_IN_WIN_NONZERO: u32 = 128u32
+pub const HOSTWIN_MOTION_IN_WIN_CHANGED: u32 = 256u32
+
+pub const HOSTWIN_MOTION_ACT_UPDATE_POINTER: u32 = 1u32
+pub const HOSTWIN_MOTION_ACT_IMAGE: u32 = 2u32
+pub const HOSTWIN_MOTION_ACT_IDLE: u32 = 4u32
+pub const HOSTWIN_MOTION_ACT_PUSH_MOTION: u32 = 8u32
+pub const HOSTWIN_MOTION_ACT_COALESCE_MOTION: u32 = 16u32
+pub const HOSTWIN_MOTION_ACT_LEAVE: u32 = 32u32
+pub const HOSTWIN_MOTION_ACT_ENTER: u32 = 64u32
+pub const HOSTWIN_MOTION_ACT_UPDATE_HOVER: u32 = 128u32
+pub const HOSTWIN_MOTION_ACT_FOCUS_MOVE: u32 = 256u32
+pub const HOSTWIN_MOTION_ACT_MARK_DIRTY: u32 = 512u32
+pub const HOSTWIN_MOTION_ACT_RELATIVE: u32 = 1024u32
+pub const HOSTWIN_MOTION_ACT_DRAG: u32 = 2048u32
+
+// One pointer motion: constraints may lock the position; session lock
+// suppresses WM motion/hover events while still updating focus/relative/drag;
+// queued motions coalesce only when the newest queued event is a motion.
+pub fn hostwin_pointer_motion_route(flags: u32) -> u32 {
+    let locked = (flags & HOSTWIN_MOTION_IN_LOCKED) != 0u32
+    let session_lock = (flags & HOSTWIN_MOTION_IN_SESSION_LOCK) != 0u32
+    let wm_active = !locked && !session_lock
+    let actions: u32 = HOSTWIN_MOTION_ACT_IMAGE | HOSTWIN_MOTION_ACT_IDLE |
+        HOSTWIN_MOTION_ACT_RELATIVE
+    if !locked {
+        actions |= HOSTWIN_MOTION_ACT_UPDATE_POINTER
+        actions |= HOSTWIN_MOTION_ACT_FOCUS_MOVE
+    }
+    if wm_active {
+        let queue_empty = (flags & HOSTWIN_MOTION_IN_QUEUE_EMPTY) != 0u32
+        let last_motion = (flags & HOSTWIN_MOTION_IN_LAST_MOTION) != 0u32
+        if queue_empty || !last_motion {
+            actions |= HOSTWIN_MOTION_ACT_PUSH_MOTION
+        } else {
+            actions |= HOSTWIN_MOTION_ACT_COALESCE_MOTION
+        }
+        if (flags & HOSTWIN_MOTION_IN_WIN_CHANGED) != 0u32 {
+            if (flags & HOSTWIN_MOTION_IN_HOVER_NONZERO) != 0u32 {
+                actions |= HOSTWIN_MOTION_ACT_LEAVE
+            }
+            if (flags & HOSTWIN_MOTION_IN_WIN_NONZERO) != 0u32 {
+                actions |= HOSTWIN_MOTION_ACT_ENTER
+            }
+            actions |= HOSTWIN_MOTION_ACT_UPDATE_HOVER
+        }
+    }
+    if (flags & HOSTWIN_MOTION_IN_CURSOR_PRESENTED) != 0u32 {
+        actions |= HOSTWIN_MOTION_ACT_MARK_DIRTY
+    }
+    if (flags & HOSTWIN_MOTION_IN_DRAG_ACTIVE) != 0u32 {
+        actions |= HOSTWIN_MOTION_ACT_DRAG
+    }
+    actions
+}
+
+@c_fn("wmwl_hostwin_pointer_motion_route")
+pub fn hostwin_pointer_motion_route_host(flags: u32) -> u32 {
+    hostwin_pointer_motion_route(flags)
+}
+
+pub const HOSTWIN_BUTTON_IN_PRESSED: u32 = 1u32
+pub const HOSTWIN_BUTTON_IN_DRAG_ACTIVE: u32 = 2u32
+pub const HOSTWIN_BUTTON_IN_POPUP_GRAB: u32 = 4u32
+pub const HOSTWIN_BUTTON_IN_WITHIN_GRAB: u32 = 8u32
+pub const HOSTWIN_BUTTON_IN_SESSION_LOCK: u32 = 16u32
+
+pub const HOSTWIN_BUTTON_ACT_IDLE: u32 = 1u32
+pub const HOSTWIN_BUTTON_ACT_DRAG_DROP: u32 = 2u32
+pub const HOSTWIN_BUTTON_ACT_POPUP_DISMISS: u32 = 4u32
+pub const HOSTWIN_BUTTON_ACT_POINTER_SEND: u32 = 8u32
+pub const HOSTWIN_BUTTON_ACT_WM_EVENT: u32 = 16u32
+
+// Active drag releases finish the drag; a popup grab swallows presses outside
+// its tree (dismissing the grab) and forwards other buttons; normal presses
+// publish a WM event unless session-locked, and always reach the focused
+// client pointer.
+pub fn hostwin_pointer_button_route(flags: u32) -> u32 {
+    let pressed = (flags & HOSTWIN_BUTTON_IN_PRESSED) != 0u32
+    let drag_active = (flags & HOSTWIN_BUTTON_IN_DRAG_ACTIVE) != 0u32
+    let popup_grab = (flags & HOSTWIN_BUTTON_IN_POPUP_GRAB) != 0u32
+    let actions: u32 = HOSTWIN_BUTTON_ACT_IDLE
+    if drag_active && !pressed {
+        return actions | HOSTWIN_BUTTON_ACT_DRAG_DROP
+    }
+    if popup_grab {
+        if pressed && (flags & HOSTWIN_BUTTON_IN_WITHIN_GRAB) == 0u32 {
+            return actions | HOSTWIN_BUTTON_ACT_POPUP_DISMISS
+        }
+        return actions | HOSTWIN_BUTTON_ACT_POINTER_SEND
+    }
+    actions |= HOSTWIN_BUTTON_ACT_POINTER_SEND
+    if (flags & HOSTWIN_BUTTON_IN_SESSION_LOCK) == 0u32 {
+        actions |= HOSTWIN_BUTTON_ACT_WM_EVENT
+    }
+    actions
+}
+
+@c_fn("wmwl_hostwin_pointer_button_route")
+pub fn hostwin_pointer_button_route_host(flags: u32) -> u32 {
+    hostwin_pointer_button_route(flags)
+}
+
+// ---------------------------------------------------------------------------
+// Host cursor config, cache and export eligibility
+// ---------------------------------------------------------------------------
+
+pub const HOSTWIN_CURSOR_THEME_DEFAULT: u32 = 0u32
+pub const HOSTWIN_CURSOR_THEME_PRIMARY: u32 = 1u32
+pub const HOSTWIN_CURSOR_THEME_FALLBACK: u32 = 2u32
+
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct HostCursorStylePlan {
+    pub theme_kind: u32,
+    pub size: i32,
+}
+
+pub fn HostCursorStylePlan.zero() -> HostCursorStylePlan {
+    HostCursorStylePlan { theme_kind: 0u32, size: 0i32 }
+}
+
+// wmwl_set_cursor_config precedence: captured process environment wins over
+// explicit config, default theme is Adwaita and default size 24. Size clamps
+// to the accepted cursor range [1, 255].
+pub fn hostwin_cursor_config_style(
+    primary_theme: bool, primary_size: i32,
+    fallback_theme: bool, fallback_size: i32,
+) -> HostCursorStylePlan {
+    let kind = if primary_theme {
+        HOSTWIN_CURSOR_THEME_PRIMARY
+    } else if fallback_theme {
+        HOSTWIN_CURSOR_THEME_FALLBACK
+    } else {
+        HOSTWIN_CURSOR_THEME_DEFAULT
+    }
+    let size = if primary_size > 0i32 {
+        primary_size
+    } else if fallback_size > 0i32 {
+        fallback_size
+    } else {
+        24i32
+    }
+    if size < 1i32 { size = 1i32 }
+    if size > 255i32 { size = 255i32 }
+    HostCursorStylePlan { theme_kind: kind, size: size }
+}
+
+@c_fn("wmwl_hostwin_cursor_config_style")
+pub fn hostwin_cursor_config_style_host(
+    primary_theme: u32, primary_size: i32,
+    fallback_theme: u32, fallback_size: i32,
+    mut out: HostCursorStylePlan,
+) {
+    let plan = hostwin_cursor_config_style(
+        primary_theme != 0u32, primary_size,
+        fallback_theme != 0u32, fallback_size,
+    )
+    out.theme_kind = plan.theme_kind
+    out.size = plan.size
+}
+
+// Live cursor style lookup used by host_cursor_cache_refresh: configured
+// theme/size first, then environment fallback, then Adwaita/24. Unlike the
+// config clamp above, an existing environment size is kept as-is.
+pub fn hostwin_cursor_effective_style(
+    primary_theme: bool, primary_size: i32,
+    fallback_theme: bool, fallback_size: i32,
+) -> HostCursorStylePlan {
+    let kind = if primary_theme {
+        HOSTWIN_CURSOR_THEME_PRIMARY
+    } else if fallback_theme {
+        HOSTWIN_CURSOR_THEME_FALLBACK
+    } else {
+        HOSTWIN_CURSOR_THEME_DEFAULT
+    }
+    let size = if primary_size > 0i32 {
+        primary_size
+    } else if fallback_size > 0i32 {
+        fallback_size
+    } else {
+        24i32
+    }
+    HostCursorStylePlan { theme_kind: kind, size: size }
+}
+
+@c_fn("wmwl_hostwin_cursor_effective_style")
+pub fn hostwin_cursor_effective_style_host(
+    primary_theme: u32, primary_size: i32,
+    fallback_theme: u32, fallback_size: i32,
+    mut out: HostCursorStylePlan,
+) {
+    let plan = hostwin_cursor_effective_style(
+        primary_theme != 0u32, primary_size,
+        fallback_theme != 0u32, fallback_size,
+    )
+    out.theme_kind = plan.theme_kind
+    out.size = plan.size
+}
+
+// Whether the cached cursor image can be reused for the current style/cursor.
+pub fn hostwin_cursor_cache_matches(
+    valid: bool, img_kind: u32, kind: u32, img_shape: u32, shape: u32,
+    img_size: i32, size: i32, theme_same: bool,
+) -> bool {
+    valid && img_kind == kind && img_shape == shape &&
+        img_size == size && theme_same
+}
+
+@c_fn("wmwl_hostwin_cursor_cache_matches")
+pub fn hostwin_cursor_cache_matches_host(
+    valid: u32, img_kind: u32, kind: u32, img_shape: u32, shape: u32,
+    img_size: i32, size: i32, theme_same: u32,
+) -> u32 {
+    if hostwin_cursor_cache_matches(
+        valid != 0u32, img_kind, kind, img_shape, shape,
+        img_size, size, theme_same != 0u32,
+    ) { 1u32 } else { 0u32 }
+}
+
+// Matches WM_MAX_BUFFER_DIM / WM_MAX_BUFFER_PIXELS in wayland_host.h.
+pub const HOSTWIN_MAX_BUFFER_DIM: i32 = 8192i32
+pub const HOSTWIN_MAX_BUFFER_PIXELS: i64 = 33554432i64
+// wl_shm ARGB8888 (XRGB8888 is reused from backend/wayland/core/wayland.blood).
+pub const HOSTWIN_SHM_FORMAT_ARGB8888: u32 = 0u32
+
+// Whether a committed client buffer can be exported by host_cursor_rgba:
+// solid colours always (given positive dimensions), dmabufs only when import
+// is supported and within the bounded dimensions, shm only when mapped,
+// ARGB/XRGB, tightly strided and inside its pool. `format_supported` and
+// `dmabuf_supported` are the host's EGL/dmabuf probes; `modifier_invalid`
+// selects format-only support.
+pub fn hostwin_cursor_export_supported(
+    kind: u32, width: i32, height: i32,
+    has_pool: bool, has_pool_data: bool, format: u32, stride: i32,
+    pool_size: i64, offset: i32, has_host: bool,
+    modifier_invalid: bool, format_supported: bool, dmabuf_supported: bool,
+) -> bool {
+    if width <= 0i32 || height <= 0i32 { return false }
+    if kind == WM_BUF_SOLID { return true }
+    if kind == WM_BUF_DMABUF {
+        if !has_host { return false }
+        if width > HOSTWIN_MAX_BUFFER_DIM || height > HOSTWIN_MAX_BUFFER_DIM ||
+            width.to_i64() * height.to_i64() > HOSTWIN_MAX_BUFFER_PIXELS {
+            return false
+        }
+        if modifier_invalid { return format_supported }
+        return dmabuf_supported
+    }
+    if kind != WM_BUF_SHM { return false }
+    if !has_pool || !has_pool_data { return false }
+    if format != HOSTWIN_SHM_FORMAT_ARGB8888 &&
+        format != WL_SHM_FORMAT_XRGB8888 {
+        return false
+    }
+    if stride.to_i64() < width.to_i64() * 4i64 { return false }
+    shm_buffer_fits(pool_size, offset, stride, height)
+}
+
+@c_fn("wmwl_hostwin_cursor_export_supported")
+pub fn hostwin_cursor_export_supported_host(
+    kind: u32, width: i32, height: i32,
+    has_pool: u32, has_pool_data: u32, format: u32, stride: i32,
+    pool_size: i64, offset: i32, has_host: u32,
+    modifier_invalid: u32, format_supported: u32, dmabuf_supported: u32,
+) -> u32 {
+    if hostwin_cursor_export_supported(
+        kind, width, height,
+        has_pool != 0u32, has_pool_data != 0u32, format, stride,
+        pool_size, offset, has_host != 0u32,
+        modifier_invalid != 0u32, format_supported != 0u32,
+        dmabuf_supported != 0u32,
+    ) { 1u32 } else { 0u32 }
+}
+
+// A zero button denotes a drag started without a pointer press.
+pub fn drag_release_matches(initiator: u32, released: u32) -> bool {
+    initiator == 0u32 || initiator == released
+}

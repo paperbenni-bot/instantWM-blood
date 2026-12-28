@@ -1,0 +1,474 @@
+namespace instantwm
+
+// wl_shm buffer and pool management for the Wayland renderer (shared state/helpers live in render_host.blood).
+
+// ---------------------------------------------------------------------------
+// wl_shm buffers and pools
+
+fn rl_g_host() -> u64 needs { RenderHostSymbols } {
+    RenderHostSymbols.host_handle()
+}
+
+fn rl_shm_buffer_fits(pool_size: u64, offset: i32, stride: i32, height: i32) -> bool {
+    if pool_size > 9223372036854775807u64 { return false }
+    shm_buffer_fits(pool_size.to_i64(), offset, stride, height)
+}
+
+fn rl_buffer_surface_referenced(b: u64) -> bool needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    if b == 0u64 { return false }
+    let host = rl_g_host()
+    if host == 0u64 { return false }
+    let head = hostfield_addr_WmwlHost_surfaces(host)
+    let link_off = hostfield_addr_WmwlSurface_link(0u64)
+    let link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let s = link - link_off
+        if hostfield_get_WmwlSurface_buffer(s) == b ||
+            hostfield_get_WmwlSurface_held_prev(s) == b ||
+            hostfield_get_WmwlSurface_pending_buffer(s) == b ||
+            hostfield_get_WmwlSurface_sub_pending_attach_buffer(s) == b ||
+            hostfield_get_WmwlSurface_sub_cached_buffer(s) == b {
+            return true
+        }
+        link = ffi_list_read(link, 1u64)
+    }
+    false
+}
+
+fn rl_pool_unref(pool: u64) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderLibc, WlHeap, std.Unsafe,
+    std.os.Libc,
+} {
+    if pool == 0u64 { return }
+    let refs = rl_u64_i32(hostfield_get_WmwlShmPool_refs(pool)) - 1i32
+    hostfield_set_WmwlShmPool_refs(pool, host_i32_bits(refs))
+    if refs <= 0i32 {
+        let data = hostfield_get_WmwlShmPool_data(pool)
+        let size = hostfield_get_WmwlShmPool_size(pool)
+        if data != 0u64 && size > 0u64 {
+            let _ = RenderLibc.munmap(data, size)
+        }
+        let fd = rl_u64_i32(hostfield_get_WmwlShmPool_fd(pool))
+        if fd >= 0i32 { let _ = RenderLibc.close(fd) }
+        rl_free(pool)
+    }
+}
+
+fn rl_buffer_gl_free(b: u64) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderGl, std.Unsafe,
+} {
+    if b == 0u64 { return }
+    let tex = hostfield_get_WmwlBuffer_tex(b).to_u32()
+    let host = rl_g_host()
+    let gl_ready = if host != 0u64 {
+        hostfield_get_WmwlHost_gl_ready(host).to_u32() != 0u32
+    } else {
+        false
+    }
+    if tex != 0u32 && gl_ready {
+        let box = HostU32Box { value: tex }
+        RenderGl.delete_textures(1i32, mut box)
+    }
+    hostfield_set_WmwlBuffer_tex(b, 0u64)
+    hostfield_set_WmwlBuffer_tex_valid(b, 0u64)
+}
+
+fn rl_buffer_free(b: u64) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderGl,
+    WlHeap, std.Unsafe, std.os.Libc,
+} {
+    if b == 0u64 { return }
+    rl_buffer_gl_free(b)
+    RenderBridge.dmabuf_buffer_cleanup(b)
+    let link = hostfield_addr_WmwlBuffer_link(b)
+    ffi_list_remove(link)
+    let pool = hostfield_get_WmwlBuffer_pool(b)
+    rl_free(b)
+    rl_pool_unref(pool)
+}
+
+fn rl_buffer_maybe_free(b: u64) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderGl,
+    WlHeap, WlServerDirect, WlProxyDirect, RenderEgl, RenderIndirect,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    if b == 0u64 { return }
+    if hostfield_get_WmwlBuffer_resource(b) != 0u64 { return }
+    if rl_buffer_surface_referenced(b) { return }
+    rl_buffer_free(b)
+}
+
+@c_fn("buffer_maybe_free_orphan")
+pub fn rl_buffer_maybe_free_orphan_export(b: u64) {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderGl,
+        RenderEgl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        if b != 0u64 { rl_buffer_maybe_free(b) }
+    }
+    }
+}
+
+fn rl_send_release_event(res: u64) needs { WlServerDirect } {
+    WlServerDirect.resource_post_event(
+        wire_resource_of(res),
+        RL_WL_BUFFER_EV_RELEASE,
+        WlArgumentWord { word: 0u64 },
+    )
+}
+
+@c_fn("buffer_send_release")
+pub fn rl_buffer_send_release_export(b: u64) {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderGl,
+        RenderEgl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        rl_buffer_send_release_impl(b)
+    }
+    }
+}
+
+@c_fn("buffer_drop_surface_ref")
+pub fn rl_buffer_drop_surface_ref_export(b: u64, s: u64) {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderGl,
+        RenderEgl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        if b == 0u64 { return }
+        if hostfield_get_WmwlBuffer_attached_to(b) == s {
+            hostfield_set_WmwlBuffer_attached_to(b, 0u64)
+        }
+        let res = hostfield_get_WmwlBuffer_resource(b)
+        if res == 0u64 {
+            hostfield_set_WmwlBuffer_busy(b, 0u64)
+            rl_buffer_maybe_free(b)
+            return
+        }
+        if hostfield_get_WmwlBuffer_busy(b).to_u32() != 0u32 {
+            hostfield_set_WmwlBuffer_busy(b, 0u64)
+            rl_send_release_event(res)
+        }
+    }
+    }
+}
+
+@c_fn("buffer_resource_destroy")
+pub fn rl_buffer_resource_destroy_export(res: WireResource) {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderGl,
+        RenderEgl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        let b = WlServerDirect.resource_get_user_data(res)
+        if b == 0u64 { return }
+        hostfield_set_WmwlBuffer_resource(b, 0u64)
+        hostfield_set_WmwlBuffer_busy(b, 0u64)
+        rl_buffer_maybe_free(b)
+    }
+    }
+}
+
+fn rl_pool_resource_destroy(res: WireResource) needs {
+    WlServerDirect, HostFieldAccessors, RenderHostSymbols, RenderLibc, WlHeap,
+    std.Unsafe, std.os.Libc,
+} {
+    let pool = WlServerDirect.resource_get_user_data(res)
+    rl_pool_unref(pool)
+}
+
+fn rl_shm_pool_resize_impl(_client: WireClient, res: WireResource, size: i32) needs {
+    WlServerDirect, HostFieldAccessors, RenderHostSymbols, RenderLibc,
+    std.Unsafe, std.os.Libc,
+} {
+    if size <= 0i32 { return }
+    let pool = WlServerDirect.resource_get_user_data(res)
+    if pool == 0u64 { return }
+    let old_data = hostfield_get_WmwlShmPool_data(pool)
+    let old_size = hostfield_get_WmwlShmPool_size(pool)
+    let new_size = size.to_u64()
+    if old_data == 0u64 || old_size == 0u64 || new_size == old_size { return }
+    // wl_shm_pool.resize only remaps the server's view of the client-owned
+    // backing file. Never ftruncate it: clients may seal or pre-grow the
+    // memfd, and modifying it would fail with EPERM or corrupt client state.
+    let p = RenderLibc.mremap(old_data, old_size, new_size, RL_MREMAP_MAYMOVE)
+    if p < 0i64 { return }
+    hostfield_set_WmwlShmPool_data(pool, p.to_u64())
+    hostfield_set_WmwlShmPool_size(pool, new_size)
+}
+
+@c_fn("wmwl_rl_shm_pool_resize")
+pub fn rl_shm_pool_resize_export(
+    client: WireClient, res: WireResource, size: i32,
+) {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderGl,
+        RenderEgl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        rl_shm_pool_resize_impl(client, res, size)
+    }
+    }
+}
+
+fn rl_shm_pool_create_buffer_impl(
+    client: WireClient, res: WireResource, id: u32,
+    offset: i32, width: i32, height: i32, stride: i32, format: u32,
+) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderGl,
+    RenderEgl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let pool = WlServerDirect.resource_get_user_data(res)
+    if pool == 0u64 { return }
+    let width64 = width.to_i64()
+    let height64 = height.to_i64()
+    if width <= 0i32 || height <= 0i32 ||
+        width > RL_WM_MAX_BUFFER_DIM || height > RL_WM_MAX_BUFFER_DIM ||
+        width64 * height64 > RL_WM_MAX_BUFFER_PIXELS {
+        WlServerDirect.resource_post_error(
+            res, RL_WL_SHM_ERROR_INVALID_STRIDE, c"invalid buffer size",
+        )
+        return
+    }
+    let stride_u = stride.to_i64()
+    let width_bytes = width.to_i64() * 4i64
+    if stride <= 0i32 || stride_u < width_bytes {
+        WlServerDirect.resource_post_error(
+            res, RL_WL_SHM_ERROR_INVALID_STRIDE, c"stride too small",
+        )
+        return
+    }
+    let pool_size = hostfield_get_WmwlShmPool_size(pool)
+    if !rl_shm_buffer_fits(pool_size, offset, stride, height) {
+        WlServerDirect.resource_post_error(
+            res, RL_WL_SHM_ERROR_INVALID_FD, c"buffer outside pool",
+        )
+        return
+    }
+    if format != RL_WL_SHM_FORMAT_ARGB8888 && format != RL_WL_SHM_FORMAT_XRGB8888 {
+        WlServerDirect.resource_post_error(
+            res, RL_WL_SHM_ERROR_INVALID_FORMAT, c"unsupported format",
+        )
+        return
+    }
+    let state_raw = rl_state_ensure()
+    if state_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let state = rl_state_load(state_raw)
+    let bres = WlServerDirect.resource_create(
+        client,
+        WlServerDirect.wl_buffer_interface().raw(),
+        WlServerDirect.resource_get_version(res),
+        id,
+    )
+    if bres == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let b = rl_alloc(hostfield_size_WmwlBuffer())
+    if b == 0u64 {
+        WlServerDirect.resource_destroy(wire_resource_of(bres))
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    hostfield_set_WmwlBuffer_resource(b, bres)
+    hostfield_set_WmwlBuffer_pool(b, pool)
+    hostfield_set_WmwlBuffer_kind(b, RL_WM_BUF_SHM.to_u64())
+    hostfield_set_WmwlBuffer_offset(b, host_i32_bits(offset))
+    hostfield_set_WmwlBuffer_w(b, host_i32_bits(width))
+    hostfield_set_WmwlBuffer_h(b, host_i32_bits(height))
+    hostfield_set_WmwlBuffer_stride(b, host_i32_bits(stride))
+    hostfield_set_WmwlBuffer_format(b, format.to_u64())
+    let refs = rl_u64_i32(hostfield_get_WmwlShmPool_refs(pool)) + 1i32
+    hostfield_set_WmwlShmPool_refs(pool, host_i32_bits(refs))
+    let host = rl_g_host()
+    ffi_list_insert(hostfield_addr_WmwlHost_buffers(host), hostfield_addr_WmwlBuffer_link(b))
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(bres),
+        state.buffer_impl,
+        b,
+        RenderHostSymbols.buffer_destroy().raw(),
+    )
+}
+
+@c_fn("wmwl_rl_shm_pool_create_buffer")
+pub fn rl_shm_pool_create_buffer_export(
+    client: WireClient, res: WireResource, id: u32,
+    offset: i32, width: i32, height: i32, stride: i32, format: u32,
+) {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderGl,
+        RenderEgl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        rl_shm_pool_create_buffer_impl(
+            client, res, id, offset, width, height, stride, format,
+        )
+    }
+    }
+}
+
+fn rl_shm_create_pool_impl(
+    client: WireClient, res: WireResource, id: u32, fd: i32, size: i32,
+) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderGl,
+    RenderEgl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    if size <= 0i32 {
+        let _ = RenderLibc.close(fd)
+        WlServerDirect.resource_post_error(
+            res, RL_WL_SHM_ERROR_INVALID_FD, c"invalid pool size",
+        )
+        return
+    }
+    let len = size.to_u64()
+    let mut_data = RenderLibc.mmap(
+        0u64, len, RL_PROT_READ | RL_PROT_WRITE, RL_MAP_SHARED, fd, 0i64,
+    )
+    let data_i = if mut_data < 0i64 {
+        RenderLibc.mmap(0u64, len, RL_PROT_READ, RL_MAP_SHARED, fd, 0i64)
+    } else {
+        mut_data
+    }
+    if data_i < 0i64 {
+        let _ = RenderLibc.close(fd)
+        WlServerDirect.resource_post_error(
+            res, RL_WL_SHM_ERROR_INVALID_FD, c"mmap failed",
+        )
+        return
+    }
+    let data = data_i.to_u64()
+    let pool = rl_alloc(hostfield_size_WmwlShmPool())
+    if pool == 0u64 {
+        let _ = RenderLibc.munmap(data, len)
+        let _ = RenderLibc.close(fd)
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let dup_fd = RenderLibc.fcntl(fd, RL_F_DUPFD_CLOEXEC, 0i32)
+    let _ = RenderLibc.close(fd)
+    hostfield_set_WmwlShmPool_refs(pool, 1u64)
+    hostfield_set_WmwlShmPool_data(pool, data)
+    hostfield_set_WmwlShmPool_size(pool, len)
+    hostfield_set_WmwlShmPool_fd(pool, host_i32_bits(dup_fd))
+    let state_raw = rl_state_ensure()
+    if state_raw == 0u64 {
+        let _ = RenderLibc.munmap(data, len)
+        if dup_fd >= 0i32 { let _ = RenderLibc.close(dup_fd) }
+        rl_free(pool)
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let state = rl_state_load(state_raw)
+    let pres = WlServerDirect.resource_create(
+        client,
+        WlServerDirect.wl_shm_pool_interface().raw(),
+        WlServerDirect.resource_get_version(res),
+        id,
+    )
+    if pres == 0u64 {
+        let _ = RenderLibc.munmap(data, len)
+        if dup_fd >= 0i32 { let _ = RenderLibc.close(dup_fd) }
+        rl_free(pool)
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(pres),
+        state.shm_pool_impl,
+        pool,
+        RenderHostSymbols.shm_pool_destroy().raw(),
+    )
+}
+
+@c_fn("wmwl_rl_shm_create_pool")
+pub fn rl_shm_create_pool_export(
+    client: WireClient, res: WireResource, id: u32, fd: i32, size: i32,
+) {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderGl,
+        RenderEgl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        rl_shm_create_pool_impl(client, res, id, fd, size)
+    }
+    }
+}
+
+@c_fn("shm_bind")
+pub fn rl_shm_bind_export(
+    client: WireClient, _data: u64, version: u32, id: u32,
+) {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderGl,
+        RenderEgl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        let state_raw = rl_state_ensure()
+        if state_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state = rl_state_load(state_raw)
+        let res = WlServerDirect.resource_create(
+            client,
+            WlServerDirect.wl_shm_interface().raw(),
+            version.to_i32(),
+            id,
+        )
+        if res == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(res), state.shm_impl, 0u64, 0u64,
+        )
+        WlServerDirect.resource_post_event(
+            wire_resource_of(res), RL_WL_SHM_EV_FORMAT,
+            WlArgumentWord { word: RL_WL_SHM_FORMAT_ARGB8888.to_u64() },
+        )
+        WlServerDirect.resource_post_event(
+            wire_resource_of(res), RL_WL_SHM_EV_FORMAT,
+            WlArgumentWord { word: RL_WL_SHM_FORMAT_XRGB8888.to_u64() },
+        )
+    }
+    }
+}
+
+@c_fn("shm_buffer_fits")
+pub fn rl_shm_buffer_fits_export(
+    pool_size: u64, offset: i32, stride: i32, height: i32,
+) -> i32 {
+    if rl_shm_buffer_fits(pool_size, offset, stride, height) { 1i32 } else { 0i32 }
+}
+
+@c_fn("wmwl_rl_shm_pool_destroy")
+pub fn rl_shm_pool_destroy_export(res: WireResource) {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+        RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        rl_pool_resource_destroy(res)
+    }
+    }
+}

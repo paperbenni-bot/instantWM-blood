@@ -17,7 +17,7 @@
 #define ICON_MAX_BUFS 8
 
 /* ------------------------------------------------------------------------- */
-/* Native regression hooks for backend/wayland/desktop_layers.blood                           */
+/* Native regression hooks for backend/wayland/desktop/desktop_layers.blood                           */
 /* ------------------------------------------------------------------------- */
 /*
  * These test hooks open real in-process Wayland clients against this host's

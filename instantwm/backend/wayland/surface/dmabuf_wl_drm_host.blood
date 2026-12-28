@@ -1,0 +1,260 @@
+namespace instantwm
+
+// Legacy Mesa wl_drm host (shared state/helpers live in dmabuf_host.blood).
+
+// ---------------------------------------------------------------------------
+// Legacy Mesa wl_drm
+// ---------------------------------------------------------------------------
+
+@c_fn("wmwl_dmabuf_host_wl_drm_authenticate")
+pub fn dmabuf_wl_drm_authenticate_host(
+    _client: WireClient, res: WireResource, _id: u32,
+) {
+    provide { WlServerDirect } {
+        wl_event_empty(res, WL_DRM_EV_AUTHENTICATED)
+    }
+}
+
+@c_fn("wmwl_dmabuf_host_wl_drm_create_buffer")
+pub fn dmabuf_wl_drm_create_buffer_host(
+    _client: WireClient, res: WireResource, _id: u32, _name: u32,
+    _width: i32, _height: i32, _stride: u32, _format: u32,
+) {
+    provide { WlServerDirect } {
+        WlServerDirect.resource_post_error(
+            res, 0u32, c"wl_drm flink handles are not supported",
+        )
+    }
+}
+
+@c_fn("wmwl_dmabuf_host_wl_drm_create_planar_buffer")
+pub fn dmabuf_wl_drm_create_planar_buffer_host(
+    _client: WireClient, res: WireResource, _id: u32, _name: u32,
+    _width: i32, _height: i32, _format: u32,
+    _offset0: i32, _stride0: i32, _offset1: i32, _stride1: i32,
+    _offset2: i32, _stride2: i32,
+) {
+    provide { WlServerDirect } {
+        WlServerDirect.resource_post_error(
+            res, 0u32, c"wl_drm flink handles are not supported",
+        )
+    }
+}
+
+@c_fn("wmwl_dmabuf_host_wl_drm_create_prime_buffer")
+pub fn dmabuf_wl_drm_create_prime_buffer_host(
+    client: WireClient, res: WireResource, id: u32, fd: i32, width: i32,
+    height: i32, format: u32, offset0: i32, stride0: i32, offset1: i32,
+    stride1: i32, offset2: i32, stride2: i32,
+) {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, DmabufHostSymbols,
+        DmabufBridge, DmabufEgl, DmabufIndirect, DmabufLibc, DmabufDrm,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        let h = WlServerDirect.resource_get_user_data(res)
+        let host_valid = h != 0u64
+        let fd_valid = fd >= 0i32
+        let known = false
+        if host_valid && fd_valid {
+            known = dmabuf_format_supported_impl(h, format) != 0i32
+        }
+        let import_ok = host_valid &&
+            hostfield_get_WmwlHost_dmabuf_import_ok(h).to_u32() != 0u32
+        let (action, nplanes) = wl_drm_prime_plan(
+            host_valid, fd_valid, width, height, known, import_ok,
+            offset0, stride0, offset1, stride1, offset2, stride2,
+        )
+        if action == WL_DRM_PRIME_ACT_ERROR {
+            if fd >= 0i32 { let _ = DmabufLibc.close(fd) }
+            WlServerDirect.resource_post_error(res, 0u32, c"wl_drm invalid prime buffer")
+            return
+        }
+        if action == WL_DRM_PRIME_ACT_REJECT {
+            let _ = DmabufLibc.close(fd)
+            let dead_iface = WlServerDirect.wl_buffer_interface().raw()
+            let dead_raw = WlServerDirect.resource_create(client, dead_iface, 1i32, id)
+            if dead_raw != 0u64 {
+                WlServerDirect.resource_set_implementation(
+                    wire_resource_of(dead_raw),
+                    DmabufHostSymbols.buffer_impl().raw(), 0u64, 0u64,
+                )
+            }
+            return
+        }
+        let buf_iface = WlServerDirect.wl_buffer_interface().raw()
+        let bres_raw = WlServerDirect.resource_create(client, buf_iface, 1i32, id)
+        if bres_raw == 0u64 {
+            if fd >= 0i32 { let _ = DmabufLibc.close(fd) }
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let bres = wire_resource_of(bres_raw)
+        let b_raw = dmabuf_alloc(dmabuf_wmwl_buffer_size())
+        if b_raw == 0u64 {
+            WlServerDirect.resource_destroy(bres)
+            if fd >= 0i32 { let _ = DmabufLibc.close(fd) }
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let f: i32 = 0i32
+        while f < 4i32 {
+            dmabuf_buffer_set_plane_fd(b_raw, f, -1i32)
+            f += 1i32
+        }
+        hostfield_set_WmwlBuffer_resource(b_raw, bres_raw)
+        hostfield_set_WmwlBuffer_kind(b_raw, DMABUF_WM_BUF_DMABUF)
+        hostfield_set_WmwlBuffer_w(b_raw, host_i32_bits(width))
+        hostfield_set_WmwlBuffer_h(b_raw, host_i32_bits(height))
+        hostfield_set_WmwlBuffer_format(b_raw, format.to_u64())
+        hostfield_set_WmwlBuffer_modifier(b_raw, DRM_FORMAT_MOD_INVALID)
+        hostfield_set_WmwlBuffer_nplanes(b_raw, host_i32_bits(nplanes.to_i32()))
+        hostfield_set_WmwlBuffer_egl_image(b_raw, 0u64)
+        let i: i32 = 0i32
+        while i < nplanes.to_i32() {
+            let pfd = if i == 0i32 { fd } else { DmabufLibc.dup(fd) }
+            if pfd < 0i32 {
+                let j: i32 = 0i32
+                while j < i {
+                    let oldfd = dmabuf_buffer_plane_fd_at(b_raw, j)
+                    if oldfd >= 0i32 { let _ = DmabufLibc.close(oldfd) }
+                    j += 1i32
+                }
+                if nplanes == 1u32 && dmabuf_buffer_plane_fd_at(b_raw, 0i32) < 0i32 {
+                    if fd >= 0i32 { let _ = DmabufLibc.close(fd) }
+                }
+                wl_free_raw(b_raw)
+                WlServerDirect.resource_destroy(bres)
+                WlServerDirect.resource_post_error(
+                    res, 0u32, c"wl_drm cannot duplicate prime fd",
+                )
+                return
+            }
+            dmabuf_buffer_set_plane_fd(b_raw, i, pfd)
+            if i == 0i32 {
+                dmabuf_buffer_set_plane_offset(b_raw, i, offset0.to_u32())
+                dmabuf_buffer_set_plane_stride(b_raw, i, stride0.to_u32())
+            } else if i == 1i32 {
+                dmabuf_buffer_set_plane_offset(b_raw, i, offset1.to_u32())
+                dmabuf_buffer_set_plane_stride(b_raw, i, stride1.to_u32())
+            } else {
+                dmabuf_buffer_set_plane_offset(b_raw, i, offset2.to_u32())
+                dmabuf_buffer_set_plane_stride(b_raw, i, stride2.to_u32())
+            }
+            i += 1i32
+        }
+        let list_head = hostfield_addr_WmwlHost_buffers(h)
+        let link = hostfield_addr_WmwlBuffer_link(b_raw)
+        WlServerDirect.list_insert(list_head, link)
+        WlServerDirect.resource_set_implementation(
+            bres, DmabufHostSymbols.buffer_impl().raw(), b_raw,
+            DmabufHostSymbols.buffer_resource_destroy().raw(),
+        )
+    }
+}
+}
+
+fn dmabuf_wl_drm_register(h: u64, device_ptr: u64) needs {
+    WlServerDirect, WlHeap, HostFieldAccessors, DmabufHostSymbols,
+    DmabufBridge, DmabufEgl, DmabufIndirect, BloodGlobals, std.Unsafe,
+    std.os.Libc,
+} {
+    if h == 0u64 { return }
+    let display = hostfield_get_WmwlHost_display(h)
+    if display == 0u64 { return }
+    let device_base = hostfield_addr_WmwlHost_wl_drm_device(h)
+    if device_ptr != 0u64 && dmabuf_cstr_first(device_ptr) != 0u8 {
+        dmabuf_copy_cstr(device_ptr, device_base, 128u64)
+    } else if dmabuf_cstr_first(device_base) == 0u8 {
+        dmabuf_copy_cstr(std.ffi.CStr.as_ptr(c"drm-test"), device_base, 128u64)
+    }
+    if hostfield_get_WmwlHost_wl_drm_global(h) == 0u64 {
+        let state_raw = dmabuf_state_ensure()
+        if state_raw == 0u64 { return }
+        let iface = WlServerDirect.wl_drm_interface().raw()
+        let global = WlServerDirect.global_create(
+            display, iface, 2i32, h, DmabufHostSymbols.bind_wl_drm().raw(),
+        )
+        hostfield_set_WmwlHost_wl_drm_global(h, global)
+    }
+}
+
+@c_fn("wl_drm_register_with_device")
+pub fn wl_drm_register_with_device_host(h: u64, device: Option<std.ffi.CStr>) {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, DmabufHostSymbols,
+        DmabufBridge, DmabufEgl, DmabufIndirect, BloodGlobals, std.Unsafe,
+        std.os.Libc,
+    } {
+        let ptr = match device {
+            .None => 0u64,
+            .Some(v) => std.ffi.CStr.as_ptr(v),
+        }
+        dmabuf_wl_drm_register(h, ptr)
+    }
+}
+}
+
+@c_fn("wl_drm_bind")
+pub fn wl_drm_bind_host(client: WireClient, data: u64, version: u32, id: u32) {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, DmabufHostSymbols,
+        DmabufBridge, DmabufEgl, DmabufIndirect, BloodGlobals, std.Unsafe,
+        std.os.Libc,
+    } {
+        let h = data
+        if h == 0u64 { return }
+        dmabuf_probe_impl(h)
+        let state_raw = dmabuf_state_ensure()
+        if state_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state = dmabuf_state_load(state_raw)
+        let iface = WlServerDirect.wl_drm_interface().raw()
+        let raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let r = wire_resource_of(raw)
+        WlServerDirect.resource_set_implementation(r, state.wl_drm_impl, h, 0u64)
+        let import_ok = hostfield_get_WmwlHost_dmabuf_import_ok(h).to_u32() != 0u32
+        let plan = wl_drm_bind_plan(
+            version, import_ok, dmabuf_host_format_count(h).to_u32(),
+        )
+        if (plan & WL_DRM_BIND_ACT_DEVICE) != 0u32 {
+            let base = hostfield_addr_WmwlHost_wl_drm_device(h)
+            let name = if dmabuf_cstr_first(base) != 0u8 {
+                base
+            } else {
+                std.ffi.CStr.as_ptr(c"drm-test")
+            }
+            wl_event_string(r, WL_DRM_EV_DEVICE, name)
+        }
+        let last_format: u32 = 0u32
+        let have_last = false
+        if (plan & WL_DRM_BIND_ACT_FORMATS) != 0u32 {
+            let count = dmabuf_host_format_count(h)
+            let i: i32 = 0i32
+            while i < count {
+                let fmt = dmabuf_host_format_at(h, i)
+                if !have_last || fmt != last_format {
+                    wl_event_uint(r, WL_DRM_EV_FORMAT, fmt)
+                    last_format = fmt
+                    have_last = true
+                }
+                i += 1i32
+            }
+        }
+        if (plan & WL_DRM_BIND_ACT_CAPABILITIES) != 0u32 {
+            wl_event_uint(r, WL_DRM_EV_CAPABILITIES, WL_DRM_CAPABILITY_PRIME)
+        }
+    }
+}
+}

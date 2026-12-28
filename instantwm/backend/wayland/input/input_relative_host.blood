@@ -1,0 +1,224 @@
+namespace instantwm
+
+// zwp_relative_pointer_v1 and wp_pointer_warp_v1 hosts (shared state/helpers live in input_ext_host.blood).
+
+// --- relative pointer ------------------------------------------------------
+
+fn relative_manager_get_impl(
+    client: WireClient, _manager: WireResource, id: u32, pointer_raw: u64,
+) needs {
+    WlServerDirect, WlHeap, HostFieldAccessors, BloodGlobals, InputExtSymbols,
+    std.Unsafe,
+} {
+    let host = input_ext_host()
+    if host == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let iface = WlServerDirect.zwp_relative_pointer_v1_interface().raw()
+    let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+    if r_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let rp_raw = input_alloc<RelativePointerRecord>(
+        std.mem.size_of<RelativePointerRecord>(),
+    )
+    if rp_raw == 0u64 {
+        WlServerDirect.resource_destroy(wire_resource_of(r_raw))
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let ptr_raw = if pointer_raw != 0u64 {
+        WlServerDirect.resource_get_user_data(wire_resource_of(pointer_raw))
+    } else {
+        0u64
+    }
+    let rp = RelativePointerRecord {
+        link_prev: 0u64,
+        link_next: 0u64,
+        resource: r_raw,
+        ptr: ptr_raw,
+        last_x: 0.0f64,
+        last_y: 0.0f64,
+    }
+    relative_put(rp_raw, rp)
+    let list_head = hostfield_addr_WmwlHost_relative_pointers(host)
+    ffi_list_insert(list_head, rp_raw)
+    let state_raw = input_ext_state_raw()
+    let state = input_ext_state_at(state_raw)
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(r_raw), state.relative_pointer_impl, rp_raw,
+        InputExtSymbols.relative_destroyed().raw(),
+    )
+}
+
+@c_fn("wmwl_ie_relative_get")
+pub fn relative_get_host(
+    client: WireClient, manager: WireResource, id: u32, pointer_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, BloodGlobals,
+        InputExtSymbols, std.Unsafe,
+    } {
+        relative_manager_get_impl(client, manager, id, pointer_raw)
+    }
+}
+
+fn relative_resource_destroyed(resource: WireResource) needs {
+    WlServerDirect, WlHeap, std.Unsafe,
+} {
+    let rp_raw = WlServerDirect.resource_get_user_data(resource)
+    if rp_raw == 0u64 { return }
+    ffi_list_remove(rp_raw)
+    wl_free_raw(rp_raw)
+}
+
+@c_fn("wmwl_ie_relative_destroyed")
+pub fn relative_destroyed_host(resource: WireResource) {
+    provide { WlServerDirect, WlHeap, std.Unsafe } {
+        relative_resource_destroyed(resource)
+    }
+}
+
+fn relative_motion_send_impl(
+    h: u64, dx: f64, dy: f64, dx_unaccel: f64, dy_unaccel: f64, time: u64,
+) needs {
+    HostFieldAccessors, WlServerDirect, InputExtCHost, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let head = hostfield_addr_WmwlHost_relative_pointers(h)
+    let link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = ffi_list_read(link, 1u64)
+        let rp = relative_at(link)
+        let ptr_alive = rp.ptr != 0u64
+        let focused_live = ptr_alive &&
+            hostfield_get_WmwlPtr_focused(rp.ptr) != 0u64
+        if relative_pointer_eligible(ptr_alive, focused_live) &&
+            rp.resource != 0u64 {
+            let t = if time != 0u64 { time } else { InputExtCHost.now_ns() / 1000u64 }
+            let fdx = host_wl_fixed_from_double(dx)
+            let fdy = host_wl_fixed_from_double(dy)
+            let fdxu = host_wl_fixed_from_double(dx_unaccel)
+            let fdyu = host_wl_fixed_from_double(dy_unaccel)
+            input_post_six(
+                rp.resource, IE_RELATIVE_MOTION_OPCODE,
+                t >> 32u64,
+                t & 0xFFFFFFFFu64,
+                host_i32_bits(fdx),
+                host_i32_bits(fdy),
+                host_i32_bits(fdxu),
+                host_i32_bits(fdyu),
+            )
+        }
+        link = next
+    }
+}
+
+@c_fn("relative_motion_send")
+pub fn relative_motion_send_host(h: u64, dx: f64, dy: f64) {
+    provide {
+        HostFieldAccessors, WlServerDirect, InputExtCHost, std.Unsafe,
+    } {
+        relative_motion_send_impl(h, dx, dy, dx, dy, 0u64)
+    }
+}
+
+@c_fn("relative_motion_send_full")
+pub fn relative_motion_send_full_host(
+    h: u64, dx: f64, dy: f64, dx_unaccel: f64, dy_unaccel: f64, time: u64,
+) {
+    provide {
+        HostFieldAccessors, WlServerDirect, InputExtCHost, std.Unsafe,
+    } {
+        relative_motion_send_impl(h, dx, dy, dx_unaccel, dy_unaccel, time)
+    }
+}
+
+fn relative_ptrs_pointer_gone_impl(p: u64) needs {
+    HostFieldAccessors, BloodGlobals, std.Unsafe,
+} {
+    let h = input_ext_host()
+    if h == 0u64 { return }
+    let head = hostfield_addr_WmwlHost_relative_pointers(h)
+    let link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = ffi_list_read(link, 1u64)
+        let rp = relative_at(link)
+        if rp.ptr == p {
+            rp.ptr = 0u64
+            relative_put(link, rp)
+        }
+        link = next
+    }
+}
+
+@c_fn("relative_ptrs_pointer_gone")
+pub fn relative_ptrs_pointer_gone_host(p: u64) {
+    provide { HostFieldAccessors, BloodGlobals, std.Unsafe } {
+        relative_ptrs_pointer_gone_impl(p)
+    }
+}
+
+// --- pointer warp ----------------------------------------------------------
+
+fn warp_pointer_impl(
+    _client: WireClient, manager: WireResource, surface_raw: u64,
+    pointer_raw: u64, x_fixed: i32, y_fixed: i32, serial: u32,
+) needs {
+    WlServerDirect, HostFieldAccessors, InputExtCHost, BloodGlobals,
+    WlProxyDirect, InputExtSymbols, std.Unsafe,
+} {
+    let h = WlServerDirect.resource_get_user_data(manager)
+    let s = if surface_raw != 0u64 {
+        WlServerDirect.resource_get_user_data(wire_resource_of(surface_raw))
+    } else {
+        0u64
+    }
+    let p = if pointer_raw != 0u64 {
+        WlServerDirect.resource_get_user_data(wire_resource_of(pointer_raw))
+    } else {
+        0u64
+    }
+    if h == 0u64 || s == 0u64 || p == 0u64 { return }
+    if hostfield_get_WmwlPtr_focused(p) != s { return }
+    let last_pointer = hostfield_get_WmwlHost_last_pointer_serial(h).to_u32()
+    let last_key = hostfield_get_WmwlHost_last_key_serial(h).to_u32()
+    if serial != last_pointer && serial != last_key { return }
+    let locked = pointer_lock_surface_impl(h) != 0u64
+    let sx = input_wl_fixed_to_int(x_fixed)
+    let sy = input_wl_fixed_to_int(y_fixed)
+    let (ox, oy) = input_surface_origin(s)
+    let plan = pointer_warp_plan(
+        true, true, locked, sx, sy, ox, oy,
+        input_host_width(h), input_host_height(h),
+    )
+    if plan.allowed == 0u32 { return }
+    input_host_pointer_x_set(h, plan.x.to_f64())
+    input_host_pointer_y_set(h, plan.y.to_f64())
+    let ev = WmwlEvent.zero()
+    ev.kind = WLEV_MOTION
+    ev.win = 0u32
+    ev.x = plan.x
+    ev.y = plan.y
+    InputExtCHost.push_event_activation(h, move ev)
+    InputExtCHost.pointer_focus_update(h, 1i32)
+    InputExtCHost.mark_dirty(h)
+}
+
+@c_fn("wmwl_ie_warp_pointer")
+pub fn warp_pointer_host(
+    client: WireClient, manager: WireResource, surface_raw: u64,
+    pointer_raw: u64, x_fixed: i32, y_fixed: i32, serial: u32,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, InputExtCHost, BloodGlobals,
+        WlProxyDirect, InputExtSymbols, std.Unsafe,
+    } {
+        warp_pointer_impl(
+            client, manager, surface_raw, pointer_raw, x_fixed, y_fixed,
+            serial,
+        )
+    }
+}

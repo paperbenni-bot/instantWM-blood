@@ -21,7 +21,7 @@ Worktree/cache setup is in `scripts/README.md`; raw test setup is in `docs/TESTI
 - Pure `core`/`layout`/`wm` code mutates `CoreState`/`Model` and returns `Vec<Effect>`; it never
   calls X11/Wayland. `runtime/runtime.blood` (`apply_effects_rt`) dispatches effects to the `Backend`
   service (`runtime/backend.blood`), implemented by `backend/x11/x11_backend.blood`,
-  `backend/wayland/wayland_backend.blood`, and `backend/drm/wayland_drm.blood`.
+  `backend/wayland/core/wayland_backend.blood`, and `backend/drm/wayland_drm.blood`.
   Tests substitute `FakeBackendLive` / `TextMetrics.Approx`.
 - Host C ABI contracts: `instantwm/x11_host.h`, `instantwm/wayland_host.h`. Keep Blood
   `@c_symbol`/FFI declarations, `@repr(C)` layouts, and header prototypes in sync. Host effects

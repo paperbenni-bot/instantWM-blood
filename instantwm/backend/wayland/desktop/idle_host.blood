@@ -1,0 +1,365 @@
+namespace instantwm
+
+// idle inhibit/notify protocol hosts and timer/activity transitions (shared state/helpers live in desktop_host.blood).
+
+// --- Idle inhibit / idle notify host ---------------------------------------
+
+fn dh_idle_hook_ready() -> bool needs {
+    DesktopHostCompatGlobals, std.Unsafe,
+} {
+    let slot = DesktopHostCompatGlobals.idle_decide_global().raw()
+    if slot == 0u64 { return false }
+    dh_read_u64(slot) != 0u64
+}
+
+fn dh_idle_apply(
+    host: u64, rec_raw: u64, rec: DesktopIdleNotificationRecord,
+    actions: u32, remaining: u64,
+) needs {
+    WlServerDirect, BloodGlobals, HostFieldAccessors,
+    DesktopHostCompatGlobals, std.Unsafe,
+} {
+    if (actions & IDLE_ACT_SEND_IDLED) != 0u32 && rec.resource != 0u64 {
+        wl_event_empty(
+            wire_resource_of(rec.resource),
+            DESKTOP_IDLE_NOTIFICATION_EV_IDLED,
+        )
+    }
+    if (actions & IDLE_ACT_SEND_RESUMED) != 0u32 && rec.resource != 0u64 {
+        wl_event_empty(
+            wire_resource_of(rec.resource),
+            DESKTOP_IDLE_NOTIFICATION_EV_RESUMED,
+        )
+    }
+    if rec.timer == 0u64 { return }
+    let inhibited = hostfield_get_WmwlHost_idle_inhibited(host).to_u32() != 0u32
+    let delay = idle_timer_update(actions, inhibited, dh_idle_hook_ready(), remaining)
+    if delay >= 0i32 {
+        let _ = WlServerDirect.event_source_timer_update(rec.timer, delay)
+    }
+}
+
+fn dh_idle_event(
+    host: u64, rec_raw: u64, event: u32,
+) -> u32 needs {
+    WlServerDirect, BloodGlobals, HostFieldAccessors,
+    DesktopHostCHost, DesktopHostCompatGlobals, std.Unsafe,
+} {
+    let rec = dh_notification_load(rec_raw)
+    let now = (DesktopHostCHost.now_ns() / 1000000u64).to_u32().to_u64()
+    let last = hostfield_get_WmwlHost_idle_last_activity(host)
+    let inhibited = hostfield_get_WmwlHost_idle_inhibited(host).to_u32() != 0u32
+    let out = idle_transition(
+        rec.state, event, inhibited, now, last, rec.timeout_ms.to_u64(),
+    )
+    rec.state = out.state
+    dh_notification_put(rec_raw, rec)
+    dh_idle_apply(host, rec_raw, rec, out.actions, out.remaining_ms)
+    out.actions
+}
+
+@c_fn("wmwl_desktop_idle_timer_cb")
+pub fn desktop_idle_timer_cb(data: u64) -> i32 {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors,
+        DesktopHostCHost, DesktopHostCompatGlobals, std.Unsafe,
+    } {
+        if data == 0u64 { return 0i32 }
+        let host = dh_host()
+        if host == 0u64 { return 0i32 }
+        let rec = dh_notification_load(data)
+        let live = rec.resource != 0u64
+        let inhibited = hostfield_get_WmwlHost_idle_inhibited(host).to_u32() != 0u32
+        if !idle_timeout_allowed(live, inhibited, dh_idle_hook_ready()) {
+            return 0i32
+        }
+        let _ = dh_idle_event(host, data, DESKTOP_IDLE_EVENT_TIMEOUT)
+        0i32
+    }
+}
+
+@c_fn("idle_activity")
+pub fn desktop_idle_activity(host: u64) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors,
+        DesktopHostCHost, DesktopHostCompatGlobals, std.Unsafe,
+    } {
+        if host == 0u64 { return }
+        let now = (DesktopHostCHost.now_ns() / 1000000u64).to_u32().to_u64()
+        hostfield_set_WmwlHost_idle_last_activity(host, now)
+        let head = hostfield_addr_WmwlHost_idle_notifications(host)
+        let cur = dh_list_first(head)
+        while cur != head && cur != 0u64 {
+            let rec = dh_notification_load(cur)
+            let next = rec.link_next
+            let _ = dh_idle_event(host, cur, DESKTOP_IDLE_EVENT_ACTIVITY)
+            cur = next
+        }
+    }
+}
+
+@c_fn("wmwl_refresh_inhibitors")
+pub fn desktop_refresh_inhibitors(host: u64) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors,
+        DesktopHostCHost, DesktopHostCompatGlobals, std.Unsafe,
+    } {
+        dh_idle_sync(host)
+    }
+}
+
+fn dh_idle_sync(host: u64) needs {
+    WlServerDirect, BloodGlobals, HostFieldAccessors,
+    DesktopHostCHost, DesktopHostCompatGlobals, std.Unsafe,
+} {
+    if host == 0u64 { return }
+    let count: u32 = 0u32
+    let head = hostfield_addr_WmwlHost_idle_inhibitors(host)
+    let cur = dh_list_first(head)
+    while cur != head && cur != 0u64 {
+        let rec = dh_inhibitor_load(cur)
+        let next = rec.link_next
+        // The inhibitor stores the wl_resource identity used by idle_surface_gone.
+        let surface = if rec.surface != 0u64 {
+            WlServerDirect.resource_get_user_data(wire_resource_of(rec.surface))
+        } else { 0u64 }
+        if surface != 0u64 && hostfield_get_WmwlSurface_buffer(surface) != 0u64 &&
+            idle_inhibitor_active(core_surface_tree_root_ready(DesktopHostCHost.surface_root(surface))) {
+            count += 1u32
+        }
+        cur = next
+    }
+    let was = hostfield_get_WmwlHost_idle_inhibited(host).to_u32() != 0u32
+    let (now, changed) = idle_inhibit_transition(count, was)
+    if !changed { return }
+    hostfield_set_WmwlHost_idle_inhibited(host, dh_bool_u64(now))
+    let nhead = hostfield_addr_WmwlHost_idle_notifications(host)
+    let ncur = dh_list_first(nhead)
+    while ncur != nhead && ncur != 0u64 {
+        let rec = dh_notification_load(ncur)
+        let next = rec.link_next
+        let _ = dh_idle_event(host, ncur, DESKTOP_IDLE_EVENT_INHIBIT)
+        ncur = next
+    }
+}
+
+@c_fn("idle_surface_gone")
+pub fn desktop_idle_surface_gone(surface: u64) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors,
+        DesktopHostCHost, DesktopHostCompatGlobals, std.Unsafe,
+    } {
+        let host = dh_host()
+        if host == 0u64 { return }
+        if hostfield_get_WmwlHost_open(host).to_u32() == 0u32 { return }
+        let changed = false
+        let head = hostfield_addr_WmwlHost_idle_inhibitors(host)
+        let cur = dh_list_first(head)
+        while cur != head && cur != 0u64 {
+            let rec = dh_inhibitor_load(cur)
+            let next = rec.link_next
+            if rec.surface == surface {
+                rec.surface = 0u64
+                dh_inhibitor_put(cur, rec)
+                changed = true
+            }
+            cur = next
+        }
+        if changed { dh_idle_sync(host) }
+    }
+}
+
+@c_fn("wmwl_desktop_idle_inhibitor_destroyed")
+pub fn desktop_idle_inhibitor_destroyed(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopHostCHost, DesktopHostCompatGlobals, std.Unsafe,
+    } {
+        let rec_raw = WlServerDirect.resource_get_user_data(res)
+        if rec_raw == 0u64 { return }
+        WlServerDirect.list_remove(rec_raw)
+        dh_free(rec_raw)
+        let host = dh_host()
+        if host != 0u64 { dh_idle_sync(host) }
+    }
+}
+
+@c_fn("wmwl_desktop_idle_inhibit_create")
+pub fn desktop_idle_inhibit_create(
+    client: WireClient, res: WireResource, id: u32, surface_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopHostSymbols, DesktopHostCHost, DesktopHostCompatGlobals,
+        std.Unsafe,
+    } {
+        let version = WlServerDirect.resource_get_version(res)
+        let iface = WlServerDirect.zwp_idle_inhibitor_v1_interface().raw()
+        let raw = WlServerDirect.resource_create(client, iface, version, id)
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let r = wire_resource_of(raw)
+        let host = dh_host()
+        if host == 0u64 {
+            WlServerDirect.resource_destroy(r)
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let rec_raw = dh_alloc(std.mem.size_of<DesktopIdleInhibitorRecord>())
+        if rec_raw == 0u64 {
+            WlServerDirect.resource_destroy(r)
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let rec = DesktopIdleInhibitorRecord {
+            link_prev: 0u64,
+            link_next: 0u64,
+            resource: raw,
+            surface: surface_raw,
+        }
+        dh_inhibitor_put(rec_raw, rec)
+        WlServerDirect.list_insert(
+            hostfield_addr_WmwlHost_idle_inhibitors(host), rec_raw,
+        )
+        WlServerDirect.resource_set_implementation(
+            r, dh_state_at(dh_state_raw()).idle_inhibitor_impl, rec_raw,
+            DesktopHostSymbols.idle_inhibitor_destroyed().raw(),
+        )
+        dh_idle_sync(host)
+    }
+}
+
+@c_fn("idle_inhibit_bind")
+pub fn desktop_idle_inhibit_bind(
+    client: WireClient, _data: u64, version: u32, id: u32,
+) {
+    provide {
+        WlServerDirect, BloodGlobals, std.Unsafe,
+    } {
+        let iface = WlServerDirect.zwp_idle_inhibit_manager_v1_interface().raw()
+        let raw = WlServerDirect.resource_create(client, iface, version.to_i32(), id)
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state_raw = dh_state_raw()
+        if state_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state = dh_state_at(state_raw)
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(raw), state.idle_inhibit_manager_impl, 0u64, 0u64,
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_idle_notification_destroyed")
+pub fn desktop_idle_notification_destroyed(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopHostCHost, DesktopHostCompatGlobals, std.Unsafe,
+    } {
+        let rec_raw = WlServerDirect.resource_get_user_data(res)
+        if rec_raw == 0u64 { return }
+        let host = dh_host()
+        if host != 0u64 {
+            let _ = dh_idle_event(host, rec_raw, DESKTOP_IDLE_EVENT_DISABLE)
+        }
+        let rec = dh_notification_load(rec_raw)
+        if rec.timer != 0u64 {
+            let _ = WlServerDirect.event_source_remove(rec.timer)
+        }
+        WlServerDirect.list_remove(rec_raw)
+        dh_free(rec_raw)
+    }
+}
+
+@c_fn("wmwl_desktop_idle_notifier_get")
+pub fn desktop_idle_notifier_get(
+    client: WireClient, res: WireResource, id: u32, timeout_ms: u32,
+    _seat_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopHostSymbols, DesktopHostCHost, DesktopHostCompatGlobals,
+        std.Unsafe,
+    } {
+        let version = WlServerDirect.resource_get_version(res)
+        let iface = WlServerDirect.ext_idle_notification_v1_interface().raw()
+        let raw = WlServerDirect.resource_create(client, iface, version, id)
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let r = wire_resource_of(raw)
+        let state_raw = dh_state_raw()
+        if state_raw == 0u64 {
+            WlServerDirect.resource_destroy(r)
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let rec_raw = dh_alloc(std.mem.size_of<DesktopIdleNotificationRecord>())
+        if rec_raw == 0u64 {
+            WlServerDirect.resource_destroy(r)
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let host = dh_state_at(state_raw).host
+        if host == 0u64 {
+            dh_free(rec_raw)
+            WlServerDirect.resource_destroy(r)
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let event_loop = hostfield_get_WmwlHost_loop(host)
+        let timer = WlServerDirect.event_loop_add_timer(
+            event_loop, DesktopHostSymbols.idle_timer_cb().raw(), rec_raw,
+        )
+        let rec = DesktopIdleNotificationRecord {
+            link_prev: 0u64,
+            link_next: 0u64,
+            resource: raw,
+            timeout_ms: timeout_ms,
+            pad: 0u32,
+            timer: timer,
+            state: IdleState.empty(),
+        }
+        dh_notification_put(rec_raw, rec)
+        WlServerDirect.list_insert(
+            hostfield_addr_WmwlHost_idle_notifications(host), rec_raw,
+        )
+        WlServerDirect.resource_set_implementation(
+            r, dh_state_at(state_raw).idle_notification_impl, rec_raw,
+            DesktopHostSymbols.idle_notification_destroyed().raw(),
+        )
+        let _ = dh_idle_event(host, rec_raw, DESKTOP_IDLE_EVENT_CREATE)
+    }
+}
+
+@c_fn("idle_notifier_bind")
+pub fn desktop_idle_notifier_bind(
+    client: WireClient, _data: u64, version: u32, id: u32,
+) {
+    provide {
+        WlServerDirect, BloodGlobals, std.Unsafe,
+    } {
+        let iface = WlServerDirect.ext_idle_notifier_v1_interface().raw()
+        let raw = WlServerDirect.resource_create(client, iface, version.to_i32(), id)
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state_raw = dh_state_raw()
+        if state_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state = dh_state_at(state_raw)
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(raw), state.idle_notifier_impl, 0u64, 0u64,
+        )
+    }
+}

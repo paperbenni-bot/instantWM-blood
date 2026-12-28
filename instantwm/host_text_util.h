@@ -3,7 +3,7 @@
  *
  * Shared raster text decoding and FFI string argument helpers for the Wayland
  * core/DRM C bridge and the X11 native test clients. The scalar/role/cache
- * implementations live in backend/wayland/raster_text.blood and are called through
+ * implementations live in backend/wayland/render/raster_text.blood and are called through
  * their C ABI exports so the rasterizers cannot drift.
  */
 

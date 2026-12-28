@@ -1,0 +1,664 @@
+namespace instantwm
+
+// Split modules: `backend/wayland/render/render_shm_host.blood`, `backend/wayland/render/render_gl_host.blood`, `backend/wayland/render/render_draw_host.blood`, `backend/wayland/render/render_scene_host.blood`, `backend/wayland/render/render_capture_host.blood`.
+
+// wl_shm buffers and GLES2 scene renderer ported from old wayland_render.c to
+// Blood with direct libwayland/libc/EGL/GLES2 FFI and the generated host-field
+// ABI accessors in generated/wayland_host_fields_generated.blood.
+//
+// State and lifetime rules:
+// - BLOOD_SLOT_RENDER holds one C-allocated RenderHostState pointer
+//   (WlHeap.calloc, zeroed). It owns the wl_shm / wl_shm_pool / wl_buffer
+//   interface dispatch tables, the parent wl_callback_listener table, the
+//   scratch pixel word, the active RenderProjection and the output mirror.
+//   render_host_teardown drains leftover host buffers, frees every table and
+//   the state and clears the slot after wl_display_destroy destroyed client
+//   resources.
+// - WmwlShmPool/WmwlBuffer records, shm mappings and buffer textures stay in
+//   the legacy C-owned WmwlHost/WmwlBuffer/WmwlShmPool fields and are read or
+//   written only through generated/wayland_host_fields_generated.blood. Getter results
+//   carry raw low-eight-byte bits; signed i32 fields round-trip through
+//   to_u32().to_i32() and low-word bit casts, and f64 fields are loaded from
+//   hostfield_addr_* through documented std.Unsafe helpers. Arrays/lists use
+//   hostfield_addr_* for their head or first element.
+// - All EGL/GL object names (program, attributes, uniforms, VBO, gamma LUT
+//   texture, cursor texture, bar/buffer textures, capture FBOs) stay in their
+//   WmwlHost/WmwlBuffer/WmwlBar fields; temporary FBO/texture/tmp buffers are
+//   released by each capture path and textures/programs/buffers are released
+//   on teardown by their existing C callers plus render_gamma_release and
+//   buffer_free.
+// - Raw pointer casts, scalar loads/stores, GL/EGL proc calls and list-node
+//   layout assumptions are confined to the documented std.Unsafe helpers and
+//   provide blocks below.
+
+// ---------------------------------------------------------------------------
+// Constants (libwayland, EGL, GLES2 and host ABI values)
+
+const RL_WM_BUF_SHM: u32 = 0u32
+const RL_WM_BUF_DMABUF: u32 = 1u32
+const RL_WM_BUF_SOLID: u32 = 2u32
+
+const RL_WM_DRAW_SOLID: u32 = 0u32
+const RL_WM_DRAW_SWAP: u32 = 1u32
+const RL_WM_DRAW_RGBA: u32 = 3u32
+
+const RL_WM_MAX_BUFFER_DIM: i32 = 8192i32
+const RL_WM_MAX_BUFFER_PIXELS: i64 = 33554432i64
+
+const RL_CURSOR_PASS_NONE: i32 = 0i32
+const RL_CURSOR_PASS_CLIENT: i32 = 1i32
+const RL_CURSOR_PASS_ALL: i32 = 2i32
+
+const RL_WL_SHM_ERROR_INVALID_FORMAT: u32 = 0u32
+const RL_WL_SHM_ERROR_INVALID_STRIDE: u32 = 1u32
+const RL_WL_SHM_ERROR_INVALID_FD: u32 = 2u32
+const RL_WL_SHM_FORMAT_ARGB8888: u32 = 0u32
+const RL_WL_SHM_FORMAT_XRGB8888: u32 = 1u32
+
+const RL_WL_BUFFER_EV_RELEASE: u32 = 0u32
+const RL_WL_SHM_EV_FORMAT: u32 = 0u32
+const RL_WL_SURFACE_REQ_FRAME: u32 = 3u32
+
+const RL_PROT_READ: i32 = 1i32
+const RL_PROT_WRITE: i32 = 2i32
+const RL_MAP_SHARED: i32 = 1i32
+const RL_MREMAP_MAYMOVE: i32 = 1i32
+const RL_F_DUPFD_CLOEXEC: i32 = 1030i32
+
+const RL_EGL_ALPHA_SIZE: i32 = 0x3021i32
+const RL_EGL_BLUE_SIZE: i32 = 0x3022i32
+const RL_EGL_GREEN_SIZE: i32 = 0x3023i32
+const RL_EGL_RED_SIZE: i32 = 0x3024i32
+const RL_EGL_NONE: i32 = 0x3038i32
+const RL_EGL_SURFACE_TYPE: i32 = 0x3033i32
+const RL_EGL_PBUFFER_BIT: i32 = 0x0001i32
+const RL_EGL_RENDERABLE_TYPE: i32 = 0x3040i32
+const RL_EGL_OPENGL_ES2_BIT: i32 = 0x0004i32
+const RL_EGL_WIDTH: i32 = 0x3057i32
+const RL_EGL_HEIGHT: i32 = 0x3056i32
+const RL_EGL_CONTEXT_CLIENT_VERSION: i32 = 0x3098i32
+const RL_EGL_OPENGL_ES_API: i32 = 0x30A0i32
+const RL_EGL_PLATFORM_SURFACELESS_MESA: u32 = 0x31DDu32
+
+const RL_GL_FALSE: u8 = 0u8
+const RL_GL_NO_ERROR: u32 = 0u32
+const RL_GL_ZERO: i32 = 0i32
+const RL_GL_ONE: u32 = 1u32
+const RL_GL_TRIANGLES: u32 = 0x0004u32
+const RL_GL_SRC_ALPHA: u32 = 0x0302u32
+const RL_GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303u32
+const RL_GL_BLEND: u32 = 0x0BE2u32
+const RL_GL_SCISSOR_TEST: u32 = 0x0C11u32
+const RL_GL_UNPACK_ALIGNMENT: u32 = 0x0CF5u32
+const RL_GL_PACK_ALIGNMENT: u32 = 0x0D05u32
+const RL_GL_ACTIVE_TEXTURE: u32 = 0x84E0u32
+const RL_GL_TEXTURE0: u32 = 0x84C0u32
+const RL_GL_TEXTURE1: u32 = 0x84C1u32
+const RL_GL_TEXTURE_2D: u32 = 0x0DE1u32
+const RL_GL_TEXTURE_MIN_FILTER: u32 = 0x2801u32
+const RL_GL_TEXTURE_MAG_FILTER: u32 = 0x2800u32
+const RL_GL_NEAREST: i32 = 0x2600i32
+const RL_GL_LINEAR: i32 = 0x2601i32
+const RL_GL_TEXTURE_WRAP_S: u32 = 0x2802u32
+const RL_GL_TEXTURE_WRAP_T: u32 = 0x2803u32
+const RL_GL_CLAMP_TO_EDGE: i32 = 0x812Fi32
+const RL_GL_UNSIGNED_BYTE: u32 = 0x1401u32
+const RL_GL_FLOAT: u32 = 0x1406u32
+const RL_GL_RGBA: u32 = 0x1908u32
+const RL_GL_VERTEX_SHADER: u32 = 0x8B31u32
+const RL_GL_FRAGMENT_SHADER: u32 = 0x8B30u32
+const RL_GL_COMPILE_STATUS: u32 = 0x8B81u32
+const RL_GL_LINK_STATUS: u32 = 0x8B82u32
+const RL_GL_ARRAY_BUFFER: u32 = 0x8892u32
+const RL_GL_STREAM_DRAW: u32 = 0x88E0u32
+const RL_GL_COLOR_BUFFER_BIT: u32 = 0x00004000u32
+const RL_GL_FRAMEBUFFER: u32 = 0x8D40u32
+const RL_GL_COLOR_ATTACHMENT0: u32 = 0x8CE0u32
+const RL_GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5u32
+const RL_GL_VIEWPORT: u32 = 0x0BA2u32
+const RL_GL_SCISSOR_BOX: u32 = 0x0C10u32
+const RL_GL_FRAMEBUFFER_BINDING: u32 = 0x8CA6u32
+const RL_GL_BLEND_SRC_RGB: u32 = 0x80C9u32
+const RL_GL_BLEND_DST_RGB: u32 = 0x80C8u32
+const RL_GL_BLEND_SRC_ALPHA: u32 = 0x80CBu32
+const RL_GL_BLEND_DST_ALPHA: u32 = 0x80CAu32
+
+const RL_MAX_BUFFER_ORPHAN_SLOTS: u64 = 8u64
+const RL_WMWL_BAR_SIZE: u64 = 64u64
+const RL_WMWL_LOCK_SURFACE_LINK_OFF: u64 = 8u64
+const RL_WMWL_BAR_PIXEL_SCRATCH: u64 = 8u64
+const RL_LUT_BYTES: u64 = 3072u64
+const RL_LOG_BYTES: u64 = 1024u64
+
+// ---------------------------------------------------------------------------
+// C ABI mirrors and C-heap records
+
+@repr(C) @derive(std.Copy)
+pub struct WmwlMirror {
+    pub enabled: i32,
+    pub content_w: i32,
+    pub content_h: i32,
+    pub fit: i32,
+}
+
+pub fn WmwlMirror.zero() -> WmwlMirror {
+    WmwlMirror { enabled: 0i32, content_w: 0i32, content_h: 0i32, fit: 0i32 }
+}
+
+@repr(C) @derive(std.Copy)
+pub struct RenderInt4 {
+    pub a: i32,
+    pub b: i32,
+    pub c: i32,
+    pub d: i32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct RenderBytes4 {
+    pub b0: u8,
+    pub b1: u8,
+    pub b2: u8,
+    pub b3: u8,
+}
+
+// 24 GLfloat vertex components: two triangles with x, y, u, v per vertex.
+@repr(C) @derive(std.Copy)
+pub struct RenderQuadVerts {
+    pub v0: f32,
+    pub v1: f32,
+    pub v2: f32,
+    pub v3: f32,
+    pub v4: f32,
+    pub v5: f32,
+    pub v6: f32,
+    pub v7: f32,
+    pub v8: f32,
+    pub v9: f32,
+    pub v10: f32,
+    pub v11: f32,
+    pub v12: f32,
+    pub v13: f32,
+    pub v14: f32,
+    pub v15: f32,
+    pub v16: f32,
+    pub v17: f32,
+    pub v18: f32,
+    pub v19: f32,
+    pub v20: f32,
+    pub v21: f32,
+    pub v22: f32,
+    pub v23: f32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct RenderEglConfigAttribs {
+    pub a0: i32,
+    pub a1: i32,
+    pub a2: i32,
+    pub a3: i32,
+    pub a4: i32,
+    pub a5: i32,
+    pub a6: i32,
+    pub a7: i32,
+    pub a8: i32,
+    pub a9: i32,
+    pub a10: i32,
+    pub a11: i32,
+    pub a12: i32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct RenderEglCtxAttribs {
+    pub a0: i32,
+    pub a1: i32,
+    pub a2: i32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct RenderEglPbufferAttribs {
+    pub a0: i32,
+    pub a1: i32,
+    pub a2: i32,
+    pub a3: i32,
+    pub a4: i32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct RlWlBufferImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct RlWlShmImpl {
+    pub create_pool: std.ffi.CFn<fn(WireClient, WireResource, u32, i32, i32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct RlWlShmPoolImpl {
+    pub create_buffer: std.ffi.CFn<fn(
+        WireClient, WireResource, u32, i32, i32, i32, i32, u32,
+    )>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub resize: std.ffi.CFn<fn(WireClient, WireResource, i32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct RlCallbackListener {
+    pub done: std.ffi.CFn<fn(u64, u64, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct RenderHostState {
+    pub shm_impl: u64,
+    pub shm_pool_impl: u64,
+    pub buffer_impl: u64,
+    pub frame_listener: u64,
+    pub pixel_scratch: u64,
+    pub proj: RenderProjection,
+    pub mirror: WmwlMirror,
+    pub ready: u32,
+    pub pad: u32,
+}
+
+// ---------------------------------------------------------------------------
+// FFI services
+
+extern service RenderHostSymbols {
+    fn host_handle() -> u64 = "host_handle"
+    @c_symbol("wmwl_resource_release")
+    fn release() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("buffer_resource_destroy")
+    fn buffer_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_rl_shm_create_pool")
+    fn shm_create_pool() -> std.ffi.CFn<fn(WireClient, WireResource, u32, i32, i32)>
+    @c_symbol("wmwl_rl_shm_pool_create_buffer")
+    fn shm_pool_create_buffer() -> std.ffi.CFn<fn(
+        WireClient, WireResource, u32, i32, i32, i32, i32, u32,
+    )>
+    @c_symbol("wmwl_rl_shm_pool_resize")
+    fn shm_pool_resize() -> std.ffi.CFn<fn(WireClient, WireResource, i32)>
+    @c_symbol("wmwl_rl_shm_pool_destroy")
+    fn shm_pool_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_rl_host_frame_done")
+    fn frame_done() -> std.ffi.CFn<fn(u64, u64, u32)>
+}
+
+extern service RenderBridge {
+    fn host_of(handle: u64) -> u64 = "host_of"
+    fn mark_dirty(host: u64) = "mark_dirty"
+    fn now_ms() -> u32 = "now_ms"
+    fn now_ns() -> u64 = "now_ns"
+    fn output_scale_of(host: u64) -> f64 = "output_scale_of"
+    fn surface_scale(surface: u64) -> i32 = "surface_scale"
+    fn surface_geo_x(surface: u64) -> i32 = "surface_geo_x"
+    fn surface_geo_y(surface: u64) -> i32 = "surface_geo_y"
+    fn surface_sync_origins(host: u64) = "surface_sync_origins"
+    fn sync_surface_ready(surface: u64) -> i32 = "sync_surface_ready"
+    fn sync_surface_presented(surface: u64) = "sync_surface_presented"
+    fn surface_send_frame_done(surface: u64, time: u32) = "surface_send_frame_done"
+    fn surface_ext_presented(surface: u64) = "surface_ext_presented"
+    fn presentation_present(host: u64) = "presentation_present"
+    fn dmabuf_texture(buffer: u64) -> u32 = "dmabuf_texture"
+    fn dmabuf_buffer_cleanup(buffer: u64) = "dmabuf_buffer_cleanup"
+    fn client_cursor_presentation(host: u64) -> i32 = "client_cursor_presentation"
+    fn cursor_surface_committed_buffer(surface: u64) -> u64 = "cursor_surface_committed_buffer"
+    fn cursor_surface_logical_size(
+        surface: u64, buffer: u64,
+        mut logical_w: HostI32Box, mut logical_h: HostI32Box,
+    ) = "cursor_surface_logical_size"
+    fn cursor_clamp_hotspot(hotspot: i32, logical_extent: i32) -> i32 =
+        "cursor_clamp_hotspot"
+    fn cursor_surface_sync(host: u64, notify_capture: i32) = "cursor_surface_sync"
+    fn host_cursor_rgba(
+        host: u64, out: u64, cap: u64,
+        mut width: HostI32Box, mut height: HostI32Box,
+        mut hot_x: HostI32Box, mut hot_y: HostI32Box,
+    ) -> i32 = "host_cursor_rgba"
+    fn gamma_table_current(host: u64) -> u64 = "gamma_table_current"
+    fn gamma_generation(host: u64) -> u32 = "gamma_generation"
+}
+
+extern service RenderLibc {
+    fn close(fd: i32) -> i32 = "close"
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32 = "fcntl"
+    fn mmap(addr: u64, length: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> i64 =
+        "mmap"
+    fn munmap(addr: u64, length: u64) -> i32 = "munmap"
+    fn mremap(addr: u64, old_size: u64, new_size: u64, flags: i32) -> i64 = "mremap"
+    fn malloc(size: u64) -> Option<std.ffi.MutPtr<u8>> = "malloc"
+    fn memcpy_raw(dst: u64, src: u64, count: u64) = "memcpy"
+}
+
+extern service RenderEgl {
+    fn get_proc_address(name: std.ffi.CStr) -> u64 = "eglGetProcAddress"
+    fn get_display(native_display: u64) -> u64 = "eglGetDisplay"
+    fn initialize(dpy: u64, mut major: HostI32Box, mut minor: HostI32Box) -> u32 =
+        "eglInitialize"
+    fn bind_api(api: u32) -> u32 = "eglBindAPI"
+    fn choose_config(
+        dpy: u64, mut attribs: RenderEglConfigAttribs,
+        mut configs: HostU64Box, config_size: i32, mut num_config: HostI32Box,
+    ) -> u32 = "eglChooseConfig"
+    fn create_context(
+        dpy: u64, config: u64, share_context: u64,
+        mut attribs: RenderEglCtxAttribs,
+    ) -> u64 = "eglCreateContext"
+    fn create_pbuffer_surface(
+        dpy: u64, config: u64, mut attribs: RenderEglPbufferAttribs,
+    ) -> u64 = "eglCreatePbufferSurface"
+    fn make_current(dpy: u64, draw: u64, read: u64, ctx: u64) -> u32 = "eglMakeCurrent"
+    fn destroy_surface(dpy: u64, surface: u64) -> u32 = "eglDestroySurface"
+    fn destroy_context(dpy: u64, ctx: u64) -> u32 = "eglDestroyContext"
+    fn terminate(dpy: u64) -> u32 = "eglTerminate"
+    fn swap_buffers(dpy: u64, surface: u64) -> u32 = "eglSwapBuffers"
+}
+
+extern service RenderGl {
+    fn create_shader(kind: u32) -> u32 = "glCreateShader"
+    fn shader_source(shader: u32, count: i32, mut string: HostU64Box, lengths: u64) =
+        "glShaderSource"
+    fn compile_shader(shader: u32) = "glCompileShader"
+    fn get_shader_iv(shader: u32, pname: u32, mut out: HostI32Box) = "glGetShaderiv"
+    fn get_shader_info_log(shader: u32, buf_size: i32, length: u64, info_log: u64) =
+        "glGetShaderInfoLog"
+    fn delete_shader(shader: u32) = "glDeleteShader"
+    fn create_program() -> u32 = "glCreateProgram"
+    fn attach_shader(program: u32, shader: u32) = "glAttachShader"
+    fn link_program(program: u32) = "glLinkProgram"
+    fn get_program_iv(program: u32, pname: u32, mut out: HostI32Box) = "glGetProgramiv"
+    fn get_program_info_log(program: u32, buf_size: i32, length: u64, info_log: u64) =
+        "glGetProgramInfoLog"
+    fn delete_program(program: u32) = "glDeleteProgram"
+    fn get_attrib_location(program: u32, name: std.ffi.CStr) -> i32 = "glGetAttribLocation"
+    fn get_uniform_location(program: u32, name: std.ffi.CStr) -> i32 = "glGetUniformLocation"
+    fn gen_buffers(n: i32, mut out: HostU32Box) = "glGenBuffers"
+    fn enable(cap: u32) = "glEnable"
+    fn disable(cap: u32) = "glDisable"
+    fn blend_func(sfactor: u32, dfactor: u32) = "glBlendFunc"
+    fn blend_func_separate(sr: u32, dr: u32, sa: u32, da: u32) = "glBlendFuncSeparate"
+    fn use_program(program: u32) = "glUseProgram"
+    fn uniform_2f(location: i32, v0: f32, v1: f32) = "glUniform2f"
+    fn uniform_4f(location: i32, v0: f32, v1: f32, v2: f32, v3: f32) = "glUniform4f"
+    fn uniform_1i(location: i32, v0: i32) = "glUniform1i"
+    fn active_texture(texture: u32) = "glActiveTexture"
+    fn bind_texture(target: u32, texture: u32) = "glBindTexture"
+    fn tex_parameter_i(target: u32, pname: u32, param: i32) = "glTexParameteri"
+    fn pixel_store_i(pname: u32, param: i32) = "glPixelStorei"
+    fn tex_image_2d(
+        target: u32, level: i32, internal_format: i32, width: i32, height: i32,
+        border: i32, format: u32, kind: u32, pixels: u64,
+    ) = "glTexImage2D"
+    fn gen_textures(n: i32, mut out: HostU32Box) = "glGenTextures"
+    fn delete_textures(n: i32, mut textures: HostU32Box) = "glDeleteTextures"
+    fn scissor(x: i32, y: i32, width: i32, height: i32) = "glScissor"
+    fn bind_buffer(target: u32, buffer: u32) = "glBindBuffer"
+    fn buffer_data(target: u32, size: i64, mut data: RenderQuadVerts, usage: u32) =
+        "glBufferData"
+    fn enable_vertex_attrib_array(index: u32) = "glEnableVertexAttribArray"
+    fn vertex_attrib_pointer(
+        index: u32, size: i32, kind: u32, normalized: u8, stride: i32, pointer: u64,
+    ) = "glVertexAttribPointer"
+    fn draw_arrays(mode: u32, first: i32, count: i32) = "glDrawArrays"
+    fn disable_vertex_attrib_array(index: u32) = "glDisableVertexAttribArray"
+    fn viewport(x: i32, y: i32, width: i32, height: i32) = "glViewport"
+    fn clear_color(r: f32, g: f32, b: f32, a: f32) = "glClearColor"
+    fn clear(mask: u32) = "glClear"
+    fn gen_framebuffers(n: i32, mut out: HostU32Box) = "glGenFramebuffers"
+    fn bind_framebuffer(target: u32, framebuffer: u32) = "glBindFramebuffer"
+    fn framebuffer_texture_2d(
+        target: u32, attachment: u32, textarget: u32, texture: u32, level: i32,
+    ) = "glFramebufferTexture2D"
+    fn check_framebuffer_status(target: u32) -> u32 = "glCheckFramebufferStatus"
+    fn delete_framebuffers(n: i32, mut framebuffers: HostU32Box) = "glDeleteFramebuffers"
+    fn read_pixels(
+        x: i32, y: i32, width: i32, height: i32, format: u32, kind: u32, pixels: u64,
+    ) = "glReadPixels"
+    fn get_integer_v(pname: u32, mut data: RenderInt4) = "glGetIntegerv"
+    fn is_enabled(cap: u32) -> u8 = "glIsEnabled"
+    fn finish() = "glFinish"
+}
+
+extern service RenderIndirect {
+    @indirect
+    fn get_platform_display(
+        fp: u64, platform: u32, native_display: u64, attribs: u64,
+    ) -> u64
+}
+
+// ---------------------------------------------------------------------------
+// Low-level bit, scalar, list and string helpers (documented std.Unsafe)
+
+fn rl_u64_i32(value: u64) -> i32 {
+    value.to_u32().to_i32()
+}
+
+fn rl_flag(value: u64) -> u32 {
+    if value.to_u32() != 0u32 { 1u32 } else { 0u32 }
+}
+
+fn rl_bool(value: u64) -> bool {
+    value.to_u32() != 0u32
+}
+
+fn rl_f64_read(addr: u64) -> f64 needs { std.Unsafe } {
+    if addr == 0u64 { return 0.0f64 }
+    std.ffi.MutPtr.from_raw<f64>(addr).read()
+}
+
+fn rl_f64_write(addr: u64, value: f64) needs { std.Unsafe } {
+    if addr == 0u64 { return }
+    std.ffi.MutPtr.from_raw<f64>(addr).write(value)
+}
+
+fn rl_u16_read(addr: u64) -> u16 needs { std.Unsafe } {
+    if addr == 0u64 { return 0u16 }
+    std.ffi.Ptr.from_raw<u16>(addr).read_at(0u64)
+}
+
+fn rl_u8_write(addr: u64, offset: u64, value: u8) needs { std.Unsafe } {
+    if addr == 0u64 { return }
+    std.ffi.MutPtr.from_raw<u8>(addr).write_at(offset, value)
+}
+
+fn rl_f32_write(addr: u64, offset: u64, value: f32) needs { std.Unsafe } {
+    if addr == 0u64 { return }
+    std.ffi.MutPtr.from_raw<f32>(addr).write_at(offset, value)
+}
+
+
+
+
+// Equivalent to wl_list_insert(list, elm): insert elm directly after list.
+
+
+fn rl_cstr_bytes(ptr: u64) -> Vec<u8> needs { std.Unsafe } { ffi_cstr_bytes(ptr) }
+
+fn rl_write_stderr(bytes: [u8]) needs { std.os.Libc } {
+    std.os.write_stderr(bytes)
+}
+
+fn rl_log_shader_error(prefix: [u8], log_ptr: u64) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    rl_write_stderr(prefix)
+    let text = rl_cstr_bytes(log_ptr)
+    rl_write_stderr(text.view_of())
+    rl_write_stderr(b"\n")
+}
+
+fn rl_alloc(size: u64) -> u64 needs { WlHeap, std.Unsafe } {
+    match WlHeap.calloc(1u64, size) {
+        .None => 0u64,
+        .Some(p) => p.raw(),
+    }
+}
+
+fn rl_free(ptr: u64) needs { WlHeap, std.Unsafe } {
+    if ptr != 0u64 { WlHeap.free(ptr) }
+}
+
+fn rl_table_write<T: std.Copy>(ptr: u64, move value: T) needs { std.Unsafe } {
+    if ptr == 0u64 { return }
+    std.ffi.MutPtr.from_raw<T>(ptr).write(value)
+}
+
+fn rl_malloc_bytes(size: u64) -> u64 needs { RenderLibc, std.Unsafe } {
+    match RenderLibc.malloc(size) {
+        .None => 0u64,
+        .Some(p) => p.raw(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State slot and dispatch tables
+
+fn rl_state_raw() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_RENDER)
+}
+
+fn rl_state_load(raw: u64) -> RenderHostState needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<RenderHostState>(raw).read()
+}
+
+fn rl_state_store(raw: u64, state: RenderHostState) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<RenderHostState>(raw).write(state)
+}
+
+fn rl_state_ensure() -> u64 needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let raw = rl_state_raw()
+    if raw != 0u64 { return raw }
+    let state_raw = rl_alloc(std.mem.size_of<RenderHostState>())
+    if state_raw == 0u64 { return 0u64 }
+    let shm_impl = rl_alloc(std.mem.size_of<RlWlShmImpl>())
+    let shm_pool_impl = rl_alloc(std.mem.size_of<RlWlShmPoolImpl>())
+    let buffer_impl = rl_alloc(std.mem.size_of<RlWlBufferImpl>())
+    let frame_listener = rl_alloc(std.mem.size_of<RlCallbackListener>())
+    let pixel_scratch = rl_alloc(RL_WMWL_BAR_PIXEL_SCRATCH)
+    if shm_impl == 0u64 || shm_pool_impl == 0u64 || buffer_impl == 0u64 ||
+        frame_listener == 0u64 || pixel_scratch == 0u64 {
+        rl_free(shm_impl)
+        rl_free(shm_pool_impl)
+        rl_free(buffer_impl)
+        rl_free(frame_listener)
+        rl_free(pixel_scratch)
+        rl_free(state_raw)
+        return 0u64
+    }
+    rl_table_write<RlWlShmImpl>(shm_impl, RlWlShmImpl {
+        create_pool: RenderHostSymbols.shm_create_pool(),
+    })
+    rl_table_write<RlWlShmPoolImpl>(shm_pool_impl, RlWlShmPoolImpl {
+        create_buffer: RenderHostSymbols.shm_pool_create_buffer(),
+        destroy: RenderHostSymbols.release(),
+        resize: RenderHostSymbols.shm_pool_resize(),
+    })
+    rl_table_write<RlWlBufferImpl>(buffer_impl, RlWlBufferImpl {
+        destroy: RenderHostSymbols.release(),
+    })
+    rl_table_write<RlCallbackListener>(frame_listener, RlCallbackListener {
+        done: RenderHostSymbols.frame_done(),
+    })
+    rl_state_store(state_raw, RenderHostState {
+        shm_impl: shm_impl,
+        shm_pool_impl: shm_pool_impl,
+        buffer_impl: buffer_impl,
+        frame_listener: frame_listener,
+        pixel_scratch: pixel_scratch,
+        proj: RenderProjection.empty(),
+        mirror: WmwlMirror.zero(),
+        ready: 1u32,
+        pad: 0u32,
+    })
+    blood_slot_write(BLOOD_SLOT_RENDER, state_raw)
+    state_raw
+}
+
+fn rl_get_proj() -> RenderProjection needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let raw = rl_state_raw()
+    if raw == 0u64 { return RenderProjection.empty() }
+    let st = rl_state_load(raw)
+    st.proj
+}
+
+fn rl_set_proj(p: RenderProjection) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let raw = rl_state_ensure()
+    if raw == 0u64 { return }
+    let st = rl_state_load(raw)
+    st.proj = p
+    rl_state_store(raw, st)
+}
+
+fn rl_get_mirror() -> WmwlMirror needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let raw = rl_state_raw()
+    if raw == 0u64 { return WmwlMirror.zero() }
+    let st = rl_state_load(raw)
+    st.mirror
+}
+
+fn rl_set_mirror(mirror: WmwlMirror) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let raw = rl_state_ensure()
+    if raw == 0u64 { return }
+    let st = rl_state_load(raw)
+    st.mirror = mirror
+    rl_state_store(raw, st)
+}
+
+// ---------------------------------------------------------------------------
+// Renderer teardown
+
+@c_fn("render_host_teardown")
+pub fn rl_render_host_teardown_export(h: u64) {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderGl,
+        RenderEgl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        let host = if h != 0u64 { h } else { rl_g_host() }
+        if host != 0u64 {
+            let head = hostfield_addr_WmwlHost_buffers(host)
+            let link_off = hostfield_addr_WmwlBuffer_link(0u64)
+            let link = ffi_list_read(head, 1u64)
+            while link != 0u64 && link != head {
+                let next = ffi_list_read(link, 1u64)
+                let b = link - link_off
+                hostfield_set_WmwlBuffer_resource(b, 0u64)
+                rl_buffer_free(b)
+                link = next
+            }
+        }
+        let raw = rl_state_raw()
+        if raw == 0u64 { return }
+        let st = rl_state_load(raw)
+        rl_free(st.shm_impl)
+        rl_free(st.shm_pool_impl)
+        rl_free(st.buffer_impl)
+        rl_free(st.frame_listener)
+        rl_free(st.pixel_scratch)
+        rl_free(raw)
+        blood_slot_write(BLOOD_SLOT_RENDER, 0u64)
+    }
+    }
+}

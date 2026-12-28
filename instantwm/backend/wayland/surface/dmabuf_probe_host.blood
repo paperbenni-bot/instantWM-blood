@@ -1,0 +1,546 @@
+namespace instantwm
+
+// DMA-BUF format probing, device-node discovery and feedback wire events (shared state/helpers live in dmabuf_host.blood).
+
+// ---------------------------------------------------------------------------
+// Format probing and device node discovery
+// ---------------------------------------------------------------------------
+
+fn dmabuf_extension_has(list_ptr: u64, name: [u8]) -> bool needs { std.Unsafe } {
+    if list_ptr == 0u64 || name.len() == 0u64 { return false }
+    let bytes = dmabuf_cstr_bytes(list_ptr)
+    dmabuf_extension_token(bytes.view_of(), name)
+}
+
+fn dmabuf_drm_node(path: u64) -> u64 needs {
+    DmabufLibc, DmabufDrm, HostFieldAccessors, std.Unsafe,
+} {
+    if path == 0u64 || dmabuf_cstr_first(path) == 0u8 { return 0u64 }
+    let st = std.sys.zero_stat()
+    if DmabufLibc.stat_raw(path, mut st) != 0i32 { return 0u64 }
+    let mode = std.sys.stat_mode(st).to_u32()
+    if (mode & 0xF000u32) != 0x2000u32 { return 0u64 }
+    let rdev = std.sys.stat_rdev(st)
+    let dev = HostU64Box { value: 0u64 }
+    if DmabufDrm.get_device_from_dev_id(rdev, 0u32, mut dev) != 0i32 || dev.value == 0u64 {
+        return 0u64
+    }
+    DmabufDrm.free_device(mut dev)
+    rdev
+}
+
+fn dmabuf_egl_device(h: u64) -> u64 needs {
+    HostFieldAccessors, DmabufIndirect, DmabufDrm, DmabufLibc, WlHeap,
+    BloodGlobals, DmabufEgl, DmabufHostSymbols, std.Unsafe,
+} {
+    let dpy = hostfield_get_WmwlHost_egl_display(h)
+    if dpy == 0u64 { return 0u64 }
+    let query_attr = dmabuf_proc_query_display_attrib()
+    let query_dev = dmabuf_proc_query_device_string()
+    if query_attr == 0u64 || query_dev == 0u64 { return 0u64 }
+    let dev = DmabufI64Box { value: 0i64 }
+    if DmabufIndirect.query_display_attrib(
+            query_attr, dpy, EGL_DEVICE_EXT, mut dev,
+        ) == 0u32 || dev.value == 0i64 {
+        return 0u64
+    }
+    let edev = dev.value.to_u64()
+    let dext = DmabufIndirect.query_device_string(query_dev, edev, EGL_EXTENSIONS)
+    if dext == 0u64 { return 0u64 }
+    let path: u64 = 0u64
+    if dmabuf_extension_has(dext, b"EGL_EXT_device_drm_render_node") {
+        path = DmabufIndirect.query_device_string(
+            query_dev, edev, EGL_DRM_RENDER_NODE_FILE_EXT,
+        )
+    }
+    if path == 0u64 && dmabuf_extension_has(dext, b"EGL_EXT_device_drm") {
+        path = DmabufIndirect.query_device_string(
+            query_dev, edev, EGL_DRM_DEVICE_FILE_EXT,
+        )
+    }
+    dmabuf_drm_node(path)
+}
+
+fn dmabuf_node_device(h: u64) -> u64 needs {
+    HostFieldAccessors, DmabufLibc, DmabufDrm, std.Unsafe,
+} {
+    let drm_fd = hostfield_get_WmwlHost_drm_fd(h).to_u32().to_i32()
+    if drm_fd >= 0i32 {
+        let st = std.sys.zero_stat()
+        if DmabufLibc.fstat(drm_fd, mut st) == 0i32 &&
+            (std.sys.stat_mode(st).to_u32() & 0xF000u32) == 0x2000u32 {
+            return std.sys.stat_rdev(st)
+        }
+    }
+    let env = DmabufLibc.getenv_raw(std.ffi.CStr.as_ptr(c"INSTANTWM_DRM_NODE"))
+    let i: u32 = 0u32
+    while i <= 2u32 {
+        let path = if i == 0u32 {
+            env
+        } else if i == 1u32 {
+            std.ffi.CStr.as_ptr(c"/dev/dri/renderD128")
+        } else {
+            std.ffi.CStr.as_ptr(c"/dev/dri/card0")
+        }
+        let dev = dmabuf_drm_node(path)
+        if dev != 0u64 { return dev }
+        i += 1u32
+    }
+    0u64
+}
+
+fn dmabuf_probe_impl(h: u64) needs {
+    WlHeap, HostFieldAccessors, DmabufBridge, DmabufEgl, DmabufIndirect,
+    DmabufHostSymbols, BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    if h == 0u64 { return }
+    if hostfield_get_WmwlHost_dmabuf_probed(h).to_u32() != 0u32 { return }
+    if dmabuf_state_ensure() == 0u64 { return }
+    let dpy = hostfield_get_WmwlHost_egl_display(h)
+    if dpy == 0u64 {
+        if DmabufBridge.gl_ensure(h) == 0i32 { return }
+        dpy = hostfield_get_WmwlHost_egl_display(h)
+    }
+    if dpy == 0u64 { return }
+    hostfield_set_WmwlHost_dmabuf_probed(h, 1u64)
+    dmabuf_host_set_format_count(h, 0i32)
+    let ext = DmabufEgl.query_string(dpy, EGL_EXTENSIONS)
+    let import_ext = dmabuf_extension_has(ext, b"EGL_EXT_image_dma_buf_import")
+    let modifiers_ext = dmabuf_extension_has(
+        ext, b"EGL_EXT_image_dma_buf_import_modifiers",
+    )
+    let probe = dmabuf_probe_action(import_ext, modifiers_ext)
+    if probe == DMABUF_PROBE_ACT_ABORT {
+        dmabuf_write_stderr(
+            b"instantwm: EGL_EXT_image_dma_buf_import unavailable; clients will use wl_shm\n",
+        )
+        return
+    }
+    hostfield_set_WmwlHost_dmabuf_import_ok(h, 1u64)
+    if probe == DMABUF_PROBE_ACT_MODIFIERS {
+        hostfield_set_WmwlHost_dmabuf_modifiers_ok(h, 1u64)
+        let qf = dmabuf_proc_query_formats()
+        let qm = dmabuf_proc_query_modifiers()
+        if qf == 0u64 || qm == 0u64 {
+            hostfield_set_WmwlHost_dmabuf_modifiers_ok(h, 0u64)
+            return
+        }
+        let num = HostI32Box { value: 0i32 }
+        if DmabufIndirect.query_dmabuf_formats(
+                qf, dpy, 0i32, 0u64, mut num,
+            ) == 0u32 || num.value <= 0i32 {
+            dmabuf_write_stderr(
+                b"instantwm: eglQueryDmaBufFormatsEXT returned no formats\n",
+            )
+            return
+        }
+        let n = num.value
+        let fmts_raw = match wl_alloc_zeroed<u8>(n.to_u64() * 4u64) {
+            .None => 0u64,
+            .Some(p) => p.raw(),
+        }
+        let order_raw = match wl_alloc_zeroed<u8>(n.to_u64() * 4u64) {
+            .None => 0u64,
+            .Some(p) => p.raw(),
+        }
+        if fmts_raw == 0u64 || order_raw == 0u64 {
+            wl_free_raw(fmts_raw)
+            wl_free_raw(order_raw)
+            return
+        }
+        let capacity = n
+        num.value = 0i32
+        if DmabufIndirect.query_dmabuf_formats(
+                qf, dpy, capacity, fmts_raw, mut num,
+            ) == 0u32 || num.value <= 0i32 || num.value > capacity {
+            wl_free_raw(fmts_raw)
+            wl_free_raw(order_raw)
+            return
+        }
+        let got = num.value
+        let fmts_ptr = std.ffi.MutPtr.from_raw<i32>(fmts_raw)
+        let fmts_vec: Vec<i32> = []
+        let i_c: i32 = 0i32
+        while i_c < got {
+            fmts_vec.push(fmts_ptr.read_at(i_c.to_i64().to_u64()))
+            i_c += 1i32
+        }
+        let order_vec: Vec<i32> = []
+        let z: i32 = 0i32
+        while z < got {
+            order_vec.push(0i32)
+            z += 1i32
+        }
+        let order_view = std.Vec.view_of_mut(mut order_vec)
+        let selected = dmabuf_select_format_indices(
+            fmts_vec.view_of(), mut order_view, got.to_u32(),
+        )
+        let out_count: i32 = 0i32
+        let s: u32 = 0u32
+        while s < selected && out_count < 32i32 {
+            let oi = order_vec[s.to_u64()].to_i64()
+            if oi >= 0i64 && oi < got.to_i64() {
+                let fmt = fmts_vec[oi.to_u64()]
+                let mbox = HostI32Box { value: 0i32 }
+                if DmabufIndirect.query_dmabuf_modifiers(
+                        qm, dpy, fmt, 0i32, 0u64, 0u64, mut mbox,
+                    ) != 0u32 && mbox.value > 0i32 {
+                    let mcount = mbox.value
+                    let mods_raw = match wl_alloc_zeroed<u8>(mcount.to_u64() * 8u64) {
+                        .None => 0u64,
+                        .Some(p) => p.raw(),
+                    }
+                    let ext_raw = match wl_alloc_zeroed<u8>(mcount.to_u64() * 4u64) {
+                        .None => 0u64,
+                        .Some(p) => p.raw(),
+                    }
+                    if mods_raw != 0u64 && ext_raw != 0u64 {
+                        let mod_capacity = mcount
+                        mbox.value = 0i32
+                        if DmabufIndirect.query_dmabuf_modifiers(
+                                qm, dpy, fmt, mod_capacity, mods_raw, ext_raw,
+                                mut mbox,
+                            ) != 0u32 && mbox.value > 0i32 &&
+                            mbox.value <= mod_capacity {
+                            let mods_ptr = std.ffi.MutPtr.from_raw<u64>(mods_raw)
+                            let ext_ptr = std.ffi.MutPtr.from_raw<i32>(ext_raw)
+                            let mods_vec: Vec<u64> = []
+                            let ext_vec: Vec<i32> = []
+                            let k: i32 = 0i32
+                            while k < mbox.value {
+                                let idx = k.to_i64().to_u64()
+                                mods_vec.push(mods_ptr.read_at(idx))
+                                ext_vec.push(ext_ptr.read_at(idx))
+                                k += 1i32
+                            }
+                            let picked: [u64; 16] = [0u64; 16]
+                            let kept = dmabuf_select_modifiers(
+                                mods_vec.view_of(), ext_vec.view_of(),
+                                mut picked, 16u32,
+                            )
+                            if kept > 0u32 {
+                                dmabuf_host_set_format(h, out_count, fmt.to_u32())
+                                dmabuf_host_set_mod_count(h, out_count, kept.to_i32())
+                                let m: u32 = 0u32
+                                while m < kept {
+                                    dmabuf_host_set_mod(
+                                        h, out_count, m.to_i32(), picked[m.to_u64()],
+                                    )
+                                    m += 1u32
+                                }
+                                out_count += 1i32
+                                dmabuf_host_set_format_count(h, out_count)
+                            }
+                        }
+                    }
+                    wl_free_raw(mods_raw)
+                    wl_free_raw(ext_raw)
+                }
+            }
+            s += 1u32
+        }
+        wl_free_raw(order_raw)
+        wl_free_raw(fmts_raw)
+        if out_count == 0i32 {
+            dmabuf_write_stderr(
+                b"instantwm: dmabuf probe kept 0 importable formats\n",
+            )
+        }
+    } else {
+        hostfield_set_WmwlHost_dmabuf_modifiers_ok(h, 0u64)
+        dmabuf_host_set_format(h, 0i32, DMABUF_FOURCC_ARGB8888)
+        dmabuf_host_set_mod_count(h, 0i32, 1i32)
+        dmabuf_host_set_mod(h, 0i32, 0i32, DMABUF_MOD_LINEAR)
+        dmabuf_host_set_format(h, 1i32, DMABUF_FOURCC_XRGB8888)
+        dmabuf_host_set_mod_count(h, 1i32, 1i32)
+        dmabuf_host_set_mod(h, 1i32, 0i32, DMABUF_MOD_LINEAR)
+        dmabuf_host_set_format_count(h, 2i32)
+    }
+}
+
+@c_fn("dmabuf_probe")
+pub fn dmabuf_probe_host(h: u64) {
+    provide { std.Unsafe } {
+    provide {
+        WlHeap, HostFieldAccessors, DmabufBridge, DmabufEgl, DmabufIndirect,
+        DmabufHostSymbols, BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        dmabuf_probe_impl(h)
+    }
+}
+}
+
+fn dmabuf_format_supported_impl(h: u64, format: u32) -> i32 needs {
+    WlHeap, HostFieldAccessors, DmabufBridge, DmabufEgl, DmabufIndirect,
+    DmabufHostSymbols, BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    dmabuf_probe_impl(h)
+    let count = dmabuf_host_format_count(h)
+    let i: i32 = 0i32
+    while i < count {
+        if dmabuf_host_format_at(h, i) == format { return 1i32 }
+        i += 1i32
+    }
+    0i32
+}
+
+@c_fn("dmabuf_format_supported")
+pub fn dmabuf_format_supported_host(h: u64, format: u32) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlHeap, HostFieldAccessors, DmabufBridge, DmabufEgl, DmabufIndirect,
+        DmabufHostSymbols, BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        dmabuf_format_supported_impl(h, format)
+    }
+}
+}
+
+fn dmabuf_supported_impl(h: u64, format: u32, modifier: u64) -> i32 needs {
+    WlHeap, HostFieldAccessors, DmabufBridge, DmabufEgl, DmabufIndirect,
+    DmabufHostSymbols, BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    dmabuf_probe_impl(h)
+    let count = dmabuf_host_format_count(h)
+    let i: i32 = 0i32
+    while i < count {
+        if dmabuf_host_format_at(h, i) == format {
+            let mc = dmabuf_host_mod_count_at(h, i)
+            let m: i32 = 0i32
+            while m < mc {
+                if dmabuf_host_mod_at(h, i, m) == modifier { return 1i32 }
+                m += 1i32
+            }
+        }
+        i += 1i32
+    }
+    0i32
+}
+
+@c_fn("dmabuf_supported")
+pub fn dmabuf_supported_host(h: u64, format: u32, modifier: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlHeap, HostFieldAccessors, DmabufBridge, DmabufEgl, DmabufIndirect,
+        DmabufHostSymbols, BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        dmabuf_supported_impl(h, format, modifier)
+    }
+}
+}
+
+// ---------------------------------------------------------------------------
+// Feedback wire events
+// ---------------------------------------------------------------------------
+
+fn dmabuf_feedback_send_device(res_raw: u64, dev: u64, target: bool) needs {
+    WlServerDirect, WlHeap, std.Unsafe,
+} {
+    let devbuf: [u8; 8] = [0u8; 8]
+    let devlen = dmabuf_encode_device(dev, mut devbuf)
+    let array_ptr = match wl_alloc_zeroed<WlArray>(std.mem.size_of<WlArray>()) {
+        .None => return,
+        .Some(p) => p,
+    }
+    let slot = if devlen > 0u32 {
+        WlServerDirect.array_add(array_ptr.raw(), devlen.to_u64())
+    } else {
+        0u64
+    }
+    if slot != 0u64 {
+        let dst = std.ffi.MutPtr.from_raw<u8>(slot)
+        let i: u64 = 0u64
+        while i < devlen.to_u64() {
+            dst.write_at(i, devbuf[i])
+            i += 1u64
+        }
+    }
+    let r = wire_resource_of(res_raw)
+    if target {
+        wl_event_array(r, DMABUF_FEEDBACK_EV_TRANCHE_TARGET_DEVICE, array_ptr.raw())
+    } else {
+        wl_event_array(r, DMABUF_FEEDBACK_EV_MAIN_DEVICE, array_ptr.raw())
+    }
+    WlServerDirect.array_release(array_ptr.raw())
+    wl_free_raw(array_ptr.raw())
+}
+
+fn dmabuf_feedback_send_tranche(
+    res_raw: u64, dev: u64, flags: u32, indices: [u16], count: u32,
+) needs { WlServerDirect, WlHeap, std.Unsafe } {
+    dmabuf_feedback_send_device(res_raw, dev, true)
+    let array_ptr = match wl_alloc_zeroed<WlArray>(std.mem.size_of<WlArray>()) {
+        .None => return,
+        .Some(p) => p,
+    }
+    let i: u32 = 0u32
+    while i < count {
+        let slot = WlServerDirect.array_add(array_ptr.raw(), 2u64)
+        if slot != 0u64 {
+            std.ffi.MutPtr.from_raw<u16>(slot).write_at(0u64, indices[i.to_u64()])
+        }
+        i += 1u32
+    }
+    wl_event_array(
+        wire_resource_of(res_raw), DMABUF_FEEDBACK_EV_TRANCHE_FORMATS, array_ptr.raw(),
+    )
+    WlServerDirect.array_release(array_ptr.raw())
+    wl_free_raw(array_ptr.raw())
+    wl_event_uint(
+        wire_resource_of(res_raw), DMABUF_FEEDBACK_EV_TRANCHE_FLAGS, flags,
+    )
+    wl_event_empty(wire_resource_of(res_raw), DMABUF_FEEDBACK_EV_TRANCHE_DONE)
+}
+
+fn dmabuf_feedback_send(h: u64, res_raw: u64) needs {
+    WlServerDirect, HostFieldAccessors, WlHeap, DmabufLibc, std.Unsafe,
+} {
+    let count = dmabuf_host_format_count(h)
+    let formats: [u32; 32] = [0u32; 32]
+    let counts: [i32; 32] = [0i32; 32]
+    let ncopy = if count < 0i32 { 0i32 } else if count > 32i32 { 32i32 } else { count }
+    let i: i32 = 0i32
+    while i < ncopy {
+        formats[i.to_u64()] = dmabuf_host_format_at(h, i)
+        counts[i.to_u64()] = dmabuf_host_mod_count_at(h, i)
+        i += 1i32
+    }
+    let (entries, scanout_entries) = dmabuf_feedback_counts(formats, counts)
+    let main_dev = hostfield_get_WmwlHost_dmabuf_main_device(h)
+    let scanout_dev = hostfield_get_WmwlHost_dmabuf_scanout_device(h)
+    let plan = dmabuf_feedback_plan(
+        main_dev != 0u64, scanout_dev != 0u64, scanout_entries,
+    )
+    if (plan & DMABUF_FEEDBACK_ACT_FORMAT_TABLE) == 0u32 {
+        if (plan & DMABUF_FEEDBACK_ACT_DONE) != 0u32 {
+            wl_event_empty(wire_resource_of(res_raw), DMABUF_FEEDBACK_EV_DONE)
+        }
+        return
+    }
+    let size = entries.to_u64() * 16u64
+    let fd = DmabufLibc.memfd_create(c"instantwm-dmabuf-feedback", DMABUF_MFD_CLOEXEC)
+    if fd < 0i32 || (size > 0u64 && DmabufLibc.ftruncate(fd, size.to_i64()) != 0i32) {
+        if fd >= 0i32 { let _ = DmabufLibc.close(fd) }
+        if (plan & DMABUF_FEEDBACK_ACT_DONE) != 0u32 {
+            wl_event_empty(wire_resource_of(res_raw), DMABUF_FEEDBACK_EV_DONE)
+        }
+        return
+    }
+    let map_i64 = if size > 0u64 {
+        DmabufLibc.mmap(0u64, size, DMABUF_PROT_READ_WRITE, DMABUF_MAP_SHARED, fd, 0i64)
+    } else {
+        0i64
+    }
+    if size > 0u64 && map_i64 < 0i64 {
+        let _ = DmabufLibc.close(fd)
+        if (plan & DMABUF_FEEDBACK_ACT_DONE) != 0u32 {
+            wl_event_empty(wire_resource_of(res_raw), DMABUF_FEEDBACK_EV_DONE)
+        }
+        return
+    }
+    let map_raw = map_i64.to_u64()
+    let entry_n: u32 = 0u32
+    let fi: i32 = 0i32
+    while fi < ncopy {
+        let fmt = formats[fi.to_u64()]
+        let mc = counts[fi.to_u64()]
+        let m: i32 = 0i32
+        while m < mc {
+            let ent: [u8; 16] = [0u8; 16]
+            let _ = dmabuf_encode_entry(fmt, dmabuf_host_mod_at(h, fi, m), mut ent)
+            let e = map_raw + entry_n.to_u64() * 16u64
+            let dst = std.ffi.MutPtr.from_raw<u8>(e)
+            let k: u64 = 0u64
+            while k < 16u64 {
+                dst.write_at(k, ent[k])
+                k += 1u64
+            }
+            entry_n += 1u32
+            m += 1i32
+        }
+        fi += 1i32
+    }
+    if map_raw != 0u64 {
+        let _ = DmabufLibc.munmap(map_raw, size)
+    }
+    wl_event_pair_int_uint(
+        wire_resource_of(res_raw), DMABUF_FEEDBACK_EV_FORMAT_TABLE,
+        fd, size.to_u32(),
+    )
+    let _ = DmabufLibc.close(fd)
+    if (plan & DMABUF_FEEDBACK_ACT_MAIN_DEVICE) != 0u32 {
+        dmabuf_feedback_send_device(res_raw, main_dev, false)
+    }
+    let all_indices: [u16; 512] = [0u16; 512]
+    let scanout_indices: [u16; 512] = [0u16; 512]
+    let (all_count, scanout_count) = dmabuf_feedback_build_indices(
+        formats, counts, mut all_indices, mut scanout_indices,
+    )
+    if (plan & DMABUF_FEEDBACK_ACT_SCANOUT_TRANCHE) != 0u32 && scanout_count > 0u32 {
+        dmabuf_feedback_send_tranche(
+            res_raw, scanout_dev, DMABUF_FEEDBACK_TRANCHE_FLAGS_SCANOUT,
+            scanout_indices, scanout_count,
+        )
+    }
+    if (plan & DMABUF_FEEDBACK_ACT_RENDER_TRANCHE) != 0u32 {
+        dmabuf_feedback_send_tranche(res_raw, main_dev, 0u32, all_indices, all_count)
+    }
+    if (plan & DMABUF_FEEDBACK_ACT_DONE) != 0u32 {
+        wl_event_empty(wire_resource_of(res_raw), DMABUF_FEEDBACK_EV_DONE)
+    }
+}
+
+fn dmabuf_get_feedback_common(
+    client: WireClient, manager: WireResource, id: u32, h: u64,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DmabufBridge,
+    DmabufEgl, DmabufIndirect, DmabufLibc, DmabufHostSymbols, std.Unsafe,
+} {
+    let state_raw = dmabuf_state_ensure()
+    if state_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let state = dmabuf_state_load(state_raw)
+    let iface = WlServerDirect.zwp_linux_dmabuf_feedback_v1_interface().raw()
+    let raw = WlServerDirect.resource_create(
+        client, iface, WlServerDirect.resource_get_version(manager), id,
+    )
+    if raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let r = wire_resource_of(raw)
+    WlServerDirect.resource_set_implementation(r, state.feedback_impl, 0u64, 0u64)
+    dmabuf_feedback_send(h, raw)
+}
+
+@c_fn("wmwl_dmabuf_host_get_default_feedback")
+pub fn dmabuf_get_default_feedback_host(
+    client: WireClient, res: WireResource, id: u32,
+) {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DmabufBridge,
+        DmabufEgl, DmabufIndirect, DmabufLibc, DmabufHostSymbols, std.Unsafe,
+    } {
+        let h = WlServerDirect.resource_get_user_data(res)
+        dmabuf_get_feedback_common(client, res, id, h)
+    }
+}
+}
+
+@c_fn("wmwl_dmabuf_host_get_surface_feedback")
+pub fn dmabuf_get_surface_feedback_host(
+    client: WireClient, res: WireResource, id: u32, _surface: WireResource,
+) {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DmabufBridge,
+        DmabufEgl, DmabufIndirect, DmabufLibc, DmabufHostSymbols, std.Unsafe,
+    } {
+        let h = WlServerDirect.resource_get_user_data(res)
+        dmabuf_get_feedback_common(client, res, id, h)
+    }
+}
+}

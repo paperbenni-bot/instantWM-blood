@@ -1,0 +1,1270 @@
+namespace instantwm
+
+// Split modules: `backend/wayland/data/data_events_host.blood`, `backend/wayland/data/data_requests_host.blood`, `backend/wayland/data/data_selection_host.blood`, `backend/wayland/data/data_api.blood`.
+
+// Wayland data-device, primary-selection and privileged data-control protocol
+// host, owned by Blood through direct libwayland-server/libc FFI.
+//
+// Policy lives in backend/wayland/data/data_device.blood and backend/common/selection.blood; this
+// module owns live wl_resources, intrusive wl_list records, MIME strings, WM
+// clipboard bytes, drag state, fd passing and wire event sends.
+//
+// State and lifetime rules:
+// - BLOOD_SLOT_DATA holds one C-allocated DataHostState pointer (WlHeap
+//   calloc, zeroed). It owns the sixteen static dispatch tables and the
+//   optional C-callback hook overrides (wmwl_set_selection_hooks). Teardown
+//   frees leftover client records, strings, tables and state, then clears the
+//   slot. The state may be allocated before host registration when hooks are
+//   installed; registration then fills the dispatch tables.
+// - DataSourceRec mirrors `struct WmwlDataSource` from wayland_host.h so C
+//   modules (old wayland_xwayland.c, old wayland_desktop_ext.c, old wayland_desktop.c)
+//   can read its fields and mutate drag_reserved. DataOfferRec and
+//   DataDeviceRec mirror the former private old wayland_data.c records. All three
+//   embed `struct wl_list link` at byte offset 8 (after `resource`); the
+//   helper functions convert between record and link addresses.
+// - `offers`, `data_sources`, `primary_sources`, `data_devices` and
+//   `primary_devices` are the legacy WmwlHost wl_list heads, traversed through
+//   generated host-field addresses. selection/primary/drag source pointers,
+//   drag focus, drag active, wm_clip fields and display/loop/pointer fields
+//   use the generated ABI accessors in generated/wayland_host_fields_generated.blood.
+// - The embedded XwlClipboardState.push_wayland flag is reached through the
+//   generated field-address helpers hostfield_addr_WmwlHost_xwl and
+//   hostfield_addr_Xwl_clip (no hand-maintained Xwl offsets).
+// - `host`, `display`, `loop`, surface/client/resource pointers are borrowed
+//   from the C host. All raw pointer casts and record/list accesses live in
+//   documented std.Unsafe helpers below.
+
+// ---------------------------------------------------------------------------
+// Protocol constants and wire opcodes
+// ---------------------------------------------------------------------------
+
+const DATA_WL_DATA_SOURCE_EV_TARGET: u32 = 0u32
+const DATA_WL_DATA_SOURCE_EV_SEND: u32 = 1u32
+pub const DATA_WL_DATA_SOURCE_EV_CANCELLED: u32 = 2u32
+const DATA_WL_DATA_SOURCE_EV_DND_DROP_PERFORMED: u32 = 3u32
+pub const DATA_WL_DATA_SOURCE_EV_DND_FINISHED: u32 = 4u32
+pub const DATA_WL_DATA_SOURCE_EV_ACTION: u32 = 5u32
+
+const DATA_WL_DATA_OFFER_EV_OFFER: u32 = 0u32
+const DATA_WL_DATA_OFFER_EV_SOURCE_ACTIONS: u32 = 1u32
+const DATA_WL_DATA_OFFER_EV_ACTION: u32 = 2u32
+
+const DATA_WL_DATA_DEVICE_EV_DATA_OFFER: u32 = 0u32
+const DATA_WL_DATA_DEVICE_EV_ENTER: u32 = 1u32
+const DATA_WL_DATA_DEVICE_EV_LEAVE: u32 = 2u32
+const DATA_WL_DATA_DEVICE_EV_MOTION: u32 = 3u32
+const DATA_WL_DATA_DEVICE_EV_DROP: u32 = 4u32
+const DATA_WL_DATA_DEVICE_EV_SELECTION: u32 = 5u32
+
+const DATA_WL_PRIMARY_SOURCE_EV_SEND: u32 = 0u32
+const DATA_WL_PRIMARY_SOURCE_EV_CANCELLED: u32 = 1u32
+const DATA_WL_PRIMARY_DEVICE_EV_DATA_OFFER: u32 = 0u32
+const DATA_WL_PRIMARY_DEVICE_EV_SELECTION: u32 = 1u32
+const DATA_WL_PRIMARY_OFFER_EV_OFFER: u32 = 0u32
+
+const DATA_WL_DC_SOURCE_EV_SEND: u32 = 0u32
+const DATA_WL_DC_SOURCE_EV_CANCELLED: u32 = 1u32
+const DATA_WL_DC_DEVICE_EV_DATA_OFFER: u32 = 0u32
+const DATA_WL_DC_DEVICE_EV_SELECTION: u32 = 1u32
+const DATA_WL_DC_DEVICE_EV_FINISHED: u32 = 2u32
+const DATA_WL_DC_DEVICE_EV_PRIMARY_SELECTION: u32 = 3u32
+const DATA_WL_DC_OFFER_EV_OFFER: u32 = 0u32
+
+const DATA_WL_DATA_OFFER_ERROR_INVALID_FINISH: u32 = 0u32
+const DATA_WL_DATA_OFFER_ERROR_INVALID_ACTION_MASK: u32 = 1u32
+const DATA_WL_DATA_OFFER_ERROR_INVALID_ACTION: u32 = 2u32
+
+const DATA_POLL_TIMEOUT_MS: i32 = 2000i32
+
+// ---------------------------------------------------------------------------
+// C-heap records (layouts mirror wayland_host.h / former wayland_data.c)
+// ---------------------------------------------------------------------------
+
+// Mirrors `struct WmwlDataSource` exactly (64 bytes).
+@repr(C) @derive(std.Copy)
+pub struct DataSourceRec {
+    pub resource: u64,
+    pub link_prev: u64,
+    pub link_next: u64,
+    pub mimes: u64,
+    pub mime_count: i32,
+    pub mime_cap: i32,
+    pub actions: u32,
+    pub primary: i32,
+    pub kind: i32,
+    pub alive: i32,
+    pub drag_reserved: i32,
+    pub pad: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DataOfferRec {
+    pub resource: u64,
+    pub link_prev: u64,
+    pub link_next: u64,
+    pub source: u64,
+    pub wm_owned: i32,
+    pub primary: i32,
+    pub action: u32,
+    pub accepted: i32,
+    pub drag_phase: u32,
+    pub kind: i32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DataDeviceRec {
+    pub resource: u64,
+    pub link_prev: u64,
+    pub link_next: u64,
+    pub focused: i32,
+    pub kind: i32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DataHostState {
+    pub host: u64,
+    pub display: u64,
+    pub data_source_impl: u64,
+    pub primary_source_impl: u64,
+    pub ext_source_impl: u64,
+    pub wlr_source_impl: u64,
+    pub data_device_impl: u64,
+    pub primary_device_impl: u64,
+    pub ext_device_impl: u64,
+    pub wlr_device_impl: u64,
+    pub data_offer_impl: u64,
+    pub primary_offer_impl: u64,
+    pub ext_offer_impl: u64,
+    pub wlr_offer_impl: u64,
+    pub data_manager_impl: u64,
+    pub primary_manager_impl: u64,
+    pub ext_manager_impl: u64,
+    pub wlr_manager_impl: u64,
+    pub hook_step: u64,
+    pub hook_owner: u64,
+    pub hook_receives: u64,
+    pub hook_mime: u64,
+    pub hook_dnd_focus: u64,
+    pub hook_dnd_drop: u64,
+    pub ready: u32,
+    pub pad: u32,
+}
+
+pub fn DataHostState.empty() -> DataHostState {
+    DataHostState {
+        host: 0u64,
+        display: 0u64,
+        data_source_impl: 0u64,
+        primary_source_impl: 0u64,
+        ext_source_impl: 0u64,
+        wlr_source_impl: 0u64,
+        data_device_impl: 0u64,
+        primary_device_impl: 0u64,
+        ext_device_impl: 0u64,
+        wlr_device_impl: 0u64,
+        data_offer_impl: 0u64,
+        primary_offer_impl: 0u64,
+        ext_offer_impl: 0u64,
+        wlr_offer_impl: 0u64,
+        data_manager_impl: 0u64,
+        primary_manager_impl: 0u64,
+        ext_manager_impl: 0u64,
+        wlr_manager_impl: 0u64,
+        hook_step: 0u64,
+        hook_owner: 0u64,
+        hook_receives: 0u64,
+        hook_mime: 0u64,
+        hook_dnd_focus: 0u64,
+        hook_dnd_drop: 0u64,
+        ready: 0u32,
+        pad: 0u32,
+    }
+}
+
+// Dispatch tables mirror the generated server protocol interface structs.
+@repr(C) @derive(std.Copy)
+pub struct WlDataOfferImpl {
+    pub accept: std.ffi.CFn<fn(WireClient, WireResource, u32, Option<std.ffi.CStr>)>,
+    pub receive: std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>, i32)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub finish: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_actions: std.ffi.CFn<fn(WireClient, WireResource, u32, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct WlDataSourceImpl {
+    pub offer: std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_actions: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct WlDataDeviceImpl {
+    pub start_drag: std.ffi.CFn<fn(WireClient, WireResource, u64, u64, u64, u32)>,
+    pub set_selection: std.ffi.CFn<fn(WireClient, WireResource, u64, u32)>,
+    pub release: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct WlDataDeviceManagerImpl {
+    pub create_data_source: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub get_data_device: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ZwpPrimarySourceImpl {
+    pub offer: std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ZwpPrimaryDeviceImpl {
+    pub set_selection: std.ffi.CFn<fn(WireClient, WireResource, u64, u32)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ZwpPrimaryOfferImpl {
+    pub receive: std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>, i32)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ZwpPrimaryManagerImpl {
+    pub create_source: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub get_device: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ExtDcSourceImpl {
+    pub offer: std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ExtDcDeviceImpl {
+    pub set_selection: std.ffi.CFn<fn(WireClient, WireResource, u64)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_primary_selection: std.ffi.CFn<fn(WireClient, WireResource, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ExtDcOfferImpl {
+    pub receive: std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>, i32)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ExtDcManagerImpl {
+    pub create_data_source: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub get_data_device: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct WlrDcSourceImpl {
+    pub offer: std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct WlrDcDeviceImpl {
+    pub set_selection: std.ffi.CFn<fn(WireClient, WireResource, u64)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_primary_selection: std.ffi.CFn<fn(WireClient, WireResource, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct WlrDcOfferImpl {
+    pub receive: std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>, i32)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct WlrDcManagerImpl {
+    pub create_data_source: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub get_data_device: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+// ---------------------------------------------------------------------------
+// FFI services
+// ---------------------------------------------------------------------------
+
+extern service DataHostCHost {
+    fn host_of(handle: u64) -> u64 = "host_of"
+    fn now_ms() -> u32 = "now_ms"
+    fn surface_by_id(host: u64, id: u32) -> u64 = "surface_by_id"
+    fn surface_client(surface: u64) -> u64 = "surface_client"
+    fn input_keyboard_target(host: u64) -> u64 = "input_keyboard_target"
+    fn xdnd_motion(host: u64, surface: u64, x: i32, y: i32, time: u32) -> i32 = "wmwl_xdnd_motion"
+    fn xdnd_drop(host: u64, time: u32) -> i32 = "wmwl_xdnd_drop"
+    fn drag_target_surface_at(host: u64, x: i32, y: i32) -> u64 = "drag_target_surface_at"
+    fn xwl_selection_notify_wayland(host: u64, cleared: i32) = "xwl_selection_notify_wayland"
+    fn toplevel_drag_sync(host: u64) = "toplevel_drag_sync"
+    fn toplevel_drag_source_gone(src: u64) = "toplevel_drag_source_gone"
+    fn toplevel_drag_drag_started(host: u64, src: u64) = "toplevel_drag_drag_started"
+    fn toplevel_drag_drag_ended(host: u64, src: u64) = "toplevel_drag_drag_ended"
+    fn toplevel_drag_source_reserved(src: u64) -> i32 = "toplevel_drag_source_reserved"
+    fn toplevel_drag_reject_selection(src: u64) = "toplevel_drag_reject_selection"
+    fn host_handle() -> u64 = "host_handle"
+}
+
+extern service DataHostLibc {
+    fn read(fd: i32, buf: u64, count: u64) -> i64 = "read"
+    fn write(fd: i32, buf: u64, count: u64) -> i64 = "write"
+    fn pipe2(@ptr fds: [i32], flags: i32) -> i32 = "pipe2"
+    fn poll(@ptr fds: [HostPollFd], nfds: u64, timeout: i32) -> i32 = "poll"
+    fn close(fd: i32) -> i32 = "close"
+    fn memcpy_raw(dst: u64, src: u64, count: u64) = "memcpy"
+    fn realloc(ptr: u64, size: u64) -> Option<std.ffi.MutPtr<u8>> = "realloc"
+}
+
+// Call C selection/dnd hook overrides stored in DataHostState directly. The
+// hooks are plain C ABI function pointers; @indirect invokes them without
+// fabricating a Blood fn value through raw heap memory.
+extern service DataHookIndirect {
+    @indirect
+    fn call_mime(fp: u64, offered_ptr: u64, offered_len: u64,
+                 requested_ptr: u64, requested_len: u64) -> i32
+    @indirect
+    fn call_owner(fp: u64, owner: u32, ev: u32, primary: u32) -> u64
+    @indirect
+    fn call_receives(fp: u64, primary: u32, kind: u32) -> u32
+    @indirect
+    fn call_focus(fp: u64, current: u32, target: u32) -> u64
+    @indirect
+    fn call_drop(fp: u64, has_target: u32, has_source: u32) -> u32
+}
+
+extern service DataHostSymbols {
+    @c_symbol("wmwl_resource_release")
+    fn release() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_data_source_destroyed")
+    fn source_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_data_device_destroyed")
+    fn device_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_data_offer_destroyed")
+    fn offer_destroyed() -> std.ffi.CFn<fn(WireResource)>
+
+    @c_symbol("wmwl_data_source_offer")
+    fn source_offer() -> std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>)>
+    @c_symbol("wmwl_data_source_set_actions")
+    fn source_set_actions() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_data_device_start_drag")
+    fn device_start_drag() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u64, u64, u32)>
+    @c_symbol("wmwl_data_device_set_selection")
+    fn device_set_selection() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u32)>
+    @c_symbol("wmwl_data_offer_accept")
+    fn offer_accept() -> std.ffi.CFn<fn(WireClient, WireResource, u32, Option<std.ffi.CStr>)>
+    @c_symbol("wmwl_data_offer_receive")
+    fn offer_receive() -> std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>, i32)>
+    @c_symbol("wmwl_data_offer_finish")
+    fn offer_finish() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_data_offer_set_actions")
+    fn offer_set_actions() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u32)>
+    @c_symbol("wmwl_data_device_manager_create_source")
+    fn data_manager_create_source() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_data_device_manager_get_device")
+    fn data_manager_get_device() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+
+    @c_symbol("wmwl_primary_manager_create_source")
+    fn primary_manager_create_source() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_primary_manager_get_device")
+    fn primary_manager_get_device() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+    @c_symbol("wmwl_primary_source_offer")
+    fn primary_source_offer() -> std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>)>
+    @c_symbol("wmwl_primary_device_set_selection")
+    fn primary_device_set_selection() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u32)>
+    @c_symbol("wmwl_primary_offer_receive")
+    fn primary_offer_receive() -> std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>, i32)>
+
+    @c_symbol("wmwl_ext_data_control_manager_create_source")
+    fn ext_manager_create_source() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_ext_data_control_manager_get_device")
+    fn ext_manager_get_device() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+    @c_symbol("wmwl_ext_data_control_source_offer")
+    fn ext_source_offer() -> std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>)>
+    @c_symbol("wmwl_ext_data_control_device_set_selection")
+    fn ext_device_set_selection() -> std.ffi.CFn<fn(WireClient, WireResource, u64)>
+    @c_symbol("wmwl_ext_data_control_device_set_primary")
+    fn ext_device_set_primary() -> std.ffi.CFn<fn(WireClient, WireResource, u64)>
+    @c_symbol("wmwl_ext_data_control_offer_receive")
+    fn ext_offer_receive() -> std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>, i32)>
+    @c_symbol("wmwl_ext_data_control_bind")
+    fn ext_control_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+
+    @c_symbol("wmwl_wlr_data_control_manager_create_source")
+    fn wlr_manager_create_source() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_wlr_data_control_manager_get_device")
+    fn wlr_manager_get_device() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+    @c_symbol("wmwl_wlr_data_control_source_offer")
+    fn wlr_source_offer() -> std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>)>
+    @c_symbol("wmwl_wlr_data_control_device_set_selection")
+    fn wlr_device_set_selection() -> std.ffi.CFn<fn(WireClient, WireResource, u64)>
+    @c_symbol("wmwl_wlr_data_control_device_set_primary")
+    fn wlr_device_set_primary() -> std.ffi.CFn<fn(WireClient, WireResource, u64)>
+    @c_symbol("wmwl_wlr_data_control_offer_receive")
+    fn wlr_offer_receive() -> std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>, i32)>
+    @c_symbol("wmwl_wlr_data_control_bind")
+    fn wlr_control_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+}
+
+// ---------------------------------------------------------------------------
+// Heap/record/raw memory helpers
+// ---------------------------------------------------------------------------
+
+fn data_alloc_zeroed_bytes(size: u64) -> u64 needs { WlHeap, std.Unsafe } {
+    match wl_alloc_zeroed<u8>(size) {
+        .None => 0u64,
+        .Some(p) => p.raw(),
+    }
+}
+
+fn data_free_raw(ptr: u64) needs { WlHeap } {
+    if ptr != 0u64 { WlHeap.free(ptr) }
+}
+
+fn data_state_raw() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_DATA)
+}
+
+fn data_state_load(raw: u64) -> DataHostState needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DataHostState>(raw).read()
+}
+
+fn data_state_store(raw: u64, state: DataHostState) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DataHostState>(raw).write(state)
+}
+
+fn data_source_load(raw: u64) -> DataSourceRec needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DataSourceRec>(raw).read()
+}
+
+fn data_source_store(raw: u64, rec: DataSourceRec) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DataSourceRec>(raw).write(rec)
+}
+
+fn data_offer_load(raw: u64) -> DataOfferRec needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DataOfferRec>(raw).read()
+}
+
+fn data_offer_store(raw: u64, rec: DataOfferRec) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DataOfferRec>(raw).write(rec)
+}
+
+fn data_device_load(raw: u64) -> DataDeviceRec needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DataDeviceRec>(raw).read()
+}
+
+fn data_device_store(raw: u64, rec: DataDeviceRec) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DataDeviceRec>(raw).write(rec)
+}
+
+fn data_read_u8(ptr: u64, offset: u64) -> u8 needs { std.Unsafe } {
+    if ptr == 0u64 { return 0u8 }
+    std.ffi.MutPtr.from_raw<u8>(ptr).read_at(offset)
+}
+
+fn data_write_u8(ptr: u64, offset: u64, value: u8) needs { std.Unsafe } {
+    if ptr == 0u64 { return }
+    std.ffi.MutPtr.from_raw<u8>(ptr).write_at(offset, value)
+}
+
+fn data_read_u64(addr: u64, index: u64) -> u64 needs { std.Unsafe } {
+    if addr == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<u64>(addr).read_at(index)
+}
+
+fn data_write_u64(addr: u64, index: u64, value: u64) needs { std.Unsafe } {
+    if addr == 0u64 { return }
+    std.ffi.MutPtr.from_raw<u64>(addr).write_at(index, value)
+}
+
+fn data_copy_bytes(dst: u64, src: u64, count: u64) needs { DataHostLibc } {
+    if count == 0u64 || dst == 0u64 || src == 0u64 { return }
+    DataHostLibc.memcpy_raw(dst, src, count)
+}
+
+fn data_cstr_len(ptr: u64) -> u64 needs { std.Unsafe } {
+    if ptr == 0u64 { return 0u64 }
+    let n = 0u64
+    while data_read_u8(ptr, n) != 0u8 { n += 1u64 }
+    n
+}
+
+fn data_cstr_eq(a: u64, b: u64) -> bool needs { std.Unsafe } {
+    if a == 0u64 || b == 0u64 { return false }
+    let i = 0u64
+    while true {
+        let ca = data_read_u8(a, i)
+        let cb = data_read_u8(b, i)
+        if ca != cb { return false }
+        if ca == 0u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn data_cstr_dup(ptr: u64) -> u64 needs { WlHeap, DataHostLibc, std.Unsafe } {
+    if ptr == 0u64 { return 0u64 }
+    let len = data_cstr_len(ptr)
+    let raw = data_alloc_zeroed_bytes(len + 1u64)
+    if raw == 0u64 { return 0u64 }
+    data_copy_bytes(raw, ptr, len)
+    data_write_u8(raw, len, 0u8)
+    raw
+}
+
+fn data_opt_cstr_ptr(value: Option<std.ffi.CStr>) -> u64 {
+    match value {
+        .Some(c) => std.ffi.CStr.as_ptr(c),
+        .None => 0u64,
+    }
+}
+
+fn data_opt_cstr_present(value: Option<std.ffi.CStr>) -> bool {
+    match value {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn data_word_u32(value: u32) -> WlArgumentWord {
+    WlArgumentWord { word: value.to_u64() }
+}
+
+// ---------------------------------------------------------------------------
+// Host/state list walking (records embed wl_list link at offset 8)
+// ---------------------------------------------------------------------------
+
+const DATA_LINK_OFFSET: u64 = 8u64
+
+fn data_lock_from_record(rec: u64) -> u64 {
+    rec + DATA_LINK_OFFSET
+}
+
+fn data_record_from_link(link: u64) -> u64 {
+    link - DATA_LINK_OFFSET
+}
+
+fn data_list_head_link(head: u64) -> u64 needs { std.Unsafe } {
+    data_read_u64(head, 1u64)
+}
+
+fn data_list_next_link(link: u64) -> u64 needs { std.Unsafe } {
+    data_read_u64(link, 1u64)
+}
+
+fn data_list_remove_record(rec: u64) needs { WlServerDirect } {
+    if rec == 0u64 { return }
+    WlServerDirect.list_remove(data_lock_from_record(rec))
+}
+
+// ---------------------------------------------------------------------------
+// State allocation and dispatch tables
+// ---------------------------------------------------------------------------
+
+fn data_state_ensure() -> u64 needs { WlHeap, BloodGlobals, std.Unsafe } {
+    let raw = data_state_raw()
+    if raw != 0u64 { return raw }
+    let ptr = match wl_alloc_zeroed<DataHostState>(std.mem.size_of<DataHostState>()) {
+        .None => return 0u64,
+        .Some(p) => p,
+    }
+    ptr.write(DataHostState.empty())
+    let state_raw = ptr.raw()
+    blood_slot_write(BLOOD_SLOT_DATA, state_raw)
+    state_raw
+}
+
+fn data_state_free_tables(state: DataHostState) needs { WlHeap } {
+    data_free_raw(state.data_source_impl)
+    data_free_raw(state.primary_source_impl)
+    data_free_raw(state.ext_source_impl)
+    data_free_raw(state.wlr_source_impl)
+    data_free_raw(state.data_device_impl)
+    data_free_raw(state.primary_device_impl)
+    data_free_raw(state.ext_device_impl)
+    data_free_raw(state.wlr_device_impl)
+    data_free_raw(state.data_offer_impl)
+    data_free_raw(state.primary_offer_impl)
+    data_free_raw(state.ext_offer_impl)
+    data_free_raw(state.wlr_offer_impl)
+    data_free_raw(state.data_manager_impl)
+    data_free_raw(state.primary_manager_impl)
+    data_free_raw(state.ext_manager_impl)
+    data_free_raw(state.wlr_manager_impl)
+}
+
+fn data_alloc_data_offer_impl() -> u64 needs { WlHeap, DataHostSymbols, std.Unsafe } {
+    let raw = data_alloc_zeroed_bytes(std.mem.size_of<WlDataOfferImpl>())
+    if raw == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<WlDataOfferImpl>(raw).write(WlDataOfferImpl {
+        accept: DataHostSymbols.offer_accept(),
+        receive: DataHostSymbols.offer_receive(),
+        destroy: DataHostSymbols.release(),
+        finish: DataHostSymbols.offer_finish(),
+        set_actions: DataHostSymbols.offer_set_actions(),
+    })
+    raw
+}
+
+fn data_alloc_data_source_impl() -> u64 needs { WlHeap, DataHostSymbols, std.Unsafe } {
+    let raw = data_alloc_zeroed_bytes(std.mem.size_of<WlDataSourceImpl>())
+    if raw == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<WlDataSourceImpl>(raw).write(WlDataSourceImpl {
+        offer: DataHostSymbols.source_offer(),
+        destroy: DataHostSymbols.release(),
+        set_actions: DataHostSymbols.source_set_actions(),
+    })
+    raw
+}
+
+fn data_alloc_data_device_impl() -> u64 needs { WlHeap, DataHostSymbols, std.Unsafe } {
+    let raw = data_alloc_zeroed_bytes(std.mem.size_of<WlDataDeviceImpl>())
+    if raw == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<WlDataDeviceImpl>(raw).write(WlDataDeviceImpl {
+        start_drag: DataHostSymbols.device_start_drag(),
+        set_selection: DataHostSymbols.device_set_selection(),
+        release: DataHostSymbols.release(),
+    })
+    raw
+}
+
+fn data_alloc_data_manager_impl() -> u64 needs { WlHeap, DataHostSymbols, std.Unsafe } {
+    let raw = data_alloc_zeroed_bytes(std.mem.size_of<WlDataDeviceManagerImpl>())
+    if raw == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<WlDataDeviceManagerImpl>(raw).write(WlDataDeviceManagerImpl {
+        create_data_source: DataHostSymbols.data_manager_create_source(),
+        get_data_device: DataHostSymbols.data_manager_get_device(),
+    })
+    raw
+}
+
+fn data_alloc_primary_source_impl() -> u64 needs { WlHeap, DataHostSymbols, std.Unsafe } {
+    let raw = data_alloc_zeroed_bytes(std.mem.size_of<ZwpPrimarySourceImpl>())
+    if raw == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<ZwpPrimarySourceImpl>(raw).write(ZwpPrimarySourceImpl {
+        offer: DataHostSymbols.primary_source_offer(),
+        destroy: DataHostSymbols.release(),
+    })
+    raw
+}
+
+fn data_alloc_primary_device_impl() -> u64 needs { WlHeap, DataHostSymbols, std.Unsafe } {
+    let raw = data_alloc_zeroed_bytes(std.mem.size_of<ZwpPrimaryDeviceImpl>())
+    if raw == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<ZwpPrimaryDeviceImpl>(raw).write(ZwpPrimaryDeviceImpl {
+        set_selection: DataHostSymbols.primary_device_set_selection(),
+        destroy: DataHostSymbols.release(),
+    })
+    raw
+}
+
+fn data_alloc_primary_offer_impl() -> u64 needs { WlHeap, DataHostSymbols, std.Unsafe } {
+    let raw = data_alloc_zeroed_bytes(std.mem.size_of<ZwpPrimaryOfferImpl>())
+    if raw == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<ZwpPrimaryOfferImpl>(raw).write(ZwpPrimaryOfferImpl {
+        receive: DataHostSymbols.primary_offer_receive(),
+        destroy: DataHostSymbols.release(),
+    })
+    raw
+}
+
+fn data_alloc_primary_manager_impl() -> u64 needs { WlHeap, DataHostSymbols, std.Unsafe } {
+    let raw = data_alloc_zeroed_bytes(std.mem.size_of<ZwpPrimaryManagerImpl>())
+    if raw == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<ZwpPrimaryManagerImpl>(raw).write(ZwpPrimaryManagerImpl {
+        create_source: DataHostSymbols.primary_manager_create_source(),
+        get_device: DataHostSymbols.primary_manager_get_device(),
+        destroy: DataHostSymbols.release(),
+    })
+    raw
+}
+
+fn data_alloc_ext_source_impl() -> u64 needs { WlHeap, DataHostSymbols, std.Unsafe } {
+    let raw = data_alloc_zeroed_bytes(std.mem.size_of<ExtDcSourceImpl>())
+    if raw == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<ExtDcSourceImpl>(raw).write(ExtDcSourceImpl {
+        offer: DataHostSymbols.ext_source_offer(),
+        destroy: DataHostSymbols.release(),
+    })
+    raw
+}
+
+fn data_alloc_ext_device_impl() -> u64 needs { WlHeap, DataHostSymbols, std.Unsafe } {
+    let raw = data_alloc_zeroed_bytes(std.mem.size_of<ExtDcDeviceImpl>())
+    if raw == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<ExtDcDeviceImpl>(raw).write(ExtDcDeviceImpl {
+        set_selection: DataHostSymbols.ext_device_set_selection(),
+        destroy: DataHostSymbols.release(),
+        set_primary_selection: DataHostSymbols.ext_device_set_primary(),
+    })
+    raw
+}
+
+fn data_alloc_ext_offer_impl() -> u64 needs { WlHeap, DataHostSymbols, std.Unsafe } {
+    let raw = data_alloc_zeroed_bytes(std.mem.size_of<ExtDcOfferImpl>())
+    if raw == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<ExtDcOfferImpl>(raw).write(ExtDcOfferImpl {
+        receive: DataHostSymbols.ext_offer_receive(),
+        destroy: DataHostSymbols.release(),
+    })
+    raw
+}
+
+fn data_alloc_ext_manager_impl() -> u64 needs { WlHeap, DataHostSymbols, std.Unsafe } {
+    let raw = data_alloc_zeroed_bytes(std.mem.size_of<ExtDcManagerImpl>())
+    if raw == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<ExtDcManagerImpl>(raw).write(ExtDcManagerImpl {
+        create_data_source: DataHostSymbols.ext_manager_create_source(),
+        get_data_device: DataHostSymbols.ext_manager_get_device(),
+        destroy: DataHostSymbols.release(),
+    })
+    raw
+}
+
+fn data_alloc_wlr_source_impl() -> u64 needs { WlHeap, DataHostSymbols, std.Unsafe } {
+    let raw = data_alloc_zeroed_bytes(std.mem.size_of<WlrDcSourceImpl>())
+    if raw == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<WlrDcSourceImpl>(raw).write(WlrDcSourceImpl {
+        offer: DataHostSymbols.wlr_source_offer(),
+        destroy: DataHostSymbols.release(),
+    })
+    raw
+}
+
+fn data_alloc_wlr_device_impl() -> u64 needs { WlHeap, DataHostSymbols, std.Unsafe } {
+    let raw = data_alloc_zeroed_bytes(std.mem.size_of<WlrDcDeviceImpl>())
+    if raw == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<WlrDcDeviceImpl>(raw).write(WlrDcDeviceImpl {
+        set_selection: DataHostSymbols.wlr_device_set_selection(),
+        destroy: DataHostSymbols.release(),
+        set_primary_selection: DataHostSymbols.wlr_device_set_primary(),
+    })
+    raw
+}
+
+fn data_alloc_wlr_offer_impl() -> u64 needs { WlHeap, DataHostSymbols, std.Unsafe } {
+    let raw = data_alloc_zeroed_bytes(std.mem.size_of<WlrDcOfferImpl>())
+    if raw == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<WlrDcOfferImpl>(raw).write(WlrDcOfferImpl {
+        receive: DataHostSymbols.wlr_offer_receive(),
+        destroy: DataHostSymbols.release(),
+    })
+    raw
+}
+
+fn data_alloc_wlr_manager_impl() -> u64 needs { WlHeap, DataHostSymbols, std.Unsafe } {
+    let raw = data_alloc_zeroed_bytes(std.mem.size_of<WlrDcManagerImpl>())
+    if raw == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<WlrDcManagerImpl>(raw).write(WlrDcManagerImpl {
+        create_data_source: DataHostSymbols.wlr_manager_create_source(),
+        get_data_device: DataHostSymbols.wlr_manager_get_device(),
+        destroy: DataHostSymbols.release(),
+    })
+    raw
+}
+
+fn data_tables_ensure() -> u64 needs {
+    WlHeap, BloodGlobals, DataHostSymbols, std.Unsafe,
+} {
+    let state_raw = data_state_ensure()
+    if state_raw == 0u64 { return 0u64 }
+    let state = data_state_load(state_raw)
+    if state.ready != 0u32 { return state_raw }
+    state.data_source_impl = data_alloc_data_source_impl()
+    if state.data_source_impl == 0u64 { data_state_free_tables(state); return 0u64 }
+    state.primary_source_impl = data_alloc_primary_source_impl()
+    if state.primary_source_impl == 0u64 { data_state_free_tables(state); return 0u64 }
+    state.ext_source_impl = data_alloc_ext_source_impl()
+    if state.ext_source_impl == 0u64 { data_state_free_tables(state); return 0u64 }
+    state.wlr_source_impl = data_alloc_wlr_source_impl()
+    if state.wlr_source_impl == 0u64 { data_state_free_tables(state); return 0u64 }
+    state.data_device_impl = data_alloc_data_device_impl()
+    if state.data_device_impl == 0u64 { data_state_free_tables(state); return 0u64 }
+    state.primary_device_impl = data_alloc_primary_device_impl()
+    if state.primary_device_impl == 0u64 { data_state_free_tables(state); return 0u64 }
+    state.ext_device_impl = data_alloc_ext_device_impl()
+    if state.ext_device_impl == 0u64 { data_state_free_tables(state); return 0u64 }
+    state.wlr_device_impl = data_alloc_wlr_device_impl()
+    if state.wlr_device_impl == 0u64 { data_state_free_tables(state); return 0u64 }
+    state.data_offer_impl = data_alloc_data_offer_impl()
+    if state.data_offer_impl == 0u64 { data_state_free_tables(state); return 0u64 }
+    state.primary_offer_impl = data_alloc_primary_offer_impl()
+    if state.primary_offer_impl == 0u64 { data_state_free_tables(state); return 0u64 }
+    state.ext_offer_impl = data_alloc_ext_offer_impl()
+    if state.ext_offer_impl == 0u64 { data_state_free_tables(state); return 0u64 }
+    state.wlr_offer_impl = data_alloc_wlr_offer_impl()
+    if state.wlr_offer_impl == 0u64 { data_state_free_tables(state); return 0u64 }
+    state.data_manager_impl = data_alloc_data_manager_impl()
+    if state.data_manager_impl == 0u64 { data_state_free_tables(state); return 0u64 }
+    state.primary_manager_impl = data_alloc_primary_manager_impl()
+    if state.primary_manager_impl == 0u64 { data_state_free_tables(state); return 0u64 }
+    state.ext_manager_impl = data_alloc_ext_manager_impl()
+    if state.ext_manager_impl == 0u64 { data_state_free_tables(state); return 0u64 }
+    state.wlr_manager_impl = data_alloc_wlr_manager_impl()
+    if state.wlr_manager_impl == 0u64 { data_state_free_tables(state); return 0u64 }
+    state.ready = 1u32
+    data_state_store(state_raw, state)
+    state_raw
+}
+
+// ---------------------------------------------------------------------------
+// Legacy host field helpers and callback hook dispatch
+// ---------------------------------------------------------------------------
+
+fn data_g_host() -> u64 needs { DataHostCHost } {
+    DataHostCHost.host_handle()
+}
+
+fn data_host_live(h: u64) -> bool needs { HostFieldAccessors } {
+    if h == 0u64 { return false }
+    hostfield_get_WmwlHost_open(h) != 0u64 &&
+        hostfield_get_WmwlHost_display(h) != 0u64
+}
+
+fn data_host_pointer_x(h: u64) -> f64 needs { HostFieldAccessors, std.Unsafe } {
+    let addr = hostfield_addr_WmwlHost_pointer_x(h)
+    std.ffi.MutPtr.from_raw<f64>(addr).read()
+}
+
+fn data_host_pointer_y(h: u64) -> f64 needs { HostFieldAccessors, std.Unsafe } {
+    let addr = hostfield_addr_WmwlHost_pointer_y(h)
+    std.ffi.MutPtr.from_raw<f64>(addr).read()
+}
+
+fn data_surface_id(s: u64) -> u32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlSurface_id(s).to_u32()
+}
+
+fn data_surface_sx(s: u64) -> i32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlSurface_sx(s).to_u32().to_i32()
+}
+
+fn data_surface_sy(s: u64) -> i32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlSurface_sy(s).to_u32().to_i32()
+}
+
+fn data_surface_resource(s: u64) -> u64 needs { HostFieldAccessors } {
+    hostfield_get_WmwlSurface_resource(s)
+}
+
+fn data_set_xwl_push(h: u64) needs { HostFieldAccessors, std.Unsafe } {
+    if h == 0u64 { return }
+    let xwl = hostfield_addr_WmwlHost_xwl(h)
+    if xwl == 0u64 { return }
+    let clip_ptr = std.ffi.MutPtr.from_raw<XwlClipboardState>(
+        hostfield_addr_Xwl_clip(xwl),
+    )
+    let clip = clip_ptr.read()
+    if clip.push_wayland == 0u32 {
+        clip.push_wayland = 1u32
+        clip_ptr.write(clip)
+    }
+}
+
+fn data_hook_mime_match(
+    offered_ptr: u64, offered_len: u64,
+    requested_ptr: u64, requested_len: u64,
+) -> i32 needs { BloodGlobals, DataHookIndirect, std.Unsafe } {
+    let raw = data_state_raw()
+    if raw != 0u64 {
+        let state = data_state_load(raw)
+        if state.hook_mime != 0u64 {
+            return DataHookIndirect.call_mime(
+                state.hook_mime, offered_ptr, offered_len,
+                requested_ptr, requested_len,
+            )
+        }
+    }
+    selection_mime_match_raw(offered_ptr, offered_len, requested_ptr, requested_len)
+}
+
+fn data_hook_owner_step(owner: u32, ev: u32, primary: u32) -> u64 needs {
+    BloodGlobals, DataHookIndirect, std.Unsafe,
+} {
+    let raw = data_state_raw()
+    if raw != 0u64 {
+        let state = data_state_load(raw)
+        if state.hook_owner != 0u64 {
+            return DataHookIndirect.call_owner(
+                state.hook_owner, owner, ev, primary,
+            )
+        }
+    }
+    wayland_selection_owner_step_code(owner, ev, primary)
+}
+
+fn data_hook_device_receives(primary: u32, kind: u32) -> u32 needs {
+    BloodGlobals, DataHookIndirect, std.Unsafe,
+} {
+    let raw = data_state_raw()
+    if raw != 0u64 {
+        let state = data_state_load(raw)
+        if state.hook_receives != 0u64 {
+            return DataHookIndirect.call_receives(
+                state.hook_receives, primary, kind,
+            )
+        }
+    }
+    if selection_device_receives(primary != 0u32, kind) { 1u32 } else { 0u32 }
+}
+
+fn data_hook_dnd_focus(current: u32, target: u32) -> u64 needs {
+    BloodGlobals, DataHookIndirect, std.Unsafe,
+} {
+    let raw = data_state_raw()
+    if raw != 0u64 {
+        let state = data_state_load(raw)
+        if state.hook_dnd_focus != 0u64 {
+            return DataHookIndirect.call_focus(
+                state.hook_dnd_focus, current, target,
+            )
+        }
+    }
+    let (next, acts) = dnd_focus_step(current, target)
+    next.to_u64() | (acts.to_u64() << 32u64)
+}
+
+fn data_hook_dnd_drop(has_target: u32, has_source: u32) -> u32 needs {
+    BloodGlobals, DataHookIndirect, std.Unsafe,
+} {
+    let raw = data_state_raw()
+    if raw != 0u64 {
+        let state = data_state_load(raw)
+        if state.hook_dnd_drop != 0u64 {
+            return DataHookIndirect.call_drop(
+                state.hook_dnd_drop, has_target, has_source,
+            )
+        }
+    }
+    dnd_drop_actions(has_target != 0u32, has_source != 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Raw libwayland resource helpers
+// ---------------------------------------------------------------------------
+
+fn data_resource_create_raw(
+    client_raw: u64, iface_raw: u64, version: i32, id: u32,
+) -> u64 needs { WlServerDirect } {
+    WlServerDirect.resource_create(
+        wire_client_of(client_raw), iface_raw, version, id,
+    )
+}
+
+fn data_resource_version_raw(raw: u64) -> i32 needs { WlServerDirect } {
+    WlServerDirect.resource_get_version(wire_resource_of(raw))
+}
+
+fn data_resource_client_raw(raw: u64) -> u64 needs { WlServerDirect } {
+    WlServerDirect.resource_get_client(wire_resource_of(raw))
+}
+
+fn data_resource_user_data_raw(raw: u64) -> u64 needs { WlServerDirect } {
+    WlServerDirect.resource_get_user_data(wire_resource_of(raw))
+}
+
+fn data_resource_set_impl_raw(
+    raw: u64, table: u64, user_data: u64, destroy: u64,
+) needs { WlServerDirect } {
+    if raw == 0u64 { return }
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(raw), table, user_data, destroy,
+    )
+}
+
+fn data_post_no_memory_raw(client_raw: u64) needs { WlServerDirect } {
+    if client_raw == 0u64 { return }
+    WlServerDirect.client_post_no_memory(wire_client_of(client_raw))
+}
+
+fn data_resource_destroy_raw(raw: u64) needs { WlServerDirect } {
+    if raw == 0u64 { return }
+    WlServerDirect.resource_destroy(wire_resource_of(raw))
+}
+
+fn data_resource_post_error_raw(
+    raw: u64, code: u32, message: std.ffi.CStr,
+) needs { WlServerDirect } {
+    if raw == 0u64 { return }
+    WlServerDirect.resource_post_error(wire_resource_of(raw), code, message)
+}
+
+// ---------------------------------------------------------------------------
+// Event posting helpers (all synchronous wire argument mirrors)
+// ---------------------------------------------------------------------------
+
+fn data_event_empty(res_raw: u64, opcode: u32) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    wl_event_empty(wire_resource_of(res_raw), opcode)
+}
+
+fn data_event_string(res_raw: u64, opcode: u32, ptr: u64) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    wl_event_string(wire_resource_of(res_raw), opcode, ptr)
+}
+
+fn data_event_uint(res_raw: u64, opcode: u32, value: u32) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    wl_event_uint(wire_resource_of(res_raw), opcode, value)
+}
+
+fn data_event_object(res_raw: u64, opcode: u32, object_raw: u64) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    wl_event_object(wire_resource_of(res_raw), opcode, object_raw)
+}
+
+fn data_event_string_fd(
+    res_raw: u64, opcode: u32, str_ptr: u64, fd: i32,
+) needs { WlServerDirect, std.Unsafe } {
+    if res_raw == 0u64 { return }
+    wl_event_string_int(
+        wire_resource_of(res_raw), opcode, str_ptr, fd,
+    )
+}
+
+fn data_event_enter(
+    res_raw: u64, serial: u32, surface_raw: u64,
+    x: i32, y: i32, offer_raw: u64,
+) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    let args: [WlArgumentWord; 5] = [
+        data_word_u32(serial),
+        host_word_u64(surface_raw),
+        host_word_i32(x),
+        host_word_i32(y),
+        host_word_u64(offer_raw),
+    ]
+    WlServerDirect.resource_post_event_words(
+        wire_resource_of(res_raw), DATA_WL_DATA_DEVICE_EV_ENTER, args,
+    )
+}
+
+fn data_event_motion(
+    res_raw: u64, time: u32, x: i32, y: i32,
+) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    let args: [WlArgumentWord; 3] = [
+        data_word_u32(time),
+        host_word_i32(x),
+        host_word_i32(y),
+    ]
+    WlServerDirect.resource_post_event_words(
+        wire_resource_of(res_raw), DATA_WL_DATA_DEVICE_EV_MOTION, args,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Register, teardown and C ABI exports
+// ---------------------------------------------------------------------------
+
+fn data_control_register_impl(h: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let state_raw = data_tables_ensure()
+    if state_raw == 0u64 { return }
+    let state = data_state_load(state_raw)
+    state.host = h
+    state.display = hostfield_get_WmwlHost_display(h)
+    data_state_store(state_raw, state)
+    let display = state.display
+    if display == 0u64 { return }
+    let ext_iface = WlServerDirect.ext_data_control_manager_v1_interface().raw()
+    let _ = WlServerDirect.global_create(
+        display, ext_iface, 1i32, h,
+        DataHostSymbols.ext_control_bind().raw(),
+    )
+    let wlr_iface = WlServerDirect.zwlr_data_control_manager_v1_interface().raw()
+    let _ = WlServerDirect.global_create(
+        display, wlr_iface, 2i32, h,
+        DataHostSymbols.wlr_control_bind().raw(),
+    )
+}
+
+fn data_free_source_list(head: u64) needs {
+    WlServerDirect, WlHeap, std.Unsafe,
+} {
+    if head == 0u64 { return }
+    let cur_link = data_list_head_link(head)
+    while cur_link != head && cur_link != 0u64 {
+        let next_link = data_list_next_link(cur_link)
+        let src_raw = data_record_from_link(cur_link)
+        let src = data_source_load(src_raw)
+        let i: i32 = 0i32
+        while i < src.mime_count {
+            let mime_ptr = data_read_u64(src.mimes, i.to_u64())
+            if mime_ptr != 0u64 { data_free_raw(mime_ptr) }
+            i += 1i32
+        }
+        if src.mimes != 0u64 { data_free_raw(src.mimes) }
+        data_list_remove_record(src_raw)
+        data_free_raw(src_raw)
+        cur_link = next_link
+    }
+}
+
+fn data_free_record_list(head: u64) needs { WlServerDirect, WlHeap, std.Unsafe } {
+    if head == 0u64 { return }
+    let cur_link = data_list_head_link(head)
+    while cur_link != head && cur_link != 0u64 {
+        let next_link = data_list_next_link(cur_link)
+        let rec_raw = data_record_from_link(cur_link)
+        data_list_remove_record(rec_raw)
+        data_free_raw(rec_raw)
+        cur_link = next_link
+    }
+}
+
+fn data_teardown_impl(h: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+    DataHostLibc, DataHostSymbols, std.Unsafe,
+} {
+    let state_raw = data_state_raw()
+    if state_raw == 0u64 { return }
+    let state = data_state_load(state_raw)
+    let host = if h != 0u64 { h } else { state.host }
+    if host != 0u64 {
+        data_free_source_list(hostfield_addr_WmwlHost_data_sources(host))
+        data_free_source_list(hostfield_addr_WmwlHost_primary_sources(host))
+        data_free_record_list(hostfield_addr_WmwlHost_data_devices(host))
+        data_free_record_list(hostfield_addr_WmwlHost_primary_devices(host))
+        data_free_record_list(hostfield_addr_WmwlHost_offers(host))
+        data_wm_selection_clear_impl(host)
+    }
+    data_state_free_tables(state)
+    data_free_raw(state_raw)
+    blood_slot_write(BLOOD_SLOT_DATA, 0u64)
+}
+
+@c_fn("data_host_teardown")
+pub fn data_host_teardown(h: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+        DataHostLibc, DataHostSymbols, std.Unsafe,
+    } {
+        data_teardown_impl(h)
+    }
+}
+
+@c_fn("data_control_register")
+pub fn data_control_register_host(h: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+        DataHostLibc, DataHostSymbols, std.Unsafe,
+    } {
+        data_control_register_impl(h)
+    }
+}
+
+@c_fn("data_device_manager_bind")
+pub fn data_device_manager_bind_host(
+    client: WireClient, _data: u64, version: u32, id: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+        DataHostLibc, DataHostSymbols, std.Unsafe,
+    } {
+        let state_raw = data_tables_ensure()
+        if state_raw == 0u64 {
+            data_post_no_memory_raw(wire_client_identity(client))
+            return
+        }
+        let iface = WlServerDirect.wl_data_device_manager_interface().raw()
+        let r_raw = data_resource_create_raw(
+            wire_client_identity(client), iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            data_post_no_memory_raw(wire_client_identity(client))
+            return
+        }
+        let state = data_state_load(state_raw)
+        data_resource_set_impl_raw(r_raw, state.data_manager_impl, 0u64, 0u64)
+    }
+}
+
+@c_fn("primary_manager_bind")
+pub fn primary_manager_bind_host(
+    client: WireClient, _data: u64, version: u32, id: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+        DataHostLibc, DataHostSymbols, std.Unsafe,
+    } {
+        let state_raw = data_tables_ensure()
+        if state_raw == 0u64 {
+            data_post_no_memory_raw(wire_client_identity(client))
+            return
+        }
+        let iface =
+            WlServerDirect.zwp_primary_selection_device_manager_v1_interface().raw()
+        let r_raw = data_resource_create_raw(
+            wire_client_identity(client), iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            data_post_no_memory_raw(wire_client_identity(client))
+            return
+        }
+        let state = data_state_load(state_raw)
+        data_resource_set_impl_raw(
+            r_raw, state.primary_manager_impl, 0u64, 0u64,
+        )
+    }
+}
+
+@c_fn("wmwl_ext_data_control_bind")
+pub fn ext_data_control_bind_host(
+    client: WireClient, data: u64, version: u32, id: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+        DataHostLibc, DataHostSymbols, std.Unsafe,
+    } {
+        let state_raw = data_tables_ensure()
+        if state_raw == 0u64 {
+            data_post_no_memory_raw(wire_client_identity(client))
+            return
+        }
+        let iface = WlServerDirect.ext_data_control_manager_v1_interface().raw()
+        let r_raw = data_resource_create_raw(
+            wire_client_identity(client), iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            data_post_no_memory_raw(wire_client_identity(client))
+            return
+        }
+        let state = data_state_load(state_raw)
+        data_resource_set_impl_raw(r_raw, state.ext_manager_impl, data, 0u64)
+    }
+}
+
+@c_fn("wmwl_wlr_data_control_bind")
+pub fn wlr_data_control_bind_host(
+    client: WireClient, data: u64, version: u32, id: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+        DataHostLibc, DataHostSymbols, std.Unsafe,
+    } {
+        let state_raw = data_tables_ensure()
+        if state_raw == 0u64 {
+            data_post_no_memory_raw(wire_client_identity(client))
+            return
+        }
+        let iface = WlServerDirect.zwlr_data_control_manager_v1_interface().raw()
+        let r_raw = data_resource_create_raw(
+            wire_client_identity(client), iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            data_post_no_memory_raw(wire_client_identity(client))
+            return
+        }
+        let state = data_state_load(state_raw)
+        data_resource_set_impl_raw(r_raw, state.wlr_manager_impl, data, 0u64)
+    }
+}

@@ -1,0 +1,697 @@
+namespace instantwm
+
+// Pure Wayland compatibility-protocol policy: workspaces, decorations, cursors, fractional scale, activation, text input, session lock, popup grabs, modifier masks, capture/output/buffer helpers and MIME matching.
+
+// ---------------------------------------------------------------------------
+// Extra protocol policy (pure)
+// ---------------------------------------------------------------------------
+//
+// Mirrors of the small decisions the C host (wayland_*.c) makes for the compatibility
+// globals (xdg-decoration, xdg-activation, cursor-shape, fractional-scale,
+// text-input-v3, xdg-toplevel-icon). The Rust original gets these behaviours
+// from Smithay delegates (see src/backend/wayland/compositor/state.rs).
+
+/// ext-workspace-v1 state bits (mirrors ext-workspace-v1 XML and
+/// wmwl_test_workspace_state_bits in wayland_policy_tests.c).
+pub const WORKSPACE_STATE_ACTIVE: u32 = 1
+pub const WORKSPACE_STATE_URGENT: u32 = 2
+pub const WORKSPACE_STATE_HIDDEN: u32 = 4
+pub const WORKSPACE_GROUP_CAP_CREATE: u32 = 1
+pub const WORKSPACE_CAP_ACTIVATE: u32 = 1
+pub const WORKSPACE_CAP_DEACTIVATE: u32 = 2
+pub const WORKSPACE_CAP_REMOVE: u32 = 4
+/// Default workspace count (matches TagsCfg.default and the host's
+/// WM_WORKSPACES_DEFAULT): one workspace per instantWM tag.
+pub const WORKSPACE_DEFAULT_COUNT: u32 = 20
+
+/// State bits for workspace `index` from instantWM-style tag masks.
+/// `active_mask`/`urgent_mask` use the same bit layout as TagMask (bit i =
+/// tag i+1 / workspace index i). Mirrors the host's state computation.
+pub fn workspace_state_bits(active_mask: u32, urgent_mask: u32, index: u32) -> u32 {
+    if index >= 32u32 { return 0u32 }
+    let bit: u32 = 1u32 << index
+    let out: u32 = 0u32
+    if active_mask & bit != 0u32 { out = out | WORKSPACE_STATE_ACTIVE }
+    if urgent_mask & bit != 0u32 { out = out | WORKSPACE_STATE_URGENT }
+    out
+}
+
+/// Human name for a default tag-backed workspace (1-based number).
+pub fn workspace_default_name(index: u32) -> str {
+    "${index + 1u32}"
+}
+
+/// ext-workspace activation maps a workspace index directly to the EWMH
+/// desktop index for the single nested output (monitor 0).
+pub fn workspace_desktop_index(index: u32) -> u32 { index }
+
+/// Build the ext-workspace snapshot from the live WM tags. The nested host's
+/// single workspace group follows the selected monitor's tag template:
+/// active bits come from `Monitor.selected_tags`, urgent bits from the tags of
+/// urgent clients (scratchpad bit stripped, like the bar), and names use the
+/// tag display label (configured name or icon when icons are shown).
+pub fn workspace_snapshot(s: CoreState) -> WorkspaceSnapshot {
+    let cfg_count = if s.config.tags.count == 0u32 { 1u32 }
+        else if s.config.tags.count > 21u32 { 21u32 }
+        else { s.config.tags.count }
+    let names: Vec<str> = []
+    let active: u32 = 1u32
+    let urgent: u32 = 0u32
+    let count: u32 = cfg_count
+    match Model.monitor_index(s.model, s.model.selected_mon) {
+        .Some(mi) => match s.model.monitors.get_view(mi) {
+            .Some(m) => {
+                let tag_len = m.tags.len().to_u32()
+                if tag_len > 0u32 {
+                    count = if tag_len > 21u32 { 21u32 } else { tag_len }
+                }
+                let mask = tag_all(count)
+                let ti: u32 = 0u32
+                while ti < count {
+                    let label = match m.tags.get_view(ti.to_u64()) {
+                        .Some(t) => {
+                            let d = Tag.display_label(t, s.config.tags.show_icons)
+                            if d.is_empty() { workspace_default_name(ti) } else { d }
+                        },
+                        .None => workspace_default_name(ti),
+                    }
+                    names.push(label)
+                    ti += 1u32
+                }
+                active = Monitor.selected_tags(m) & mask
+                if active == 0u32 { active = 1u32 }
+                for c in m.clients.view_of() {
+                    if c.is_urgent {
+                        urgent |= tag_without_scratchpad(c.tags)
+                    }
+                }
+                urgent &= mask
+            },
+            .None => {
+                let ti: u32 = 0u32
+                while ti < count {
+                    names.push(workspace_default_name(ti))
+                    ti += 1u32
+                }
+            },
+        },
+        .None => {
+            let ti: u32 = 0u32
+            while ti < count {
+                names.push(workspace_default_name(ti))
+                ti += 1u32
+            }
+        },
+    }
+    WorkspaceSnapshot {
+        count,
+        active_mask: active,
+        urgent_mask: urgent,
+        names,
+    }
+}
+
+/// Content hash of the count/mask half of a workspace snapshot (names have
+/// their own hash so a rename need not re-send every state event).
+pub fn workspace_state_hash(snapshot: WorkspaceSnapshot) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    h = fnv1a_step(h, snapshot.count.to_u64())
+    h = fnv1a_step(h, snapshot.active_mask.to_u64())
+    h = fnv1a_step(h, snapshot.urgent_mask.to_u64())
+    h
+}
+
+/// Content hash of the workspace name list.
+pub fn workspace_names_hash(names: Vec<str>) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    for n in names.view_of() { h = fnv1a_text(h, n.clone()) }
+    h = fnv1a_step(h, names.len())
+    h
+}
+
+/// An xdg_toplevel_icon_v1 with neither a name nor any pixel buffer resets
+/// the toplevel icon (mirrors wmwl_test_icon_is_empty).
+pub fn icon_is_empty(has_name: bool, buffer_count: u32) -> bool {
+    !has_name && buffer_count == 0u32
+}
+
+/// zxdg_toplevel_decoration_v1 modes.
+pub const XDG_DECORATION_MODE_CLIENT_SIDE: u32 = 1
+pub const XDG_DECORATION_MODE_SERVER_SIDE: u32 = 2
+
+/// The decoration mode we answer with: instantWM draws its own borders and
+/// has no server-side decorations, so it always negotiates client-side.
+pub fn decoration_negotiated_mode(client_requested: u32) -> u32 {
+    let _ = client_requested
+    XDG_DECORATION_MODE_CLIENT_SIDE
+}
+
+/// wp_cursor_shape_device_v1 shape -> host cursor shape. The host fallback
+/// vocabulary matches the WM's CURSOR_* values: 0 arrow, 1 crosshair, 2 move,
+/// 3 hand, 4 vertical double arrows, 5 horizontal double arrows, 6 grabbing,
+/// 7..14 the eight directional resize shapes (N, S, E, W, NW, NE, SE, SW).
+/// Mirrors cursor_shape_host in old wayland_extra.c; a native test cross-checks
+/// both over the whole enum range.
+pub fn cursor_shape_to_host(shape: u32) -> u32 {
+    match shape {
+        // text, vertical-text, cell, crosshair
+        9u32 | 10u32 | 7u32 | 8u32 => 1u32,
+        // move, grab, grabbing, all-scroll, all-resize
+        13u32 | 16u32 | 17u32 | 32u32 | 36u32 => 2u32,
+        4u32 => 3u32, // pointer
+        // n, s, ns, row resizes
+        19u32 => 7u32, // CURSOR_RESIZE_N
+        22u32 => 8u32, // CURSOR_RESIZE_S
+        27u32 | 31u32 => 4u32,
+        // e, w, ew, col resizes
+        18u32 => 9u32, // CURSOR_RESIZE_E
+        25u32 => 10u32, // CURSOR_RESIZE_W
+        26u32 | 30u32 => 5u32,
+        // corners and diagonal resizes
+        20u32 => 12u32, // CURSOR_RESIZE_NE
+        21u32 => 11u32, // CURSOR_RESIZE_NW
+        23u32 => 13u32, // CURSOR_RESIZE_SE
+        24u32 => 14u32, // CURSOR_RESIZE_SW
+        28u32 => 12u32, // nesw-resize -> NE corner
+        29u32 => 11u32, // nwse-resize -> NW corner
+        _ => 0u32,
+    }
+}
+
+// Semantic cursor kinds: one per distinct icon, used to pick an xcursor name
+// from the user's theme. Mirror WCUR_* / cursor_kind_host in old wayland_extra.c.
+pub const WCUR_DEFAULT: u32 = 0
+pub const WCUR_TEXT: u32 = 1
+pub const WCUR_CROSSHAIR: u32 = 2
+pub const WCUR_MOVE: u32 = 3
+pub const WCUR_GRAB: u32 = 4
+pub const WCUR_GRABBING: u32 = 5
+pub const WCUR_POINTER: u32 = 6
+pub const WCUR_NS: u32 = 7
+pub const WCUR_EW: u32 = 8
+pub const WCUR_NWSE: u32 = 9
+pub const WCUR_NESW: u32 = 10
+pub const WCUR_N: u32 = 11
+pub const WCUR_S: u32 = 12
+pub const WCUR_E: u32 = 13
+pub const WCUR_W: u32 = 14
+pub const WCUR_NE: u32 = 15
+pub const WCUR_NW: u32 = 16
+pub const WCUR_SE: u32 = 17
+pub const WCUR_SW: u32 = 18
+pub const WCUR_WAIT: u32 = 19
+pub const WCUR_PROGRESS: u32 = 20
+pub const WCUR_HELP: u32 = 21
+pub const WCUR_CONTEXT: u32 = 22
+pub const WCUR_NOT_ALLOWED: u32 = 23
+pub const WCUR_ZOOM_IN: u32 = 24
+pub const WCUR_ZOOM_OUT: u32 = 25
+pub const WCUR_COPY: u32 = 26
+pub const WCUR_ALIAS: u32 = 27
+pub const WCUR_DND_ASK: u32 = 28
+pub const WCUR_COUNT: u32 = 29
+
+/// wp_cursor_shape_device_v1 shape -> semantic cursor kind. Mirrors
+/// cursor_kind_host in old wayland_extra.c; a native test compares both.
+pub fn cursor_kind(shape: u32) -> u32 {
+    match shape {
+        9u32 | 10u32 => WCUR_TEXT,
+        7u32 | 8u32 => WCUR_CROSSHAIR,
+        13u32 | 32u32 => WCUR_MOVE,
+        16u32 => WCUR_GRAB,
+        17u32 => WCUR_GRABBING,
+        4u32 => WCUR_POINTER,
+        19u32 => WCUR_N,
+        22u32 => WCUR_S,
+        18u32 => WCUR_E,
+        25u32 => WCUR_W,
+        20u32 => WCUR_NE,
+        21u32 => WCUR_NW,
+        23u32 => WCUR_SE,
+        24u32 => WCUR_SW,
+        27u32 | 31u32 => WCUR_NS,
+        26u32 | 30u32 => WCUR_EW,
+        29u32 => WCUR_NWSE,
+        28u32 => WCUR_NESW,
+        36u32 => WCUR_NWSE, // all-resize
+        6u32 => WCUR_WAIT,
+        5u32 => WCUR_PROGRESS,
+        3u32 => WCUR_HELP,
+        2u32 => WCUR_CONTEXT,
+        14u32 | 15u32 => WCUR_NOT_ALLOWED,
+        33u32 => WCUR_ZOOM_IN,
+        34u32 => WCUR_ZOOM_OUT,
+        12u32 => WCUR_COPY,
+        11u32 => WCUR_ALIAS,
+        35u32 => WCUR_DND_ASK,
+        _ => WCUR_DEFAULT,
+    }
+}
+
+/// Primary xcursor name for a kind (the host tries fallbacks after it).
+pub fn cursor_kind_name(kind: u32) -> str {
+    match kind {
+        WCUR_TEXT => "text",
+        WCUR_CROSSHAIR => "crosshair",
+        WCUR_MOVE => "move",
+        WCUR_GRAB => "grab",
+        WCUR_GRABBING => "grabbing",
+        WCUR_POINTER => "pointer",
+        WCUR_NS => "ns-resize",
+        WCUR_EW => "ew-resize",
+        WCUR_NWSE => "nwse-resize",
+        WCUR_NESW => "nesw-resize",
+        WCUR_N => "n-resize",
+        WCUR_S => "s-resize",
+        WCUR_E => "e-resize",
+        WCUR_W => "w-resize",
+        WCUR_NE => "ne-resize",
+        WCUR_NW => "nw-resize",
+        WCUR_SE => "se-resize",
+        WCUR_SW => "sw-resize",
+        WCUR_WAIT => "wait",
+        WCUR_PROGRESS => "progress",
+        WCUR_HELP => "help",
+        WCUR_CONTEXT => "context-menu",
+        WCUR_NOT_ALLOWED => "not-allowed",
+        WCUR_ZOOM_IN => "zoom-in",
+        WCUR_ZOOM_OUT => "zoom-out",
+        WCUR_COPY => "copy",
+        WCUR_ALIAS => "alias",
+        WCUR_DND_ASK => "dnd-ask",
+        _ => "left_ptr",
+    }
+}
+
+/// xcursor names per kind, best first (themes disagree: Adwaita uses CSS-ish
+/// names, older themes the X11 arrow names). "" means no further fallback.
+pub fn cursor_kind_aliases(kind: u32) -> [str; 3] {
+    match kind {
+        WCUR_TEXT => ["text", "xterm", "left_ptr"],
+        WCUR_CROSSHAIR => ["crosshair", "cross", "left_ptr"],
+        WCUR_MOVE => ["move", "fleur", "all-scroll"],
+        WCUR_GRAB => ["grab", "openhand", "hand1"],
+        WCUR_GRABBING => ["grabbing", "closedhand", "hand2"],
+        WCUR_POINTER => ["pointer", "hand2", "hand1"],
+        WCUR_NS => ["ns-resize", "sb_v_double_arrow", "row-resize"],
+        WCUR_EW => ["ew-resize", "sb_h_double_arrow", "col-resize"],
+        WCUR_NWSE => ["nwse-resize", "fd_double_arrow", "size_fdiag"],
+        WCUR_NESW => ["nesw-resize", "bd_double_arrow", "size_bdiag"],
+        WCUR_N => ["n-resize", "top_side", ""],
+        WCUR_S => ["s-resize", "bottom_side", ""],
+        WCUR_E => ["e-resize", "right_side", ""],
+        WCUR_W => ["w-resize", "left_side", ""],
+        WCUR_NE => ["ne-resize", "top_right_corner", ""],
+        WCUR_NW => ["nw-resize", "top_left_corner", ""],
+        WCUR_SE => ["se-resize", "bottom_right_corner", ""],
+        WCUR_SW => ["sw-resize", "bottom_left_corner", ""],
+        WCUR_WAIT => ["wait", "watch", ""],
+        WCUR_PROGRESS => ["progress", "left_ptr_watch", ""],
+        WCUR_HELP => ["help", "question_arrow", ""],
+        WCUR_CONTEXT => ["context-menu", "left_ptr", ""],
+        WCUR_NOT_ALLOWED => ["not-allowed", "crossed_circle", ""],
+        WCUR_ZOOM_IN => ["zoom-in", "left_ptr", ""],
+        WCUR_ZOOM_OUT => ["zoom-out", "left_ptr", ""],
+        WCUR_COPY => ["copy", "left_ptr", ""],
+        WCUR_ALIAS => ["alias", "left_ptr", ""],
+        WCUR_DND_ASK => ["dnd-ask", "copy", "left_ptr"],
+        _ => ["left_ptr", "default", "arrow"],
+    }
+}
+
+/// The WM's own cursor constants (CURSOR_* in backend.blood, 0..14) -> semantic
+/// kind. Mirrors the array old wayland_hostwin.c used to hold.
+pub fn cursor_kind_builtin(shape: u32) -> u32 {
+    match shape {
+        CURSOR_CROSSHAIR => WCUR_CROSSHAIR,
+        CURSOR_FLEUR => WCUR_MOVE,
+        CURSOR_HAND1 => WCUR_POINTER,
+        CURSOR_SB_V => WCUR_NS,
+        CURSOR_SB_H => WCUR_EW,
+        CURSOR_GRABBING => WCUR_GRABBING,
+        CURSOR_RESIZE_N => WCUR_N,
+        CURSOR_RESIZE_S => WCUR_S,
+        CURSOR_RESIZE_E => WCUR_E,
+        CURSOR_RESIZE_W => WCUR_W,
+        CURSOR_RESIZE_NW => WCUR_NW,
+        CURSOR_RESIZE_NE => WCUR_NE,
+        CURSOR_RESIZE_SE => WCUR_SE,
+        CURSOR_RESIZE_SW => WCUR_SW,
+        _ => WCUR_DEFAULT,
+    }
+}
+
+/// C entries (old wayland_extra.c / old wayland_hostwin.c): the cursor tables above
+/// are the only ones; the host asks with a raw shape or kind.
+@c_fn("wmwl_cursor_shape")
+pub fn cursor_shape_host(shape: u32) -> u32 {
+    cursor_shape_to_host(shape)
+}
+
+@c_fn("wmwl_cursor_kind")
+pub fn cursor_kind_host(shape: u32) -> u32 {
+    cursor_kind(shape)
+}
+
+@c_fn("wmwl_cursor_kind_builtin")
+pub fn cursor_kind_builtin_host(shape: u32) -> u32 {
+    cursor_kind_builtin(shape)
+}
+
+/// C entry (old wayland_hostwin.c): the i-th xcursor name for a kind copied into
+/// `out`; the length written, or 0 when there is no such fallback.
+@c_fn("wmwl_cursor_name")
+pub fn cursor_name_host(kind: u32, index: u32, mut out: [u8]) -> i32 {
+    if index >= 3u32 { return 0i32 }
+    let name = cursor_kind_aliases(kind)[index.to_u64()]
+    if name == "" { return 0i32 }
+    let bytes = std.bytes.of_str(name)
+    let n = if bytes.len() < out.len() { bytes.len() } else { out.len() }
+    let i: u64 = 0
+    while i < n {
+        out[i] = bytes[i]
+        i += 1
+    }
+    n.to_i32()
+}
+
+/// wp_fractional_scale_v1.preferred_scale: the output scale in 120ths.
+pub fn fractional_scale_value(output_scale: i32) -> i32 {
+    let s = if output_scale > 0i32 { output_scale.to_i64() } else { 1i64 }
+    clamp_i64_to_i32(s * 120i64)
+}
+
+/// C entry point (old wayland_extra.c) for the fractional-scale sends: the host
+/// reports its raw output scale and Blood owns the 120ths conversion.
+@c_fn("wmwl_fractional_scale")
+pub fn fractional_scale_host(output_scale: i32) -> i32 {
+    fractional_scale_value(output_scale)
+}
+
+// xdg-activation token lifecycle: a token is committed once, may be
+// activated once, and is dropped on destroy.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum ActivationState { Idle, Committed, Activated }
+@derive(std.Eq, std.Show, std.Copy)
+pub enum ActivationEvent { Commit, Activate, Destroy }
+@derive(std.Eq, std.Show, std.Copy)
+pub enum ActivationAction { SendToken, FocusSurface, Nothing }
+
+pub fn activation_step(state: ActivationState, ev: ActivationEvent) -> (ActivationState, ActivationAction) {
+    match ev {
+        .Commit => match state {
+            .Idle => (ActivationState.Committed, ActivationAction.SendToken),
+            _ => (state, ActivationAction.Nothing),
+        },
+        .Activate => match state {
+            .Committed => (ActivationState.Activated, ActivationAction.FocusSurface),
+            _ => (state, ActivationAction.Nothing),
+        },
+        .Destroy => (ActivationState.Idle, ActivationAction.Nothing),
+    }
+}
+
+// text-input-v3 stub lifecycle: enable/disable/commit decide whether the
+// host answers with enter+done or leave+done.
+pub const TEXT_INPUT_ENABLE: u32 = 0
+pub const TEXT_INPUT_DISABLE: u32 = 1
+pub const TEXT_INPUT_COMMIT: u32 = 2
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum TextInputAction { Nothing, SendEnterDone, SendLeaveDone }
+
+pub fn text_input_step(enabled: bool, ev: u32) -> (bool, TextInputAction) {
+    if ev == TEXT_INPUT_ENABLE { return (true, TextInputAction.Nothing) }
+    if ev == TEXT_INPUT_DISABLE {
+        if enabled { return (false, TextInputAction.SendLeaveDone) }
+        return (false, TextInputAction.Nothing)
+    }
+    if ev == TEXT_INPUT_COMMIT && enabled { return (true, TextInputAction.SendEnterDone) }
+    (enabled, TextInputAction.Nothing)
+}
+
+// ---------------------------------------------------------------------------
+// Session lock focus policy (pure)
+// ---------------------------------------------------------------------------
+//
+// While a session lock is active, only a lock surface may hold keyboard
+// focus: the locked client owns the session keyboard, and with no lock
+// surface yet the seat must focus no client at all rather than leak keys into
+// the locked session (the Rust original's `locked_keyboard_focus`).
+
+/// The surface the keyboard may focus: the requested surface when unlocked,
+/// the current lock surface (if any) while locked, else none.
+pub fn lock_keyboard_target(locked: bool, lock_surface: u32, requested: u32) -> u32 {
+    if locked { lock_surface } else { requested }
+}
+
+/// Whether a focus request may reach the seat at all. A lock client's request
+/// is only valid for its own lock surface.
+pub fn lock_focus_allowed(locked: bool, lock_surface: u32, requested: u32) -> bool {
+    if !locked { return true }
+    lock_surface != 0u32 && requested == lock_surface
+}
+
+/// C entry point (old wayland_desktop.c): the host reports whether a lock is
+/// active and the first usable lock surface; Blood decides the focus target.
+@c_fn("wmwl_lock_focus")
+pub fn lock_focus_host(locked: u32, lock_surface: u32, requested: u32) -> u32 {
+    lock_keyboard_target(locked != 0u32, lock_surface, requested)
+}
+
+// ---------------------------------------------------------------------------
+// Popup grab tree membership (pure)
+// ---------------------------------------------------------------------------
+
+/// One surface in the popup-parent table reported by the host. `parent` and
+/// `popup_parent` are 1-based indices into the node list (0 = none).
+@repr(C) @derive(Copy)
+pub struct WmwlPopupNode {
+    pub id: u32,
+    pub role: u32,
+    pub parent: u32,
+    pub popup_parent: u32,
+}
+
+pub fn WmwlPopupNode.zero() -> WmwlPopupNode {
+    WmwlPopupNode { id: 0u32, role: 0u32, parent: 0u32, popup_parent: 0u32 }
+}
+
+/// The root of the popup chain starting at 1-based `target`: follow
+/// popup_parent links while they exist (popup_root in old wayland_xdg.c).
+pub fn popup_root_index(target: u32, nodes: [WmwlPopupNode]) -> u32 {
+    if target == 0u32 || target > nodes.len().to_u32() { return 0u32 }
+    let cur = target
+    let steps: u64 = 0u64
+    while cur != 0u32 && steps <= nodes.len() {
+        if cur > nodes.len().to_u32() { return 0u32 }
+        let node = nodes[(cur - 1u32).to_u64()]
+        let p = node.popup_parent
+        if p == 0u32 { return cur }
+        cur = p
+        steps += 1u64
+    }
+    cur
+}
+
+/// Is the 1-based `target` inside the grab tree rooted at 1-based `grab`?
+/// A zero grab means no grab (everything is inside); otherwise walk from
+/// target through subsurfaces (surface parent) and popups (popup_parent)
+/// until the grab node is reached. Mirrors popup_within_grab in
+/// old wayland_xdg.c / popup_member_ref there.
+pub fn popup_grab_member(grab: u32, target: u32, nodes: [WmwlPopupNode]) -> bool {
+    if grab == 0u32 { return true }
+    let cur = target
+    let steps: u64 = 0u64
+    while cur != 0u32 && steps <= nodes.len() {
+        if cur == grab { return true }
+        if nodes.len() == 0u64 || cur > nodes.len().to_u32() { return false }
+        let node = nodes[(cur - 1u32).to_u64()]
+        cur = if node.role == WM_ROLE_SUBSURFACE { node.parent } else { node.popup_parent }
+        steps += 1u64
+    }
+    false
+}
+
+/// C entry point (old wayland_xdg.c): the host reports the surface-parent table
+/// and the grab/target indices; Blood decides membership.
+@c_fn("wmwl_popup_within_grab")
+pub fn popup_within_grab_host(grab: u32, target: u32, nodes: [WmwlPopupNode]) -> u32 {
+    if popup_grab_member(grab, target, nodes) { 1u32 } else { 0u32 }
+}
+
+// ---------------------------------------------------------------------------
+// xkb modifier state -> X11 modifier mask (pure)
+// ---------------------------------------------------------------------------
+
+/// xkb effective modifier booleans -> X11 modifier mask bits (shift=1,
+/// caps=2, ctrl=4, mod1=8, mod2=16, mod3=32, mod4=64, mod5=128). The host
+/// strips NumLock from Mod2 before reporting, as documented in old wayland_input.c.
+pub fn x11_mods_mask(shift: bool, caps: bool, ctrl: bool, mod1: bool,
+                     mod2: bool, mod3: bool, mod4: bool, mod5: bool) -> u16 {
+    let m: u16 = 0u16
+    if shift { m |= 1u16 }
+    if caps { m |= 2u16 }
+    if ctrl { m |= 4u16 }
+    if mod1 { m |= 8u16 }
+    if mod2 { m |= 16u16 }
+    if mod3 { m |= 32u16 }
+    if mod4 { m |= 64u16 }
+    if mod5 { m |= 128u16 }
+    m
+}
+
+/// C entry point (old wayland_input.c): eight raw modifier booleans -> mask.
+@c_fn("wmwl_mods_mask")
+pub fn mods_mask_host(shift: u32, caps: u32, ctrl: u32, mod1: u32,
+                      mod2: u32, mod3: u32, mod4: u32, mod5: u32) -> u32 {
+    x11_mods_mask(shift != 0u32, caps != 0u32, ctrl != 0u32, mod1 != 0u32,
+                  mod2 != 0u32, mod3 != 0u32, mod4 != 0u32, mod5 != 0u32).to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Capture buffer layout (pure)
+// ---------------------------------------------------------------------------
+
+/// Byte stride of a wl_shm RGBA/ARGB capture buffer (4 bytes per pixel).
+pub fn capture_stride(width: i32) -> i32 { width * 4i32 }
+
+/// Offset of a destination row in a top-down shm buffer. GL rows are
+/// bottom-up, so `gl_row` is flipped when `y_invert` is requested (the
+/// wlr-screencopy Y_INVERT flag means the opposite: the client wants
+/// top-down, which is what we produce, so the flag is only reported, never
+/// needed).
+pub fn capture_row_offset(gl_row: i32, height: i32, stride: i32, y_invert: bool) -> u64 {
+    let row = if y_invert { gl_row } else { height - 1i32 - gl_row }
+    if row < 0i32 || row >= height { return 0u64 }
+    (row.to_i64() * stride.to_i64()).to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// Output scale (pure)
+// ---------------------------------------------------------------------------
+
+/// Clamp a scale factor to the protocol's valid range (>= 1).
+/// Logical surface coordinate -> buffer coordinate.
+pub fn wl_scale_len(v: i32, scale: i32) -> i32 { v * max_i32(scale, 1i32) }
+
+/// Buffer coordinate -> logical surface coordinate (rounds down, like the
+/// compositor's surface extents).
+pub fn wl_unscale_len(v: i32, scale: i32) -> i32 { v / max_i32(scale, 1i32) }
+
+pub fn wl_scale_rect(r: Rect, scale: i32) -> Rect {
+    Rect { x: wl_scale_len(r.x, scale), y: wl_scale_len(r.y, scale),
+           w: wl_scale_len(r.w, scale), h: wl_scale_len(r.h, scale) }
+}
+
+// ---------------------------------------------------------------------------
+// shm buffer bounds and window geometry selection (pure)
+// ---------------------------------------------------------------------------
+
+/// Whether a wl_shm buffer's [offset, offset + stride*height) range fits in a
+/// pool of `pool_size` bytes. Mirrors shm_buffer_fits in old wayland_render.c; the
+/// native test compares both over a grid.
+pub fn shm_buffer_fits(pool_size: i64, offset: i32, stride: i32, height: i32) -> bool {
+    if offset < 0i32 || stride <= 0i32 || height <= 0i32 { return false }
+    let off = offset.to_i64()
+    let len = stride.to_i64() * height.to_i64()
+    off <= pool_size && len <= pool_size - off
+}
+
+/// Logical window size: the client's window geometry when set (already
+/// logical), else the buffer size divided by the buffer scale, else the WM
+/// fallback. Mirrors the C host window-size selection (old wayland_hostwin.c).
+pub fn wm_logical_size(has_geometry: bool, geo: i32, buffer_len: i32, scale: i32, fallback: i32) -> i32 {
+    if has_geometry && geo > 0i32 { return geo }
+    let sc = if scale > 0i32 { scale } else { 1i32 }
+    if buffer_len > 0i32 {
+        let logical = buffer_len / sc
+        // A huge buffer scale must not collapse the surface to zero size.
+        return if logical > 0i32 { logical } else { 1i32 }
+    }
+    if fallback > 0i32 { return fallback }
+    1i32
+}
+
+// ---------------------------------------------------------------------------
+// Buffer opacity and draw mode (pure)
+// ---------------------------------------------------------------------------
+//
+// The host creates WmwlBuffers with a raw (kind, format, solid colour) triple
+// and asks Blood for the draw mode; the table lives here only.
+
+/// Buffer kinds (wayland_host.h WM_BUF_*).
+pub const WM_BUF_SHM: u32 = 0
+pub const WM_BUF_DMABUF: u32 = 1
+pub const WM_BUF_SOLID: u32 = 2
+
+/// Draw modes (wayland_host.h WM_DRAW_*): whether the shader swaps red and
+/// blue (BGRX-in-memory sources) and whether alpha can be skipped.
+pub const WM_DRAW_SOLID: u32 = 0
+pub const WM_DRAW_SWAP: u32 = 1
+pub const WM_DRAW_SWAP_OPAQUE: u32 = 2
+pub const WM_DRAW_RGBA: u32 = 3
+pub const WM_DRAW_RGBA_OPAQUE: u32 = 4
+
+/// wl_shm format of an XRGB (no alpha) buffer.
+pub const WL_SHM_FORMAT_XRGB8888: u32 = 1
+
+/// DRM fourccs whose pixels carry no alpha channel (XRGB8888 lives in
+/// backend/drm/wayland_drm.blood with the DRM code).
+pub const DRM_FORMAT_XBGR8888: u32 = 0x34324258
+pub const DRM_FORMAT_RGBX8888: u32 = 0x34325852
+pub const DRM_FORMAT_BGRX8888: u32 = 0x34325842
+
+/// Whether a buffer's pixels are fully opaque: a solid colour with alpha 255,
+/// an XRGB-family dmabuf, or an XRGB shm buffer. All other formats may carry
+/// alpha, so they are blended.
+pub fn wl_buffer_opaque(kind: u32, format: u32, solid_argb: u32) -> bool {
+    if kind == WM_BUF_SOLID { return (solid_argb >> 24) == 0xFFu32 }
+    if kind == WM_BUF_DMABUF {
+        return format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_XBGR8888
+            || format == DRM_FORMAT_RGBX8888 || format == DRM_FORMAT_BGRX8888
+    }
+    format == WL_SHM_FORMAT_XRGB8888
+}
+
+/// Texture draw mode for a buffer: dmabuf EGLImages already sample as RGBA,
+/// shm/bar/solid sources hold BGRX in memory and need the shader's red/blue
+/// swap; opacity decides whether the alpha channel can be skipped.
+pub fn wl_buffer_draw_mode(kind: u32, format: u32, solid_argb: u32) -> u32 {
+    let opaque = wl_buffer_opaque(kind, format, solid_argb)
+    if kind == WM_BUF_DMABUF {
+        return if opaque { WM_DRAW_RGBA_OPAQUE } else { WM_DRAW_RGBA }
+    }
+    if opaque { WM_DRAW_SWAP_OPAQUE } else { WM_DRAW_SWAP }
+}
+
+/// C entry point (old wayland_render.c): the renderer reports the buffer's raw
+/// (kind, format, solid) triple and Blood answers the draw mode.
+@c_fn("wmwl_buffer_draw_mode")
+pub fn buffer_mode_host(kind: u32, format: u32, solid_argb: u32) -> u32 {
+    wl_buffer_draw_mode(kind, format, solid_argb)
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard MIME matching (pure)
+// ---------------------------------------------------------------------------
+
+/// Whether an offered MIME type satisfies a requested one: exact match, or
+/// the same media type with the offered parameters (text/plain offered,
+/// text/plain;charset=utf-8 requested). `*` never matches: the offer list is
+/// what the source can actually produce.
+pub fn mime_matches(offered: str, requested: str) -> bool {
+    if offered == requested { return true }
+    let of = offered.split(";")
+    let rf = requested.split(";")
+    if of.is_empty() || rf.is_empty() { return false }
+    of[0] == rf[0]
+}
+
+/// The first offered MIME that satisfies `requested`, if any.
+pub fn mime_pick(offered: Vec<str>, requested: str) -> Option<str> {
+    for m in offered.view_of() {
+        if mime_matches(m.clone(), requested.clone()) { return Option<str>.Some(m.clone()) }
+    }
+    Option<str>.None
+}

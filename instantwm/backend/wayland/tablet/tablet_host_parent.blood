@@ -1,0 +1,1197 @@
+namespace instantwm
+
+// Ownership: parent compositor tablet bridge and callbacks split from
+// backend/wayland/tablet/tablet_host.blood.
+
+// --- parent compositor bridge ----------------------------------------------
+
+fn tablet_host_proxy_destroy(proxy: u64, opcode: u32) needs { WlProxyDirect, std.Unsafe } {
+        if proxy == 0u64 { return }
+        let version = WlProxyDirect.proxy_get_version(proxy)
+        let args = WlArgumentQuad {
+            first: WlArgumentWord { word: 0u64 },
+            second: WlArgumentWord { word: 0u64 },
+            third: WlArgumentWord { word: 0u64 },
+            fourth: WlArgumentWord { word: 0u64 },
+        }
+        let _ = WlProxyDirect.proxy_marshal_array_flags(
+            proxy, opcode, 0u64, version, TABLET_WL_MARSHAL_DESTROY, mut args,
+        )
+    }
+
+fn tablet_host_host_attach_impl(h: u64) needs { WlServerDirect, WlProxyDirect, WlHeap, BloodGlobals, HostFieldAccessors, TabletHostSymbols, std.Unsafe, } {
+        if h == 0u64 { return }
+        let state_raw = tablet_host_state_raw()
+        if state_raw == 0u64 { return }
+        let state = tablet_host_state_load(state_raw)
+        if state.parent_mgr == 0u64 { return }
+        let host_seat = tablet_host_host_seat(h)
+        if host_seat == 0u64 { return }
+        if state.parent_seat == 0u64 {
+            let args = WlArgumentQuad {
+                first: WlArgumentWord { word: 0u64 },
+                second: WlArgumentWord { word: host_seat },
+                third: WlArgumentWord { word: 0u64 },
+                fourth: WlArgumentWord { word: 0u64 },
+            }
+            let version = WlProxyDirect.proxy_get_version(state.parent_mgr)
+            let proxy = WlProxyDirect.proxy_marshal_array_flags(
+                state.parent_mgr, TABLET_MANAGER_REQ_GET_TABLET_SEAT,
+                WlServerDirect.zwp_tablet_seat_v2_interface().raw(),
+                version, 0u32, mut args,
+            )
+            if proxy != 0u64 {
+                state.parent_seat = proxy
+                let _ = WlProxyDirect.proxy_add_listener(
+                    proxy, state.parent_seat_listener, h,
+                )
+                tablet_host_state_store(state_raw, state)
+            }
+        }
+    }
+
+@c_fn("tablet_host_attach")
+pub fn tablet_host_attach(h: u64) {
+    provide {
+        WlServerDirect, WlProxyDirect, WlHeap, BloodGlobals,
+        HostFieldAccessors, TabletHostSymbols, std.Unsafe,
+    } {
+        tablet_host_host_attach_impl(h)
+    }
+}
+
+@c_fn("tablet_host_global")
+pub fn tablet_host_global(
+    h: u64, reg: u64, name: u32, version: u32,
+) {
+    provide {
+        WlServerDirect, WlProxyDirect, WlHeap, BloodGlobals,
+        HostFieldAccessors, TabletHostSymbols, std.Unsafe,
+    } {
+        if h == 0u64 || reg == 0u64 { return }
+        let state_raw = tablet_host_state_raw()
+        if state_raw == 0u64 { return }
+        let state = tablet_host_state_load(state_raw)
+        if state.parent_mgr != 0u64 { return }
+        let ver = tablet_parent_version(version)
+        state.parent_version = ver
+        let args = WlArgumentQuad {
+            first: WlArgumentWord { word: name.to_u64() },
+            second: WlArgumentWord {
+                word: std.ffi.CStr.as_ptr(c"zwp_tablet_manager_v2"),
+            },
+            third: WlArgumentWord { word: ver.to_u64() },
+            fourth: WlArgumentWord { word: 0u64 },
+        }
+        let bound = WlProxyDirect.proxy_marshal_array_flags(
+            reg, TABLET_REGISTRY_REQ_BIND,
+            WlServerDirect.zwp_tablet_manager_v2_interface().raw(),
+            ver, 0u32, mut args,
+        )
+        state.parent_mgr = bound
+        tablet_host_state_store(state_raw, state)
+        tablet_host_host_attach_impl(h)
+    }
+}
+
+@c_fn("tablet_host_disconnect")
+pub fn tablet_host_disconnect(_h: u64) {
+    provide {
+        WlProxyDirect, BloodGlobals, std.Unsafe,
+    } {
+        let state_raw = tablet_host_state_raw()
+        if state_raw == 0u64 { return }
+        let state = tablet_host_state_load(state_raw)
+        if state.parent_seat != 0u64 {
+            tablet_host_proxy_destroy(state.parent_seat, TABLET_SEAT_REQ_DESTROY)
+            state.parent_seat = 0u64
+        }
+        if state.parent_mgr != 0u64 {
+            tablet_host_proxy_destroy(state.parent_mgr, TABLET_MANAGER_REQ_DESTROY)
+            state.parent_mgr = 0u64
+        }
+        let i: u64 = 0u64
+        while i < 4u64 {
+            state.parent_tablets[i] = 0u64
+            i += 1u64
+        }
+        i = 0u64
+        while i < 8u64 {
+            state.parent_tools[i] = 0u64
+            i += 1u64
+        }
+        state.parent_version = 0u32
+        tablet_host_state_store(state_raw, state)
+    }
+}
+
+// --- parent callbacks ------------------------------------------------------
+
+fn tablet_host_parent_index(data: u64) -> i32 {
+    data.to_u32().to_i32()
+}
+
+@c_fn("wmwl_tablet_parent_tablet_name")
+pub fn tablet_host_parent_tablet_name(
+    data: u64, _proxy: u64, name: Option<std.ffi.CStr>,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_DEVICES.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                tablet_host_device_broadcast_name(state_raw, idx, name)
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tablet_id")
+pub fn tablet_host_parent_tablet_id(
+    data: u64, _proxy: u64, vid: u32, pid: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_DEVICES.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                tablet_host_device_broadcast_id(state_raw, idx, vid, pid)
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tablet_path")
+pub fn tablet_host_parent_tablet_path(
+    data: u64, _proxy: u64, path: Option<std.ffi.CStr>,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_DEVICES.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                tablet_host_device_broadcast_path(state_raw, idx, path)
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tablet_done")
+pub fn tablet_host_parent_tablet_done(data: u64, _proxy: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_DEVICES.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                tablet_host_device_broadcast_done(state_raw, idx)
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tablet_removed")
+pub fn tablet_host_parent_tablet_removed(data: u64, _proxy: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_DEVICES.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                tablet_host_device_broadcast_removed(state_raw, idx)
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tablet_bustype")
+pub fn tablet_host_parent_tablet_bustype(
+    data: u64, _proxy: u64, bustype: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_DEVICES.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                tablet_host_device_broadcast_bustype(state_raw, idx, bustype)
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tool_type")
+pub fn tablet_host_parent_tool_type(data: u64, _proxy: u64, tool_type: u32) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_TOOLS.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                tablet_host_tool_broadcast_type(state_raw, idx, tool_type)
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tool_serial")
+pub fn tablet_host_parent_tool_serial(
+    data: u64, _proxy: u64, hi: u32, lo: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_TOOLS.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                let serial = (hi.to_u64() << 32u64) | lo.to_u64()
+                tablet_host_tool_broadcast_serial(state_raw, idx, serial)
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tool_wacom")
+pub fn tablet_host_parent_tool_wacom(
+    data: u64, _proxy: u64, hi: u32, lo: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_TOOLS.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                let wacom_id = (hi.to_u64() << 32u64) | lo.to_u64()
+                tablet_host_tool_broadcast_wacom(state_raw, idx, wacom_id)
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tool_cap")
+pub fn tablet_host_parent_tool_cap(data: u64, _proxy: u64, cap: u32) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_TOOLS.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                tablet_host_tool_broadcast_cap(state_raw, idx, cap)
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tool_done")
+pub fn tablet_host_parent_tool_done(data: u64, _proxy: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_TOOLS.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                tablet_host_tool_broadcast_done(state_raw, idx)
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tool_removed")
+pub fn tablet_host_parent_tool_removed(data: u64, _proxy: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_TOOLS.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                tablet_host_tool_broadcast_removed(state_raw, idx)
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tool_proximity_in")
+pub fn tablet_host_parent_tool_proximity_in(
+    data: u64, _proxy: u64, _serial: u32, tablet_proxy: u64,
+    _surface: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx < 0i32 || idx >= TABLET_MAX_TOOLS.to_i32() { return }
+        let state_raw = tablet_host_state_raw()
+        if state_raw == 0u64 { return }
+        let state = tablet_host_state_load(state_raw)
+        let tablet_idx: u32 = 0u32
+        let i: u64 = 0u64
+        while i < 4u64 {
+            if state.parent_tablets[i] == tablet_proxy {
+                tablet_idx = i.to_u32()
+                break
+            }
+            i += 1u64
+        }
+        let tool = tablet_host_tool_load(state, idx)
+        let old_focus = tool.state.focus_client
+        let (next_state, actions) = tablet_tool_transition(
+            tool.state, TABLET_TOOL_EV_PARENT_PROX_IN, tablet_idx,
+            0u32, 0u64, 0u32,
+        )
+        tool.state = next_state
+        tablet_host_tool_store(state, idx, tool)
+        if (actions & TABLET_TOOL_ACT_SEND_PROX_OUT) != 0u32 {
+            tablet_host_tool_send_proximity_out_client(state, idx, old_focus)
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tool_proximity_out")
+pub fn tablet_host_parent_tool_proximity_out(data: u64, _proxy: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_TOOLS.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                let state = tablet_host_state_load(state_raw)
+                if idx < state.tool_count {
+                    tablet_host_tool_send_proximity_out(state_raw, idx)
+                }
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tool_down")
+pub fn tablet_host_parent_tool_down(
+    data: u64, _proxy: u64, _serial: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostBridge, TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_TOOLS.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                let state = tablet_host_state_load(state_raw)
+                host_tablet_tool_down(state.host, idx, TabletHostBridge.now_ms())
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tool_up")
+pub fn tablet_host_parent_tool_up(data: u64, _proxy: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostBridge, TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_TOOLS.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                let state = tablet_host_state_load(state_raw)
+                host_tablet_tool_up(state.host, idx, TabletHostBridge.now_ms())
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tool_motion")
+pub fn tablet_host_parent_tool_motion(
+    data: u64, _proxy: u64, x_fixed: i32, y_fixed: i32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostBridge, TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx < 0i32 || idx >= TABLET_MAX_TOOLS.to_i32() { return }
+        let state_raw = tablet_host_state_raw()
+        if state_raw == 0u64 { return }
+        let state = tablet_host_state_load(state_raw)
+        if state.host == 0u64 { return }
+        let rx = host_wl_fixed_to_double(x_fixed)
+        let ry = host_wl_fixed_to_double(y_fixed)
+        let (lx, ly) = tablet_host_raw_to_logical(state.host, rx, ry)
+        tablet_host_tool_motion_impl(
+            state.host, idx, TabletHostBridge.now_ms(), lx, ly,
+        )
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tool_pressure")
+pub fn tablet_host_parent_tool_pressure(
+    data: u64, _proxy: u64, pressure: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostBridge, TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_TOOLS.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                tablet_host_tool_send_all(
+                    state_raw, idx, 0u32, pressure, 0u32, 0i32, 0i32,
+                )
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tool_distance")
+pub fn tablet_host_parent_tool_distance(
+    data: u64, _proxy: u64, distance: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostBridge, TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_TOOLS.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                tablet_host_tool_send_all(
+                    state_raw, idx, 1u32, distance, 0u32, 0i32, 0i32,
+                )
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tool_tilt")
+pub fn tablet_host_parent_tool_tilt(
+    data: u64, _proxy: u64, x_fixed: i32, y_fixed: i32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostBridge, TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_TOOLS.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                tablet_host_tool_send_all(
+                    state_raw, idx, 2u32, 0u32, 0u32, x_fixed, y_fixed,
+                )
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tool_rotation")
+pub fn tablet_host_parent_tool_rotation(
+    data: u64, _proxy: u64, degrees: i32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostBridge, TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_TOOLS.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                tablet_host_tool_send_all(
+                    state_raw, idx, 3u32, 0u32, 0u32, degrees, 0i32,
+                )
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tool_slider")
+pub fn tablet_host_parent_tool_slider(
+    data: u64, _proxy: u64, position: i32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostBridge, TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_TOOLS.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                tablet_host_tool_send_all(
+                    state_raw, idx, 4u32, position.to_u32(), 0u32, 0i32, 0i32,
+                )
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tool_wheel")
+pub fn tablet_host_parent_tool_wheel(
+    data: u64, _proxy: u64, degrees: i32, clicks: i32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostBridge, TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_TOOLS.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                tablet_host_tool_send_all(
+                    state_raw, idx, 5u32, 0u32, clicks.to_u32(),
+                    degrees, 0i32,
+                )
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tool_button")
+pub fn tablet_host_parent_tool_button(
+    data: u64, _proxy: u64, _serial: u32, button: u32, state: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostBridge, TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_TOOLS.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                let host = tablet_host_state_load(state_raw).host
+                host_tablet_tool_button(
+                    host, idx, button,
+                    if state == TABLET_TOOL_BUTTON_PRESSED { 1i32 } else { 0i32 },
+                )
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_tool_frame")
+pub fn tablet_host_parent_tool_frame(data: u64, _proxy: u64, time: u32) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostBridge, TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx < 0i32 || idx >= TABLET_MAX_TOOLS.to_i32() { return }
+        let state_raw = tablet_host_state_raw()
+        if state_raw == 0u64 { return }
+        let state = tablet_host_state_load(state_raw)
+        let tool = tablet_host_tool_load(state, idx)
+        if tool.state.proximity_pending != 0u32 {
+            if state.host != 0u64 {
+                host_tablet_tool_motion(
+                    state.host, idx, time,
+                    tablet_host_pointer_x(state.host),
+                    tablet_host_pointer_y(state.host),
+                )
+            }
+        }
+        host_tablet_tool_frame(state.host, idx, time)
+    }
+}
+
+@c_fn("wmwl_tablet_parent_pad_group")
+pub fn tablet_host_parent_pad_group(
+    data: u64, _proxy: u64, group: u64,
+) {
+    provide {
+        WlProxyDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        if group == 0u64 { return }
+        let state_raw = tablet_host_state_raw()
+        if state_raw == 0u64 { return }
+        let state = tablet_host_state_load(state_raw)
+        let _ = WlProxyDirect.proxy_add_listener(
+            group, state.parent_group_listener, data,
+        )
+    }
+}
+
+@c_fn("wmwl_tablet_parent_pad_path")
+pub fn tablet_host_parent_pad_path(
+    data: u64, _proxy: u64, path: Option<std.ffi.CStr>,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx < 0i32 || idx >= TABLET_MAX_PADS.to_i32() { return }
+        let state_raw = tablet_host_state_raw()
+        if state_raw == 0u64 { return }
+        let state = tablet_host_state_load(state_raw)
+        let pad = tablet_host_pad_load(state, idx)
+        let (next_state, ok) = tablet_pad_set_attr(
+            pad.state, TABLET_PAD_ATTR_PATH,
+        )
+        pad.state = next_state
+        if ok == 0u32 { return }
+        tablet_host_pad_store(state, idx, pad)
+        match path {
+            .None => {},
+            .Some(_) => {
+                tablet_host_copy_cstr(
+                    tablet_host_pad_ptr(state, idx),
+                    TABLET_HOST_PAD_PATH_CAP, path,
+                )
+            },
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_pad_buttons")
+pub fn tablet_host_parent_pad_buttons(
+    data: u64, _proxy: u64, buttons: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx < 0i32 || idx >= TABLET_MAX_PADS.to_i32() { return }
+        let state_raw = tablet_host_state_raw()
+        if state_raw == 0u64 { return }
+        let state = tablet_host_state_load(state_raw)
+        let pad = tablet_host_pad_load(state, idx)
+        let (next_state, _) = tablet_pad_set_buttons(pad.state, buttons)
+        pad.state = next_state
+        tablet_host_pad_store(state, idx, pad)
+    }
+}
+
+@c_fn("wmwl_tablet_parent_pad_done")
+pub fn tablet_host_parent_pad_done(data: u64, _proxy: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx < 0i32 || idx >= TABLET_MAX_PADS.to_i32() { return }
+        let state_raw = tablet_host_state_raw()
+        if state_raw != 0u64 {
+            tablet_host_pad_announce(state_raw, idx)
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_pad_removed")
+pub fn tablet_host_parent_pad_removed(data: u64, _proxy: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx < 0i32 || idx >= TABLET_MAX_PADS.to_i32() { return }
+        let state_raw = tablet_host_state_raw()
+        if state_raw != 0u64 {
+            tablet_host_pad_broadcast_removed(state_raw, idx)
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_pad_button")
+pub fn tablet_host_parent_pad_button(
+    data: u64, _proxy: u64, time: u32, button: u32, state: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx < 0i32 || idx >= TABLET_MAX_PADS.to_i32() { return }
+        let state_raw = tablet_host_state_raw()
+        if state_raw == 0u64 { return }
+        let host = tablet_host_state_load(state_raw).host
+        host_tablet_pad_button(
+            host, idx, time, button,
+            if state == TABLET_TOOL_BUTTON_PRESSED { 1i32 } else { 0i32 },
+        )
+    }
+}
+
+@c_fn("wmwl_tablet_parent_pad_enter")
+pub fn tablet_host_parent_pad_enter(
+    data: u64, _proxy: u64, _serial: u32, _tablet: u64, _surface: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostBridge, TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_PADS.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                let host = tablet_host_state_load(state_raw).host
+                host_tablet_pad_enter(host, idx, TabletHostBridge.now_ms())
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_pad_leave")
+pub fn tablet_host_parent_pad_leave(
+    data: u64, _proxy: u64, _serial: u32, _surface: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostBridge, TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_PADS.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                let host = tablet_host_state_load(state_raw).host
+                host_tablet_pad_leave(host, idx, TabletHostBridge.now_ms())
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_ring_source")
+pub fn tablet_host_parent_ring_source(
+    data: u64, _proxy: u64, source: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        let state_raw = tablet_host_state_raw()
+        if state_raw != 0u64 {
+            host_tablet_pad_ring_source(
+                tablet_host_state_load(state_raw).host, idx, source,
+            )
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_ring_angle")
+pub fn tablet_host_parent_ring_angle(
+    data: u64, _proxy: u64, degrees: i32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        let state_raw = tablet_host_state_raw()
+        if state_raw != 0u64 {
+            host_tablet_pad_ring_angle(
+                tablet_host_state_load(state_raw).host, idx, degrees,
+            )
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_ring_stop")
+pub fn tablet_host_parent_ring_stop(data: u64, _proxy: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        let state_raw = tablet_host_state_raw()
+        if state_raw != 0u64 {
+            host_tablet_pad_ring_stop(
+                tablet_host_state_load(state_raw).host, idx,
+            )
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_ring_frame")
+pub fn tablet_host_parent_ring_frame(data: u64, _proxy: u64, time: u32) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        let state_raw = tablet_host_state_raw()
+        if state_raw != 0u64 {
+            host_tablet_pad_ring_frame(
+                tablet_host_state_load(state_raw).host, idx, time,
+            )
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_strip_source")
+pub fn tablet_host_parent_strip_source(
+    data: u64, _proxy: u64, source: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        let state_raw = tablet_host_state_raw()
+        if state_raw != 0u64 {
+            host_tablet_pad_strip_source(
+                tablet_host_state_load(state_raw).host, idx, source,
+            )
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_strip_position")
+pub fn tablet_host_parent_strip_position(
+    data: u64, _proxy: u64, position: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        let state_raw = tablet_host_state_raw()
+        if state_raw != 0u64 {
+            host_tablet_pad_strip_position(
+                tablet_host_state_load(state_raw).host, idx, position,
+            )
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_strip_stop")
+pub fn tablet_host_parent_strip_stop(data: u64, _proxy: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        let state_raw = tablet_host_state_raw()
+        if state_raw != 0u64 {
+            host_tablet_pad_strip_stop(
+                tablet_host_state_load(state_raw).host, idx,
+            )
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_strip_frame")
+pub fn tablet_host_parent_strip_frame(data: u64, _proxy: u64, time: u32) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        let state_raw = tablet_host_state_raw()
+        if state_raw != 0u64 {
+            host_tablet_pad_strip_frame(
+                tablet_host_state_load(state_raw).host, idx, time,
+            )
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_dial_delta")
+pub fn tablet_host_parent_dial_delta(
+    data: u64, _proxy: u64, value120: i32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        let state_raw = tablet_host_state_raw()
+        if state_raw != 0u64 {
+            host_tablet_pad_dial_delta(
+                tablet_host_state_load(state_raw).host, idx, value120,
+            )
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_dial_frame")
+pub fn tablet_host_parent_dial_frame(data: u64, _proxy: u64, time: u32) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        let state_raw = tablet_host_state_raw()
+        if state_raw != 0u64 {
+            host_tablet_pad_dial_frame(
+                tablet_host_state_load(state_raw).host, idx, time,
+            )
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_group_buttons")
+pub fn tablet_host_parent_group_buttons(
+    data: u64, _proxy: u64, buttons_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx < 0i32 || idx >= TABLET_MAX_PADS.to_i32() ||
+            buttons_raw == 0u64 {
+            return
+        }
+        let state_raw = tablet_host_state_raw()
+        if state_raw == 0u64 { return }
+        let state = tablet_host_state_load(state_raw)
+        let pad = tablet_host_pad_load(state, idx)
+        pad.state = tablet_pad_reset_group_buttons(pad.state)
+        let array = std.ffi.MutPtr.from_raw<WlArray>(buttons_raw).read()
+        let count = array.size / 4u64
+        if array.data == 0u64 { return }
+        let data_ptr = std.ffi.MutPtr.from_raw<u32>(array.data)
+        let i: u64 = 0u64
+        while i < count {
+            let (next_state, slot) = tablet_pad_add_group_button(pad.state)
+            pad.state = next_state
+            if slot < 0i32 { break }
+            if slot < 32i32 {
+                pad.group_buttons[slot.to_u64()] = data_ptr.read_at(i)
+            }
+            i += 1u64
+        }
+        tablet_host_pad_store(state, idx, pad)
+    }
+}
+
+@c_fn("wmwl_tablet_parent_group_ring")
+pub fn tablet_host_parent_group_ring(
+    data: u64, _proxy: u64, ring: u64,
+) {
+    provide {
+        WlServerDirect, WlProxyDirect, WlHeap, BloodGlobals,
+        HostFieldAccessors, TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx < 0i32 || idx >= TABLET_MAX_PADS.to_i32() || ring == 0u64 {
+            return
+        }
+        let state_raw = tablet_host_state_raw()
+        if state_raw == 0u64 { return }
+        let state = tablet_host_state_load(state_raw)
+        let pad = tablet_host_pad_load(state, idx)
+        let (next_state, _) = tablet_pad_set_attr(pad.state, TABLET_PAD_ATTR_RING)
+        pad.state = next_state
+        tablet_host_pad_store(state, idx, pad)
+        let _ = WlProxyDirect.proxy_add_listener(
+            ring, state.parent_ring_listener, data,
+        )
+    }
+}
+
+@c_fn("wmwl_tablet_parent_group_strip")
+pub fn tablet_host_parent_group_strip(
+    data: u64, _proxy: u64, strip: u64,
+) {
+    provide {
+        WlServerDirect, WlProxyDirect, WlHeap, BloodGlobals,
+        HostFieldAccessors, TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx < 0i32 || idx >= TABLET_MAX_PADS.to_i32() || strip == 0u64 {
+            return
+        }
+        let state_raw = tablet_host_state_raw()
+        if state_raw == 0u64 { return }
+        let state = tablet_host_state_load(state_raw)
+        let pad = tablet_host_pad_load(state, idx)
+        let (next_state, _) = tablet_pad_set_attr(pad.state, TABLET_PAD_ATTR_STRIP)
+        pad.state = next_state
+        tablet_host_pad_store(state, idx, pad)
+        let _ = WlProxyDirect.proxy_add_listener(
+            strip, state.parent_strip_listener, data,
+        )
+    }
+}
+
+@c_fn("wmwl_tablet_parent_group_dial")
+pub fn tablet_host_parent_group_dial(
+    data: u64, _proxy: u64, dial: u64,
+) {
+    provide {
+        WlServerDirect, WlProxyDirect, WlHeap, BloodGlobals,
+        HostFieldAccessors, TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx < 0i32 || idx >= TABLET_MAX_PADS.to_i32() || dial == 0u64 {
+            return
+        }
+        let state_raw = tablet_host_state_raw()
+        if state_raw == 0u64 { return }
+        let state = tablet_host_state_load(state_raw)
+        let pad = tablet_host_pad_load(state, idx)
+        let (next_state, _) = tablet_pad_set_attr(pad.state, TABLET_PAD_ATTR_DIAL)
+        pad.state = next_state
+        tablet_host_pad_store(state, idx, pad)
+        let _ = WlProxyDirect.proxy_add_listener(
+            dial, state.parent_dial_listener, data,
+        )
+    }
+}
+
+@c_fn("wmwl_tablet_parent_group_modes")
+pub fn tablet_host_parent_group_modes(
+    data: u64, _proxy: u64, modes: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx < 0i32 || idx >= TABLET_MAX_PADS.to_i32() { return }
+        let state_raw = tablet_host_state_raw()
+        if state_raw == 0u64 { return }
+        let state = tablet_host_state_load(state_raw)
+        let pad = tablet_host_pad_load(state, idx)
+        let (next_state, _) = tablet_pad_set_modes(pad.state, modes)
+        pad.state = next_state
+        tablet_host_pad_store(state, idx, pad)
+    }
+}
+
+@c_fn("wmwl_tablet_parent_group_done")
+pub fn tablet_host_parent_group_done(
+    _data: u64, _proxy: u64,
+) {
+}
+
+@c_fn("wmwl_tablet_parent_group_mode_switch")
+pub fn tablet_host_parent_group_mode_switch(
+    data: u64, _proxy: u64, time: u32, _serial: u32, mode: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TabletHostSymbols, std.Unsafe,
+    } {
+        let idx = tablet_host_parent_index(data)
+        if idx >= 0i32 && idx < TABLET_MAX_PADS.to_i32() {
+            let state_raw = tablet_host_state_raw()
+            if state_raw != 0u64 {
+                host_tablet_pad_mode(
+                    tablet_host_state_load(state_raw).host, idx, time, mode,
+                )
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_tablet_parent_seat_tablet_added")
+pub fn tablet_host_parent_seat_tablet_added(
+    _data: u64, _seat: u64, id: u64,
+) {
+    provide {
+        WlServerDirect, WlProxyDirect, WlHeap, BloodGlobals,
+        HostFieldAccessors, TabletHostSymbols, std.Unsafe,
+    } {
+        if id == 0u64 { return }
+        let state_raw = tablet_host_state_raw()
+        if state_raw == 0u64 { return }
+        let state = tablet_host_state_load(state_raw)
+        let slot = tablet_slot_index(
+            state.tablet_count.to_u32(), TABLET_MAX_DEVICES,
+        )
+        if slot < 0i32 { return }
+        let idx = slot
+        state.tablet_count += 1i32
+        state.parent_tablets[idx.to_u64()] = id
+        state.parent_tablet_idx[idx.to_u64()] = idx
+        tablet_host_state_store(state_raw, state)
+        let dev = TabletHostDevice.empty()
+        dev.state = tablet_device_init(dev.state, 0u32, 0u32, 0u32, 0u32)
+        tablet_host_device_store(state, idx, dev)
+        let _ = WlProxyDirect.proxy_add_listener(
+            id, state.parent_tablet_listener, idx.to_u64(),
+        )
+        tablet_host_device_announce(state_raw, idx, true)
+    }
+}
+
+@c_fn("wmwl_tablet_parent_seat_tool_added")
+pub fn tablet_host_parent_seat_tool_added(
+    _data: u64, _seat: u64, id: u64,
+) {
+    provide {
+        WlServerDirect, WlProxyDirect, WlHeap, BloodGlobals,
+        HostFieldAccessors, TabletHostSymbols, std.Unsafe,
+    } {
+        if id == 0u64 { return }
+        let state_raw = tablet_host_state_raw()
+        if state_raw == 0u64 { return }
+        let state = tablet_host_state_load(state_raw)
+        let slot = tablet_slot_index(
+            state.tool_count.to_u32(), TABLET_MAX_TOOLS,
+        )
+        if slot < 0i32 { return }
+        let idx = slot
+        state.tool_count += 1i32
+        state.parent_tools[idx.to_u64()] = id
+        tablet_host_state_store(state_raw, state)
+        let tool = TabletHostTool.empty()
+        tool.state = tablet_tool_init(tool.state, 0u32, 0u32)
+        tablet_host_tool_store(state, idx, tool)
+        let _ = WlProxyDirect.proxy_add_listener(
+            id, state.parent_tool_listener, idx.to_u64(),
+        )
+        tablet_host_tool_announce(state_raw, idx, true)
+    }
+}
+
+@c_fn("wmwl_tablet_parent_seat_pad_added")
+pub fn tablet_host_parent_seat_pad_added(
+    _data: u64, _seat: u64, id: u64,
+) {
+    provide {
+        WlServerDirect, WlProxyDirect, WlHeap, BloodGlobals,
+        HostFieldAccessors, TabletHostSymbols, std.Unsafe,
+    } {
+        if id == 0u64 { return }
+        let state_raw = tablet_host_state_raw()
+        if state_raw == 0u64 { return }
+        let state = tablet_host_state_load(state_raw)
+        let slot = tablet_slot_index(
+            state.pad_count.to_u32(), TABLET_MAX_PADS,
+        )
+        if slot < 0i32 { return }
+        let idx = slot
+        state.pad_count += 1i32
+        tablet_host_state_store(state_raw, state)
+        let pad = TabletHostPad.empty()
+        pad.state = tablet_pad_init(
+            pad.state, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        )
+        tablet_host_pad_store(state, idx, pad)
+        let _ = WlProxyDirect.proxy_add_listener(
+            id, state.parent_pad_listener, idx.to_u64(),
+        )
+    }
+}

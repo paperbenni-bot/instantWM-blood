@@ -1,6 +1,6 @@
 /*
  * wayland_extension_host_tests.c - native protocol regression clients for the
- * extension host policy shared with backend/wayland/extension_host_policy.blood.
+ * extension host policy shared with backend/wayland/protocol/extension_host_policy.blood.
  *
  * Covers binding every extension global and checking its v1 events (libwayland
  * rejects registry binds above the advertised global version before the host

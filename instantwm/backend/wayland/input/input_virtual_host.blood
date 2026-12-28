@@ -1,0 +1,773 @@
+namespace instantwm
+
+// Keyboard shortcut inhibit, virtual keyboard and wlr virtual pointer / batched axis forwarding hosts (shared state/helpers live in input_ext_host.blood).
+
+// --- keyboard shortcuts inhibit -------------------------------------------
+
+fn inhibitor_resource_destroyed(resource: WireResource) needs {
+    WlServerDirect, WlHeap, HostFieldAccessors, InputExtCHost, BloodGlobals,
+    std.Unsafe,
+} {
+    let i_raw = WlServerDirect.resource_get_user_data(resource)
+    if i_raw == 0u64 { return }
+    let rec = inhibitor_at(i_raw)
+    let host = input_ext_host()
+    if host != 0u64 {
+        let s = InputExtCHost.surface_by_id(host, rec.surface_id)
+        if s != 0u64 {
+            let count = input_surface_shortcuts(s)
+            if inhibitor_destroy_release(true, count) {
+                input_surface_shortcuts_set(s, count - 1i32)
+            }
+        }
+    }
+    inhibitor_list_remove(i_raw)
+    wl_free_raw(i_raw)
+}
+
+@c_fn("wmwl_ie_inhibitor_destroyed")
+pub fn inhibitor_destroyed_host(resource: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, InputExtCHost,
+        BloodGlobals, std.Unsafe,
+    } {
+        inhibitor_resource_destroyed(resource)
+    }
+}
+
+fn inhibit_shortcuts_impl(
+    client: WireClient, manager: WireResource, id: u32, surface_raw: u64,
+    seat_raw: u64,
+) needs {
+    WlServerDirect, WlHeap, HostFieldAccessors, BloodGlobals, InputExtSymbols,
+    std.Unsafe,
+} {
+    let _ = seat_raw
+    let s = if surface_raw != 0u64 {
+        WlServerDirect.resource_get_user_data(wire_resource_of(surface_raw))
+    } else {
+        0u64
+    }
+    let current = if s != 0u64 { input_surface_shortcuts(s) } else { 0i32 }
+    if inhibitor_request_allowed(s != 0u64, current) == INPUT_INHIBIT_ERROR {
+        WlServerDirect.resource_post_error(
+            manager, IE_ERROR_ALREADY_INHIBITED,
+            c"shortcuts already inhibited for this surface",
+        )
+        return
+    }
+    let state_raw = input_ext_state_raw()
+    let state = if state_raw != 0u64 {
+        input_ext_state_at(state_raw)
+    } else {
+        input_ext_state_empty()
+    }
+    let iface = WlServerDirect.zwp_keyboard_shortcuts_inhibitor_v1_interface().raw()
+    let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+    if r_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let i_raw = input_alloc<ShortcutInhibitorRecord>(
+        std.mem.size_of<ShortcutInhibitorRecord>(),
+    )
+    if i_raw == 0u64 {
+        WlServerDirect.resource_destroy(wire_resource_of(r_raw))
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let surface_id = if s != 0u64 { input_surface_id(s) } else { 0u32 }
+    inhibitor_put(i_raw, ShortcutInhibitorRecord {
+        prev: 0u64, next: 0u64, surface_id: surface_id, active: 1i32,
+    })
+    if state_raw != 0u64 { inhibitor_list_insert(i_raw) }
+    if s != 0u64 {
+        input_surface_shortcuts_set(s, current + 1i32)
+    }
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(r_raw), state.inhibitor_impl, i_raw,
+        InputExtSymbols.inhibitor_destroyed().raw(),
+    )
+    input_post_empty(r_raw, IE_INHIBITOR_ACTIVE_OPCODE)
+    let _ = surface_id
+}
+
+@c_fn("wmwl_ie_inhibit_shortcuts")
+pub fn inhibit_shortcuts_host(
+    client: WireClient, manager: WireResource, id: u32, surface_raw: u64,
+    seat_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, BloodGlobals,
+        InputExtSymbols, std.Unsafe,
+    } {
+        inhibit_shortcuts_impl(client, manager, id, surface_raw, seat_raw)
+    }
+}
+
+fn input_ext_state_empty() -> InputExtState {
+    InputExtState {
+        host: 0u64, display: 0u64, constraint_head: 0u64,
+        constraint_tail: 0u64, inhibitor_head: 0u64, inhibitor_tail: 0u64,
+        constraints_impl: 0u64, locked_impl: 0u64, confined_impl: 0u64,
+        relative_manager_impl: 0u64, relative_pointer_impl: 0u64,
+        warp_impl: 0u64, inhibit_manager_impl: 0u64, inhibitor_impl: 0u64,
+        vkbd_manager_impl: 0u64, vkbd_impl: 0u64, vptr_manager_impl: 0u64,
+        vptr_impl: 0u64, ready: 0u32, pad: 0u32,
+    }
+}
+
+// --- virtual keyboard ------------------------------------------------------
+
+fn vkbd_keymap_impl(
+    _client: WireClient, resource: WireResource, format: u32, fd: i32, size: u32,
+) needs {
+    WlServerDirect, WlPosix, HostFieldAccessors, InputExtLibc, InputExtXkb,
+    InputExtCHost, BloodGlobals, std.Unsafe,
+} {
+    let h = input_ext_host()
+    let dev = WlServerDirect.resource_get_user_data(resource)
+    if h == 0u64 || dev == 0u64 || !virtual_keyboard_keymap_valid(format, size) {
+        let _ = WlPosix.close(fd)
+        return
+    }
+    let map = InputExtLibc.mmap(
+        0u64, size.to_u64(), IE_PROT_READ, IE_MAP_PRIVATE, fd, 0i64,
+    )
+    let _ = WlPosix.close(fd)
+    if map == IE_MMAP_FAILED { return }
+    let ctx = hostfield_get_WmwlHost_xkb_ctx(h)
+    let km = InputExtXkb.keymap_new_from_string(
+        ctx, map, IE_XKB_KEYMAP_FORMAT_TEXT_V1,
+        IE_XKB_KEYMAP_COMPILE_NO_FLAGS,
+    )
+    let _ = InputExtLibc.munmap(map, size.to_u64())
+    if km == 0u64 { return }
+    InputExtCHost.keyboard_virtual_set_keymap(h, dev, km)
+}
+
+@c_fn("wmwl_ie_vkbd_keymap")
+pub fn vkbd_keymap_host(
+    client: WireClient, resource: WireResource, format: u32, fd: i32, size: u32,
+) {
+    provide {
+        WlServerDirect, WlPosix, HostFieldAccessors, InputExtLibc, InputExtXkb,
+        InputExtCHost, BloodGlobals, std.Unsafe,
+    } {
+        vkbd_keymap_impl(client, resource, format, fd, size)
+    }
+}
+
+fn vkbd_key_impl(
+    _client: WireClient, resource: WireResource, time: u32, key: u32,
+    state: u32,
+) needs {
+    WlServerDirect, InputExtCHost, BloodGlobals, std.Unsafe,
+} {
+    let h = input_ext_host()
+    let dev = WlServerDirect.resource_get_user_data(resource)
+    if h == 0u64 || dev == 0u64 { return }
+    let pressed = if input_key_pressed(state) { 1i32 } else { 0i32 }
+    InputExtCHost.keyboard_virtual_select(h, dev)
+    InputExtCHost.host_key_active_at(h, key, pressed, time)
+}
+
+@c_fn("wmwl_ie_vkbd_key")
+pub fn vkbd_key_host(
+    client: WireClient, resource: WireResource, time: u32, key: u32, state: u32,
+) {
+    provide {
+        WlServerDirect, InputExtCHost, BloodGlobals, std.Unsafe,
+    } {
+        vkbd_key_impl(client, resource, time, key, state)
+    }
+}
+
+fn vkbd_modifiers_impl(
+    _client: WireClient, resource: WireResource, depressed: u32,
+    latched: u32, locked: u32, group: u32,
+) needs {
+    WlServerDirect, InputExtCHost, BloodGlobals, std.Unsafe,
+} {
+    let h = input_ext_host()
+    let dev = WlServerDirect.resource_get_user_data(resource)
+    if h == 0u64 || dev == 0u64 { return }
+    InputExtCHost.keyboard_virtual_modifiers(
+        h, dev, depressed, latched, locked, group,
+    )
+}
+
+@c_fn("wmwl_ie_vkbd_modifiers")
+pub fn vkbd_modifiers_host(
+    client: WireClient, resource: WireResource, depressed: u32,
+    latched: u32, locked: u32, group: u32,
+) {
+    provide {
+        WlServerDirect, InputExtCHost, BloodGlobals, std.Unsafe,
+    } {
+        vkbd_modifiers_impl(client, resource, depressed, latched, locked, group)
+    }
+}
+
+fn vkbd_resource_destroyed(resource: WireResource) needs {
+    WlServerDirect, InputExtCHost, BloodGlobals, std.Unsafe,
+} {
+    let dev = WlServerDirect.resource_get_user_data(resource)
+    if dev == 0u64 { return }
+    let h = input_ext_host()
+    if h != 0u64 {
+        InputExtCHost.keyboard_virtual_destroy(h, dev)
+    }
+}
+
+@c_fn("wmwl_ie_vkbd_destroyed")
+pub fn vkbd_destroyed_host(resource: WireResource) {
+    provide {
+        WlServerDirect, InputExtCHost, BloodGlobals, std.Unsafe,
+    } {
+        vkbd_resource_destroyed(resource)
+    }
+}
+
+fn vkbd_create_impl(
+    client: WireClient, _manager: WireResource, _seat_raw: u64, id: u32,
+) needs {
+    WlServerDirect, InputExtCHost, InputExtSymbols, BloodGlobals, std.Unsafe,
+} {
+    let state_raw = input_ext_state_raw()
+    if state_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let state = input_ext_state_at(state_raw)
+    let h = state.host
+    if h == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let dev = InputExtCHost.keyboard_virtual_create(h)
+    if dev == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let iface = WlServerDirect.zwp_virtual_keyboard_v1_interface().raw()
+    let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+    if r_raw == 0u64 {
+        InputExtCHost.keyboard_virtual_destroy(h, dev)
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(r_raw), state.vkbd_impl, dev,
+        InputExtSymbols.vkbd_destroyed().raw(),
+    )
+}
+
+@c_fn("wmwl_ie_vkbd_create")
+pub fn vkbd_create_host(
+    client: WireClient, manager: WireResource, seat_raw: u64, id: u32,
+) {
+    provide {
+        WlServerDirect, InputExtCHost, InputExtSymbols, BloodGlobals,
+        std.Unsafe,
+    } {
+        vkbd_create_impl(client, manager, seat_raw, id)
+    }
+}
+
+// --- wlr virtual pointer and batched axis forwarding -----------------------
+
+fn vptr_axis_batch_addr(host: u64, vptr: bool) -> u64
+    needs { HostFieldAccessors } {
+    if vptr {
+        hostfield_addr_WmwlHost_vptr_axis(host)
+    } else {
+        hostfield_addr_WmwlHost_host_axis(host)
+    }
+}
+
+fn axis_batch_load(addr: u64) -> AxisBatch needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<AxisBatch>(addr).read()
+}
+
+fn axis_batch_store(addr: u64, batch: AxisBatch) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<AxisBatch>(addr).write(batch)
+}
+
+fn axis_batch_reset(addr: u64) needs { std.Unsafe } {
+    let b = axis_batch_load(addr)
+    axis_batch_clear(mut b)
+    axis_batch_store(addr, b)
+}
+
+fn axis_wheel_to_wm(
+    h: u64, delta: f64,
+) needs {
+    HostFieldAccessors, WlServerDirect, InputExtCHost, std.Unsafe,
+} {
+    if h == 0u64 || delta == 0.0f64 { return }
+    let locked = hostfield_get_WmwlHost_session_lock(h) != 0u64
+    let popup = hostfield_get_WmwlHost_popup_grab(h) != 0u64
+    let drag = hostfield_get_WmwlHost_drag_active(h) != 0u64
+    let px = input_host_pointer_x(h).to_i32()
+    let py = input_host_pointer_y(h).to_i32()
+    let surface_hit = false
+    if !locked && !popup && !drag &&
+        InputExtCHost.surface_at(h, px, py) != 0u64 {
+        surface_hit = true
+    }
+    let button = axis_wheel_button(delta, locked, popup, drag, surface_hit)
+    if button == 0u32 { return }
+    let win = InputExtCHost.window_at(h, px, py)
+    let xkb_state = hostfield_get_WmwlHost_xkb_state(h)
+    let mods = InputExtCHost.x11_mods_of(xkb_state).to_u32()
+    let display = hostfield_get_WmwlHost_display(h)
+    let serial = WlServerDirect.display_next_serial(display)
+    let press = WmwlEvent.zero()
+    press.kind = WLEV_BUTTON_PRESS
+    press.win = win
+    press.x = px
+    press.y = py
+    press.code = button
+    press.mods = mods
+    press.serial = serial.to_u64()
+    InputExtCHost.push_event_activation(h, move press)
+    let release = WmwlEvent.zero()
+    release.kind = WLEV_BUTTON_RELEASE
+    release.win = win
+    release.x = px
+    release.y = py
+    release.code = button
+    release.mods = mods
+    release.serial = WlServerDirect.display_next_serial(display).to_u64()
+    InputExtCHost.push_event_activation(h, move release)
+    InputExtCHost.mark_dirty(h)
+}
+
+fn pointer_axis_batch_deliver(
+    h: u64, batch_addr: u64,
+) needs {
+    HostFieldAccessors, WlServerDirect, InputExtCHost, BloodGlobals,
+    std.Unsafe,
+} {
+    if h == 0u64 || batch_addr == 0u64 { return }
+    let batch = axis_batch_load(batch_addr)
+    if batch.active == 0i32 {
+        axis_batch_reset(batch_addr)
+        return
+    }
+    InputExtCHost.idle_activity(h)
+    let factor = input_host_scroll_factor(h)
+    let base = axis_delivery_plan(batch, 9u32, factor)
+    if base.active == 0u32 {
+        axis_batch_reset(batch_addr)
+        return
+    }
+    if base.wheel_delta != 0.0f64 {
+        axis_wheel_to_wm(h, base.wheel_delta)
+    }
+    let time = if batch.time != 0u32 {
+        batch.time
+    } else {
+        InputExtCHost.now_ms()
+    }
+    let head = input_ptr_list_head(h)
+    let offset = input_ptr_link_offset()
+    let link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = ffi_list_read(link, 1u64)
+        let ptr_raw = link - offset
+        if hostfield_get_WmwlPtr_focused(ptr_raw) != 0u64 {
+            let res_raw = hostfield_get_WmwlPtr_resource(ptr_raw)
+            let ver = WlServerDirect.resource_get_version(
+                wire_resource_of(res_raw),
+            ).to_u32()
+            let plan = axis_delivery_plan(batch, ver, factor)
+            if plan.send_source != 0u32 {
+                input_post_uint(
+                    res_raw, IE_POINTER_AXIS_SOURCE_OPCODE, plan.source,
+                )
+            }
+            let a: u32 = 0u32
+            while a < 2u32 {
+                let idx = a.to_u64()
+                if plan.send_v120[idx] != 0u32 {
+                    input_post_pair(
+                        res_raw, IE_POINTER_AXIS_VALUE120_OPCODE,
+                        a.to_u64(), host_i32_bits(plan.v120[idx]),
+                    )
+                }
+                if plan.send_discrete[idx] != 0u32 {
+                    input_post_pair(
+                        res_raw, IE_POINTER_AXIS_DISCRETE_OPCODE,
+                        a.to_u64(), host_i32_bits(plan.discrete[idx]),
+                    )
+                }
+                a += 1u32
+            }
+            a = 0u32
+            while a < 2u32 {
+                let idx = a.to_u64()
+                if plan.send_stop[idx] != 0u32 {
+                    let stop_time = if batch.stop_time[idx] != 0u32 {
+                        batch.stop_time[idx]
+                    } else {
+                        time
+                    }
+                    input_post_pair(
+                        res_raw, IE_POINTER_AXIS_STOP_OPCODE,
+                        stop_time.to_u64(), a.to_u64(),
+                    )
+                }
+                a += 1u32
+            }
+            a = 0u32
+            while a < 2u32 {
+                let idx = a.to_u64()
+                if plan.send_axis[idx] != 0u32 {
+                    if plan.send_relative[idx] != 0u32 {
+                        input_post_pair(
+                            res_raw, IE_POINTER_AXIS_RELATIVE_OPCODE,
+                            a.to_u64(), plan.relative[idx].to_u64(),
+                        )
+                    }
+                    input_post_triple(
+                        res_raw, IE_POINTER_AXIS_OPCODE,
+                        time.to_u64(), a.to_u64(),
+                        host_i32_bits(host_wl_fixed_from_double(plan.amount[idx])),
+                    )
+                }
+                a += 1u32
+            }
+            if plan.send_frame != 0u32 {
+                input_post_empty(res_raw, IE_POINTER_AXIS_FRAME_OPCODE)
+            }
+        }
+        link = next
+    }
+    axis_batch_reset(batch_addr)
+}
+
+fn host_axis_batch_mutate_add(
+    h: u64, axis: u32, amount: f64, time: u32,
+) needs { HostFieldAccessors, std.Unsafe } {
+    let addr = vptr_axis_batch_addr(h, false)
+    let batch = axis_batch_load(addr)
+    axis_batch_add_timed(mut batch, axis, amount, time)
+    axis_batch_store(addr, batch)
+}
+
+@c_fn("host_axis_add")
+pub fn host_axis_add_host(h: u64, axis: u32, value: i32) {
+    provide { HostFieldAccessors, std.Unsafe } {
+        if h == 0u64 { return }
+        host_axis_batch_mutate_add(
+            h, axis, host_wl_fixed_to_double(value), 0u32,
+        )
+    }
+}
+
+@c_fn("host_axis_add_time")
+pub fn host_axis_add_time_host(h: u64, axis: u32, value: i32, time: u32) {
+    provide { HostFieldAccessors, std.Unsafe } {
+        if h == 0u64 { return }
+        host_axis_batch_mutate_add(
+            h, axis, host_wl_fixed_to_double(value), time,
+        )
+    }
+}
+
+@c_fn("host_axis_set_source")
+pub fn host_axis_set_source_host(h: u64, source: u32) {
+    provide { HostFieldAccessors, std.Unsafe } {
+        if h == 0u64 { return }
+        let addr = vptr_axis_batch_addr(h, false)
+        let batch = axis_batch_load(addr)
+        axis_batch_set_source(mut batch, source)
+        axis_batch_store(addr, batch)
+    }
+}
+
+@c_fn("host_axis_set_stop")
+pub fn host_axis_set_stop_host(h: u64, axis: u32, time: u32) {
+    provide { HostFieldAccessors, std.Unsafe } {
+        if h == 0u64 { return }
+        let addr = vptr_axis_batch_addr(h, false)
+        let batch = axis_batch_load(addr)
+        axis_batch_set_stop(mut batch, axis, time)
+        axis_batch_store(addr, batch)
+    }
+}
+
+@c_fn("host_axis_set_discrete")
+pub fn host_axis_set_discrete_host(h: u64, axis: u32, discrete: i32) {
+    provide { HostFieldAccessors, std.Unsafe } {
+        if h == 0u64 { return }
+        let addr = vptr_axis_batch_addr(h, false)
+        let batch = axis_batch_load(addr)
+        axis_batch_set_discrete(mut batch, axis, discrete)
+        axis_batch_store(addr, batch)
+    }
+}
+
+@c_fn("host_axis_set_value120")
+pub fn host_axis_set_value120_host(h: u64, axis: u32, value120: i32) {
+    provide { HostFieldAccessors, std.Unsafe } {
+        if h == 0u64 { return }
+        let addr = vptr_axis_batch_addr(h, false)
+        let batch = axis_batch_load(addr)
+        axis_batch_set_value120(mut batch, axis, value120)
+        axis_batch_store(addr, batch)
+    }
+}
+
+@c_fn("host_axis_set_relative")
+pub fn host_axis_set_relative_host(h: u64, axis: u32, direction: u32) {
+    provide { HostFieldAccessors, std.Unsafe } {
+        if h == 0u64 { return }
+        let addr = vptr_axis_batch_addr(h, false)
+        let batch = axis_batch_load(addr)
+        axis_batch_set_relative(mut batch, axis, direction)
+        axis_batch_store(addr, batch)
+    }
+}
+
+@c_fn("host_axis_frame")
+pub fn host_axis_frame_host(h: u64) {
+    provide {
+        HostFieldAccessors, WlServerDirect, InputExtCHost, BloodGlobals,
+        std.Unsafe,
+    } {
+        if h == 0u64 { return }
+        pointer_axis_batch_deliver(h, vptr_axis_batch_addr(h, false))
+    }
+}
+
+@c_fn("wmwl_set_scroll_factor")
+pub fn set_scroll_factor_host(handle: u64, factor_x10000: i32) -> i32 {
+    provide { InputExtCHost, HostFieldAccessors, std.Unsafe } {
+        let h = InputExtCHost.host_of(handle)
+        if h == 0u64 { return 0i32 }
+        let factor = scroll_factor_from_x10000(factor_x10000)
+        input_f64_write(hostfield_addr_WmwlHost_scroll_factor(h), factor)
+        1i32
+    }
+}
+
+fn vptr_axis_batch_axis_impl(h: u64, axis: u32, value: i32, time: u32)
+    needs { HostFieldAccessors, std.Unsafe } {
+    let addr = vptr_axis_batch_addr(h, true)
+    let batch = axis_batch_load(addr)
+    axis_vptr_set_axis(mut batch, axis, host_wl_fixed_to_double(value))
+    if axis_valid(axis) && time != 0u32 { batch.time = time }
+    axis_batch_store(addr, batch)
+}
+
+fn vptr_axis_batch_source_impl(h: u64, source: u32)
+    needs { HostFieldAccessors, std.Unsafe } {
+    let addr = vptr_axis_batch_addr(h, true)
+    let batch = axis_batch_load(addr)
+    axis_batch_set_source(mut batch, source)
+    axis_batch_store(addr, batch)
+}
+
+fn vptr_axis_batch_stop_impl(h: u64, axis: u32, time: u32)
+    needs { HostFieldAccessors, std.Unsafe } {
+    let addr = vptr_axis_batch_addr(h, true)
+    let batch = axis_batch_load(addr)
+    axis_batch_set_stop(mut batch, axis, time)
+    axis_batch_store(addr, batch)
+}
+
+fn vptr_axis_batch_discrete_impl(
+    h: u64, axis: u32, value: i32, discrete: i32, time: u32,
+) needs { HostFieldAccessors, std.Unsafe } {
+    let addr = vptr_axis_batch_addr(h, true)
+    let batch = axis_batch_load(addr)
+    axis_vptr_set_discrete(
+        mut batch, axis, host_wl_fixed_to_double(value), discrete,
+    )
+    if axis_valid(axis) && time != 0u32 { batch.time = time }
+    axis_batch_store(addr, batch)
+}
+
+fn vptr_axis_batch_frame_impl(h: u64) needs {
+    HostFieldAccessors, WlServerDirect, InputExtCHost, BloodGlobals,
+    std.Unsafe,
+} {
+    pointer_axis_batch_deliver(h, vptr_axis_batch_addr(h, true))
+}
+
+fn vptr_motion_impl(
+    _client: WireClient, _resource: WireResource, time: u32, dx_fixed: i32,
+    dy_fixed: i32,
+) needs {
+    HostFieldAccessors, InputExtCHost, BloodGlobals, std.Unsafe,
+} {
+    let h = input_ext_host()
+    if h == 0u64 { return }
+    let dx = host_wl_fixed_to_double(dx_fixed)
+    let dy = host_wl_fixed_to_double(dy_fixed)
+    let x = input_host_pointer_x(h) + dx
+    let y = input_host_pointer_y(h) + dy
+    InputExtCHost.host_pointer_motion_full(h, x, y, dx, dy, dx, dy, time.to_u64() * 1000u64)
+}
+
+@c_fn("wmwl_ie_vptr_motion")
+pub fn vptr_motion_host(
+    client: WireClient, resource: WireResource, time: u32, dx_fixed: i32,
+    dy_fixed: i32,
+) {
+    provide { HostFieldAccessors, InputExtCHost, BloodGlobals, std.Unsafe } {
+        vptr_motion_impl(client, resource, time, dx_fixed, dy_fixed)
+    }
+}
+
+fn vptr_motion_absolute_impl(
+    _client: WireClient, _resource: WireResource, time: u32, x: u32, y: u32,
+    x_extent: u32, y_extent: u32,
+) needs {
+    HostFieldAccessors, InputExtCHost, BloodGlobals, std.Unsafe,
+} {
+    let h = input_ext_host()
+    if h == 0u64 { return }
+    let point = virtual_pointer_absolute(
+        x, y, x_extent, y_extent, input_host_width(h), input_host_height(h),
+    )
+    if point.allowed == 0u32 { return }
+    let dx = point.x - input_host_pointer_x(h)
+    let dy = point.y - input_host_pointer_y(h)
+    InputExtCHost.host_pointer_motion_full(h, point.x, point.y, dx, dy, dx, dy, time.to_u64() * 1000u64)
+}
+
+@c_fn("wmwl_ie_vptr_motion_absolute")
+pub fn vptr_motion_absolute_host(
+    client: WireClient, resource: WireResource, time: u32, x: u32, y: u32,
+    x_extent: u32, y_extent: u32,
+) {
+    provide { HostFieldAccessors, InputExtCHost, BloodGlobals, std.Unsafe } {
+        vptr_motion_absolute_impl(client, resource, time, x, y, x_extent, y_extent)
+    }
+}
+
+fn vptr_button_impl(
+    _client: WireClient, _resource: WireResource, _time: u32, button: u32,
+    state: u32,
+) needs { InputExtCHost, BloodGlobals, std.Unsafe } {
+    let h = input_ext_host()
+    if h == 0u64 { return }
+    let pressed = if input_button_pressed(state) { 1i32 } else { 0i32 }
+    InputExtCHost.host_pointer_button(h, button, pressed)
+}
+
+@c_fn("wmwl_ie_vptr_button")
+pub fn vptr_button_host(
+    client: WireClient, resource: WireResource, time: u32, button: u32,
+    state: u32,
+) {
+    provide { InputExtCHost, BloodGlobals, std.Unsafe } {
+        vptr_button_impl(client, resource, time, button, state)
+    }
+}
+
+@c_fn("wmwl_ie_vptr_axis")
+pub fn vptr_axis_host(
+    _client: WireClient, _resource: WireResource, time: u32, axis: u32,
+    value: i32,
+) {
+    provide { HostFieldAccessors, BloodGlobals, std.Unsafe } {
+        let h = input_ext_host()
+        if h == 0u64 { return }
+        vptr_axis_batch_axis_impl(h, axis, value, time)
+    }
+}
+
+@c_fn("wmwl_ie_vptr_frame")
+pub fn vptr_frame_host(_client: WireClient, _resource: WireResource) {
+    provide {
+        HostFieldAccessors, WlServerDirect, InputExtCHost, BloodGlobals,
+        std.Unsafe,
+    } {
+        let h = input_ext_host()
+        if h == 0u64 { return }
+        vptr_axis_batch_frame_impl(h)
+    }
+}
+
+@c_fn("wmwl_ie_vptr_axis_source")
+pub fn vptr_axis_source_host(
+    _client: WireClient, _resource: WireResource, source: u32,
+) {
+    provide { HostFieldAccessors, BloodGlobals, std.Unsafe } {
+        let h = input_ext_host()
+        if h == 0u64 { return }
+        vptr_axis_batch_source_impl(h, source)
+    }
+}
+
+@c_fn("wmwl_ie_vptr_axis_stop")
+pub fn vptr_axis_stop_host(
+    _client: WireClient, _resource: WireResource, time: u32, axis: u32,
+) {
+    provide { HostFieldAccessors, BloodGlobals, std.Unsafe } {
+        let h = input_ext_host()
+        if h == 0u64 { return }
+        vptr_axis_batch_stop_impl(h, axis, time)
+    }
+}
+
+@c_fn("wmwl_ie_vptr_axis_discrete")
+pub fn vptr_axis_discrete_host(
+    _client: WireClient, _resource: WireResource, time: u32, axis: u32,
+    value: i32, discrete: i32,
+) {
+    provide { HostFieldAccessors, BloodGlobals, std.Unsafe } {
+        let h = input_ext_host()
+        if h == 0u64 { return }
+        vptr_axis_batch_discrete_impl(h, axis, value, discrete, time)
+    }
+}
+
+fn vptr_create_impl(
+    client: WireClient, manager: WireResource, _seat_raw: u64, id: u32,
+) needs {
+    WlServerDirect, BloodGlobals, std.Unsafe,
+} {
+    let state_raw = input_ext_state_raw()
+    if state_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let state = input_ext_state_at(state_raw)
+    let version = WlServerDirect.resource_get_version(manager).to_u32()
+    let iface = WlServerDirect.zwlr_virtual_pointer_v1_interface().raw()
+    let r_raw = WlServerDirect.resource_create(
+        client, iface, version.to_i32(), id,
+    )
+    if r_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(r_raw), state.vptr_impl, 0u64, 0u64,
+    )
+}
+
+@c_fn("wmwl_ie_vptr_create")
+pub fn vptr_create_host(
+    client: WireClient, manager: WireResource, seat_raw: u64, id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        vptr_create_impl(client, manager, seat_raw, id)
+    }
+}
+
+@c_fn("wmwl_ie_vptr_create_output")
+pub fn vptr_create_output_host(
+    client: WireClient, manager: WireResource, seat_raw: u64, _output_raw: u64,
+    id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        vptr_create_impl(client, manager, seat_raw, id)
+    }
+}

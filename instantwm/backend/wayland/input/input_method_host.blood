@@ -1,0 +1,908 @@
+namespace instantwm
+
+// zwp_input_method_v2 request handlers, popup/keyboard grab hosts and public focus/surface hooks (shared state/helpers live in text_input_host.blood).
+
+// --- input method state events --------------------------------------------
+
+fn im_do_activate(im_raw: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+} {
+    if im_raw == 0u64 { return; }
+    let im = im_rec_load(im_raw);
+    if im.resource == 0u64 || im.st.unavailable != 0u32 { return; }
+    im_send_activate(im.resource);
+}
+
+fn im_do_state(im_raw: u64, ti_raw: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+} {
+    if im_raw == 0u64 { return; }
+    let im = im_rec_load(im_raw);
+    if im.resource == 0u64 || im.st.unavailable != 0u32 { return; }
+    if ti_raw == 0u64 { return; }
+    let ti = ti_rec_load(ti_raw);
+    im_send_surrounding(
+        im.resource, ti.surrounding, ti.st.cursor, ti.st.anchor,
+    );
+    im_send_cause(im.resource, ti.st.cause);
+    im_send_content_type(im.resource, ti.st.hint, ti.st.purpose);
+    im_send_done(im.resource);
+    im_sync_popups(im_raw);
+    im_send_popup_rects(im_raw, ti_raw);
+}
+
+fn im_do_deactivate(im_raw: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+} {
+    if im_raw == 0u64 { return; }
+    let im = im_rec_load(im_raw);
+    if im.resource == 0u64 || im.st.unavailable != 0u32 { return; }
+    im_send_deactivate(im.resource);
+    im_send_done(im.resource);
+    im_sync_popups(im_raw);
+}
+
+fn ti_send_leave_guarded(ti_raw: u64, surface_raw: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+} {
+    if ti_raw == 0u64 || surface_raw == 0u64 { return; }
+    let ti = ti_rec_load(ti_raw);
+    if ti.resource == 0u64 { return; }
+    let surface_res = ti_surface_resource(surface_raw);
+    if surface_res == 0u64 { return; }
+    let ti_client = WlServerDirect.resource_get_client(
+        wire_resource_of(ti.resource),
+    );
+    let surface_client_raw = WlServerDirect.resource_get_client(
+        wire_resource_of(surface_res),
+    );
+    if ti_client != surface_client_raw { return; }
+    ti_send_leave(ti.resource, surface_res);
+}
+
+// --- keyboard grab keymap / modifiers / events ----------------------------
+
+fn grab_send_keymap(h: u64, grab_res: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+} {
+    if h == 0u64 || grab_res == 0u64 { return; }
+    let keymap_str = ti_host_keymap_str(h);
+    let keymap_size = ti_host_keymap_size(h);
+    if keymap_str == 0u64 || keymap_size == 0u64 { return; }
+    let fd = TextInputLibc.memfd_create(c"instantwm-im-keymap", MFD_CLOEXEC);
+    if fd < 0i32 { return; }
+    if TextInputLibc.ftruncate(fd, keymap_size.to_i64()) != 0i32 {
+        let _ = TextInputLibc.close(fd);
+        return;
+    }
+    let p = TextInputLibc.mmap(
+        0u64, keymap_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0i64,
+    );
+    if p == -1i64 {
+        let _ = TextInputLibc.close(fd);
+        return;
+    }
+    let mapped = p.to_u64();
+    TextInputLibc.memcpy_raw(mapped, keymap_str, keymap_size);
+    let _ = TextInputLibc.munmap(mapped, keymap_size);
+    grab_send_keymap_event(
+        grab_res, KEYMAP_FORMAT_XKB_V1, fd, keymap_size.to_u32(),
+    );
+    let _ = TextInputLibc.close(fd);
+}
+
+fn grab_send_modifiers(h: u64, grab_res: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+} {
+    let display = ti_host_display(h);
+    let serial = WlServerDirect.display_next_serial(display);
+    grab_send_modifiers_event(
+        grab_res, serial,
+        ti_host_mods_depressed(h), ti_host_mods_latched(h),
+        ti_host_mods_locked(h), ti_host_mods_group(h),
+    );
+}
+
+// --- popup object creation -------------------------------------------------
+
+fn popup_create(im_raw: u64, id: u32, surface_res: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+} {
+    if im_raw == 0u64 { return; }
+    let im = im_rec_load(im_raw);
+    let client_raw = im.client;
+    let s: u64 = if surface_res != 0u64 {
+        WlServerDirect.resource_get_user_data(wire_resource_of(surface_res))
+    } else {
+        0u64
+    };
+    let same_client = s != 0u64 &&
+        TextInputBridge.surface_client(s) == client_raw;
+    let role_decision = popup_role_decision(
+        s != 0u64,
+        if s != 0u64 { ti_surface_role(s) } else { 0u32 },
+        s != 0u64 && ti_surface_input_popup_role(s) != 0u32,
+        same_client,
+    );
+    if role_decision == TEXT_POPUP_ROLE_ERROR {
+        WlServerDirect.resource_post_error(
+            wire_resource_of(im.resource), IM_ERROR_ROLE,
+            c"surface already has a role",
+        );
+        return;
+    }
+    let iface = WlServerDirect.zwp_input_popup_surface_v2_interface().raw();
+    let r_raw = WlServerDirect.resource_create(
+        wire_client_of(client_raw), iface, 1i32, id,
+    );
+    if r_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(wire_client_of(client_raw));
+        return;
+    }
+    let p_raw = match wl_alloc_zeroed<TiPopup>(std.mem.size_of<TiPopup>()) {
+        .None => {
+            WlServerDirect.resource_destroy(wire_resource_of(r_raw));
+            WlServerDirect.client_post_no_memory(wire_client_of(client_raw));
+            return
+        },
+        .Some(p) => p.raw(),
+    };
+    popup_rec_store(p_raw, TiPopup {
+        link_prev: 0u64,
+        link_next: 0u64,
+        resource: r_raw,
+        client: client_raw,
+        im: im_raw,
+        surface: s,
+    });
+    let state_raw = ti_state_raw();
+    let state = if state_raw != 0u64 {
+        ti_state_load(state_raw)
+    } else {
+        TextInputHostState.empty()
+    };
+    if s != 0u64 {
+        let h = ti_state_host_or_default(state_raw);
+        ti_surface_set_input_popup_role(s, 1u32);
+        ti_surface_set_role(s, WM_ROLE_POPUP);
+        if ti_surface_id(s) == 0u32 {
+            ti_surface_set_id(s, ti_host_next_win_take(h));
+        }
+        ti_surface_set_popup_parent(s, 0u64);
+        ti_surface_set_popup_configured(s, 0u32);
+    }
+    if im.popups_head != 0u64 {
+        WlServerDirect.list_insert(im.popups_head, p_raw);
+    }
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(r_raw), state.popup_impl, p_raw,
+        TextInputSymbols.popup_destroyed().raw(),
+    );
+    popup_sync_one(p_raw);
+    let active_raw = if state_raw != 0u64 {
+        ti_state_load(state_raw).core.active_ti
+    } else {
+        0u64
+    };
+    if active_raw != 0u64 {
+        let active = ti_rec_load(active_raw);
+        if im.st.active != 0u32 && active.st.has_rect != 0u32 {
+            popup_send_rect(p_raw, active_raw);
+        }
+    }
+}
+
+// --- keyboard grab creation ------------------------------------------------
+
+fn im_grab_keyboard(im_raw: u64, id: u32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+} {
+    if im_raw == 0u64 { return; }
+    let im = im_rec_load(im_raw);
+    let client_raw = im.client;
+    let state_raw = ti_state_raw();
+    let state = if state_raw != 0u64 {
+        ti_state_load(state_raw)
+    } else {
+        TextInputHostState.empty()
+    };
+    let old_raw = im.st.keyboard_grab;
+    let iface = WlServerDirect.zwp_input_method_keyboard_grab_v2_interface().raw();
+    let r_raw = WlServerDirect.resource_create(
+        wire_client_of(client_raw), iface, 1i32, id,
+    );
+    let new_token: u64 = if r_raw != 0u64 { r_raw } else { 0u64 };
+    if r_raw != 0u64 {
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw), state.grab_impl, im_raw,
+            TextInputSymbols.grab_destroyed().raw(),
+        );
+    }
+    let (next_core, next_im, actions) = im_grab_transition(
+        state.core, im.st, im_raw, new_token,
+    );
+    let updated_state = state;
+    updated_state.core = next_core;
+    if state_raw != 0u64 { ti_host_state_store(state_raw, updated_state); }
+    let updated_im = im;
+    updated_im.st = next_im;
+    im_rec_store(im_raw, updated_im);
+    if (actions & TEXT_INPUT_ACT_DESTROY_OLD_GRAB) != 0u32 && old_raw != 0u64 {
+        WlServerDirect.resource_destroy(wire_resource_of(old_raw));
+    }
+    if r_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(wire_client_of(client_raw));
+        return;
+    }
+    let h = if state.host != 0u64 {
+        state.host
+    } else {
+        TextInputBridge.host_handle()
+    };
+    if (actions & TEXT_INPUT_ACT_SEND_KEYMAP) != 0u32 {
+        grab_send_keymap(h, r_raw);
+    }
+    if (actions & TEXT_INPUT_ACT_SEND_MODIFIERS) != 0u32 {
+        grab_send_modifiers(h, r_raw);
+    }
+    if (actions & TEXT_INPUT_ACT_SEND_REPEAT) != 0u32 {
+        grab_send_repeat_event(
+            r_raw, ti_host_repeat_rate(h), ti_host_repeat_delay(h),
+        );
+    }
+}
+
+// --- input method requests -------------------------------------------------
+
+@c_fn("wmwl_input_method_commit_string")
+pub fn input_method_commit_string_request(
+    _client: WireClient, resource: WireResource, text: Option<std.ffi.CStr>,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+    } {
+        let im_raw = WlServerDirect.resource_get_user_data(resource);
+        if im_raw == 0u64 { return; }
+        let rec = im_rec_load(im_raw);
+        let n = ti_cstr_copy_into(rec.commit_string, text);
+        let (next, _actions) = im_pending_transition(
+            rec.st, TextInputImEvent.CommitString(n),
+        );
+        rec.st = next;
+        im_rec_store(im_raw, rec);
+    }
+}
+
+@c_fn("wmwl_input_method_set_preedit_string")
+pub fn input_method_set_preedit_request(
+    _client: WireClient, resource: WireResource,
+    text: Option<std.ffi.CStr>, cursor_begin: i32, cursor_end: i32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+    } {
+        let im_raw = WlServerDirect.resource_get_user_data(resource);
+        if im_raw == 0u64 { return; }
+        let rec = im_rec_load(im_raw);
+        let n = ti_cstr_copy_into(rec.preedit_text, text);
+        let (next, _actions) = im_pending_transition(
+            rec.st, TextInputImEvent.SetPreedit(n, cursor_begin, cursor_end),
+        );
+        rec.st = next;
+        im_rec_store(im_raw, rec);
+    }
+}
+
+@c_fn("wmwl_input_method_delete_surrounding_text")
+pub fn input_method_delete_surrounding_request(
+    _client: WireClient, resource: WireResource, before: u32, after: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+    } {
+        let im_raw = WlServerDirect.resource_get_user_data(resource);
+        if im_raw == 0u64 { return; }
+        let rec = im_rec_load(im_raw);
+        let (next, _actions) = im_pending_transition(
+            rec.st, TextInputImEvent.Delete(before, after),
+        );
+        rec.st = next;
+        im_rec_store(im_raw, rec);
+    }
+}
+
+@c_fn("wmwl_input_method_commit")
+pub fn input_method_commit_request(
+    _client: WireClient, resource: WireResource, serial: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+    } {
+        let im_raw = WlServerDirect.resource_get_user_data(resource);
+        if im_raw == 0u64 { return; }
+        let state_raw = ti_state_raw();
+        let state = if state_raw != 0u64 {
+            ti_state_load(state_raw)
+        } else {
+            TextInputHostState.empty()
+        };
+        let im = im_rec_load(im_raw);
+        let before = im.st;
+        let active_token = state.core.active_ti;
+        let active_raw = active_token;
+        let active_st = if active_raw != 0u64 {
+            ti_rec_load(active_raw).st
+        } else {
+            TextInputTiState.empty()
+        };
+        let (next_im, next_ti, actions) = im_commit_transition(
+            state.core, im.st, active_st, active_token, serial,
+        );
+        let updated_im = im;
+        updated_im.st = next_im;
+        im_rec_store(im_raw, updated_im);
+        if active_raw != 0u64 {
+            let active = ti_rec_load(active_raw);
+            active.st = next_ti;
+            ti_rec_store(active_raw, active);
+        }
+        let active_res: u64 = if active_raw != 0u64 {
+            ti_rec_load(active_raw).resource
+        } else {
+            0u64
+        };
+        if (actions & TEXT_INPUT_ACT_SEND_PREEDIT) != 0u32 &&
+            active_raw != 0u64 && active_res != 0u64 {
+            ti_send_preedit(
+                active_res, updated_im.preedit_text,
+                before.preedit_begin, before.preedit_end,
+            );
+        } else if (actions & TEXT_INPUT_ACT_SEND_PREEDIT_CLEAR) != 0u32 &&
+            active_raw != 0u64 && active_res != 0u64 {
+            ti_send_preedit(
+                active_res, std.ffi.CStr.as_ptr(c""), 0i32, 0i32,
+            );
+        }
+        if (actions & TEXT_INPUT_ACT_SEND_COMMIT) != 0u32 &&
+            active_raw != 0u64 && active_res != 0u64 {
+            ti_send_commit_string(active_res, updated_im.commit_string);
+        }
+        if (actions & TEXT_INPUT_ACT_SEND_DELETE) != 0u32 &&
+            active_raw != 0u64 && active_res != 0u64 {
+            ti_send_delete(active_res, before.del_before, before.del_after);
+        }
+        if (actions & TEXT_INPUT_ACT_SEND_DONE) != 0u32 &&
+            active_raw != 0u64 && active_res != 0u64 {
+            let active = ti_rec_load(active_raw);
+            ti_send_done(active_res, active.st.commit_count);
+        }
+        if (actions & TEXT_INPUT_ACT_IM_CLEAR_PENDING_TEXT) != 0u32 {
+            im_clear_pending_text(im_raw);
+        }
+    }
+}
+
+@c_fn("wmwl_input_method_get_input_popup_surface")
+pub fn input_method_get_popup_request(
+    _client: WireClient, resource: WireResource, id: u32, surface: WireResource,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+    } {
+        let im_raw = WlServerDirect.resource_get_user_data(resource);
+        if im_raw == 0u64 { return; }
+        popup_create(im_raw, id, wire_resource_identity(surface));
+    }
+}
+
+@c_fn("wmwl_input_method_grab_keyboard")
+pub fn input_method_grab_keyboard_request(
+    _client: WireClient, resource: WireResource, keyboard: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+    } {
+        let im_raw = WlServerDirect.resource_get_user_data(resource);
+        if im_raw == 0u64 { return; }
+        im_grab_keyboard(im_raw, keyboard);
+    }
+}
+
+@c_fn("wmwl_input_method_destroyed")
+pub fn input_method_resource_destroyed(resource: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+    } {
+        let im_raw = WlServerDirect.resource_get_user_data(resource);
+        if im_raw == 0u64 { return; }
+        let im = im_rec_load(im_raw);
+        let saved_grab = im.st.keyboard_grab;
+        let state_raw = ti_state_raw();
+        let state = if state_raw != 0u64 {
+            ti_state_load(state_raw)
+        } else {
+            TextInputHostState.empty()
+        };
+        let (next_core, next_im, _actions) = im_destroy_transition(
+            state.core, im.st, im_raw,
+        );
+        if state_raw != 0u64 {
+            let updated_state = state;
+            updated_state.core = next_core;
+            ti_host_state_store(state_raw, updated_state);
+        }
+        let updated_im = im;
+        updated_im.st = next_im;
+        im_rec_store(im_raw, updated_im);
+        let head = im.popups_head;
+        if head != 0u64 {
+            let cur = ti_list_next(head);
+            while cur != head && cur != 0u64 {
+                let next = ti_list_next(cur);
+                let p = popup_rec_load(cur);
+                let pr = p.resource;
+                let updated_p = p;
+                updated_p.resource = 0u64;
+                updated_p.im = 0u64;
+                popup_rec_store(cur, updated_p);
+                if pr != 0u64 {
+                    WlServerDirect.resource_destroy(wire_resource_of(pr));
+                } else {
+                    WlServerDirect.list_remove(cur);
+                    wl_free_raw(cur);
+                }
+                cur = next;
+            }
+        }
+        if saved_grab != 0u64 {
+            WlServerDirect.resource_destroy(wire_resource_of(saved_grab));
+        }
+        WlServerDirect.list_remove(im_raw);
+        im_free_record(im_raw);
+    }
+}
+
+@c_fn("wmwl_input_method_manager_get")
+pub fn input_method_manager_get_request(
+    client: WireClient, _resource: WireResource, _seat: WireResource, id: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+    } {
+        let iface = WlServerDirect.zwp_input_method_v2_interface().raw();
+        let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id);
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client);
+            return;
+        }
+        let im_raw = match wl_alloc_zeroed<ImRes>(std.mem.size_of<ImRes>()) {
+            .None => {
+                WlServerDirect.resource_destroy(wire_resource_of(r_raw));
+                WlServerDirect.client_post_no_memory(client);
+                return
+            },
+            .Some(p) => p.raw(),
+        };
+        let commit_string = ti_alloc_bytes(TI_TEXT_MAX);
+        let preedit_text = ti_alloc_bytes(TI_TEXT_MAX);
+        let popups_head = ti_alloc_sentinel();
+        if commit_string == 0u64 || preedit_text == 0u64 || popups_head == 0u64 {
+            wl_free_raw(commit_string);
+            wl_free_raw(preedit_text);
+            wl_free_raw(popups_head);
+            wl_free_raw(im_raw);
+            WlServerDirect.resource_destroy(wire_resource_of(r_raw));
+            WlServerDirect.client_post_no_memory(client);
+            return;
+        }
+        let state_raw = ti_state_raw();
+        if state_raw == 0u64 {
+            wl_free_raw(commit_string);
+            wl_free_raw(preedit_text);
+            wl_free_raw(popups_head);
+            wl_free_raw(im_raw);
+            WlServerDirect.resource_destroy(wire_resource_of(r_raw));
+            WlServerDirect.client_post_no_memory(client);
+            return;
+        }
+        let state = ti_state_load(state_raw);
+        im_rec_store(im_raw, ImRes {
+            link_prev: 0u64,
+            link_next: 0u64,
+            resource: r_raw,
+            client: wire_client_identity(client),
+            st: TextInputImState.empty(),
+            commit_string: commit_string,
+            preedit_text: preedit_text,
+            popups_head: popups_head,
+        });
+        if state.ims_head != 0u64 {
+            WlServerDirect.list_insert(state.ims_head, im_raw);
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw), state.im_impl, im_raw,
+            TextInputSymbols.im_destroyed().raw(),
+        );
+        let active_token = state.core.active_ti;
+        let active_enabled = if active_token != 0u64 {
+            ti_rec_load(active_token).st.enabled != 0u32
+        } else {
+            false
+        };
+        let (next_core, next_im, actions) = im_acquire_transition(
+            state.core, TextInputImState.empty(), im_raw,
+            active_token, active_enabled,
+        );
+        let updated_state = state;
+        updated_state.core = next_core;
+        ti_host_state_store(state_raw, updated_state);
+        let updated_im = im_rec_load(im_raw);
+        updated_im.st = next_im;
+        im_rec_store(im_raw, updated_im);
+        if (actions & TEXT_INPUT_ACT_IM_UNAVAILABLE) != 0u32 {
+            im_send_unavailable(r_raw);
+            return;
+        }
+        if (actions & TEXT_INPUT_ACT_IM_CLEAR_PENDING_TEXT) != 0u32 {
+            im_clear_pending_text(im_raw);
+        }
+        if (actions & TEXT_INPUT_ACT_IM_ACTIVATE) != 0u32 {
+            im_do_activate(im_raw);
+        }
+        if (actions & TEXT_INPUT_ACT_IM_STATE) != 0u32 {
+            im_do_state(im_raw, active_token);
+        }
+    }
+}
+
+@c_fn("wmwl_input_method_manager_bind")
+pub fn input_method_manager_bind(
+    client: WireClient, _data: u64, version: u32, id: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+    } {
+        let iface = WlServerDirect.zwp_input_method_manager_v2_interface().raw();
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        );
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client);
+            return;
+        }
+        let state_raw = ti_state_raw();
+        let impl_table = if state_raw != 0u64 {
+            ti_state_load(state_raw).im_manager_impl
+        } else {
+            0u64
+        };
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw), impl_table, 0u64, 0u64,
+        );
+    }
+}
+
+// --- public focus / surface hooks -----------------------------------------
+
+fn text_input_focus_update_impl(h: u64, target: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+} {
+    let _ = h;
+    let state_raw = ti_state_raw();
+    if state_raw == 0u64 { return; }
+    let initial = ti_state_load(state_raw);
+    if initial.ready == 0u32 { return; }
+    let head = initial.inputs_head;
+    if head == 0u64 { return; }
+    let cur = ti_list_next(head);
+    while cur != head && cur != 0u64 {
+        let next = ti_list_next(cur);
+        let state = ti_state_load(state_raw);
+        let rec = ti_rec_load(cur);
+        let want: u64 = if target != 0u64 &&
+            ti_surface_resource(target) != 0u64 &&
+            TextInputBridge.surface_client(target) == rec.client {
+            target
+        } else {
+            0u64
+        };
+        let old_entered = rec.st.entered;
+        let primary_raw = state.core.primary_im;
+        let primary_st = if primary_raw != 0u64 {
+            im_rec_load(primary_raw).st
+        } else {
+            TextInputImState.empty()
+        };
+        let (next_core, next_ti, next_im, actions) = ti_focus_transition(
+            state.core, rec.st, primary_st, cur, want,
+        );
+        let updated_state = state;
+        updated_state.core = next_core;
+        ti_host_state_store(state_raw, updated_state);
+        let updated_rec = rec;
+        updated_rec.st = next_ti;
+        ti_rec_store(cur, updated_rec);
+        if primary_raw != 0u64 {
+            let primary = im_rec_load(primary_raw);
+            primary.st = next_im;
+            im_rec_store(primary_raw, primary);
+        }
+        if (actions & TEXT_INPUT_ACT_SEND_LEAVE) != 0u32 {
+            ti_send_leave_guarded(cur, old_entered);
+        }
+        if (actions & TEXT_INPUT_ACT_IM_CLEAR_PENDING_TEXT) != 0u32 {
+            im_clear_pending_text(primary_raw);
+        }
+        if (actions & TEXT_INPUT_ACT_IM_DEACTIVATE) != 0u32 {
+            im_do_deactivate(primary_raw);
+        }
+        if (actions & TEXT_INPUT_ACT_CLEAR_PENDING_TEXT) != 0u32 {
+            ti_clear_pending_text(cur);
+        }
+        if (actions & TEXT_INPUT_ACT_CLEAR_LATCHED_TEXT) != 0u32 {
+            ti_clear_latched_text(cur);
+        }
+        if (actions & TEXT_INPUT_ACT_SEND_ENTER) != 0u32 {
+            let updated = ti_rec_load(cur);
+            if updated.resource != 0u64 {
+                let want_surface = want;
+                if want_surface != 0u64 {
+                    let want_res = ti_surface_resource(want_surface);
+                    if want_res != 0u64 {
+                        ti_send_enter(updated.resource, want_res);
+                    }
+                }
+            }
+        }
+        cur = next;
+    }
+}
+
+@c_fn("text_input_focus_update")
+pub fn text_input_focus_update_host(h: u64, target: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+    } {
+        text_input_focus_update_impl(h, target);
+    }
+}
+
+@c_fn("text_input_surface_gone")
+pub fn text_input_surface_gone_host(_h: u64, s: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+    } {
+        let state_raw = ti_state_raw();
+        if state_raw == 0u64 || s == 0u64 { return; }
+        let initial = ti_state_load(state_raw);
+        if initial.ready == 0u32 { return; }
+        let input_head = initial.inputs_head;
+        if input_head != 0u64 {
+            let cur = ti_list_next(input_head);
+            while cur != input_head && cur != 0u64 {
+                let next = ti_list_next(cur);
+                let state = ti_state_load(state_raw);
+                let rec = ti_rec_load(cur);
+                let primary_raw = state.core.primary_im;
+                let primary_st = if primary_raw != 0u64 {
+                    im_rec_load(primary_raw).st
+                } else {
+                    TextInputImState.empty()
+                };
+                let (next_core, next_ti, next_im, actions) =
+                    ti_surface_gone_transition(
+                        state.core, rec.st, primary_st, cur, s,
+                    );
+                let updated_state = state;
+                updated_state.core = next_core;
+                ti_host_state_store(state_raw, updated_state);
+                let updated_rec = rec;
+                updated_rec.st = next_ti;
+                ti_rec_store(cur, updated_rec);
+                if primary_raw != 0u64 {
+                    let primary = im_rec_load(primary_raw);
+                    primary.st = next_im;
+                    im_rec_store(primary_raw, primary);
+                }
+                if (actions & TEXT_INPUT_ACT_IM_CLEAR_PENDING_TEXT) != 0u32 {
+                    im_clear_pending_text(primary_raw);
+                }
+                if (actions & TEXT_INPUT_ACT_IM_DEACTIVATE) != 0u32 {
+                    im_do_deactivate(primary_raw);
+                }
+                if (actions & TEXT_INPUT_ACT_SEND_LEAVE) != 0u32 {
+                    ti_send_leave_guarded(cur, s);
+                }
+                if (actions & TEXT_INPUT_ACT_CLEAR_PENDING_TEXT) != 0u32 {
+                    ti_clear_pending_text(cur);
+                }
+                if (actions & TEXT_INPUT_ACT_CLEAR_LATCHED_TEXT) != 0u32 {
+                    ti_clear_latched_text(cur);
+                }
+                cur = next;
+            }
+        }
+        let popup_referenced = false;
+        let im_head = initial.ims_head;
+        if im_head != 0u64 {
+            let im_cur = ti_list_next(im_head);
+            while im_cur != im_head && im_cur != 0u64 {
+                let im_next = ti_list_next(im_cur);
+                let im = im_rec_load(im_cur);
+                let p_head = im.popups_head;
+                if p_head != 0u64 {
+                    let p_cur = ti_list_next(p_head);
+                    while p_cur != p_head && p_cur != 0u64 {
+                        let p_next = ti_list_next(p_cur);
+                        let p = popup_rec_load(p_cur);
+                        if p.surface == s {
+                            let updated_p = p;
+                            updated_p.surface = 0u64;
+                            popup_rec_store(p_cur, updated_p);
+                            popup_referenced = true;
+                        }
+                        p_cur = p_next;
+                    }
+                }
+                im_cur = im_next;
+            }
+        }
+        let next = popup_surface_gone_role(
+            TextPopupRole {
+                role: ti_surface_role(s),
+                input_popup_role: ti_surface_input_popup_role(s),
+            },
+            popup_referenced,
+            ti_surface_xdg_popup(s) != 0u64,
+        );
+        ti_surface_set_role(s, next.role);
+        ti_surface_set_input_popup_role(s, next.input_popup_role);
+        if popup_referenced {
+            ti_surface_set_popup_parent(s, 0u64);
+        }
+    }
+}
+
+@c_fn("text_input_popups_reposition")
+pub fn text_input_popups_reposition_host(_h: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+    } {
+        let state_raw = ti_state_raw();
+        if state_raw == 0u64 { return; }
+        let state = ti_state_load(state_raw);
+        if state.ready == 0u32 { return; }
+        let head = state.ims_head;
+        if head == 0u64 { return; }
+        let cur = ti_list_next(head);
+        while cur != head && cur != 0u64 {
+            let next = ti_list_next(cur);
+            im_sync_popups(cur);
+            cur = next;
+        }
+    }
+}
+
+@c_fn("text_input_popup_sync_surface")
+pub fn text_input_popup_sync_surface_host(_h: u64, s: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+    } {
+        let state_raw = ti_state_raw();
+        if state_raw == 0u64 || s == 0u64 { return; }
+        let state = ti_state_load(state_raw);
+        if state.ready == 0u32 { return; }
+        let found = false;
+        let head = state.ims_head;
+        if head != 0u64 {
+            let im_cur = ti_list_next(head);
+            while im_cur != head && im_cur != 0u64 {
+                let im_next = ti_list_next(im_cur);
+                let im = im_rec_load(im_cur);
+                let p_head = im.popups_head;
+                if p_head != 0u64 {
+                    let p_cur = ti_list_next(p_head);
+                    while p_cur != p_head && p_cur != 0u64 {
+                        let p_next = ti_list_next(p_cur);
+                        let p = popup_rec_load(p_cur);
+                        if p.surface == s {
+                            popup_sync_one(p_cur);
+                            found = true;
+                        }
+                        p_cur = p_next;
+                    }
+                }
+                im_cur = im_next;
+            }
+        }
+        if !found && ti_surface_input_popup_role(s) != 0u32 {
+            let h = ti_state_host_or_default(state_raw);
+            popup_unlist(h, s);
+        }
+    }
+}
+
+// --- keyboard grab hooks ---------------------------------------------------
+
+@c_fn("im_keyboard_grab_active")
+pub fn im_keyboard_grab_active_host(_h: u64) -> i32 {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+    } {
+        let state_raw = ti_state_raw();
+        let core = if state_raw != 0u64 {
+            ti_state_load(state_raw).core
+        } else {
+            TextInputCoreState.empty()
+        };
+        if im_keyboard_grab_active(core) { 1i32 } else { 0i32 }
+    }
+}
+
+@c_fn("im_keyboard_grab_key")
+pub fn im_keyboard_grab_key_host(
+    h: u64, evdev: u32, pressed: i32, time: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+    } {
+        if h == 0u64 { return; }
+        let state_raw = ti_state_raw();
+        if state_raw == 0u64 { return; }
+        let core = ti_state_load(state_raw).core;
+        if core.grab_res == 0u64 { return; }
+        let grab = core.grab_res;
+        let serial = WlServerDirect.display_next_serial(ti_host_display(h));
+        let key_state = if pressed != 0i32 {
+            KEY_STATE_PRESSED
+        } else {
+            KEY_STATE_RELEASED
+        };
+        grab_send_key_event(grab, serial, time, evdev, key_state);
+    }
+}
+
+@c_fn("im_keyboard_grab_modifiers")
+pub fn im_keyboard_grab_modifiers_host(h: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+    } {
+        if h == 0u64 { return; }
+        let state_raw = ti_state_raw();
+        if state_raw == 0u64 { return; }
+        let core = ti_state_load(state_raw).core;
+        if core.grab_res == 0u64 { return; }
+        grab_send_modifiers(h, core.grab_res);
+    }
+}
+
+@c_fn("im_keyboard_grab_keymap")
+pub fn im_keyboard_grab_keymap_host(h: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        TextInputBridge, TextInputLibc, TextInputSymbols, std.Unsafe,
+    } {
+        if h == 0u64 { return; }
+        let state_raw = ti_state_raw();
+        if state_raw == 0u64 { return; }
+        let core = ti_state_load(state_raw).core;
+        if core.grab_res == 0u64 { return; }
+        grab_send_keymap(h, core.grab_res);
+    }
+}

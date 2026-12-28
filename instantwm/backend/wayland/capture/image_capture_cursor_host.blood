@@ -1,0 +1,191 @@
+namespace instantwm
+
+// Image-capture cursor session sync/creation/requests (shared state/helpers live in image_capture_host.blood).
+
+// --- cursor session sync -----------------------------------------------------
+
+fn ic_cursor_session_target_rect(cs_raw: u64) -> (bool, i32, i32, i32, i32)
+    needs { HostFieldAccessors, ImageCaptureCHost, WlHeap, std.Unsafe } {
+    if cs_raw == 0u64 { return (false, 0i32, 0i32, 0i32, 0i32) }
+    let cs = ic_cursor_session_read(cs_raw)
+    let (input, _toplevel) = ic_target_input(
+        cs.host, cs.state.kind, cs.state.cursor_mode, cs.state.alive,
+        cs.state.surface_id, false,
+    )
+    let out = image_capture_cursor_rect(input)
+    if out.available == 0u32 { return (false, 0i32, 0i32, 0i32, 0i32) }
+    (true, out.x, out.y, out.w, out.h)
+}
+
+fn ic_cursor_session_sync(cs_raw: u64) needs {
+    WlServerDirect, WlHeap, HostFieldAccessors, ImageCaptureCHost, std.Unsafe,
+} {
+    if cs_raw == 0u64 { return }
+    let cs = ic_cursor_session_read(cs_raw)
+    if cs.resource == 0u64 { return }
+    let (have_area, tx, ty, tw, th) = ic_cursor_session_target_rect(cs_raw)
+    let have_snapshot = false
+    let cw: i32 = 0i32
+    let ch: i32 = 0i32
+    let hx: i32 = 0i32
+    let hy: i32 = 0i32
+    if have_area {
+        let (sok, sw, sh, shx, shy) = ic_cursor_snapshot(
+            cs.host, cs.state.kind, 0u64, 0u64,
+        )
+        have_snapshot = sok
+        if sok {
+            cw = sw
+            ch = sh
+            hx = shx
+            hy = shy
+        }
+    }
+    let have_cursor = have_area && have_snapshot && cw > 0i32 && ch > 0i32
+    let px: i32 = 0i32
+    let py: i32 = 0i32
+    if have_cursor {
+        let scale = ImageCaptureCHost.output_scale_of(cs.host)
+        let output_x = ic_i32_low(hostfield_get_WmwlHost_output_x(cs.host)).to_f64()
+        let output_y = ic_i32_low(hostfield_get_WmwlHost_output_y(cs.host)).to_f64()
+        let point = image_capture_cursor_position(
+            cs.state.kind,
+            ic_host_pointer_x(cs.host), ic_host_pointer_y(cs.host),
+            output_x, output_y, scale,
+        )
+        px = point.x
+        py = point.y
+    }
+    let actions = ic_cursor_session_transition(
+        cs_raw, ImageCaptureEvent.CursorSync(
+            have_area, tx, ty, tw, th,
+            have_snapshot, cw, ch, hx, hy, px, py,
+        ),
+    )
+    let updated = ic_cursor_session_read(cs_raw)
+    if (actions & IMAGE_CAPTURE_ACT_CURSOR_LEAVE) != 0u32 {
+        ic_post_empty(updated.resource, IC_CURSOR_EV_LEAVE)
+    }
+    if (actions & IMAGE_CAPTURE_ACT_CURSOR_ENTER) != 0u32 {
+        ic_post_empty(updated.resource, IC_CURSOR_EV_ENTER)
+    }
+    if (actions & IMAGE_CAPTURE_ACT_CURSOR_POSITION) != 0u32 {
+        ic_post_i32_pair(
+            updated.resource, IC_CURSOR_EV_POSITION,
+            updated.state.cursor_last_x, updated.state.cursor_last_y,
+        )
+    }
+    if (actions & IMAGE_CAPTURE_ACT_CURSOR_HOTSPOT) != 0u32 {
+        ic_post_i32_pair(
+            updated.resource, IC_CURSOR_EV_HOTSPOT,
+            updated.state.cursor_last_hot_x, updated.state.cursor_last_hot_y,
+        )
+    }
+}
+
+fn ic_cursor_session_sync_all(state_raw: u64, host: u64) needs {
+    WlServerDirect, WlHeap, HostFieldAccessors, ImageCaptureCHost, std.Unsafe,
+} {
+    if state_raw == 0u64 { return }
+    let st = ic_state_read(state_raw)
+    if st.ready == 0u32 || st.host != host { return }
+    let cur = st.cursor_sessions_head
+    while cur != 0u64 {
+        let rec = ic_cursor_session_read(cur)
+        let next = rec.next
+        ic_cursor_session_sync(cur)
+        cur = next
+    }
+}
+
+// --- cursor session creation -------------------------------------------------
+
+fn ic_cursor_session_create_from_source(
+    state_raw: u64, host: u64, client: WireClient, manager: WireResource, id: u32,
+    src_raw: u64,
+) needs {
+    WlServerDirect, WlHeap, HostFieldAccessors, ImageCaptureCHost,
+    ImageCaptureSymbols, std.Unsafe,
+} {
+    if state_raw == 0u64 { return }
+    let source_valid = src_raw != 0u64
+    let kind: u32 = 0u32
+    let surface_id: u32 = 0u32
+    if source_valid {
+        let src = ic_source_read(src_raw)
+        kind = src.kind
+        surface_id = src.surface_id
+    }
+    let (next_state, actions) = image_capture_transition(
+        ImageCaptureState.empty(),
+        ImageCaptureEvent.CursorCreate(source_valid, kind, surface_id),
+    )
+    if (actions & IMAGE_CAPTURE_ACT_CURSOR_CREATED) == 0u32 { return }
+    let st = ic_state_read(state_raw)
+    let created = WlServerDirect.resource_create(
+        client,
+        WlServerDirect.ext_image_copy_capture_cursor_session_v1_interface().raw(),
+        WlServerDirect.resource_get_version(manager), id,
+    )
+    if created == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let cs_ptr = match ic_alloc<ImageCaptureCursorSessionRecord>(
+        std.mem.size_of<ImageCaptureCursorSessionRecord>(),
+    ) {
+        .None => {
+            WlServerDirect.resource_destroy(wire_resource_of(created))
+            WlServerDirect.client_post_no_memory(client)
+            return
+        },
+        .Some(p) => p,
+    }
+    let cs_raw = cs_ptr.raw()
+    cs_ptr.write(ImageCaptureCursorSessionRecord {
+        prev: 0u64,
+        next: 0u64,
+        resource: created,
+        host: host,
+        state: next_state,
+    })
+    ic_cursors_append(state_raw, cs_raw)
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(created), st.cursor_session_impl, cs_raw,
+        ImageCaptureSymbols.cursor_session_resource_destroy().raw(),
+    )
+    ic_cursor_session_sync(cs_raw)
+}
+
+// --- cursor session requests -------------------------------------------------
+
+@c_fn("wmwl_image_capture_host_cursor_session_get_capture_session")
+pub fn ic_host_cursor_session_get_capture_session(
+    client: WireClient, cursor_session: WireResource, id: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        ImageCaptureCHost, ImageCaptureSymbols, std.Unsafe,
+    } {
+        let cs_raw = WlServerDirect.resource_get_user_data(cursor_session)
+        if cs_raw == 0u64 { return }
+        let actions = ic_cursor_session_transition(
+            cs_raw, ImageCaptureEvent.CursorGetSession,
+        )
+        if (actions & IMAGE_CAPTURE_ACT_ERROR_DUPLICATE_SESSION) != 0u32 {
+            WlServerDirect.resource_post_error(
+                cursor_session, IC_CURSOR_SESSION_ERROR_DUPLICATE_SESSION,
+                c"get_capture_session sent twice",
+            )
+            return
+        }
+        if (actions & IMAGE_CAPTURE_ACT_CURSOR_CREATE_SESSION) == 0u32 { return }
+        let state_raw = ic_state_raw()
+        if state_raw == 0u64 { return }
+        let cs = ic_cursor_session_read(cs_raw)
+        let _ = ic_session_create(
+            state_raw, cs.host, client, cursor_session, id,
+            cs.state.kind, cs.state.surface_id, 0u32, 1u32, true,
+        )
+    }
+}

@@ -1,0 +1,340 @@
+namespace instantwm
+
+// Surface sync extension hosts: wp_fifo_v1, wp_commit_timing_v1 and wp_tearing_control_v1 (shared state/register/teardown live in desktop_ext_host.blood).
+
+// ---------------------------------------------------------------------------
+// wp_fifo_manager_v1
+
+fn desktop_ext_fifo_request(
+    res: WireResource, request: u32,
+) needs { WlServerDirect, HostFieldAccessors, std.Unsafe } {
+    let f_raw = WlServerDirect.resource_get_user_data(res)
+    if f_raw == 0u64 { return; }
+    let ctx = desktop_ext_ctx_load(f_raw)
+    if ctx.surface == 0u64 {
+        desktop_ext_post_error_res(
+            res, DE_FIFO_ERR_SURFACE_DESTROYED, c"surface was destroyed",
+        )
+        return
+    }
+    let ext = desktop_ext_surface_ext_load_state(ctx.surface)
+    let next = surface_ext_request_transition(ext, request, 0u32)
+    desktop_ext_surface_ext_store_state(ctx.surface, next)
+}
+
+@c_fn("wmwl_desktop_ext_fifo_set_barrier")
+pub fn desktop_ext_fifo_set_barrier(_client: WireClient, res: WireResource) {
+    provide {
+        WlServerDirect, HostFieldAccessors, std.Unsafe,
+    } {
+        desktop_ext_fifo_request(res, EXT_REQ_FIFO_SET)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_fifo_wait_barrier")
+pub fn desktop_ext_fifo_wait_barrier(_client: WireClient, res: WireResource) {
+    provide {
+        WlServerDirect, HostFieldAccessors, std.Unsafe,
+    } {
+        desktop_ext_fifo_request(res, EXT_REQ_FIFO_WAIT)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_fifo_resource_destroy")
+pub fn desktop_ext_fifo_resource_destroy(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, std.Unsafe,
+    } {
+        let f_raw = WlServerDirect.resource_get_user_data(res)
+        if f_raw == 0u64 { return; }
+        let ctx = desktop_ext_ctx_load(f_raw)
+        if ctx.surface != 0u64 {
+            let s = ctx.surface
+            let res_id = wire_resource_identity(res)
+            if hostfield_get_WmwlSurface_fifo_res(s) == res_id {
+                hostfield_set_WmwlSurface_fifo_res(s, 0u64)
+            }
+        }
+        desktop_ext_free(f_raw)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_fifo_manager_get")
+pub fn desktop_ext_fifo_manager_get(
+    client: WireClient, res: WireResource, id: u32, surface_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopExtSymbols, std.Unsafe,
+    } {
+        let s = desktop_ext_surface_user_data(surface_raw)
+        if s != 0u64 && hostfield_get_WmwlSurface_fifo_res(s) != 0u64 {
+            desktop_ext_post_error_res(
+                res, DE_FIFO_MGR_ERR_ALREADY_EXISTS,
+                c"surface already has a fifo object",
+            )
+            return
+        }
+        let iface = WlServerDirect.wp_fifo_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let f_raw = desktop_ext_alloc(std.mem.size_of<DesktopExtSurfaceContext>())
+        if f_raw == 0u64 {
+            WlServerDirect.resource_destroy(wire_resource_of(r_raw))
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        desktop_ext_ctx_store(f_raw, DesktopExtSurfaceContext {
+            resource: r_raw, surface: s,
+        })
+        if s != 0u64 {
+            hostfield_set_WmwlSurface_fifo_res(s, r_raw)
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("fifo_impl"), f_raw,
+            DesktopExtSymbols.fifo_resource_destroy().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_ext_fifo_bind")
+pub fn desktop_ext_fifo_bind(
+    client: WireClient, data: u64, version: u32, id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let _ = data
+        let iface = WlServerDirect.wp_fifo_manager_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("fifo_manager_impl"), 0u64, 0u64,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wp_commit_timing_manager_v1
+
+@c_fn("wmwl_desktop_ext_commit_timer_set_timestamp")
+pub fn desktop_ext_commit_timer_set_timestamp(
+    _client: WireClient, res: WireResource,
+    tv_sec_hi: u32, tv_sec_lo: u32, tv_nsec: u32,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, std.Unsafe,
+    } {
+        let t_raw = WlServerDirect.resource_get_user_data(res)
+        if t_raw == 0u64 { return; }
+        let ctx = desktop_ext_ctx_load(t_raw)
+        if ctx.surface == 0u64 {
+            desktop_ext_post_error_res(
+                res, DE_COMMIT_TIMER_ERR_SURFACE_DESTROYED,
+                c"surface was destroyed",
+            )
+            return
+        }
+        let s = ctx.surface
+        let ext = desktop_ext_surface_ext_load_state(s)
+        let (next, ts_action) = surface_ext_timestamp_transition(
+            ext, tv_sec_hi, tv_sec_lo, tv_nsec,
+        )
+        desktop_ext_surface_ext_store_state(s, next)
+        if (ts_action & EXT_TS_INVALID) != 0u32 {
+            desktop_ext_post_error_res(
+                res, DE_COMMIT_TIMER_ERR_INVALID_TIMESTAMP,
+                c"tv_nsec out of range",
+            )
+            return
+        }
+        if (ts_action & EXT_TS_EXISTS) != 0u32 {
+            desktop_ext_post_error_res(
+                res, DE_COMMIT_TIMER_ERR_TIMESTAMP_EXISTS,
+                c"timestamp already exists on the surface",
+            )
+            return
+        }
+    }
+}
+
+@c_fn("wmwl_desktop_ext_commit_timer_resource_destroy")
+pub fn desktop_ext_commit_timer_resource_destroy(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, std.Unsafe,
+    } {
+        let t_raw = WlServerDirect.resource_get_user_data(res)
+        if t_raw == 0u64 { return; }
+        let ctx = desktop_ext_ctx_load(t_raw)
+        if ctx.surface != 0u64 {
+            let s = ctx.surface
+            let res_id = wire_resource_identity(res)
+            if hostfield_get_WmwlSurface_commit_timer_res(s) == res_id {
+                hostfield_set_WmwlSurface_commit_timer_res(s, 0u64)
+            }
+        }
+        desktop_ext_free(t_raw)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_commit_timing_manager_get")
+pub fn desktop_ext_commit_timing_manager_get(
+    client: WireClient, res: WireResource, id: u32, surface_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopExtSymbols, std.Unsafe,
+    } {
+        let s = desktop_ext_surface_user_data(surface_raw)
+        if s != 0u64 &&
+            hostfield_get_WmwlSurface_commit_timer_res(s) != 0u64 {
+            desktop_ext_post_error_res(
+                res, DE_COMMIT_TIMING_MGR_ERR_COMMIT_TIMER_EXISTS,
+                c"surface already has a commit timer",
+            )
+            return
+        }
+        let iface = WlServerDirect.wp_commit_timer_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let t_raw = desktop_ext_alloc(std.mem.size_of<DesktopExtSurfaceContext>())
+        if t_raw == 0u64 {
+            WlServerDirect.resource_destroy(wire_resource_of(r_raw))
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        desktop_ext_ctx_store(t_raw, DesktopExtSurfaceContext {
+            resource: r_raw, surface: s,
+        })
+        if s != 0u64 {
+            hostfield_set_WmwlSurface_commit_timer_res(s, r_raw)
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("commit_timer_impl"), t_raw,
+            DesktopExtSymbols.commit_timer_resource_destroy().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_ext_commit_timing_bind")
+pub fn desktop_ext_commit_timing_bind(
+    client: WireClient, data: u64, version: u32, id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let _ = data
+        let iface = WlServerDirect.wp_commit_timing_manager_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("commit_timing_manager_impl"),
+            0u64, 0u64,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wp_tearing_control_manager_v1
+
+@c_fn("wmwl_desktop_ext_tearing_set_hint")
+pub fn desktop_ext_tearing_set_hint(
+    _client: WireClient, res: WireResource, hint: u32,
+) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return; }
+        hostfield_set_WmwlSurface_tearing_hint(s, hint.to_u64())
+        let host = desktop_ext_root_host()
+        if host != 0u64 {
+            let async = tearing_hint_async(hint)
+            hostfield_set_WmwlHost_tearing_async(
+                host, if async { 1u64 } else { 0u64 },
+            )
+        }
+    }
+}
+
+@c_fn("wmwl_desktop_ext_tearing_resource_destroy")
+pub fn desktop_ext_tearing_resource_destroy(res: WireResource) {
+    provide { WlServerDirect, HostFieldAccessors, std.Unsafe } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return; }
+        let res_id = wire_resource_identity(res)
+        if hostfield_get_WmwlSurface_tearing_res(s) == res_id {
+            hostfield_set_WmwlSurface_tearing_res(s, 0u64)
+        }
+    }
+}
+
+@c_fn("wmwl_desktop_ext_tearing_manager_get")
+pub fn desktop_ext_tearing_manager_get(
+    client: WireClient, res: WireResource, id: u32, surface_raw: u64,
+) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors,
+        DesktopExtSymbols, std.Unsafe,
+    } {
+        let s = desktop_ext_surface_user_data(surface_raw)
+        if s != 0u64 && hostfield_get_WmwlSurface_tearing_res(s) != 0u64 {
+            desktop_ext_post_error_res(
+                res, DE_TEARING_MGR_ERR_TEARING_CONTROL_EXISTS,
+                c"surface already has a tearing object",
+            )
+            return
+        }
+        let iface = WlServerDirect.wp_tearing_control_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        if s != 0u64 {
+            hostfield_set_WmwlSurface_tearing_res(s, r_raw)
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("tearing_impl"), s,
+            DesktopExtSymbols.tearing_resource_destroy().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_ext_tearing_bind")
+pub fn desktop_ext_tearing_bind(
+    client: WireClient, data: u64, version: u32, id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let _ = data
+        let iface = WlServerDirect.wp_tearing_control_manager_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("tearing_manager_impl"), 0u64, 0u64,
+        )
+    }
+}

@@ -23,7 +23,7 @@
  *
  * Ownership / lifetime
  * --------------------
- * Single instance, single threaded: backend/wayland/core_host.blood owns the C-heap
+ * Single instance, single threaded: backend/wayland/core/core_host.blood owns the C-heap
  * WmwlHost in BLOOD_SLOT_CORE and the u64 handle returned by wmwl_open is a
  * pointer to it (non-zero on success). Protocol hosts keep their own C-heap
  * state in `BLOOD_SLOT_*` slots and access the shared host records through
@@ -43,7 +43,7 @@
  * -----------
  * - `[u8]`/`[u32]` arguments arrive as (pointer, length).
  * - Out parameters arrive as pointers to @repr(C) structs declared in
- *   backend/wayland/wayland.blood; keep both sides in sync.
+ *   backend/wayland/core/wayland.blood; keep both sides in sync.
  * - Functions returning int32 answer 1/0 (ok/failed) unless documented.
  *
  * Protocol sources
@@ -89,27 +89,27 @@
  *   that also have wp_viewporter (not advertised).
  * Module map
  * ----------
- *   backend/wayland/core_host.blood       core host: state, display/socket setup, event loop, output bind
- *   backend/wayland/hostwin_host.blood    parent window side: registry, seat listeners, EGL host surface, cursor
- *   backend/wayland/surface_host.blood    wl_surface/compositor/region plus subcompositor/subsurfaces
- *   backend/wayland/xdg_host.blood        xdg-shell wm_base, surface, toplevel, popup, positioner
- *   backend/wayland/input_host.blood      xkb keymap/state, seat/keyboard/pointer, focus routing
- *   backend/wayland/input_ext_host.blood  relative pointer, constraints/warp, shortcuts inhibit, virtual input, tablet
- *   backend/wayland/touch_host.blood      wl_touch delivery, pointer emulation, WM touch claim state
- *   backend/wayland/desktop_host.blood    layer-shell, idle inhibit/notify, session lock, screencopy
- *   backend/wayland/desktop_ext_host.blood presentation, viewporter, single-pixel, alpha, fifo, commit-timing, tearing, xdg-foreign/dialog/toplevel-drag
- *   backend/wayland/data_host.blood       data device manager: clipboard, primary selection and drag-and-drop
- *   backend/wayland/extra_host.blood      compatibility globals: decoration, activation, cursor-shape, fractional-scale, text-input, toplevel-icon
- *   backend/wayland/render_host.blood     wl_shm buffers, GLES2 scene renderer, capture FBO
- *   backend/wayland/bar_host.blood        compositor-drawn bar overlay: fonts/fallback faces, text and fill
+ *   backend/wayland/core/core_host.blood       core host: state, display/socket setup, event loop, output bind
+ *   backend/wayland/hostwin/hostwin_host.blood    parent window side: registry, seat listeners, EGL host surface, cursor
+ *   backend/wayland/surface/surface_host.blood    wl_surface/compositor/region plus subcompositor/subsurfaces
+ *   backend/wayland/surface/xdg_host.blood        xdg-shell wm_base, surface, toplevel, popup, positioner
+ *   backend/wayland/input/input_host.blood      xkb keymap/state, seat/keyboard/pointer, focus routing
+ *   backend/wayland/input/input_ext_host.blood  relative pointer, constraints/warp, shortcuts inhibit, virtual input, tablet
+ *   backend/wayland/touch/touch_host.blood      wl_touch delivery, pointer emulation, WM touch claim state
+ *   backend/wayland/desktop/desktop_host.blood    layer-shell, idle inhibit/notify, session lock, screencopy
+ *   backend/wayland/desktop/desktop_ext_host.blood presentation, viewporter, single-pixel, alpha, fifo, commit-timing, tearing, xdg-foreign/dialog/toplevel-drag
+ *   backend/wayland/data/data_host.blood       data device manager: clipboard, primary selection and drag-and-drop
+ *   backend/wayland/protocol/extra_host.blood      compatibility globals: decoration, activation, cursor-shape, fractional-scale, text-input, toplevel-icon
+ *   backend/wayland/render/render_host.blood     wl_shm buffers, GLES2 scene renderer, capture FBO
+ *   backend/wayland/render/bar_host.blood        compositor-drawn bar overlay: fonts/fallback faces, text and fill
  *   backend/x11/xwayland_host.blood   XWayland display reservation, XWM over xcb, xwayland-shell, clipboard bridge
  *   backend/common/window_host.blood     flat per-window ABI shared by Wayland surfaces, bars and X11 windows
  *   backend/drm/drm_host_impl.blood   DRM/KMS/GBM/EGL/libinput/seat bare-metal session host
- *   backend/wayland/tablet_host.blood     tablet-v2 manager/seat/tool/pad/ring/strip/dial host
- *   backend/wayland/dmabuf_host.blood     linux-dmabuf/wl_drm/syncobj host
- *   backend/wayland/output_host.blood     wlr-output-management/power and output registry
- *   backend/wayland/workspace_host.blood  ext-workspace host
- *   backend/wayland/gamma_host.blood      wlr-gamma-control host
+ *   backend/wayland/tablet/tablet_host.blood     tablet-v2 manager/seat/tool/pad/ring/strip/dial host
+ *   backend/wayland/surface/dmabuf_host.blood     linux-dmabuf/wl_drm/syncobj host
+ *   backend/wayland/output/output_host.blood     wlr-output-management/power and output registry
+ *   backend/wayland/desktop/workspace_host.blood  ext-workspace host
+ *   backend/wayland/output/gamma_host.blood      wlr-gamma-control host
  *   testclients/wayland_tests.c   selftest and per-feature protocol tests (in-process clients)
  *   protocols/wayland_protocols.c           embedded generated protocol bindings (private code + server headers)
  */
@@ -180,7 +180,7 @@
 #include "protocols/wayland_protocols.h"
 
 /* ------------------------------------------------------------------------- */
-/* Wire structs shared with backend/wayland/wayland.blood (keep the two in sync)              */
+/* Wire structs shared with backend/wayland/core/wayland.blood (keep the two in sync)              */
 /* ------------------------------------------------------------------------- */
 
 typedef struct WmwlEvent {
@@ -209,7 +209,7 @@ typedef struct WmwlRect {
     int32_t x, y, w, h;
 } WmwlRect;
 
-/* Render policy outputs shared with backend/wayland/render_policy.blood. */
+/* Render policy outputs shared with backend/wayland/render/render_policy.blood. */
 typedef struct WmwlRenderPoint {
     double x, y;
 } WmwlRenderPoint;
@@ -218,8 +218,8 @@ typedef struct WmwlRenderSize {
     int32_t w, h;
 } WmwlRenderSize;
 
-/* Projection state mirrored by RenderProjection in backend/wayland/render_policy.blood;
- * only backend/wayland/render_host.blood updates it, through the Blood policy transitions. */
+/* Projection state mirrored by RenderProjection in backend/wayland/render/render_policy.blood;
+ * only backend/wayland/render/render_host.blood updates it, through the Blood policy transitions. */
 typedef struct RenderProjection {
     int active;
     int mirror;
@@ -239,7 +239,7 @@ typedef struct RenderRawRect {
     double x0, y0, x1, y1;
 } RenderRawRect;
 
-/* backend/wayland/render_policy.blood action/result codes. */
+/* backend/wayland/render/render_policy.blood action/result codes. */
 enum {
     RENDER_SAMPLE_INVALID = 0,
     RENDER_SAMPLE_CACHED,
@@ -264,14 +264,14 @@ typedef struct WmwlBorderInfo {
 } WmwlBorderInfo;
 
 /* One layer surface's exclusive-zone reservation (edge bits 1 top, 2 bottom,
- * 4 left, 8 right). Mirrors WmwlReserve in backend/wayland/wayland.blood. */
+ * 4 left, 8 right). Mirrors WmwlReserve in backend/wayland/core/wayland.blood. */
 typedef struct WmwlReserve {
     uint32_t edge;
     int32_t amount;
 } WmwlReserve;
 
 /* Raw reservation inputs of one mapped layer surface. The edge priority and
- * amount rule live in Blood (layer_reserve in backend/wayland/wayland.blood). Mirrors
+ * amount rule live in Blood (layer_reserve in backend/wayland/core/wayland.blood). Mirrors
  * WmwlLayerInfo there. */
 typedef struct WmwlLayerInfo {
     uint32_t anchor;      /* edge bits: 1 top, 2 bottom, 4 left, 8 right */
@@ -280,7 +280,7 @@ typedef struct WmwlLayerInfo {
     int32_t margin_top, margin_bottom, margin_left, margin_right;
 } WmwlLayerInfo;
 
-/* Layer-surface policy fields exchanged with backend/wayland/desktop_host_policy.blood.
+/* Layer-surface policy fields exchanged with backend/wayland/desktop/desktop_host_policy.blood.
  * Pointer fields, lists, buffers and role objects stay on WmwlSurface. */
 typedef struct LayerHostState {
     int32_t sw, sh;
@@ -298,7 +298,7 @@ typedef struct LayerHostState {
 } LayerHostState;
 
 /* Layer pending/configure/session-lock/screencopy policy records mirrored by
- * backend/wayland/desktop_layers.blood and backend/wayland/desktop_host_policy.blood. */
+ * backend/wayland/desktop/desktop_layers.blood and backend/wayland/desktop/desktop_host_policy.blood. */
 typedef struct LayerPendingState {
     uint32_t current, pending, has_pending, pad;
 } LayerPendingState;
@@ -316,7 +316,7 @@ typedef struct ScreencopyRequestPlan {
 /* One entry in the scene snapshot used by the Blood hit-test model. Kinds:
  * 0 bar, 1 layer, 2 toplevel, 3 popup. The mapped bits mirror the host's
  * visibility predicate (bit 0 wm_mapped, bit 1 layer_mapped, bit 2 has
- * buffer). Mirrors WmwlSceneItem in backend/wayland/wayland_scene.blood. */
+ * buffer). Mirrors WmwlSceneItem in backend/wayland/core/wayland_scene.blood. */
 typedef struct WmwlSceneItem {
     uint32_t id;
     uint32_t kind;
@@ -342,7 +342,7 @@ enum {
 };
 
 /* One surface's observable commit state. The live C state machine in
- * backend/wayland/surface_host.blood is the hot path; the pure model in backend/wayland/wayland_commit.blood
+ * backend/wayland/surface/surface_host.blood is the hot path; the pure model in backend/wayland/core/wayland_commit.blood
  * is cross-checked against snapshots of this record by the native test. */
 typedef struct WmwlCommitSnapshot {
     uint32_t role;
@@ -389,7 +389,7 @@ typedef struct WmwlProps {
     uint32_t desktop_hint;     /* XWayland _NET_WM_DESKTOP value when present */
 } WmwlProps;
 
-/* Output wire record mirrored by WmwlOutput in backend/wayland/wayland.blood. */
+/* Output wire record mirrored by WmwlOutput in backend/wayland/core/wayland.blood. */
 typedef struct WmwlOutput {
     uint8_t name[32];
     int32_t x, y, w, h;
@@ -402,7 +402,7 @@ typedef struct WmwlOutput {
     uint32_t scale_milli;
 } WmwlOutput;
 
-/* Event kinds mirror the X11 WM_EVENT_* vocabulary (see backend/wayland/wayland.blood). */
+/* Event kinds mirror the X11 WM_EVENT_* vocabulary (see backend/wayland/core/wayland.blood). */
 enum {
     WM_EVENT_NONE = 0,
     WM_EVENT_BUTTON_PRESS = 1,
@@ -434,10 +434,10 @@ enum {
     WM_EVENT_OUTPUTS_APPLIED = 25,
 };
 
-/* Client-message sub-kinds carried in WmwlEvent.data[0] (mirror backend/wayland/wayland.blood). */
+/* Client-message sub-kinds carried in WmwlEvent.data[0] (mirror backend/wayland/core/wayland.blood). */
 #define WM_CLIENT_MSG_NET_WM_MOVERESIZE 7u
 
-/* Props flags (WM_PROP_* in backend/wayland/wayland.blood). */
+/* Props flags (WM_PROP_* in backend/wayland/core/wayland.blood). */
 enum {
     WM_PROP_MAPPED = 1u,
     WM_PROP_CONFIGURED = 2u,
@@ -501,7 +501,7 @@ typedef struct WmwlBuffer WmwlBuffer;
 typedef struct WmwlDataSource WmwlDataSource;
 typedef struct WmwlSessionLock WmwlSessionLock;
 
-/* One parent-compositor output tracked by backend/wayland/hostwin_host.blood. Exposed for the
+/* One parent-compositor output tracked by backend/wayland/hostwin/hostwin_host.blood. Exposed for the
  * production membership/scale helpers so native tests can drive them without
  * a live parent display. */
 typedef struct WmwlParentOutput {
@@ -575,7 +575,7 @@ typedef struct WmwlRegion {
     WmwlRegionRect *rects;
 } WmwlRegion;
 
-/* Explicit-sync state shared with backend/wayland/dmabuf_policy.blood. The modeled
+/* Explicit-sync state shared with backend/wayland/surface/dmabuf_policy.blood. The modeled
  * prefix mirrors DmabufSyncState field for field; syncobj_res holds the live
  * resource pointer (0/null when no syncobj surface object is attached). The
  * trailing acquire_source pointer is host-only (legacy event source cleanup). */
@@ -754,7 +754,7 @@ struct WmwlSurface {
      * children below the parent surface (children may also sit below it).
      * Synchronized (or recursively synchronized) children cache their commit
      * state in the sub_cached_* fields and apply it when the parent applies
-     * state (see backend/wayland/surface_host.blood). */
+     * state (see backend/wayland/surface/surface_host.blood). */
     WmwlSurface *parent;
     int32_t sub_x, sub_y;
     int32_t sub_pending_x, sub_pending_y;
@@ -943,7 +943,7 @@ typedef struct WmwlPtr {
     int has_enter;
 } WmwlPtr;
 
-/* Blood backend/wayland/gestures.blood reads these prefixes directly; keep in sync. */
+/* Blood backend/wayland/input/gestures.blood reads these prefixes directly; keep in sync. */
 _Static_assert(offsetof(WmwlSurface, resource) == 0u, "gesture surface prefix");
 _Static_assert(offsetof(WmwlPtr, focused) == 32u, "gesture pointer prefix");
 
@@ -997,7 +997,7 @@ _Static_assert(sizeof(WmwlSeatRes) == 32u, "WmwlSeatRes layout");
  * (pending) until Blood claims it for a WM gesture or releases it for normal
  * client delivery; wm_claimed is 1 (consumed) or 2 (captured, pointer-like
  * motion/release events follow). State layout is mirrored by
- * backend/wayland/touch_delivery.blood; keep both sides in sync.
+ * backend/wayland/touch/touch_delivery.blood; keep both sides in sync.
  */
 #define WM_TOUCH_MAX_POINTS 16
 #define WM_TOUCH_PENDING_CAP 64
@@ -1031,7 +1031,7 @@ typedef struct TouchPendingEntry {
 } TouchPendingEntry;
 typedef TouchPendingEntry WmwlTouchPending;
 
-/* Mirrors TouchDeliveryState in backend/wayland/touch_delivery.blood. */
+/* Mirrors TouchDeliveryState in backend/wayland/touch/touch_delivery.blood. */
 typedef struct TouchDeliveryState {
     uint32_t wm_mode;
     uint32_t pending_head;
@@ -1400,7 +1400,7 @@ _Static_assert(sizeof(WmwlFallbackFace) == 16u, "WmwlFallbackFace array element 
 /* Bounded history of recent user-interaction input serials delivered to a
  * client (pointer button press, key press, touch down). Mirrored by
  * WmwlInputSerial/WmwlInputSerialHistory in
- * backend/wayland/input_serial_history.blood; xdg_popup.grab validates against
+ * backend/wayland/input/input_serial_history.blood; xdg_popup.grab validates against
  * it and xdg_toplevel.move/resize consumes an entry. */
 #define WM_INPUT_SERIAL_HISTORY_CAP 16
 enum {
@@ -1438,7 +1438,7 @@ struct WmwlHost {
     struct wl_global *shm_global;
     struct wl_global *seat_global;
     struct wl_global *output_global;
-    void *connector_slots; /* backend/wayland/core_host.blood ConnectorSlot array */
+    void *connector_slots; /* backend/wayland/core/core_host.blood ConnectorSlot array */
     uint32_t connector_count;
     struct wl_global *xdg_wm_base_global;
     struct wl_global *layer_shell_global;
@@ -1533,7 +1533,7 @@ struct WmwlHost {
      * `scale_milli` is the fractional source of truth (1000 = 1.0). */
     int32_t scale;
     int32_t scale_milli;
-    struct wl_list host_outputs; /* parent outputs, owned by backend/wayland/hostwin_host.blood */
+    struct wl_list host_outputs; /* parent outputs, owned by backend/wayland/hostwin/hostwin_host.blood */
 
     /* wlr-screencopy frames */
     struct wl_list copy_frames;
@@ -1863,7 +1863,7 @@ struct WmwlDataSource {
 /* Cross-module prototypes                                                   */
 /* ------------------------------------------------------------------------- */
 
-/* --- backend/wayland/core_host.blood: host state, display/socket setup, event loop, lifecycle, output bind --- */
+/* --- backend/wayland/core/core_host.blood: host state, display/socket setup, event loop, lifecycle, output bind --- */
 uint64_t host_handle(void);
 void child_env_apply(WmwlHost *h);
 WmwlHost *host_of(uint64_t handle);
@@ -1910,7 +1910,7 @@ int32_t wmwl_output_scale(uint64_t handle);
 uint32_t wmwl_outputs(uint64_t handle, WmwlOutput *out, size_t out_len);
 int32_t wmwl_test_child_env(uint64_t handle);
 
-/* --- backend/wayland/hostwin_host.blood: parent (outer compositor) window side: registry, seat, pointer/keyboard, EGL host surface, cursor --- */
+/* --- backend/wayland/hostwin/hostwin_host.blood: parent (outer compositor) window side: registry, seat, pointer/keyboard, EGL host surface, cursor --- */
 void host_ensure_cursor(WmwlHost *h);
 void host_refresh_scale(WmwlHost *h);
 void host_parent_output_scale(WmwlParentOutput *output, int32_t factor);
@@ -1938,7 +1938,7 @@ int32_t wmwl_test_cursor_pixels(uint32_t shape, uint32_t *out, size_t out_len);
 
 /* Blood-callable hooks: the C host calls back into Blood for these decisions.
  * The slots are process-global and NULL until host_hooks_install
- * (backend/wayland/wayland.blood) runs; callers keep a correct fallback for that window. */
+ * (backend/wayland/core/wayland.blood) runs; callers keep a correct fallback for that window. */
 typedef uint32_t (*WmwlBufferModeFn)(uint32_t kind, uint32_t format, uint32_t solid_argb);
 typedef uint64_t (*WmwlIdleDecideFn)(uint64_t now, uint64_t last_activity, uint64_t timeout,
                                     uint32_t inhibited, uint32_t idled);
@@ -1984,7 +1984,7 @@ void wmwl_set_selection_hooks(WmwlSelectionStepFn step, WmwlSelectionOwnerFn own
                               WmwlSelectionReceivesFn receives, WmwlSelectionMimeFn mime,
                               WmwlDndFocusFn dnd_focus, WmwlDndDropFn dnd_drop);
 
-/* --- backend/wayland/surface_host.blood: wl_surface/compositor/region state plus subcompositor/subsurfaces --- */
+/* --- backend/wayland/surface/surface_host.blood: wl_surface/compositor/region state plus subcompositor/subsurfaces --- */
 /* Effective synchronized-subsurface rule (own flag or synchronized parent
  * chain). */
 int surface_effectively_sync(WmwlSurface *s);
@@ -2039,7 +2039,7 @@ void surface_host_teardown(WmwlHost *h);
 void subcompositor_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 int32_t wmwl_test_geometry_select(int32_t has_geometry, int32_t geo, int32_t buffer_len, int32_t scale, int32_t fallback);
 
-/* --- backend/wayland/xdg_host.blood: xdg-shell server side: wm_base, surface, toplevel, popup, positioner --- */
+/* --- backend/wayland/surface/xdg_host.blood: xdg-shell server side: wm_base, surface, toplevel, popup, positioner --- */
 void xdg_host_register(WmwlHost *h);
 void xdg_host_teardown(WmwlHost *h);
 void toplevel_configure_send(WmwlSurface *s);
@@ -2056,7 +2056,7 @@ void popup_dismiss_tree(WmwlHost *h, WmwlSurface *root);
 void xdg_wm_base_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 int32_t wmwl_test_positioner_solve(int32_t width, int32_t height, int32_t ax, int32_t ay, int32_t aw, int32_t ah, uint32_t anchor, uint32_t gravity, uint32_t constraint, int32_t ox, int32_t oy, int32_t tx, int32_t ty, int32_t tw, int32_t th, WmwlRect *out);
 
-/* --- backend/wayland/input_host.blood and backend/wayland/touch_host.blood: xkb, seat, focus routing and touch/pointer senders --- */
+/* --- backend/wayland/input/input_host.blood and backend/wayland/touch/touch_host.blood: xkb, seat, focus routing and touch/pointer senders --- */
 uint16_t x11_mods_of(struct xkb_state *st);
 /* Replace the physical keyboard device keymap (takes ownership of km). When
  * the physical device is active the active view and clients are updated. */
@@ -2102,7 +2102,7 @@ int32_t wmwl_test_keyboard_layout(uint64_t handle);
  * their device, destroy/disconnect/physical activity restores the physical
  * keymap, and simultaneous virtual keyboards keep independent state. */
 int32_t wmwl_test_input_host_virtual_keymap(uint64_t handle);
-/* Level-0 (unshifted) keysym for WM binding chords; see backend/wayland/input_host.blood. */
+/* Level-0 (unshifted) keysym for WM binding chords; see backend/wayland/input/input_host.blood. */
 struct xkb_state;
 struct xkb_keymap;
 xkb_keysym_t xkb_raw_keysym(WmwlHost *h, uint32_t keycode);
@@ -2110,7 +2110,7 @@ void send_keymap_to(WmwlHost *h, struct wl_resource *kbd);
 void surface_focus_leave(WmwlHost *h, WmwlSurface *s);
 void keyboard_focus_update(WmwlHost *h);
 /* Layer-shell keyboard focus policy (mirrors layer_focus_policy in
- * backend/wayland/wayland.blood) and the reconciliation that gives exclusive layer menus the
+ * backend/wayland/core/wayland.blood) and the reconciliation that gives exclusive layer menus the
  * keyboard. */
 int layer_focus_policy(uint32_t layer, uint32_t interactivity, int mapped, int user_request);
 void layer_focus_reconcile(WmwlHost *h);
@@ -2133,7 +2133,7 @@ int key_policy_defer_at(WmwlHost *h, uint32_t evdev_code, int pressed,
 void modifiers_send(WmwlHost *h);
 void seat_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void seat_capabilities_update(WmwlHost *h);
-/* Touch focusing/delivery (backend/wayland/touch_host.blood). Parent wl_touch and DRM
+/* Touch focusing/delivery (backend/wayland/touch/touch_host.blood). Parent wl_touch and DRM
  * libinput both feed these; inner wl_touch resources receive version-gated
  * events and clients without wl_touch get pointer-button emulation. */
 void touch_resource_create(WmwlHost *h, struct wl_client *client,
@@ -2156,7 +2156,7 @@ void text_input_focus_update(WmwlHost *h, WmwlSurface *target);
 void text_input_surface_gone(WmwlHost *h, WmwlSurface *s);
 void text_input_popup_sync_surface(WmwlHost *h, WmwlSurface *s);
 void text_input_popups_reposition(WmwlHost *h);
-/* Client cursor state (backend/wayland/input_host.blood): wl_pointer.set_cursor stores the
+/* Client cursor state (backend/wayland/input/input_host.blood): wl_pointer.set_cursor stores the
  * surface/hotspot per main seat; rendering overlays the committed surface and
  * host cursor code hides the outer cursor while it is effective. */
 WmwlBuffer *cursor_surface_committed_buffer(WmwlSurface *s);
@@ -2173,7 +2173,7 @@ void wmwl_gamma_register(uint64_t host, uint64_t display);
 void wmwl_gamma_teardown(uint64_t host);
 void wmwl_output_registry_register(uint64_t resource);
 void wmwl_output_registry_unregister(uint64_t resource);
-/* ext-image-copy-capture-v1 + ext-image-capture-source-v1 (backend/wayland/image_capture_host.blood) */
+/* ext-image-copy-capture-v1 + ext-image-capture-source-v1 (backend/wayland/capture/image_capture_host.blood) */
 void image_capture_register(WmwlHost *h);
 void image_capture_teardown(WmwlHost *h);
 void image_capture_toplevel_gone(WmwlHost *h, uint32_t surface_id);
@@ -2194,7 +2194,7 @@ int32_t wmwl_drm_lease_connector_info(int32_t index, uint32_t *id,
                                       char *desc, size_t desc_cap);
 int32_t wmwl_drm_lease_create(const uint32_t *connector_ids, uint32_t count, uint32_t *lessee_id);
 void wmwl_drm_lease_revoke(uint32_t lessee_id);
-/* wp_security_context_manager_v1 (backend/wayland/security_context.blood) */
+/* wp_security_context_manager_v1 (backend/wayland/protocol/security_context.blood) */
 void security_context_register(uint64_t host, struct wl_display *display,
                                struct wl_event_loop *loop);
 void security_context_teardown(uint64_t host, struct wl_display *display,
@@ -2381,7 +2381,7 @@ int32_t wmwl_test_drm_key_input_at(uint64_t handle, uint32_t code, int32_t press
 int32_t wmwl_test_drm_led_observer(uint64_t ctx, uint32_t op, uint64_t dev, int32_t value);
 int32_t wmwl_test_drm_led_locks(uint64_t handle);
 int32_t wmwl_test_drm_led_session(uint64_t handle);
-/* Deferred key forwarding policy (backend/wayland/wayland.blood wrapper). */
+/* Deferred key forwarding policy (backend/wayland/core/wayland.blood wrapper). */
 int32_t wmwl_set_key_policy(uint64_t handle, int32_t enabled);
 int32_t wmwl_key_result(uint64_t handle, int32_t consumed);
 /* Deferred pointer-button forwarding policy (backend/wayland wrapper). */
@@ -2390,13 +2390,13 @@ int32_t wmwl_pointer_button_result(uint64_t handle, int32_t consumed);
 /* 0 unknown, 1 X11, 2 Wayland, 3 XWayland. */
 int32_t wmwl_window_protocol(uint64_t handle, uint32_t win);
 
-/* --- backend/wayland/desktop_host.blood: layer-shell, idle inhibit/notify,
+/* --- backend/wayland/desktop/desktop_host.blood: layer-shell, idle inhibit/notify,
  * session lock, screencopy --- */
 /* Register/teardown the Blood-owned protocol host state and dispatch tables. */
 void desktop_host_register(WmwlHost *h);
 void desktop_host_teardown(WmwlHost *h);
 /* Remaining desktop host policy transitions live in
- * backend/wayland/desktop_host_policy.blood. */
+ * backend/wayland/desktop/desktop_host_policy.blood. */
 extern void wmwl_layer_host_set_size(LayerHostState *state, uint32_t w, uint32_t h);
 extern uint32_t wmwl_layer_host_set_anchor(LayerHostState *state, uint32_t anchor);
 extern uint32_t wmwl_layer_host_set_keyboard(LayerHostState *state, uint32_t ki);
@@ -2468,7 +2468,7 @@ uint32_t wmwl_test_lock_focus_fallback(uint32_t locked, uint32_t lock_surface, u
 int32_t wmwl_session_locked(uint64_t handle);
 int32_t wmwl_idle_inhibited(uint64_t handle);
 
-/* --- backend/wayland/data_host.blood: data device manager, primary selection and drag-and-drop --- */
+/* --- backend/wayland/data/data_host.blood: data device manager, primary selection and drag-and-drop --- */
 void data_source_cancelled(WmwlDataSource *src);
 /* Shared Blood callback for requests whose only action is resource destruction. */
 void wmwl_resource_release(struct wl_client *client, struct wl_resource *resource);
@@ -2501,7 +2501,7 @@ int32_t selection_transfer(WmwlHost *h, WmwlDataSource *src, const char *mime, u
 int32_t wmwl_selection_read(uint64_t handle, int32_t primary, const uint8_t *mime, size_t mime_len, uint8_t *out, size_t out_len);
 int32_t wmwl_selection_write(uint64_t handle, int32_t primary, const uint8_t *mime, size_t mime_len, const uint8_t *data, size_t data_len);
 
-/* --- backend/wayland/extra_host.blood: compatibility globals: xdg-decoration,
+/* --- backend/wayland/protocol/extra_host.blood: compatibility globals: xdg-decoration,
  * xdg-activation, cursor-shape, fractional-scale --- */
 void wmwl_extra_register(uint64_t host, uint64_t display);
 void wmwl_extra_teardown(uint64_t host);
@@ -2512,12 +2512,12 @@ uint32_t wmwl_test_cursor_kind_builtin(uint32_t shape);
 int32_t wmwl_test_cursor_name(uint32_t shape, uint8_t *out, size_t cap);
 int32_t wmwl_test_cursor_theme(uint64_t handle);
 
-/* --- backend/wayland/desktop_ext_host.blood: presentation, viewporter, single-pixel, alpha,
+/* --- backend/wayland/desktop/desktop_ext_host.blood: presentation, viewporter, single-pixel, alpha,
  * content-type, fifo, commit-timing, tearing, xdg-output, xdg-dialog,
  * xdg-foreign, xdg-toplevel-drag --- */
 void desktop_ext_register(WmwlHost *h);
 void desktop_ext_teardown(WmwlHost *h);
-/* xdg-toplevel-drag-v1 integration (backend/wayland/desktop_ext_host.blood). */
+/* xdg-toplevel-drag-v1 integration (backend/wayland/desktop/desktop_ext_host.blood). */
 void toplevel_drag_sync(WmwlHost *h);
 void toplevel_drag_surface_unmapped(WmwlSurface *s);
 void toplevel_drag_source_gone(WmwlDataSource *src);
@@ -2540,7 +2540,7 @@ void presentation_present(WmwlHost *h);
 void xdg_outputs_update(WmwlHost *h);
 void output_heads_broadcast(WmwlHost *h);
 void toplevel_ext_register(WmwlHost *h);
-/* wlr-output-management/power (backend/wayland/output_host.blood). */
+/* wlr-output-management/power (backend/wayland/output/output_host.blood). */
 void output_ext_register(WmwlHost *h);
 void output_ext_teardown(WmwlHost *h);
 void toplevel_ext_map(WmwlSurface *s);
@@ -2548,7 +2548,7 @@ void toplevel_ext_unmap(WmwlSurface *s);
 void toplevel_ext_props(WmwlSurface *s);
 void toplevel_ext_state(WmwlSurface *s);
 
-/* --- backend/wayland/input_ext_host.blood: pointer constraints, relative pointer,
+/* --- backend/wayland/input/input_ext_host.blood: pointer constraints, relative pointer,
  * pointer warp, shortcuts inhibit, virtual keyboard, wlr virtual pointer --- */
 void input_ext_register(WmwlHost *h);
 void input_ext_teardown(WmwlHost *h);
@@ -2580,7 +2580,7 @@ void host_axis_set_relative(WmwlHost *h, uint32_t axis, uint32_t direction);
 void host_axis_frame(WmwlHost *h);
 int32_t wmwl_set_scroll_factor(uint64_t handle, int32_t factor_x10000);
 
-/* --- backend/wayland/dmabuf_host.blood: linux-dmabuf/wl_drm import and explicit sync --- */
+/* --- backend/wayland/surface/dmabuf_host.blood: linux-dmabuf/wl_drm import and explicit sync --- */
 void dmabuf_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void wl_drm_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void wl_drm_register_with_device(WmwlHost *h, const char *device);
@@ -2647,7 +2647,7 @@ int32_t wmwl_test_adv_toplevel_icon(uint64_t handle);
 int32_t wmwl_test_adv_disconnect(uint64_t handle);
 int32_t wmwl_test_adv_malformed(uint64_t handle);
 
-/* --- backend/wayland/render_host.blood: wl_shm buffers, GLES2 scene renderer (shaders, textures, capture FBO) --- */
+/* --- backend/wayland/render/render_host.blood: wl_shm buffers, GLES2 scene renderer (shaders, textures, capture FBO) --- */
 /* The wl_buffer implementation is shared with the dmabuf/single-pixel buffer
  * creators (one interface, three backing kinds). */
 extern const struct wl_buffer_interface buffer_impl;
@@ -2709,7 +2709,7 @@ int capture_cursor_tree_rgba(WmwlHost *h, WmwlSurface *root,
                              int32_t box_x, int32_t box_y,
                              int32_t cw, int32_t ch, uint8_t *out);
 
-/* --- backend/wayland/bar_host.blood: compositor-drawn bar overlay: fonts/fallback faces, text and fill, draw entry points --- */
+/* --- backend/wayland/render/bar_host.blood: compositor-drawn bar overlay: fonts/fallback faces, text and fill, draw entry points --- */
 void bar_host_register(WmwlHost *h);
 void bar_host_teardown(WmwlHost *h);
 void fallbacks_clear(WmwlHost *h);
@@ -2772,7 +2772,7 @@ int32_t wmwl_test_xwayland_send_root_message(uint64_t handle, uint32_t window,
 int32_t wmwl_test_xwayland_displayfd_chunks(const uint8_t *first, size_t n1,
                                             const uint8_t *second, size_t n2);
 
-/* --- backend/wayland/core_host.blood + backend/wayland/extra_host.blood: launch metadata and activation token minting --- */
+/* --- backend/wayland/core/core_host.blood + backend/wayland/protocol/extra_host.blood: launch metadata and activation token minting --- */
 typedef struct WmwlLaunchMeta {
     uint32_t pid;
     uint8_t startup_id[256];
@@ -2938,7 +2938,7 @@ void wmwl_reset_round_trips(void);
 void wmwl_output_logical_size(const WmwlHost *h, int32_t *w, int32_t *ht);
 /* Raw output framebuffer pixel coordinates -> root logical scene point. */
 void wmwl_output_raw_to_logical(const WmwlHost *h, double rx, double ry, double *lx, double *ly);
-/* Output transform/projection helpers (backend/wayland/core_host.blood). */
+/* Output transform/projection helpers (backend/wayland/core/core_host.blood). */
 int32_t wmwl_transform_swaps(int32_t transform);
 void wmwl_render_capture_size(int32_t mode_w, int32_t mode_h, int32_t transform,
                               WmwlRenderSize *out);

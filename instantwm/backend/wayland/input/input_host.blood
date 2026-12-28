@@ -1,0 +1,596 @@
+namespace instantwm
+
+// Split modules: `backend/wayland/input/input_keymap_host.blood`, `backend/wayland/input/input_focus_host.blood`, `backend/wayland/input/input_delivery_host.blood`, `backend/wayland/input/input_cursor_host.blood`, `backend/wayland/input/input_seat_host.blood`.
+
+// Wayland input host, owned entirely by Blood through direct
+// libwayland-server/libxkbcommon/libc FFI:
+//   - wl_seat bind/get_pointer/get_keyboard/get_touch/release and seat
+//     capabilities/name events;
+//   - wl_keyboard resource lifecycle, keymap/repeat/modifiers/enter/leave/key
+//     events, xkb keymap/state rebuild and raw keysym translation;
+//   - wl_pointer resource lifecycle, client cursor set/hide/serial/hotspot
+//     and cursor surface presentation/cache/tree synchronization;
+//   - layer-shell keyboard focus reconciliation/user requests and exclusive
+//     keyboard ownership;
+//   - deferred key policy, shortcut repeat arming, and focus key routing;
+//   - host entry/query/test hooks previously exported by old wayland_input.c.
+//
+// Policy transitions are shared with backend/wayland/input/input_host_policy.blood,
+// backend/common/input_target.blood, backend/wayland/core/wayland_keys.blood and
+// backend/wayland/surface/surface_lifecycle.blood. This module owns the live wl_resources,
+// WmwlHost/WmwlSurface/WmwlBuffer/WmwlPtr/WmwlKbd/WmwlTouch/WmwlSeatRes
+// records, intrusive lists, wire event arguments and C-visible symbols.
+//
+// State and lifetime rules:
+// - BLOOD_SLOT_INPUT holds one C-heap InputHostState pointer (WlHeap.calloc,
+//   zeroed). It owns the four C-allocated @repr(C) dispatch tables
+//   (keyboard/pointer/touch/seat), the optional Blood modifier-mask hook
+//   pointer and the linked list of virtual-keyboard device records.
+//   input_host_teardown frees leftover resource records, device records, the
+//   dispatch tables and the state, then clears the slot after
+//   wl_display_destroy has run.
+// - Per-resource records are individually C-allocated through WlHeap at their
+//   legacy struct size (WmwlKbd 32, WmwlPtr 64, WmwlTouch 24, WmwlSeatRes 32)
+//   and linked into the WmwlHost wl_lists via generated field addresses.
+//   Their fields are read/written through generated hostfield_* ABI
+//   accessors; allocation sizes and list offsets are layout-tested in
+//   backend/wayland/input/input_host_tests.blood and static-asserted in wayland_host.h.
+// - WmwlHost/WmwlSurface/WmwlBuffer/WmwlSessionLock/WmwlEvent fields are read
+//   and written only through generated hostfield_* accessors (or generated
+//   field addresses for arrays/doubles/listeners). WmwlPendingKey elements are
+//   addressed through the generated pending_keys pointer and generated field
+//   accessors; its 24-byte element stride is layout-tested.
+// - wl_resource/wl_client/surface pointers are borrowed for one synchronous
+//   call and never retained beyond the lifetime of the C host; destroy
+//   callbacks unlink and free the record. All record allocation/read/write,
+//   raw pointer arithmetic, list pointer access and array copies are confined
+//   to documented std.Unsafe helpers or blocks below.
+
+// ---------------------------------------------------------------------------
+// Protocol constants (Wayland core)
+// ---------------------------------------------------------------------------
+
+const IH_SEAT_EV_CAPABILITIES: u32 = 0u32
+const IH_SEAT_EV_NAME: u32 = 1u32
+const IH_SEAT_VERSION: i32 = 9i32
+
+const IH_KEYBOARD_EV_KEYMAP: u32 = 0u32
+const IH_KEYBOARD_EV_ENTER: u32 = 1u32
+const IH_KEYBOARD_EV_LEAVE: u32 = 2u32
+const IH_KEYBOARD_EV_KEY: u32 = 3u32
+const IH_KEYBOARD_EV_MODIFIERS: u32 = 4u32
+const IH_KEYBOARD_EV_REPEAT_INFO: u32 = 5u32
+
+const IH_POINTER_EV_ENTER: u32 = 0u32
+const IH_POINTER_EV_LEAVE: u32 = 1u32
+const IH_POINTER_EV_MOTION: u32 = 2u32
+const IH_POINTER_EV_BUTTON: u32 = 3u32
+const IH_POINTER_EV_FRAME: u32 = 5u32
+
+const IH_WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1: u32 = 1u32
+const IH_WL_KEYBOARD_KEY_STATE_RELEASED: u32 = 0u32
+const IH_WL_KEYBOARD_KEY_STATE_PRESSED: u32 = 1u32
+const IH_WL_POINTER_BUTTON_STATE_RELEASED: u32 = 0u32
+const IH_WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1u32
+const IH_WL_POINTER_ERROR_ROLE: u32 = 0u32
+
+// XKB constants (xkbcommon.h / xkbcommon-names.h).
+const IH_XKB_CONTEXT_NO_FLAGS: i32 = 0i32
+const IH_XKB_KEYMAP_COMPILE_NO_FLAGS: i32 = 0i32
+const IH_XKB_KEYMAP_FORMAT_TEXT_V1: i32 = 1i32
+const IH_XKB_STATE_MODS_EFFECTIVE: i32 = 8i32
+const IH_XKB_LAYOUT_INVALID: u32 = 0xFFFFFFFFu32
+const IH_XKB_KEY_NO_SYMBOL: u32 = 0u32
+
+// libc constants used by keymap memfd mmap.
+const IH_MFD_CLOEXEC: u32 = 1u32
+const IH_PROT_READ: i32 = 1i32
+const IH_PROT_WRITE: i32 = 2i32
+const IH_MAP_SHARED: i32 = 1i32
+
+// Wmwl resource record sizes (wayland_host.h static assertions).
+const IH_KBD_RECORD_SIZE: u64 = 32u64
+const IH_PTR_RECORD_SIZE: u64 = 64u64
+const IH_TOUCH_RECORD_SIZE: u64 = 24u64
+const IH_SEAT_RECORD_SIZE: u64 = 32u64
+const IH_PENDING_KEY_SIZE: u64 = 40u64
+
+// Other input policy constants retained locally for clarity.
+const IH_WM_LAYER_KB_NONE: u32 = 0u32
+const IH_WM_LAYER_KB_EXCLUSIVE: u32 = 1u32
+const IH_WM_LAYER_KB_ON_DEMAND: u32 = 2u32
+const IH_WM_LAYER_FOCUS_NONE: u32 = 0u32
+const IH_WM_LAYER_FOCUS_AUTO: u32 = 1u32
+const IH_WM_LAYER_FOCUS_USER: u32 = 2u32
+const IH_SHORTCUT_REPEAT_CANCEL: u32 = 1u32
+const IH_SHORTCUT_REPEAT_ARM: u32 = 2u32
+const IH_KEY_STATE_CAP: u32 = 1024u32
+
+// ---------------------------------------------------------------------------
+// Layout mirrors and C-allocated records
+// ---------------------------------------------------------------------------
+
+// Exact layout of struct xkb_rule_names (five pointers = 40 bytes).
+@repr(C) @derive(std.Copy)
+pub struct InputHostRuleNames {
+    pub rules: u64,
+    pub model: u64,
+    pub layout: u64,
+    pub variant: u64,
+    pub options: u64,
+}
+
+// One-word output slot for C APIs taking a single scalar/int pointer.
+// One-word output slot for xkb_keymap_key_get_syms_by_level's pointer out.
+// libwayland wl_list/wl_listener mirrors (prev/next/notify) for layout tests.
+@repr(C) @derive(std.Copy)
+pub struct InputHostWlList {
+    pub prev: u64,
+    pub next: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct InputHostWlListener {
+    pub prev: u64,
+    pub next: u64,
+    pub notify: u64,
+}
+
+// Mirror of WmwlPendingKey for element stride tests (40 bytes).
+@repr(C) @derive(std.Copy)
+pub struct InputHostPendingKeyMirror {
+    pub code: u32,
+    pub target: u32,
+    pub pressed: i32,
+    pub time: u32,
+    pub serial: u64,
+    pub mods_depressed: u32,
+    pub mods_latched: u32,
+    pub mods_locked: u32,
+    pub mods_group: u32,
+}
+
+// Virtual keyboard device record (56 bytes): owns its keymap, xkb state,
+// keymap text and per-device modifier mask independently of the physical
+// keyboard and of other virtual keyboards.
+@repr(C) @derive(std.Copy)
+pub struct InputHostKeyboardDevice {
+    pub next: u64,
+    pub keymap: u64,
+    pub state: u64,
+    pub keymap_str: u64,
+    pub keymap_size: u64,
+    pub mods_depressed: u32,
+    pub mods_latched: u32,
+    pub mods_locked: u32,
+    pub mods_group: u32,
+}
+
+// Static interface implementation tables allocated through WlHeap.
+@repr(C) @derive(std.Copy)
+pub struct InputHostKeyboardImpl {
+    pub release: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct InputHostPointerImpl {
+    pub set_cursor: std.ffi.CFn<fn(WireClient, WireResource, u32, u64, i32, i32)>,
+    pub release: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct InputHostTouchImpl {
+    pub release: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct InputHostSeatImpl {
+    pub get_pointer: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub get_keyboard: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub get_touch: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub release: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+// One C-heap state block per open host: dispatch tables and Blood hooks.
+@repr(C) @derive(std.Copy)
+pub struct InputHostState {
+    pub host: u64,
+    pub mods_hook: u64,
+    pub keyboard_impl: u64,
+    pub pointer_impl: u64,
+    pub touch_impl: u64,
+    pub seat_impl: u64,
+    pub devices: u64,
+    pub ready: u32,
+    pub pad: u32,
+}
+
+// ---------------------------------------------------------------------------
+// FFI services
+// ---------------------------------------------------------------------------
+
+extern service InputHostCHost {
+    fn host_of(handle: u64) -> u64 = "host_of"
+    fn surface_by_id(host: u64, id: u32) -> u64 = "surface_by_id"
+    fn surface_client(surface: u64) -> u64 = "surface_client"
+    fn surface_at(host: u64, x: i32, y: i32) -> u64 = "surface_at"
+    fn surface_origin(surface: u64, mut x: HostI32Box,
+                      mut y: HostI32Box) = "surface_origin"
+    fn surface_sync_origins(host: u64) = "surface_sync_origins"
+    fn surface_root(surface: u64) -> u64 = "surface_root"
+    fn surface_scale(surface: u64) -> i32 = "surface_scale"
+    fn mark_dirty(host: u64) = "mark_dirty"
+    fn now_ms() -> u32 = "now_ms"
+    fn host_ensure_cursor(host: u64) = "host_ensure_cursor"
+    fn host_pointer_motion(host: u64, x: f64, y: f64) = "host_pointer_motion"
+    fn host_pointer_button(host: u64, button: u32, pressed: i32) = "host_pointer_button"
+    fn pointer_button_send(host: u64, button: u32, pressed: i32) = "pointer_button_send"
+    fn host_key(host: u64, evdev: u32, pressed: i32) = "host_key"
+    fn host_key_at(host: u64, evdev: u32, pressed: i32, time: u32) = "host_key_at"
+    fn layer_arrange(host: u64) = "layer_arrange"
+    fn selection_focus_update(host: u64) = "selection_focus_update"
+    fn touch_surface_gone(host: u64, surface: u64) = "touch_surface_gone"
+    fn touch_lock_reset(host: u64) = "touch_lock_reset"
+    fn tablet_surface_gone(host: u64, surface: u64) = "tablet_surface_gone"
+    fn text_input_focus_update(host: u64, target: u64) = "text_input_focus_update"
+    fn text_input_surface_gone(host: u64, surface: u64) = "text_input_surface_gone"
+    fn im_keyboard_grab_keymap(host: u64) = "im_keyboard_grab_keymap"
+    fn im_keyboard_grab_modifiers(host: u64) = "im_keyboard_grab_modifiers"
+    fn image_capture_cursor_changed(host: u64) = "image_capture_cursor_changed"
+    fn relative_ptrs_pointer_gone(ptr: u64) = "relative_ptrs_pointer_gone"
+    fn gestures_pointer_gone(ptr: u64) = "gestures_pointer_gone"
+    fn shortcut_cancel(host: u64) = "shortcut_cancel"
+    fn wmwl_border_ring_surface_at(host: u64, x: i32, y: i32) -> u64 = "wmwl_border_ring_surface_at"
+    fn output_scale_of(host: u64) -> f64 = "output_scale_of"
+    fn surface_geo_x(surface: u64) -> i32 = "surface_geo_x"
+    fn surface_geo_y(surface: u64) -> i32 = "surface_geo_y"
+    fn surface_accepts_input_local(surface: u64, x: i32, y: i32) -> i32 = "surface_accepts_input_local"
+    fn surface_logical_w(surface: u64) -> i32 = "surface_logical_w"
+    fn surface_logical_h(surface: u64) -> i32 = "surface_logical_h"
+    fn host_handle() -> u64 = "host_handle"
+}
+
+extern service InputHostLibc {
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create"
+    fn ftruncate(fd: i32, length: i64) -> i32 = "ftruncate"
+    fn mmap(addr: u64, length: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> i64 = "mmap"
+    fn munmap(addr: u64, length: u64) -> i32 = "munmap"
+    fn close(fd: i32) -> i32 = "close"
+    fn memcpy_raw(dst: u64, src: u64, count: u64) = "memcpy"
+    fn getenv(name: std.ffi.CStr) -> u64 = "getenv"
+}
+
+extern service InputHostXkb {
+    fn context_new(flags: i32) -> u64 = "xkb_context_new"
+    fn context_unref(ctx: u64) = "xkb_context_unref"
+    fn keymap_new_from_names(ctx: u64, names: InputHostRuleNames,
+                             flags: i32) -> u64 = "xkb_keymap_new_from_names"
+    fn keymap_get_as_string(keymap: u64, format: i32) -> u64 = "xkb_keymap_get_as_string"
+    fn keymap_unref(keymap: u64) = "xkb_keymap_unref"
+    fn state_new(keymap: u64) -> u64 = "xkb_state_new"
+    fn state_unref(state: u64) = "xkb_state_unref"
+    fn state_update_mask(state: u64, depressed: u32, latched: u32, locked: u32,
+                         depressed_layout: u32, latched_layout: u32,
+                         locked_layout: u32) -> i32 = "xkb_state_update_mask"
+    fn state_serialize_mods(state: u64, components: i32) -> u32 = "xkb_state_serialize_mods"
+    fn state_serialize_layout(state: u64, components: i32) -> u32 = "xkb_state_serialize_layout"
+    fn state_mod_name_is_active(state: u64, name: std.ffi.CStr,
+                                component: i32) -> i32 = "xkb_state_mod_name_is_active"
+    fn state_key_get_layout(state: u64, key: u32) -> u32 = "xkb_state_key_get_layout"
+    fn keymap_key_get_syms_by_level(keymap: u64, key: u32, layout: u32,
+                                    level: u32, mut syms: HostU64Box) -> i32 = "xkb_keymap_key_get_syms_by_level"
+}
+
+extern service InputHostSymbols {
+    @c_symbol("wmwl_resource_release")
+    fn release() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_ih_keyboard_destroyed")
+    fn keyboard_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_ih_pointer_destroyed")
+    fn pointer_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_ih_touch_destroyed")
+    fn touch_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_ih_seat_destroyed")
+    fn seat_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_ih_pointer_set_cursor")
+    fn pointer_set_cursor() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64, i32, i32)>
+    @c_symbol("wmwl_ih_seat_get_pointer")
+    fn seat_get_pointer() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_ih_seat_get_keyboard")
+    fn seat_get_keyboard() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_ih_seat_get_touch")
+    fn seat_get_touch() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_ih_cursor_surface_destroyed")
+    fn cursor_surface_destroyed() -> std.ffi.CFn<fn(u64, u64)>
+}
+
+extern service InputHostIndirect {
+    @indirect
+    fn call_mods_mask(fp: u64, shift: u32, caps: u32, ctrl: u32, mod1: u32,
+                      mod2: u32, mod3: u32, mod4: u32, mod5: u32) -> u32
+}
+
+// ---------------------------------------------------------------------------
+// Allocation, state slot and generic helpers
+// ---------------------------------------------------------------------------
+
+fn input_host_state_raw() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_INPUT)
+}
+
+fn input_host_state_load(raw: u64) -> InputHostState needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<InputHostState>(raw).read()
+}
+
+fn input_host_state_store(raw: u64, state: InputHostState) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<InputHostState>(raw).write(state)
+}
+
+fn input_host_alloc(size: u64) -> u64 needs { WlHeap, std.Unsafe } {
+    match wl_alloc_zeroed<u8>(size) {
+        .None => 0u64,
+        .Some(p) => p.raw(),
+    }
+}
+
+fn input_host_state_ensure() -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, InputHostSymbols, std.Unsafe,
+} {
+    let existing = input_host_state_raw()
+    if existing != 0u64 {
+        let state = input_host_state_load(existing)
+        if state.ready != 0u32 && state.keyboard_impl != 0u64 {
+            return existing
+        }
+    }
+    let state_raw = input_host_alloc(std.mem.size_of<InputHostState>())
+    if state_raw == 0u64 { return 0u64 }
+    let keyboard_raw = input_host_alloc(std.mem.size_of<InputHostKeyboardImpl>())
+    let pointer_raw = input_host_alloc(std.mem.size_of<InputHostPointerImpl>())
+    let touch_raw = input_host_alloc(std.mem.size_of<InputHostTouchImpl>())
+    let seat_raw = input_host_alloc(std.mem.size_of<InputHostSeatImpl>())
+    if keyboard_raw == 0u64 || pointer_raw == 0u64 || touch_raw == 0u64 ||
+        seat_raw == 0u64 {
+        wl_free_raw(state_raw)
+        wl_free_raw(keyboard_raw)
+        wl_free_raw(pointer_raw)
+        wl_free_raw(touch_raw)
+        wl_free_raw(seat_raw)
+        return 0u64
+    }
+    let release = InputHostSymbols.release()
+    std.ffi.MutPtr.from_raw<InputHostKeyboardImpl>(keyboard_raw).write(
+        InputHostKeyboardImpl { release: release },
+    )
+    std.ffi.MutPtr.from_raw<InputHostPointerImpl>(pointer_raw).write(
+        InputHostPointerImpl {
+            set_cursor: InputHostSymbols.pointer_set_cursor(),
+            release: release,
+        },
+    )
+    std.ffi.MutPtr.from_raw<InputHostTouchImpl>(touch_raw).write(
+        InputHostTouchImpl { release: release },
+    )
+    std.ffi.MutPtr.from_raw<InputHostSeatImpl>(seat_raw).write(
+        InputHostSeatImpl {
+            get_pointer: InputHostSymbols.seat_get_pointer(),
+            get_keyboard: InputHostSymbols.seat_get_keyboard(),
+            get_touch: InputHostSymbols.seat_get_touch(),
+            release: release,
+        },
+    )
+    let saved_hook = if existing != 0u64 {
+        input_host_state_load(existing).mods_hook
+    } else {
+        0u64
+    }
+    let saved_devices = if existing != 0u64 {
+        input_host_state_load(existing).devices
+    } else {
+        0u64
+    }
+    if existing != 0u64 {
+        let old = input_host_state_load(existing)
+        wl_free_raw(old.keyboard_impl)
+        wl_free_raw(old.pointer_impl)
+        wl_free_raw(old.touch_impl)
+        wl_free_raw(old.seat_impl)
+        wl_free_raw(existing)
+    }
+    input_host_state_store(state_raw, InputHostState {
+        host: 0u64,
+        mods_hook: saved_hook,
+        keyboard_impl: keyboard_raw,
+        pointer_impl: pointer_raw,
+        touch_impl: touch_raw,
+        seat_impl: seat_raw,
+        devices: saved_devices,
+        ready: 1u32,
+        pad: 0u32,
+    })
+    blood_slot_write(BLOOD_SLOT_INPUT, state_raw)
+    state_raw
+}
+
+fn input_host_mods_hook() -> u64 needs { BloodGlobals, std.Unsafe } {
+    let raw = input_host_state_raw()
+    if raw == 0u64 { return 0u64 }
+    input_host_state_load(raw).mods_hook
+}
+
+
+
+
+
+
+fn ih_f64_read(addr: u64) -> f64 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<f64>(addr).read()
+}
+
+fn ih_f64_write(addr: u64, value: f64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<f64>(addr).write(value)
+}
+
+fn input_i32_low(value: u64) -> i32 {
+    value.to_u32().to_i32()
+}
+
+fn input_u32_field(value: u64) -> u32 {
+    value.to_u32()
+}
+
+fn ih_host_pointer_x(h: u64) -> f64 needs { HostFieldAccessors, std.Unsafe } {
+    ih_f64_read(hostfield_addr_WmwlHost_pointer_x(h))
+}
+
+fn ih_host_pointer_y(h: u64) -> f64 needs { HostFieldAccessors, std.Unsafe } {
+    ih_f64_read(hostfield_addr_WmwlHost_pointer_y(h))
+}
+
+fn input_ptr_sx(p: u64) -> f64 needs { HostFieldAccessors, std.Unsafe } {
+    ih_f64_read(hostfield_addr_WmwlPtr_sx(p))
+}
+
+fn input_ptr_sy(p: u64) -> f64 needs { HostFieldAccessors, std.Unsafe } {
+    ih_f64_read(hostfield_addr_WmwlPtr_sy(p))
+}
+
+fn input_ptr_sx_set(p: u64, value: f64) needs { HostFieldAccessors, std.Unsafe } {
+    ih_f64_write(hostfield_addr_WmwlPtr_sx(p), value)
+}
+
+fn input_ptr_sy_set(p: u64, value: f64) needs { HostFieldAccessors, std.Unsafe } {
+    ih_f64_write(hostfield_addr_WmwlPtr_sy(p), value)
+}
+
+fn ih_surface_origin(surface: u64) -> (i32, i32) needs {
+    InputHostCHost,
+} {
+    let ox = HostI32Box { value: 0i32 }
+    let oy = HostI32Box { value: 0i32 }
+    InputHostCHost.surface_origin(surface, mut ox, mut oy)
+    (ox.value, oy.value)
+}
+
+fn ih_surface_id(s: u64) -> u32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlSurface_id(s).to_u32()
+}
+
+fn input_surface_role(s: u64) -> u32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlSurface_role(s).to_u32()
+}
+
+fn input_surface_resource(s: u64) -> u64 needs { HostFieldAccessors } {
+    if s == 0u64 { return 0u64 }
+    hostfield_get_WmwlSurface_resource(s)
+}
+
+// ---------------------------------------------------------------------------
+// Host entry hooks and query/test hooks
+// ---------------------------------------------------------------------------
+
+@c_fn("wmwl_pointer_location")
+pub fn input_host_pointer_location(handle: u64, out: u64) -> i32 {
+    provide { HostFieldAccessors, InputHostCHost, std.Unsafe } {
+        let h = InputHostCHost.host_of(handle)
+        if h == 0u64 || out == 0u64 { return 0i32 }
+        let x = input_i32_low_f64(ih_host_pointer_x(h))
+        let y = input_i32_low_f64(ih_host_pointer_y(h))
+        std.ffi.MutPtr.from_raw<WmwlPoint>(out).write(WmwlPoint { x: x, y: y })
+        1i32
+    }
+}
+
+@c_fn("wmwl_numlock_mask")
+pub fn input_host_numlock_mask(_handle: u64) -> u32 {
+    0u32
+}
+
+@c_fn("wmwl_warp_pointer")
+pub fn input_host_warp_pointer(_handle: u64, _x: i32, _y: i32) -> i32 {
+    0i32
+}
+
+fn input_free_records(head: u64, link_off: u64) needs { WlHeap, std.Unsafe } {
+    if head == 0u64 { return }
+    let link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = ffi_list_read(link, 1u64)
+        ffi_list_remove(link)
+        wl_free_raw(link - link_off)
+        link = next
+    }
+    ffi_list_init(head)
+}
+
+@c_fn("input_host_register")
+pub fn input_host_register_host(h: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        InputHostSymbols, std.Unsafe,
+    } {
+        let state_raw = input_host_state_ensure()
+        if state_raw == 0u64 { return }
+        let state = input_host_state_load(state_raw)
+        state.host = h
+        input_host_state_store(state_raw, state)
+    }
+}
+
+fn input_keyboard_devices_free() needs {
+    WlHeap, BloodGlobals, InputHostXkb, std.Unsafe,
+} {
+    let cur = input_host_devices_head()
+    while cur != 0u64 {
+        let rec = input_keyboard_device_at(cur)
+        let next = rec.next
+        if rec.state != 0u64 { InputHostXkb.state_unref(rec.state) }
+        if rec.keymap != 0u64 { InputHostXkb.keymap_unref(rec.keymap) }
+        wl_free_raw(rec.keymap_str)
+        wl_free_raw(cur)
+        cur = next
+    }
+    input_host_devices_head_set(0u64)
+}
+
+@c_fn("input_host_teardown")
+pub fn input_host_teardown_host(h: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        InputHostXkb, std.Unsafe,
+    } {
+        if h != 0u64 {
+            if hostfield_get_WmwlHost_client_cursor_listener_added(h).to_u32() != 0u32 {
+                let addr = hostfield_addr_WmwlHost_client_cursor_destroy_listener(h)
+                ffi_list_remove(addr)
+                hostfield_set_WmwlHost_client_cursor_listener_added(h, 0u64)
+            }
+            input_free_records(
+                hostfield_addr_WmwlHost_keyboard_resources(h),
+                hostfield_addr_WmwlKbd_link(0u64),
+            )
+            input_free_records(
+                hostfield_addr_WmwlHost_pointer_resources(h),
+                hostfield_addr_WmwlPtr_link(0u64),
+            )
+            input_free_records(
+                hostfield_addr_WmwlHost_seat_resources(h),
+                hostfield_addr_WmwlSeatRes_link(0u64),
+            )
+            if hostfield_get_WmwlHost_active_keyboard_device(h) != 0u64 {
+                hostfield_set_WmwlHost_active_keyboard_device(h, 0u64)
+                input_keyboard_sync_view_physical(h)
+            }
+        }
+        input_keyboard_devices_free()
+        let state_raw = input_host_state_raw()
+        if state_raw == 0u64 { return }
+        let state = input_host_state_load(state_raw)
+        wl_free_raw(state.keyboard_impl)
+        wl_free_raw(state.pointer_impl)
+        wl_free_raw(state.touch_impl)
+        wl_free_raw(state.seat_impl)
+        wl_free_raw(state_raw)
+        blood_slot_write(BLOOD_SLOT_INPUT, 0u64)
+    }
+}
