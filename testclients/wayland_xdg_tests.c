@@ -463,6 +463,16 @@ static int xt_count_property_events(WmwlHost *h, uint32_t win, uint32_t *modes, 
     return n;
 }
 
+static int xt_count_expose_events(WmwlHost *h, uint32_t win) {
+    WmwlEvent ev;
+    int n = 0;
+    for (int i = 0; i < 4096; i++) {
+        if (!pop_event(h, &ev)) break;
+        if (ev.kind == WM_EVENT_EXPOSE && ev.win == win) n++;
+    }
+    return n;
+}
+
 int32_t wmwl_test_xdg_shell_surface(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;
@@ -683,6 +693,25 @@ int32_t wmwl_test_xdg_shell_toplevel(uint64_t handle) {
                    || props.max_w != 640 || props.max_h != 480)) {
             fprintf(stderr, "instantwm[xdg-test]: toplevel props mismatch\n");
             ok = 0;
+        }
+        if (ok) {
+            /* Replacing the attached buffer on a mapped toplevel must keep
+             * drawable state: no redundant expose (and wl_surface.enter). */
+            xt_drain_events(h);
+            XdgTestBuf b2;
+            if (!xt_buf_new(&c, &b2, 200, 150, 0xFF335577u)) {
+                ok = 0;
+            } else {
+                wl_surface_attach(t.surface, b2.buffer, 0, 0);
+                wl_surface_damage(t.surface, 0, 0, 200, 150);
+                wl_surface_commit(t.surface);
+                xt_pump(&c, 4);
+                if (xt_count_expose_events(h, t.win) != 0) {
+                    fprintf(stderr, "instantwm[xdg-test]: redundant expose on buffer replace\n");
+                    ok = 0;
+                }
+                xt_buf_destroy(&b2);
+            }
         }
         if (ok) {
             /* Configure requests preserve order and set/unset flags. */
