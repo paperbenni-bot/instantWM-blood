@@ -344,6 +344,24 @@ def main():
         "#include <stdint.h>",
         "#include <string.h>",
         "",
+        "/* Optional test/profiling FFI counters; -DWM_FFI_COUNT enables them.",
+        " * Kinds: 0 get, 1 set, 2 addr, 3 offset, 4 size. Production builds compile",
+        " * every tally to a no-op and read/reset return zero without counters. */",
+        "#ifdef WM_FFI_COUNT",
+        "static uint64_t wm_ffi_field_counts[5];",
+        "void wm_ffi_field_reset(void) {",
+        "    for (unsigned i = 0; i < 5u; ++i) wm_ffi_field_counts[i] = 0u;",
+        "}",
+        "uint64_t wm_ffi_field_read(uint32_t kind) {",
+        "    return kind < 5u ? wm_ffi_field_counts[kind] : 0u;",
+        "}",
+        "#define WM_FFI_FIELD_TALLY(kind) (wm_ffi_field_counts[(kind)] += 1u)",
+        "#else",
+        "void wm_ffi_field_reset(void) {}",
+        "uint64_t wm_ffi_field_read(uint32_t kind) { (void)kind; return 0u; }",
+        "#define WM_FFI_FIELD_TALLY(kind) ((void)0)",
+        "#endif",
+        "",
     ]
     b_lines = [
         "namespace instantwm",
@@ -359,17 +377,21 @@ def main():
             fn_stem = f"{struct}_{field}"
             c_lines += [
                 f"uint64_t wmwl_field_get_{stem}(const {struct} *p) {{",
+                f"    WM_FFI_FIELD_TALLY(0u);",
                 f"    uint64_t v = 0u;",
                 f"    memcpy(&v, &p->{field}, sizeof p->{field} < 8u ? sizeof p->{field} : 8u);",
                 f"    return v;",
                 f"}}",
                 f"void wmwl_field_set_{stem}({struct} *p, uint64_t v) {{",
+                f"    WM_FFI_FIELD_TALLY(1u);",
                 f"    memcpy(&p->{field}, &v, sizeof p->{field} < 8u ? sizeof p->{field} : 8u);",
                 f"}}",
                 f"uint64_t wmwl_field_addr_{stem}({struct} *p) {{",
+                f"    WM_FFI_FIELD_TALLY(2u);",
                 f"    return (uint64_t)(uintptr_t)&p->{field};",
                 f"}}",
                 f"uint64_t wmwl_field_offset_{stem}(void) {{",
+                f"    WM_FFI_FIELD_TALLY(3u);",
                 f"    return (uint64_t)offsetof({struct}, {field});",
                 f"}}",
             ]
@@ -387,6 +409,7 @@ def main():
             ]
         c_lines += [
             f"uint64_t wmwl_field_size_{struct}(void) {{",
+            f"    WM_FFI_FIELD_TALLY(4u);",
             f"    return (uint64_t)sizeof({struct});",
             "}",
         ]
