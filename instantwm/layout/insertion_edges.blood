@@ -40,13 +40,19 @@ fn edge_scopes(
         + if Side.is_leading(side) { 0.0 } else { float_rect_axis_size(target_rect, axis) }
     let target_cross_size = cross_axis_size(target_rect, axis)
 
-    let candidates: Vec<EdgeCandidate> = Vec.with_capacity<EdgeCandidate>(exposed.len() + rev.len())
+    // Bucket by scope depth (deepest first after sorting); each bucket keeps
+    // push order so a stable span sort matches the original two-key sort.
+    let buckets: Vec<Vec<EdgeCandidate>> = Vec.with_capacity<Vec<EdgeCandidate>>(rev.len() + 1)
+    let setup: u64 = 0
+    while setup <= rev.len() {
+        buckets.push(Vec.new<EdgeCandidate>())
+        setup += 1
+    }
     let depth: u64 = 0
     for key in exposed.view_of() {
         match rects.lookup(key) {
-            .Some(rect) => candidates.push(EdgeCandidate {
+            .Some(rect) => buckets[depth].push(EdgeCandidate {
                 scope: .Node(key),
-                scope_depth: depth,
                 cross_span: cross_axis_size(rect, axis),
             }),
             .None => {}
@@ -79,9 +85,8 @@ fn edge_scopes(
                                 match seam_partition_range(
                                     children, 0, children.len() - 1, seam, axis, tolerance, rects,
                                 ) {
-                                    .Some(before) => candidates.push(EdgeCandidate {
+                                    .Some(before) => buckets[scope_depth].push(EdgeCandidate {
                                         scope: .AlignedNode { key: scope_key, seam, before },
-                                        scope_depth,
                                         cross_span: parent_cross_size,
                                     }),
                                     .None => {}
@@ -107,7 +112,7 @@ fn edge_scopes(
                                 if edge_matches || axis_inside {
                                     let span = e.branch_index + 1
                                     let ranges = span * children.len() - span * (span - 1) / 2
-                                    candidates.reserve(ranges)
+                                    buckets[scope_depth].reserve(ranges)
                                 }
                                 let first: u64 = 0
                                 while first <= e.branch_index {
@@ -143,12 +148,11 @@ fn edge_scopes(
                                             if !full {
                                                 let range_len = last - first + 1
                                                 if edge_matches && range_len > 1 {
-                                                    candidates.push(EdgeCandidate {
+                                                    buckets[scope_depth].push(EdgeCandidate {
                                                         scope: .ChildRange {
                                                             parent: e.id,
                                                             first, last,
                                                         },
-                                                        scope_depth,
                                                         cross_span: range_cross,
                                                     })
                                                 }
@@ -172,14 +176,13 @@ fn edge_scopes(
                                                     match seam_partition_range(
                                                         children, first, last, seam, axis, tol, rects,
                                                     ) {
-                                                        .Some(before) => candidates.push(EdgeCandidate {
+                                                        .Some(before) => buckets[scope_depth].push(EdgeCandidate {
                                                             scope: .AlignedChildRange {
                                                                 parent: e.id,
                                                                 first, last,
                                                                 seam,
                                                                 before,
                                                             },
-                                                            scope_depth,
                                                             cross_span: range_cross,
                                                         }),
                                                         .None => {}
@@ -202,13 +205,19 @@ fn edge_scopes(
         j += 1
     }
 
-    // Deeper scopes first, then wider cross spans (Rust sort_by). Two stable
-    // scalar-key sorts use the stdlib radix path instead of O(n log n)
-    // comparator calls over the candidate structs.
-    candidates.sort_by_key({ (c: EdgeCandidate) -> u64 => descending_f64_key(c.cross_span) })
-    candidates.sort_by_key({ (c: EdgeCandidate) -> u64 => c.scope_depth ^ 0xFFFFFFFFFFFFFFFFu64 })
-    let scopes: Vec<InsertionScope> = Vec.with_capacity<InsertionScope>(candidates.len())
-    for c in move candidates { scopes.push(c.scope) }
+    // Deeper scopes first, then wider cross spans (Rust sort_by). Buckets are
+    // popped deepest-first and each stable scalar-key sort uses the stdlib
+    // radix path instead of O(n log n) comparator calls over candidates.
+    let total = 0u64
+    for bucket in buckets.view_of() { total += bucket.len() }
+    let scopes: Vec<InsertionScope> = Vec.with_capacity<InsertionScope>(total)
+    while !buckets.is_empty() {
+        let bucket = buckets.pop() ?? Vec.new<EdgeCandidate>()
+        if bucket.len() > 1 {
+            bucket.sort_by_key({ (c: EdgeCandidate) -> u64 => descending_f64_key(c.cross_span) })
+        }
+        for c in move bucket { scopes.push(c.scope) }
+    }
     scopes
 }
 
