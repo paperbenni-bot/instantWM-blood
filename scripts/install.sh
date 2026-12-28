@@ -36,7 +36,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
 if ! command -v blood >/dev/null 2>&1; then
-    echo "Error: blood not found in PATH (requires Blood 0.0.25)." >&2
+    echo "Error: blood not found in PATH (requires Blood 0.0.26)." >&2
     exit 1
 fi
 

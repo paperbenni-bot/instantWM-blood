@@ -63,7 +63,7 @@ See [`AGENTS.md`](AGENTS.md) for layout and invariants, and
 
 ## Building
 
-Build with Blood 0.0.25 and Clang 16+ (19 recommended). After a toolchain upgrade, run `blood pkg update` at the workspace root to refresh the shared lockfile. Run the following commands in `instantwm/`.
+Build with Blood 0.0.26 and Clang 16+ (19 recommended). After a toolchain upgrade, run `blood pkg update` at the workspace root to refresh the shared lockfile. Run the following commands in `instantwm/`.
 
 ```sh
 blood check
