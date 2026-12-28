@@ -1866,3 +1866,707 @@ int32_t wmwl_test_xwayland_clipboard_mime(uint64_t handle) {
     free(out);
     return ok;
 }
+
+/* --- native Wayland -> XWayland XDND drag-and-drop regression ------------ */
+
+typedef struct XwDndSource {
+    WmwlHost *host;
+    struct wl_display *display;
+    struct wl_registry *registry;
+    struct wl_compositor *compositor;
+    struct wl_seat *seat;
+    struct wl_data_device_manager *ddm;
+    struct wl_data_device *device;
+    struct wl_data_source *source;
+    struct wl_surface *origin;
+    const char *mime;
+    const char *expect_mime;
+    const uint8_t *payload;
+    size_t payload_len;
+    int alive;
+    int target_events;
+    int target_null;
+    char last_target[128];
+    int send_events;
+    int send_mime_ok;
+    int cancelled;
+    int drop_performed;
+    int finished;
+    int action_events;
+    uint32_t last_action;
+} XwDndSource;
+
+typedef struct XwDndTarget {
+    xcb_connection_t *conn;
+    xcb_window_t win;
+    xcb_atom_t mime;
+    xcb_atom_t prop;
+    xcb_atom_t xdnd_aware;
+    xcb_atom_t xdnd_enter;
+    xcb_atom_t xdnd_leave;
+    xcb_atom_t xdnd_position;
+    xcb_atom_t xdnd_status;
+    xcb_atom_t xdnd_drop;
+    xcb_atom_t xdnd_finished;
+    xcb_atom_t xdnd_selection;
+    xcb_atom_t xdnd_action_copy;
+    xcb_atom_t xdnd_type_list;
+    xcb_window_t source;
+    uint32_t drop_time;
+    int enter_events;
+    int position_events;
+    int leave_events;
+    int drop_events;
+    int status_sent;
+    int finished_sent;
+    int convert_sent;
+    int notify_events;
+    int property_missing;
+    int type_list_events;
+    int type_list_has_mime;
+    uint8_t *data;
+    size_t len;
+    uint8_t fmt;
+    xcb_atom_t ptype;
+} XwDndTarget;
+
+static void xwdnd_source_write_fd(const XwDndSource *s, int fd) {
+    if (fd < 0) return;
+    size_t off = 0;
+    while (off < s->payload_len) {
+        ssize_t n = write(fd, s->payload + off, s->payload_len - off);
+        if (n <= 0) break;
+        off += (size_t)n;
+    }
+    close(fd);
+}
+
+static void xwdnd_source_target(void *data, struct wl_data_source *src,
+                                const char *mime) {
+    (void)src;
+    XwDndSource *s = data;
+    s->target_events++;
+    if (mime == NULL) {
+        s->target_null = 1;
+        s->last_target[0] = '\0';
+    } else {
+        snprintf(s->last_target, sizeof s->last_target, "%s", mime);
+    }
+}
+static void xwdnd_source_send(void *data, struct wl_data_source *src,
+                              const char *mime, int32_t fd) {
+    (void)src;
+    XwDndSource *s = data;
+    s->send_events++;
+    const char *want = s->expect_mime != NULL ? s->expect_mime : s->mime;
+    if (mime != NULL && want != NULL && strcmp(mime, want) == 0)
+        s->send_mime_ok = 1;
+    xwdnd_source_write_fd(s, fd);
+}
+static void xwdnd_source_cancelled(void *data, struct wl_data_source *src) {
+    (void)src;
+    ((XwDndSource *)data)->cancelled++;
+}
+static void xwdnd_source_drop(void *data, struct wl_data_source *src) {
+    (void)src;
+    ((XwDndSource *)data)->drop_performed++;
+}
+static void xwdnd_source_finished(void *data, struct wl_data_source *src) {
+    (void)src;
+    ((XwDndSource *)data)->finished++;
+}
+static void xwdnd_source_action(void *data, struct wl_data_source *src,
+                                uint32_t action) {
+    (void)src;
+    XwDndSource *s = data;
+    s->action_events++;
+    s->last_action = action;
+}
+static const struct wl_data_source_listener xwdnd_source_listener = {
+    .target = xwdnd_source_target,
+    .send = xwdnd_source_send,
+    .cancelled = xwdnd_source_cancelled,
+    .dnd_drop_performed = xwdnd_source_drop,
+    .dnd_finished = xwdnd_source_finished,
+    .action = xwdnd_source_action,
+};
+
+static void xwdnd_dd_data_offer(void *data, struct wl_data_device *dev,
+                                struct wl_data_offer *offer) {
+    (void)data; (void)dev;
+    if (offer != NULL) wl_data_offer_destroy(offer);
+}
+static void xwdnd_dd_enter(void *data, struct wl_data_device *dev, uint32_t serial,
+                           struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y,
+                           struct wl_data_offer *offer) {
+    (void)data; (void)dev; (void)serial; (void)surface; (void)x; (void)y;
+    if (offer != NULL) wl_data_offer_destroy(offer);
+}
+static void xwdnd_dd_leave(void *data, struct wl_data_device *dev) {
+    (void)data; (void)dev;
+}
+static void xwdnd_dd_motion(void *data, struct wl_data_device *dev,
+                            uint32_t time, wl_fixed_t x, wl_fixed_t y) {
+    (void)data; (void)dev; (void)time; (void)x; (void)y;
+}
+static void xwdnd_dd_drop(void *data, struct wl_data_device *dev) {
+    (void)data; (void)dev;
+}
+static void xwdnd_dd_selection(void *data, struct wl_data_device *dev,
+                               struct wl_data_offer *offer) {
+    (void)data; (void)dev;
+    if (offer != NULL) wl_data_offer_destroy(offer);
+}
+static const struct wl_data_device_listener xwdnd_dd_listener = {
+    .data_offer = xwdnd_dd_data_offer,
+    .enter = xwdnd_dd_enter,
+    .leave = xwdnd_dd_leave,
+    .motion = xwdnd_dd_motion,
+    .drop = xwdnd_dd_drop,
+    .selection = xwdnd_dd_selection,
+};
+
+static void xwdnd_seat_caps(void *data, struct wl_seat *seat, uint32_t caps) {
+    (void)data; (void)seat; (void)caps;
+}
+static void xwdnd_seat_name(void *data, struct wl_seat *seat, const char *name) {
+    (void)data; (void)seat; (void)name;
+}
+static const struct wl_seat_listener xwdnd_seat_listener = {
+    .capabilities = xwdnd_seat_caps,
+    .name = xwdnd_seat_name,
+};
+
+static void xwdnd_registry_global(void *data, struct wl_registry *reg,
+                                  uint32_t name, const char *iface,
+                                  uint32_t version) {
+    XwDndSource *s = data;
+    if (iface == NULL) return;
+    if (strcmp(iface, wl_compositor_interface.name) == 0) {
+        s->compositor = wl_registry_bind(
+            reg, name, &wl_compositor_interface, version < 4u ? version : 4u);
+    } else if (strcmp(iface, wl_seat_interface.name) == 0) {
+        uint32_t v = version < 2u ? version : 2u;
+        s->seat = wl_registry_bind(reg, name, &wl_seat_interface, v);
+        wl_seat_add_listener(s->seat, &xwdnd_seat_listener, s);
+    } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
+        s->ddm = wl_registry_bind(
+            reg, name, &wl_data_device_manager_interface,
+            version < 3u ? version : 3u);
+    }
+}
+static void xwdnd_registry_remove(void *data, struct wl_registry *reg,
+                                  uint32_t name) {
+    (void)data; (void)reg; (void)name;
+}
+static const struct wl_registry_listener xwdnd_registry_listener = {
+    .global = xwdnd_registry_global,
+    .global_remove = xwdnd_registry_remove,
+};
+
+static int xwdnd_source_open(XwDndSource *s, WmwlHost *h, const char *mime,
+                             const uint8_t *payload, size_t payload_len) {
+    memset(s, 0, sizeof *s);
+    s->host = h;
+    s->mime = mime;
+    s->payload = payload;
+    s->payload_len = payload_len;
+    s->alive = 1;
+    s->display = wl_display_connect(h->socket);
+    if (s->display == NULL) return 0;
+    s->registry = wl_display_get_registry(s->display);
+    if (s->registry == NULL) return 0;
+    wl_registry_add_listener(s->registry, &xwdnd_registry_listener, s);
+    for (int i = 0; i < 6; i++) {
+        wl_display_flush(s->display);
+        wl_event_loop_dispatch(h->loop, 0);
+        wl_display_flush_clients(h->display);
+        if (wl_display_dispatch_pending(s->display) < 0) return 0;
+        if (wl_display_prepare_read(s->display) == 0) {
+            struct pollfd p = { wl_display_get_fd(s->display), POLLIN, 0 };
+            if (poll(&p, 1, 0) > 0) {
+                wl_display_read_events(s->display);
+                if (wl_display_dispatch_pending(s->display) < 0) return 0;
+            } else {
+                wl_display_cancel_read(s->display);
+            }
+        }
+    }
+    if (s->compositor == NULL || s->seat == NULL || s->ddm == NULL) return 0;
+    s->device = wl_data_device_manager_get_data_device(s->ddm, s->seat);
+    if (s->device == NULL) return 0;
+    wl_data_device_add_listener(s->device, &xwdnd_dd_listener, s);
+    s->origin = wl_compositor_create_surface(s->compositor);
+    if (s->origin == NULL) return 0;
+    s->source = wl_data_device_manager_create_data_source(s->ddm);
+    if (s->source == NULL) return 0;
+    wl_data_source_add_listener(s->source, &xwdnd_source_listener, s);
+    wl_data_source_offer(s->source, mime);
+    wl_data_source_set_actions(
+        s->source, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+    return 1;
+}
+
+static void xwdnd_source_close(XwDndSource *s) {
+    if (s->source != NULL) {
+        wl_data_source_destroy(s->source);
+        s->source = NULL;
+    }
+    if (s->origin != NULL) {
+        wl_surface_destroy(s->origin);
+        s->origin = NULL;
+    }
+    if (s->display != NULL) {
+        wl_display_flush(s->display);
+        struct wl_display *d = s->display;
+        s->display = NULL;
+        /* Pump the host once so source destruction is processed. */
+        if (s->host != NULL) {
+            wl_event_loop_dispatch(s->host->loop, 0);
+            wl_display_flush_clients(s->host->display);
+        }
+        wl_display_disconnect(d);
+    }
+}
+
+static int xwdnd_target_reset(XwDndTarget *t, const char *mime) {
+    free(t->data);
+    t->data = NULL;
+    t->len = 0;
+    t->fmt = 0;
+    t->ptype = XCB_NONE;
+    t->mime = xwtest_xcb_intern(t->conn, mime);
+    if (t->mime == XCB_NONE) return 0;
+    t->source = XCB_NONE;
+    t->drop_time = 0;
+    t->enter_events = 0;
+    t->position_events = 0;
+    t->leave_events = 0;
+    t->drop_events = 0;
+    t->status_sent = 0;
+    t->finished_sent = 0;
+    t->convert_sent = 0;
+    t->notify_events = 0;
+    t->property_missing = 0;
+    t->type_list_events = 0;
+    t->type_list_has_mime = 0;
+    return 1;
+}
+
+static void xwdnd_target_send_message(XwDndTarget *t, xcb_window_t dest,
+                                      xcb_atom_t type,
+                                      uint32_t d0, uint32_t d1,
+                                      uint32_t d2, uint32_t d3,
+                                      uint32_t d4) {
+    xcb_client_message_event_t ev;
+    memset(&ev, 0, sizeof ev);
+    ev.response_type = XCB_CLIENT_MESSAGE;
+    ev.format = 32;
+    ev.window = dest;
+    ev.type = type;
+    ev.data.data32[0] = d0;
+    ev.data.data32[1] = d1;
+    ev.data.data32[2] = d2;
+    ev.data.data32[3] = d3;
+    ev.data.data32[4] = d4;
+    xcb_send_event(t->conn, 0, dest, XCB_EVENT_MASK_NO_EVENT,
+                   (const char *)&ev);
+    xcb_flush(t->conn);
+}
+
+static void xwdnd_target_send_status(XwDndTarget *t) {
+    if (t->source == XCB_NONE) return;
+    xwdnd_target_send_message(
+        t, t->source, t->xdnd_status, t->win,
+        1u /* accept */, 0u, 0u, t->xdnd_action_copy);
+    t->status_sent++;
+}
+
+static void xwdnd_target_send_finished(XwDndTarget *t, int accepted) {
+    if (t->source == XCB_NONE) return;
+    xwdnd_target_send_message(
+        t, t->source, t->xdnd_finished, t->win,
+        accepted ? 1u : 0u, 0u, t->xdnd_action_copy, 0u);
+    t->finished_sent++;
+}
+
+static void xwdnd_target_drain(XwDndTarget *t) {
+    for (;;) {
+        xcb_generic_event_t *gev = xcb_poll_for_event(t->conn);
+        if (gev == NULL) break;
+        int type = gev->response_type & ~0x80;
+        if (type == XCB_CLIENT_MESSAGE) {
+            xcb_client_message_event_t *cm = (void *)gev;
+            if (cm->type == t->xdnd_enter) {
+                t->source = cm->data.data32[0];
+                t->enter_events++;
+                if ((cm->data.data32[1] & 1u) != 0u &&
+                    t->xdnd_type_list != XCB_NONE) {
+                    xcb_get_property_reply_t *pr = xcb_get_property_reply(
+                        t->conn,
+                        xcb_get_property(t->conn, 0, cm->data.data32[0],
+                                         t->xdnd_type_list, XCB_ATOM_ATOM,
+                                         0, 32),
+                        NULL);
+                    if (pr != NULL) {
+                        t->type_list_events++;
+                        int n = xcb_get_property_value_length(pr) / 4;
+                        const xcb_atom_t *atoms =
+                            xcb_get_property_value(pr);
+                        for (int i = 0; i < n; i++) {
+                            if (atoms[i] == t->mime)
+                                t->type_list_has_mime++;
+                        }
+                        free(pr);
+                    }
+                }
+            } else if (cm->type == t->xdnd_position) {
+                t->position_events++;
+                xwdnd_target_send_status(t);
+            } else if (cm->type == t->xdnd_leave) {
+                t->leave_events++;
+            } else if (cm->type == t->xdnd_drop) {
+                t->drop_events++;
+                t->drop_time = cm->data.data32[2];
+                if (!t->convert_sent) {
+                    xcb_convert_selection(
+                        t->conn, t->win, t->xdnd_selection, t->mime,
+                        t->prop, t->drop_time);
+                    xcb_flush(t->conn);
+                    t->convert_sent = 1;
+                }
+            }
+        } else if (type == XCB_SELECTION_NOTIFY) {
+            xcb_selection_notify_event_t *sn = (void *)gev;
+            if (sn->requestor == t->win &&
+                sn->selection == t->xdnd_selection) {
+                t->notify_events++;
+                if (sn->property == XCB_NONE) {
+                    t->property_missing = 1;
+                } else {
+                    uint8_t *data = NULL;
+                    size_t len = 0;
+                    uint8_t fmt = 0;
+                    xcb_atom_t ptype = XCB_NONE;
+                    if (xwtest_xcb_read_prop(t->conn, t->win, sn->property,
+                                             &data, &len, &fmt, &ptype)) {
+                        free(t->data);
+                        t->data = data;
+                        t->len = len;
+                        t->fmt = fmt;
+                        t->ptype = ptype;
+                    }
+                }
+                xwdnd_target_send_finished(
+                    t, t->data != NULL && !t->property_missing);
+            }
+        }
+        free(gev);
+    }
+}
+
+static int xwdnd_pump(XwDndSource *s, WmwlHost *h, XwDndTarget *t) {
+    wl_display_flush(s->display);
+    wl_event_loop_dispatch(h->loop, 10);
+    wl_display_flush_clients(h->display);
+    xwl_process_pending(h);
+    wl_display_flush_clients(h->display);
+    if (wl_display_dispatch_pending(s->display) < 0) {
+        s->alive = 0;
+        return 0;
+    }
+    if (wl_display_prepare_read(s->display) == 0) {
+        struct pollfd p = { wl_display_get_fd(s->display), POLLIN, 0 };
+        if (poll(&p, 1, 0) > 0) {
+            wl_display_read_events(s->display);
+            if (wl_display_dispatch_pending(s->display) < 0) {
+                s->alive = 0;
+                return 0;
+            }
+        } else {
+            wl_display_cancel_read(s->display);
+        }
+    }
+    xwdnd_target_drain(t);
+    return s->alive;
+}
+
+/* Run one successful native-source -> X11-XDND-target drop and validate both
+ * sides of the protocol plus the exact transferred bytes. */
+static int xwdnd_drop_round(WmwlHost *h, uint64_t handle, XwDndTarget *t,
+                            const char *first_mime, const char *request_mime,
+                            const char *const *extra_mimes, int extra_count,
+                            const uint8_t *payload, size_t payload_len,
+                            uint32_t serial, int expect_type_list) {
+    XwDndSource s;
+    memset(&s, 0, sizeof s);
+    int ok = 0;
+    if (!xwdnd_target_reset(t, request_mime)) return 0;
+    if (!xwdnd_source_open(&s, h, first_mime, payload, payload_len)) goto out;
+    s.expect_mime = request_mime;
+    for (int i = 0; i < extra_count; i++)
+        wl_data_source_offer(s.source, extra_mimes[i]);
+    wl_data_device_start_drag(s.device, s.source, s.origin, NULL, serial);
+    {
+        uint64_t deadline = (uint64_t)now_ms() + 3000u;
+        while ((uint64_t)now_ms() < deadline &&
+               (h->drag_active == 0 || h->drag_source == NULL)) {
+            xwdnd_pump(&s, h, t);
+        }
+        if (h->drag_active == 0 || h->drag_source == NULL) goto out;
+    }
+    if (wmwl_test_inject_pointer(handle, 150, 150, 0u, 0) != 1) goto out;
+    {
+        uint64_t deadline = (uint64_t)now_ms() + 4000u;
+        while ((uint64_t)now_ms() < deadline &&
+               (t->enter_events == 0 || t->position_events == 0 ||
+                t->status_sent == 0 || s.action_events == 0 ||
+                s.last_action != WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY)) {
+            if (!xwdnd_pump(&s, h, t)) break;
+        }
+        if (t->enter_events == 0 || t->position_events == 0 ||
+            t->status_sent == 0 || s.action_events == 0 ||
+            s.last_action != WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY)
+            goto out;
+    }
+    if (wmwl_test_inject_pointer(
+            handle, 150, 150, BTN_LEFT, 0) != 1) goto out;
+    {
+        uint64_t deadline = (uint64_t)now_ms() + 6000u;
+        while ((uint64_t)now_ms() < deadline &&
+               (t->drop_events == 0 || t->finished_sent == 0 ||
+                s.drop_performed == 0 || s.finished == 0 ||
+                h->xwl.dnd_source != NULL || h->xwl.dnd_target != 0u)) {
+            if (!xwdnd_pump(&s, h, t)) break;
+        }
+    }
+    NESTED_DEBUG(
+        "dnd enter=%d pos=%d drop=%d leave=%d notify=%d missing=%d "
+        "typelist=%d/%d len=%zu send=%d mime_ok=%d target=%d last=%s "
+        "drop_perf=%d finished=%d cancelled=%d action_ev=%d action=%u\n",
+        t->enter_events, t->position_events, t->drop_events, t->leave_events,
+        t->notify_events, t->property_missing, t->type_list_events,
+        t->type_list_has_mime, t->len, s.send_events, s.send_mime_ok,
+        s.target_events, s.last_target, s.drop_performed, s.finished,
+        s.cancelled, s.action_events, s.last_action);
+    if (t->enter_events != 1 || t->position_events < 1 ||
+        t->drop_events != 1 || t->leave_events != 0 ||
+        t->notify_events != 1 || t->property_missing ||
+        t->status_sent < 1 || t->finished_sent != 1 ||
+        t->len != payload_len || t->fmt != 8u || t->ptype != t->mime ||
+        t->data == NULL || memcmp(t->data, payload, payload_len) != 0)
+        goto out;
+    if (expect_type_list) {
+        if (t->type_list_events != 1 || t->type_list_has_mime != 1)
+            goto out;
+    } else if (t->type_list_events != 0) {
+        goto out;
+    }
+    if (s.target_events < 1 || s.target_null ||
+        strcmp(s.last_target, request_mime) != 0 ||
+        s.send_events != 1 || !s.send_mime_ok ||
+        s.drop_performed != 1 || s.finished != 1 || s.cancelled != 0 ||
+        s.action_events < 1 ||
+        s.last_action != WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY)
+        goto out;
+    if (h->drag_active != 0 || h->drag_source != NULL ||
+        h->xwl.dnd_source != NULL || h->xwl.dnd_target != 0u ||
+        h->xwl.dnd_accepted != 0u || h->xwl.dnd_dropped != 0u)
+        goto out;
+    ok = 1;
+out:
+    xwdnd_source_close(&s);
+    return ok;
+}
+
+int32_t wmwl_test_xwayland_dnd(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || !h->xwl.available) return -1;
+    if (!xwtest_ensure_ready(h, 5000)) return -1;
+
+    static const uint8_t payload[44] = {
+        'n','a','t','i','v','e','-','>','x','w','a','y','l','a','n','d',
+        ' ','X','D','N','D',' ','4','4',' ','b','y','t','e',' ','p','a',
+        'y','l','o','a','d','\n','0','1','2','3','4','5',
+    };
+    static const char mime[] = "text/plain;charset=utf-8";
+    char disp[32];
+    snprintf(disp, sizeof disp, ":%d", h->xwl.display_number);
+
+    XwDndTarget t;
+    memset(&t, 0, sizeof t);
+    t.source = XCB_NONE;
+    t.mime = XCB_NONE;
+    t.prop = XCB_NONE;
+    XwDndSource s;
+    memset(&s, 0, sizeof s);
+    int32_t rc = 0;
+    XwlWindow *w = NULL;
+
+    t.conn = xcb_connect(disp, NULL);
+    if (t.conn == NULL || xcb_connection_has_error(t.conn)) goto out;
+    xcb_screen_t *scr = xcb_setup_roots_iterator(xcb_get_setup(t.conn)).data;
+    if (scr == NULL) goto out;
+
+    t.mime = xwtest_xcb_intern(t.conn, mime);
+    t.prop = xwtest_xcb_intern(t.conn, "_INSTANTWM_XDND_DATA");
+    t.xdnd_aware = xwtest_xcb_intern(t.conn, "XdndAware");
+    t.xdnd_enter = xwtest_xcb_intern(t.conn, "XdndEnter");
+    t.xdnd_leave = xwtest_xcb_intern(t.conn, "XdndLeave");
+    t.xdnd_position = xwtest_xcb_intern(t.conn, "XdndPosition");
+    t.xdnd_status = xwtest_xcb_intern(t.conn, "XdndStatus");
+    t.xdnd_drop = xwtest_xcb_intern(t.conn, "XdndDrop");
+    t.xdnd_finished = xwtest_xcb_intern(t.conn, "XdndFinished");
+    t.xdnd_selection = xwtest_xcb_intern(t.conn, "XdndSelection");
+    t.xdnd_action_copy = xwtest_xcb_intern(t.conn, "XdndActionCopy");
+    t.xdnd_type_list = xwtest_xcb_intern(t.conn, "XdndTypeList");
+    if (t.mime == XCB_NONE || t.prop == XCB_NONE ||
+        t.xdnd_aware == XCB_NONE || t.xdnd_enter == XCB_NONE ||
+        t.xdnd_position == XCB_NONE || t.xdnd_status == XCB_NONE ||
+        t.xdnd_drop == XCB_NONE || t.xdnd_finished == XCB_NONE ||
+        t.xdnd_selection == XCB_NONE || t.xdnd_action_copy == XCB_NONE)
+        goto out;
+
+    t.win = xcb_generate_id(t.conn);
+    uint32_t attrs[3];
+    attrs[0] = scr->white_pixel;
+    attrs[1] = XCB_EVENT_MASK_PROPERTY_CHANGE | XCB_EVENT_MASK_STRUCTURE_NOTIFY;
+    attrs[2] = 5u; /* XDND version */
+    xcb_create_window(
+        t.conn, XCB_COPY_FROM_PARENT, t.win, scr->root,
+        100, 100, 200, 160, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT,
+        XCB_COPY_FROM_PARENT,
+        XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK, attrs);
+    uint32_t version = 5u;
+    xcb_change_property(
+        t.conn, XCB_PROP_MODE_REPLACE, t.win, t.xdnd_aware,
+        XCB_ATOM_ATOM, 32, 1, &version);
+    xcb_map_window(t.conn, t.win);
+    xcb_clear_area(t.conn, 0, t.win, 0, 0, 200, 160);
+    xcb_flush(t.conn);
+
+    if (!xwtest_wait_win(h, t.win, &w, 3000)) goto out;
+    {
+        uint64_t deadline = (uint64_t)now_ms() + 3000u;
+        int ready = 0;
+        while ((uint64_t)now_ms() < deadline && !ready) {
+            xwl_process_pending(h);
+            wl_display_flush_clients(h->display);
+            wl_event_loop_dispatch(h->loop, 10);
+            xwl_process_pending(h);
+            if (w->policy.managed && w->policy.map_requested) {
+                xwl_configure_win(h, w, 100, 100, 200, 160);
+                if (xwl_map_win(h, w)) ready = 1;
+            }
+            xcb_get_input_focus_reply_t *fr =
+                xcb_get_input_focus_reply(h->xwl.conn,
+                    xcb_get_input_focus(h->xwl.conn), NULL);
+            if (fr != NULL) free(fr);
+            (void)xcb_get_geometry_reply(
+                t.conn, xcb_get_geometry(t.conn, t.win), NULL);
+        }
+        if (!ready) goto out;
+    }
+    /* Wait for Xwayland to associate and paint the target surface so the
+     * drag target scene walk picks it up. */
+    {
+        uint64_t deadline = (uint64_t)now_ms() + 4000u;
+        while ((uint64_t)now_ms() < deadline) {
+            xwl_process_pending(h);
+            wl_display_flush_clients(h->display);
+            wl_event_loop_dispatch(h->loop, 10);
+            xwl_process_pending(h);
+            if (w->surface != NULL && w->surface->buffer != NULL &&
+                w->policy.associated != 0u &&
+                drag_target_surface_at(h, 150, 150) == w->surface) break;
+            xcb_get_input_focus_reply_t *fr =
+                xcb_get_input_focus_reply(h->xwl.conn,
+                    xcb_get_input_focus(h->xwl.conn), NULL);
+            if (fr != NULL) free(fr);
+            xcb_clear_area(t.conn, 0, t.win, 0, 0, 200, 160);
+            xcb_flush(t.conn);
+            xcb_get_geometry_reply_t *gr = xcb_get_geometry_reply(
+                t.conn, xcb_get_geometry(t.conn, t.win), NULL);
+            if (gr != NULL) free(gr);
+        }
+        NESTED_DEBUG("dnd target surface=%p buffer=%p hit=%p\n",
+                     (void *)w->surface,
+                     w->surface != NULL ? (void *)w->surface->buffer : NULL,
+                     (void *)drag_target_surface_at(h, 150, 150));
+        if (w->surface == NULL || w->surface->buffer == NULL ||
+            drag_target_surface_at(h, 150, 150) != w->surface) goto out;
+    }
+
+    /* Reported case: 44-byte text/plain;charset=utf-8 drag to an X11 XDND
+     * target, with exact bytes and XdndFinished acceptance. */
+    if (!xwdnd_drop_round(
+            h, handle, &t, mime, mime, NULL, 0,
+            payload, sizeof payload, 1u, 0))
+        goto out;
+
+    /* Thunar-style file drag: four offered types require XdndTypeList and the
+     * target requests a non-first text/uri-list payload. */
+    static const char uri_mime[] = "text/uri-list";
+    static const char *const multi_mimes[3] = {
+        "text/html", "image/png", "text/uri-list",
+    };
+    static const uint8_t uri_bytes[] = "file:///tmp/qa-marker.txt\r\n";
+    if (!xwdnd_drop_round(
+            h, handle, &t, mime, uri_mime, multi_mimes, 3,
+            uri_bytes, sizeof uri_bytes - 1u, 2u, 1))
+        goto out;
+
+    /* A second drag cancelled by destroying the native source mid-hover
+     * must send XdndLeave and clear the bridge without leaving a stale
+     * drag target. */
+    if (!xwdnd_target_reset(&t, mime)) goto out;
+    if (!xwdnd_source_open(&s, h, mime, payload, sizeof payload)) goto out;
+    wl_data_device_start_drag(s.device, s.source, s.origin, NULL, 3u);
+    {
+        uint64_t deadline = (uint64_t)now_ms() + 3000u;
+        while ((uint64_t)now_ms() < deadline &&
+               (h->drag_active == 0 || h->drag_source == NULL)) {
+            xwdnd_pump(&s, h, &t);
+        }
+        if (h->drag_active == 0 || h->drag_source == NULL) goto out;
+    }
+    if (wmwl_test_inject_pointer(handle, 150, 150, 0u, 0) != 1) goto out;
+    {
+        uint64_t deadline = (uint64_t)now_ms() + 4000u;
+        while ((uint64_t)now_ms() < deadline &&
+               (t.enter_events < 1 || t.position_events < 1 ||
+                t.status_sent < 1)) {
+            if (!xwdnd_pump(&s, h, &t)) break;
+        }
+        if (t.enter_events != 1 || t.position_events < 1 ||
+            t.status_sent < 1)
+            goto out;
+    }
+    wl_data_source_destroy(s.source);
+    s.source = NULL;
+    {
+        uint64_t deadline = (uint64_t)now_ms() + 3000u;
+        while ((uint64_t)now_ms() < deadline &&
+               (t.leave_events != 1 || h->drag_active != 0 ||
+                h->drag_source != NULL || h->xwl.dnd_target != 0u)) {
+            if (!xwdnd_pump(&s, h, &t)) break;
+        }
+    }
+    if (t.leave_events != 1 || h->drag_active != 0 ||
+        h->drag_source != NULL || h->xwl.dnd_source != NULL ||
+        h->xwl.dnd_target != 0u || h->xwl.dnd_accepted != 0u ||
+        h->xwl.dnd_dropped != 0u)
+        goto out;
+    rc = 1;
+out:
+    xwdnd_source_close(&s);
+    if (t.data != NULL) free(t.data);
+    if (t.conn != NULL) {
+        if (t.win != XCB_NONE) {
+            xcb_destroy_window(t.conn, t.win);
+            xcb_flush(t.conn);
+        }
+        xcb_disconnect(t.conn);
+    }
+    return rc;
+}
