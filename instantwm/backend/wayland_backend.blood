@@ -14,7 +14,7 @@ namespace instantwm
 //   routed to `ButtonTarget.Bar` instead of a client.
 // - `pointer`: last pointer position reported by the host.
 //
-// Known gaps (see wayland_host.h / wayland_input.c for the host boundary):
+// Known gaps (see wayland_host.h / old wayland_input.c for the host boundary):
 // - `WarpPointer` is unsupported (Wayland has no pointer warp).
 // - No urgency hint protocol; `begin_interactive` and server grabs are no-ops.
 // - TODO: screenshot/region selection and systray have no Backend methods
@@ -604,54 +604,36 @@ pub fn wayland_sync_modal_atom(handle: u64, win: u32, modal: bool) needs { WlHos
     let _ = WlHost.x11_set_modal_atom(handle, win, if modal { 1i32 } else { 0i32 })
 }
 
+/// Publish the EWMH desktop surface only. ext-workspace state and names have
+/// a separate snapshot (workspace_snapshot) and are published exclusively by
+/// `wayland_sync_workspaces`; keeping the two projections apart prevents an
+/// EWMH multi-monitor desktop list or single-desktop active index from
+/// overwriting the extended workspace state.
 pub fn wayland_sync_ewmh(
     handle: u64, snapshot: EwmhSnapshot,
-    ewmh_hash: std.cell.Cell<u64>, ewmh_names_hash: std.cell.Cell<u64>,
-    workspace_urgent: std.cell.Cell<u32>,
-    workspace_state_hash_cell: std.cell.Cell<u64>,
-    workspace_names_hash_cell: std.cell.Cell<u64>,
+    ewmh_hash: std.cell.Cell<u64>,
 ) needs { WlHost } {
-    // Tick/startup workspace sync (handle_event passes the full snapshot
-    // through sync_workspaces; this covers IPC tag renames, config tag
-    // changes and the initial publish through sync_backend_protocols).
-    let desktop_count = snapshot.desktop_names.len().to_u32()
-    if desktop_count > 0u32 && desktop_count <= 21u32 {
-        let active: u32 = if snapshot.current_desktop < 32u32 {
-            1u32 << snapshot.current_desktop
-        } else { 1u32 }
-        let urgent = std.cell.Cell.get(workspace_urgent)
-        wayland_workspaces_apply_state(
-            handle, desktop_count, active, urgent, workspace_state_hash_cell,
-        )
-        let names = snapshot.desktop_names.clone()
-        let names_hash = workspace_names_hash(names.clone())
-        if names_hash != std.cell.Cell.get(ewmh_names_hash) {
-            wayland_workspaces_apply_names(
-                handle, names, workspace_names_hash_cell,
-            )
-            std.cell.Cell.set(ewmh_names_hash, names_hash)
-        }
-    }
     let h = ewmh_snapshot_hash(snapshot.clone())
     if h == std.cell.Cell.get(ewmh_hash) { return }
-    std.cell.Cell.set(ewmh_hash, h)
     let names = xwl_ewmh_names_bytes(snapshot.clone())
     let workareas = xwl_ewmh_workareas(snapshot.clone())
     let clients = xwl_ewmh_clients(snapshot.clone())
-    let _ = WlHost.xwl_sync_ewmh(
+    let ok = WlHost.xwl_sync_ewmh(
         handle, snapshot.desktop_count, snapshot.current_desktop,
         names.view_of(), snapshot.desktop_width, snapshot.desktop_height,
         workareas.view_of(), clients.view_of(), snapshot.active_window,
     )
+    // XWayland publication returns 0 until its X connection is available.
+    // Leave the hash unset so the next protocol refresh retries instead of
+    // caching a failed publish permanently.
+    if ok == 1i32 { std.cell.Cell.set(ewmh_hash, h) }
 }
 
 pub fn wayland_sync_workspaces(
     handle: u64, snapshot: WorkspaceSnapshot,
-    workspace_urgent: std.cell.Cell<u32>,
     workspace_state_hash_cell: std.cell.Cell<u64>,
     workspace_names_hash_cell: std.cell.Cell<u64>,
 ) needs { WlHost } {
-    std.cell.Cell.set(workspace_urgent, snapshot.urgent_mask)
     wayland_workspaces_apply_state(
         handle, snapshot.count, snapshot.active_mask, snapshot.urgent_mask,
         workspace_state_hash_cell,
@@ -681,10 +663,8 @@ pub layer WaylandBackend(handle: u64, mode: WaylandBackendMode): Backend needs {
     let lid_policy: std.cell.Cell<LidPolicyState> = std.cell.Cell.new(LidPolicyState.new())
     let lid_last: std.cell.Cell<i32> = std.cell.Cell.new(LID_STATE_UNKNOWN)
     let ewmh_hash: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
-    let ewmh_names_hash: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
     let workspace_state_hash_cell: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
     let workspace_names_hash_cell: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
-    let workspace_urgent: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
     let visibility_hash: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
 
     fn fd() -> i32 {
@@ -803,12 +783,11 @@ pub layer WaylandBackend(handle: u64, mode: WaylandBackendMode): Backend needs {
     }
 
     fn sync_ewmh(snapshot: EwmhSnapshot) {
-        wayland_sync_ewmh(handle, snapshot, ewmh_hash, ewmh_names_hash,
-                          workspace_urgent, workspace_state_hash_cell, workspace_names_hash_cell)
+        wayland_sync_ewmh(handle, snapshot, ewmh_hash)
     }
 
     fn sync_workspaces(snapshot: WorkspaceSnapshot) {
-        wayland_sync_workspaces(handle, snapshot, workspace_urgent,
+        wayland_sync_workspaces(handle, snapshot,
                                 workspace_state_hash_cell, workspace_names_hash_cell)
     }
 

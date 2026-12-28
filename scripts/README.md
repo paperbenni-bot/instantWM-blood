@@ -1,21 +1,34 @@
-# Screenshot harness
+# Scripts and verification harnesses
 
-Scripted capture and analysis of the X11 backend under Xvfb. The harness is
-how the screenshots in the README are produced and how border/layout
-regressions are caught with numbers instead of eyeballing PNGs.
+Helpers for building, static checks, isolated tests, screenshot analysis,
+benchmarks and agent worktrees.
 
 ```
 scripts/install.sh [release|debug]          # build + install binaries, sessions, portal config
-scripts/capture_scenarios.sh [OUTDIR]      # run the WM, capture scenarios
-scripts/analyze_screenshots.py OUTDIR       # check the captures, non-zero on FAIL
-scripts/capture_cursor_shapes.sh            # nested-session nine-cursor check
-scripts/check_nested_scale.sh               # move a running nested WM across headless Sway outputs
-scripts/check_nested_session.sh             # release WM + ctl + xterm tag visibility under headless Weston
-scripts/check_randr_resize.sh               # switch Xvfb modes and verify live monitor geometry
-scripts/check_floating_focus.sh             # Xvfb focus check with overlapping xterms
-scripts/test.sh vm|native|integration       # isolated Blood suites, accepts -k and test paths
-scripts/check_test_boundaries.py           # integration tags and model coverage
+scripts/test.sh vm|native|integration|nested # isolated Blood suites, accepts -k and test paths
+scripts/check_static.py                     # one-shot static drift/conformance/generated checks
+scripts/check_test_boundaries.py            # integration tags and model coverage
+scripts/test_boundaries_test.py             # self-tests for the boundary guard
 scripts/check_backend_conformance.py        # machine-checked Backend service matrix
+scripts/check_wayland_protocols.py          # protocol descriptors + Blood global versions
+scripts/check_x11_offsets.py                # WmHost raw offsets vs x11_host.h asserts
+scripts/check_test_isolation.sh             # sandbox probe for the test runner
+scripts/generate_host_fields.py [--check]   # generated Wayland host ABI accessors
+scripts/generate_wmwl_state.py [--check]    # generated host state slots
+scripts/generate_wayland_events.py [--check]# generated v1 event senders
+scripts/generate_keysym_lookup.py [--check] # derived keysym lookup
+scripts/audit_native.py                     # tracked C/Blood inventory and unsafe count
+scripts/capture_scenarios.sh [OUTDIR]       # run the WM, capture scenarios on Xvfb
+scripts/analyze_screenshots.py OUTDIR       # check captures, non-zero on FAIL
+scripts/capture_cursor_shapes.sh            # nested-session nine-cursor check
+scripts/check_nested_scale.sh               # move nested WM across headless Sway outputs
+scripts/check_nested_session.sh             # nested Westons/Wayland protocol gate
+scripts/check_randr_resize.sh               # switch Xvfb modes and verify monitor geometry
+scripts/check_floating_focus.sh             # Xvfb focus check with overlapping xterms
+scripts/bench-builds.sh                     # compilation-time benchmark vs Rust
+scripts/bench-iteration.sh                  # edit/test iteration benchmark
+scripts/bench-runtime.sh                    # runtime benchmark + optional regression gate
+scripts/agent_worktree.sh                   # shared-store git worktrees
 ```
 
 `install.sh` (also `just install` / `just install-debug`) builds the release
@@ -47,7 +60,7 @@ bitmaps appear (crops + metrics land in `scripts/cursor-out/`).
 
 ```
 scripts/agent_worktree.sh new NAME [BASE]   # worktree + branch wt/NAME
-scripts/agent_worktree.sh rm NAME --force   # remove; then prune/branch -D
+scripts/agent_worktree.sh rm NAME [--force] # remove worktree; keep unmerged branch unless --force
 scripts/agent_worktree.sh list
 ```
 
@@ -73,7 +86,9 @@ supersede a run. Use `BLOOD_CC` to choose an installed compiler and
 ## Requirements
 
 - `Xvfb`, `xdotool`, `xwininfo`, `xprop`, `xdpyinfo`, `python3`
-- ImageMagick `import`
+- `weston`, `weston-flower`, `numpy`, `clang-19` (or `BLOOD_CC`) for the
+  nested/cursor/benchmark harnesses
+- ImageMagick `import`/`convert`
 - `python3` with PIL (`apt install python3-pil`) for the analyzer
 - the X clients the scenarios launch: `xclock`, `xterm`, `gtk3-demo`,
   `kitty` (optional: skipped when it does not map), `xmessage`, `instantmenu`
@@ -211,10 +226,8 @@ establish event timing, resource ownership or client-visible behavior.
 
 ### Multi-GPU DRM
 
-Run `scripts/check_drm_transfer.sh` without opening a seat. The test compiles
-the real transfer and teardown functions with simulated GBM, GLES and KMS
-calls. A memfd provides two mapped dumb buffers. It exercises PRIME import,
-a failed import followed by a failed copy commit, successful retry, buffer
-rotation and teardown. Blood checks route selection and card identity in
-`drm_routes_tests.blood`. Native tests cover matching on cards that reuse
-the same KMS IDs. Physical driver and dock behavior needs a real seat.
+Blood tests cover local/PRIME/CPU-copy route selection and card identity in
+`drm_routes_tests.blood`; `wayland_drm_tests.blood` exercises synthetic
+multi-card distinct-object-id matching and pitched row copies without opening
+a seat. Physical driver and dock behavior still needs a real seat (see
+`docs/BACKLOG.md`).

@@ -13,15 +13,15 @@ implementation to inspect when checking a regression.
 
 | Finding | Current implementation |
 | --- | --- |
-| H1–H3 focus and hover | `wm/focus.blood`, `runtime/events.blood`, `runtime/mouse_runtime.blood` |
+| H1–H3 focus and hover | `wm/focus.blood`, `runtime/events.blood`, `wm/hover.blood, wm/drags.blood, wm/model_helpers.blood` |
 | H4–H6 snap, drop and mouse bindings | `wm/drags.blood`, `wm/title_drag.blood`, `runtime/input.blood`, `config/config_decode.blood` |
 | H7–H8 X11 messages and visibility | `backend/x11_backend.blood`, `runtime/client_messages.blood`, `wm/manage.blood` |
 | H9 overview restore | `core/core_state.blood`, `wm/overview.blood` |
 | H10–H11 reload and configuration | `config_load.blood`, `config/`, `runtime/loop.blood` |
-| H12 monitor policy | `backend/monitor_policy.blood`, `runtime/monitors.blood`, `wayland_drm.blood`, `wayland_drm.c` |
+| H12 monitor policy | `backend/monitor_policy.blood`, `runtime/monitors.blood`, `wayland_drm.blood`, `backend/drm_host_impl.blood` |
 | H13 keyboard layout | `core/keyboard.blood` and the three backend implementations of `set_keyboard_layout` |
-| H14 Wayland input | [Protocol coverage](PROTOCOLS.md), `wayland_input*.c`, `wayland_drm.c` |
-| H15 tray | `backend/systray.blood`, `runtime/tray.blood`, `sni.blood`, `x11_tray.c` |
+| H14 Wayland input | [Protocol coverage](PROTOCOLS.md), `backend/input_host.blood`, `backend/input_ext_host.blood`, `backend/touch_host.blood`, `backend/drm_host_impl.blood` |
+| H15 tray | `backend/systray.blood`, `runtime/tray.blood`, `sni.blood`, `backend/x11_tray_host.blood` |
 
 ## Behavior worth preserving
 

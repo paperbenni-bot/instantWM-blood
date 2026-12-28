@@ -76,8 +76,8 @@ edit_manifest() { # bump the version: a real manifest change, no code change
 }
 edit_blood_leaf() { edit_blood ui/paint.blood; }
 edit_blood_core() { edit_blood core/types.blood; }
-edit_c_x11() { edit_c x11_host.c; }
-edit_c_wayland() { # largest Wayland host source (the host was split into modules)
+edit_c_x11() { edit_c x11_host_tests.c; }
+edit_c_wayland() { # largest Wayland test/client source in c_sources
   local f
   f=$(wc -l wayland_*.c 2>/dev/null | sort -n | tail -2 | head -1 | awk '{print $2}')
   [ -n "$f" ] || f=wayland_host.c
@@ -177,16 +177,16 @@ fi
 # ---------------------------------------------------------------- C share ---
 # Flags Blood passes to clang, captured from the compiler invocations with
 # strace; keep in sync with instantwm/package.blood (c_flags + include_dirs).
-C_FILES=$(grep -o 'c_sources: \[[^]]*\]' package.blood | tr -d '[]' | sed 's/c_sources: //; s/"//g; s/,//g')
+C_FILES=$(python3 -c 'import re,pathlib; t=pathlib.Path("package.blood").read_text(); b=re.search(r"c_sources:\\s*\\[(.*?)\\]", t, re.S).group(1); print("\\n".join(re.findall(r"\"([^\"]+)\"", b)))')
 CFLAGS=(--target=x86_64-unknown-linux-gnu -O3 -std=c11 -Wall -Wextra
   -I/usr/include/freetype2 -I/usr/include/dbus-1.0 -I/usr/lib/dbus-1.0/include
-  -I/usr/lib/x86_64-linux-gnu/dbus-1.0/include -I/usr/include/libdrm -I. -march=x86-64-v3)
+  -I/usr/lib/x86_64-linux-gnu/dbus-1.0/include -I/usr/include/libdrm -I.)
 
 say "== C attribution: clang -O3 -c per host source (median of $RUNS)"
 for f in $C_FILES; do
   [ -f "$f" ] || continue
   for i in $(seq 1 "$RUNS"); do
-    "$TIME" -f %e -o "$LOG/cc-$f.$i.time" clang-19 "${CFLAGS[@]}" -c "$f" -o "$LOG/cc-$(basename "$f" .c).o" > /dev/null 2>&1
+    "$TIME" -f %e -o "$LOG/cc-$f.$i.time" "$BLOOD_CC" "${CFLAGS[@]}" -c "$f" -o "$LOG/cc-$(basename "$f" .c).o" > /dev/null 2>&1
   done
   med=$(cat "$LOG/cc-$f".*.time | median)
   lines=$(wc -l < "$f" | tr -d ' ')

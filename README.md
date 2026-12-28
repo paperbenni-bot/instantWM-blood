@@ -25,24 +25,26 @@ Captured on Xvfb (1600×900) with the X11 backend:
 ```
 instantWM-blood/
 ├── STATUS.md, TECH-DEBT.md, C-AUDIT.md, PARITY.md, PROTOCOLS.md
-├── docs/                  # architecture map, audit, backlog, perf/QA notes
+├── docs/                  # architecture map, audits, backlog, perf/QA notes
 │   ├── CODEMAP.md         # file map, data flow, host boundaries, recipes
+│   ├── DX-AUDIT.md        # current maintainability/DX audit
 │   └── READABILITY-AUDIT.md
 ├── instantwm/             # the WM package (entry: instantwm.main)
-│   ├── package.blood      # manifest (deps: toml; test: verify; C hosts)
+│   ├── package.blood      # manifest (deps: toml/image/svg; test: verify; FFI/C test clients)
 │   ├── main.blood, session.blood, config_load.blood
 │   ├── core/              # types, model, core_state, keyboard, startup
 │   ├── layout/            # split tree, presets, insertion targets, arrange
 │   ├── wm/                # actions, focus, tags, rules, manage, floating,
 │   │                      # overview, menus, desktop
 │   ├── config/            # typed config, themes, TOML decode, runtime keys
-│   ├── runtime/           # event loop, Backend/TextMetrics services, mouse/drag
+│   ├── runtime/           # event loop, Backend/TextMetrics services, input/config apply
 │   ├── backend/           # X11/Wayland/DRM backends, host services, tray/selection
 │   ├── ui/                # bar scene/runtime, paint list, status, tray menu
 │   ├── ipc/               # JSON IPC protocol, server, instantwmctl client
 │   ├── systray/           # icon theme lookup
 │   ├── dbus*.blood, portal.blood, sni.blood, wayland_drm.blood
-│   ├── x11_*.c, wayland_*.c, x11_host.h, wayland_host.h, dbus_host.c
+│   ├── backend/*_host.blood # Blood FFI hosts; x11_host.h/wayland_host.h C ABI contracts
+│   ├── *_tests.c, *-protocol.c/.h  # native test clients and generated protocol bindings
 │   ├── bench/, fuzz/      # benchmarks and stress tests
 │   └── *_tests.blood      # tests (shared fixtures: test_fixtures_tests.blood)
 ├── ctl/                   # standalone instantwmctl package
@@ -54,7 +56,7 @@ flow, C host boundaries and "how to change X" recipes.
 
 ## Building
 
-Build with Blood 0.0.24 and Clang 16+ (19 recommended). After a toolchain upgrade, run `blood pkg update` at the workspace root to refresh the shared lockfile. Run the following commands in `instantwm/`.
+Build with Blood 0.0.25 and Clang 16+ (19 recommended). After a toolchain upgrade, run `blood pkg update` at the workspace root to refresh the shared lockfile. Run the following commands in `instantwm/`.
 
 ```sh
 blood check
@@ -69,7 +71,8 @@ blood run --release --backend nested  # inside another Wayland compositor
 ## Contributing
 
 For a local edit, start with `blood check` and the tests for the changed
-file. From the repository root, `scripts/test.sh vm portal_prompt.blood`
+file; `just check` also runs the static drift/conformance/generator checks
+(`python3 scripts/check_static.py`). From the repository root, `scripts/test.sh vm portal_prompt.blood`
 checks shortcut prompt logic. Use `scripts/test.sh native -k 'clipboard roundtrip'`
 for a real Wayland client on a private display. The wrapper runs Blood
 inside Bubblewrap and keeps desktop effects out of the active session.
@@ -198,7 +201,7 @@ fail.
 | | Lines | What |
 |---|---:|---|
 | Blood | 108,133 | `*.blood` in `instantwm/` at `d717177`, tests included (was 73,839 at `bf6adb3`, 4.04x `5fc9a04`) |
-| Blood (hand-written C hosts + C test harnesses) | 51,472 | `*.c` + `*.h`, excluding generated protocol bindings (was 34,923 at `bf6adb3`) |
+| Blood (hand-written C hosts, test harnesses + headers) | 51,472 | `*.c` + `*.h` recorded at the benchmark snapshot, excluding generated protocol bindings |
 | Blood (generated protocol code) | 49,780 | `*-protocol.c` / `*-protocol.h` from wayland-scanner |
 | Rust | 139,606 | `src/**/*.rs` at `dc30735`, inline tests included |
 | Rust (tests/) | 1,462 | separate integration-test tree |
@@ -217,7 +220,7 @@ git -C ../instantWM archive HEAD | tar -x -C "$WORK/rust"
 # Blood (from $WORK/blood/instantwm)
 rm -rf .blood
 BLOOD_CC=clang-19 blood build instantwm.main --release   # cold
-printf '\n// edit\n' >> types.blood && BLOOD_CC=clang-19 blood build instantwm.main --release  # warm (content edit; Blood keys on content)
+printf '\n// edit\n' >> core/types.blood && BLOOD_CC=clang-19 blood build instantwm.main --release  # warm (content edit; Blood keys on content)
 BLOOD_CC=clang-19 blood build instantwm.main --release   # no-op
 # ... and the same without --release for the dev profile
 

@@ -1,13 +1,13 @@
 namespace instantwm
 
 // DRM/KMS/GBM/EGL/libinput/libseat bare-metal session host, ported from
-// wayland_drm.c to Blood with direct libdrm/GBM/EGL/GLES2/libinput/libseat/
+// old wayland_drm.c to Blood with direct libdrm/GBM/EGL/GLES2/libinput/libseat/
 // libudev/libc FFI and generated host-field ABI accessors.
 //
 // Policy stays in backend/drm_policy.blood, drm_layout.blood, drm_input.blood,
 // drm_host_policy.blood, drm_host.blood, drm_routes.blood, tablet_policy.blood
 // and wayland_keys.blood; this module owns live KMS/GBM/EGL/libinput/seat
-// objects, fds, records and the C ABI exports previously in wayland_drm.c.
+// objects, fds, records and the C ABI exports previously in old wayland_drm.c.
 //
 // State and lifetime rules:
 // - BLOOD_SLOT_DRM holds one C-allocated DrmHostRoot word block (8 u64 words):
@@ -31,7 +31,7 @@ namespace instantwm
 //   are exported @c_fn functions referenced through @c_symbol descriptors.
 
 // ---------------------------------------------------------------------------
-// Constants (wayland_drm.c / kernel / library headers)
+// Constants (old wayland_drm.c / kernel / library headers)
 // ---------------------------------------------------------------------------
 
 pub const DRM_MAX_OUTPUTS: u64 = 8u64
@@ -4402,11 +4402,12 @@ fn drm_keyboard_event(d: u64, host: u64, code: u32, pressed: bool) -> u32 needs 
     0u32
 }
 
-fn drm_tablet_tool_axis_payload(
-    host: u64, d: u64, tool_idx: i32, te: u64,
-) needs {
-    DrmNative, HostFieldAccessors, WlHeap, DrmPolicyHooks, DrmIndirect,
-    BloodGlobals, std.Unsafe,
+/// Convert one tablet tool event to clamped output coordinates and store
+/// them as the host pointer position. Shared by proximity-in and axis motion.
+fn drm_tablet_tool_pointer_xy(
+    host: u64, d: u64, te: u64,
+) -> (f64, f64) needs {
+    DrmNative, HostFieldAccessors, std.Unsafe,
 } {
     let width = if drm_wget_i32(d, ST_WIDTH) > 0i32 {
         drm_wget_i32(d, ST_WIDTH).to_u32()
@@ -4416,13 +4417,23 @@ fn drm_tablet_tool_axis_payload(
     } else { 1u32 }
     let min_x = drm_wget_i32(d, ST_MIN_X)
     let min_y = drm_wget_i32(d, ST_MIN_Y)
-    let mut_x = DrmNative.libinput_event_tablet_tool_get_x_transformed(te, width)
-    let mut_y = DrmNative.libinput_event_tablet_tool_get_y_transformed(te, height)
-    mut_x = drm_clamp_axis(mut_x + min_x.to_f64(), min_x, drm_wget_i32(d, ST_WIDTH))
-    mut_y = drm_clamp_axis(mut_y + min_y.to_f64(), min_y, drm_wget_i32(d, ST_HEIGHT))
+    let mut_x = drm_clamp_axis(
+        DrmNative.libinput_event_tablet_tool_get_x_transformed(te, width) +
+            min_x.to_f64(), min_x, drm_wget_i32(d, ST_WIDTH),
+    )
+    let mut_y = drm_clamp_axis(
+        DrmNative.libinput_event_tablet_tool_get_y_transformed(te, height) +
+            min_y.to_f64(), min_y, drm_wget_i32(d, ST_HEIGHT),
+    )
     hostfield_set_WmwlHost_pointer_x(host, drm_f64_bits(mut_x))
     hostfield_set_WmwlHost_pointer_y(host, drm_f64_bits(mut_y))
-    let time = DrmNative.libinput_event_tablet_tool_get_time(te)
+    (mut_x, mut_y)
+}
+
+/// Translate and forward all changed tablet tool axes for one event.
+fn drm_tablet_tool_axes(
+    host: u64, tool_idx: i32, te: u64, time: u32,
+) needs { DrmNative } {
     let mut_mask: u32 = 0u32
     if DrmNative.libinput_event_tablet_tool_pressure_has_changed(te) != 0i32 { mut_mask |= 1u32 }
     if DrmNative.libinput_event_tablet_tool_distance_has_changed(te) != 0i32 { mut_mask |= 2u32 }
@@ -4449,11 +4460,22 @@ fn drm_tablet_tool_axis_payload(
         DrmNative.libinput_event_tablet_tool_get_wheel_delta(te),
     )
     let wheel_clicks = DrmNative.libinput_event_tablet_tool_get_wheel_delta_discrete(te)
-    DrmNative.host_tablet_tool_motion(host, tool_idx, time, mut_x, mut_y)
     drm_tablet_send_axes(
         host, tool_idx, time, mut_mask, pressure, distance,
         tilt_x, tilt_y, rotation, slider, wheel_deg, wheel_clicks,
     )
+}
+
+fn drm_tablet_tool_axis_payload(
+    host: u64, d: u64, tool_idx: i32, te: u64,
+) needs {
+    DrmNative, HostFieldAccessors, WlHeap, DrmPolicyHooks, DrmIndirect,
+    BloodGlobals, std.Unsafe,
+} {
+    let (mut_x, mut_y) = drm_tablet_tool_pointer_xy(host, d, te)
+    let time = DrmNative.libinput_event_tablet_tool_get_time(te)
+    DrmNative.host_tablet_tool_motion(host, tool_idx, time, mut_x, mut_y)
+    drm_tablet_tool_axes(host, tool_idx, te, time)
 }
 
 fn drm_handle_input(d: u64, ev: u64) needs {
@@ -4675,57 +4697,11 @@ fn drm_handle_input(d: u64, ev: u64) needs {
             let rec = drm_tablet_dev_get(d, slot_idx.to_u64())
             if rec.tablet_idx >= 0i32 { mut_tablet_idx = rec.tablet_idx }
         }
-        let width = if drm_wget_i32(d, ST_WIDTH) > 0i32 {
-            drm_wget_i32(d, ST_WIDTH).to_u32()
-        } else { 1u32 }
-        let height = if drm_wget_i32(d, ST_HEIGHT) > 0i32 {
-            drm_wget_i32(d, ST_HEIGHT).to_u32()
-        } else { 1u32 }
-        let min_x = drm_wget_i32(d, ST_MIN_X)
-        let min_y = drm_wget_i32(d, ST_MIN_Y)
-        let mut_x = drm_clamp_axis(
-            DrmNative.libinput_event_tablet_tool_get_x_transformed(te, width) +
-                min_x.to_f64(), min_x, drm_wget_i32(d, ST_WIDTH),
-        )
-        let mut_y = drm_clamp_axis(
-            DrmNative.libinput_event_tablet_tool_get_y_transformed(te, height) +
-                min_y.to_f64(), min_y, drm_wget_i32(d, ST_HEIGHT),
-        )
-        hostfield_set_WmwlHost_pointer_x(host, drm_f64_bits(mut_x))
-        hostfield_set_WmwlHost_pointer_y(host, drm_f64_bits(mut_y))
+        let (mut_x, mut_y) = drm_tablet_tool_pointer_xy(host, d, te)
         DrmNative.host_tablet_tool_proximity_in(
             host, tool_idx, mut_tablet_idx, mut_x, mut_y, time,
         )
-        let mut_mask: u32 = 0u32
-        if DrmNative.libinput_event_tablet_tool_pressure_has_changed(te) != 0i32 { mut_mask |= 1u32 }
-        if DrmNative.libinput_event_tablet_tool_distance_has_changed(te) != 0i32 { mut_mask |= 2u32 }
-        if DrmNative.libinput_event_tablet_tool_tilt_x_has_changed(te) != 0i32 ||
-            DrmNative.libinput_event_tablet_tool_tilt_y_has_changed(te) != 0i32 {
-            mut_mask |= 4u32
-        }
-        if DrmNative.libinput_event_tablet_tool_rotation_has_changed(te) != 0i32 { mut_mask |= 8u32 }
-        if DrmNative.libinput_event_tablet_tool_slider_has_changed(te) != 0i32 { mut_mask |= 16u32 }
-        if DrmNative.libinput_event_tablet_tool_wheel_has_changed(te) != 0i32 { mut_mask |= 32u32 }
-        let pressure = DrmNative.wmwl_tablet_unit(
-            DrmNative.libinput_event_tablet_tool_get_pressure(te),
-        )
-        let distance = DrmNative.wmwl_tablet_unit(
-            DrmNative.libinput_event_tablet_tool_get_distance(te),
-        )
-        let tilt_x = drm_tablet_deg_fixed(DrmNative.libinput_event_tablet_tool_get_tilt_x(te))
-        let tilt_y = drm_tablet_deg_fixed(DrmNative.libinput_event_tablet_tool_get_tilt_y(te))
-        let rotation = drm_tablet_deg_fixed(DrmNative.libinput_event_tablet_tool_get_rotation(te))
-        let slider = DrmNative.wmwl_tablet_slider(
-            DrmNative.libinput_event_tablet_tool_get_slider_position(te),
-        )
-        let wheel_deg = drm_tablet_deg_fixed(
-            DrmNative.libinput_event_tablet_tool_get_wheel_delta(te),
-        )
-        let wheel_clicks = DrmNative.libinput_event_tablet_tool_get_wheel_delta_discrete(te)
-        drm_tablet_send_axes(
-            host, tool_idx, time, mut_mask, pressure, distance,
-            tilt_x, tilt_y, rotation, slider, wheel_deg, wheel_clicks,
-        )
+        drm_tablet_tool_axes(host, tool_idx, te, time)
         DrmNative.mark_dirty(host)
         return
     }

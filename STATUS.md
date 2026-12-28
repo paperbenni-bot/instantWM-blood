@@ -1,7 +1,7 @@
 # instantWM in Blood — implementation status
 
 Rewrite of instantWM (Rust, `../instantWM`) in Blood. Package: `instantwm/`
-(entry `instantwm.main`). Built with Blood 0.0.24; `BLOOD_CC=clang-19`
+(entry `instantwm.main`). Built with Blood 0.0.25; `BLOOD_CC=clang-19`
 (debug native linking currently needs `--release`; VM tests work in debug).
 Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
 `docs/RUST-PARITY-AUDIT-2.md`, `TECH-DEBT.md`, `C-AUDIT.md`,
@@ -112,18 +112,12 @@ give more detail by subsystem.
 
 ## Verification
 
-Blood 0.0.24 with clang-19 and `BLOOD_JOBS=1`. Both suites selected 1,608
-tests.
-
-| Engine | Passed | Failed | Refused |
-| --- | ---: | ---: | ---: |
-| VM | 1,043 | 0 | 565 |
-| Native release under Xvfb | 1,596 | 0 | 12 |
-
-Every test passed on at least one engine. The refusal lists were disjoint
-and produced exit code 2. With the default 30-second VM limit the exhaustive
-tag-view model timed out. With `--timeout 180` the VM returned no verdict
-(trap 7). The native suite passed that model.
+Built with Blood 0.0.25, clang-19 and `BLOOD_JOBS=1`. The current test
+inventory is checked by `python3 scripts/check_test_boundaries.py`
+(1,958 tests across VM/native engines, including 149 verification models);
+run `just check`, `just test`, and `just test-native` for the current
+pass/refusal matrix. Engine refusals are expected and reported separately
+from failures; the exhaustive tag-view model belongs to the native suite.
 
 The [visibility model](instantwm/runtime/visibility_model_tests.blood)
 exhausted all 128 frame states and 64 pointer configurations on both engines. See [benchmarks](instantwm/bench/README.md)

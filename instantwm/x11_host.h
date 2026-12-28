@@ -311,6 +311,7 @@ _Static_assert(offsetof(WmHost, xinput_event_base) == 37, "WmHost.xinput_event_b
 _Static_assert(offsetof(WmHost, min_keycode) == 8784, "WmHost.min_keycode offset");
 _Static_assert(offsetof(WmHost, max_keycode) == 8785, "WmHost.max_keycode offset");
 _Static_assert(offsetof(WmHost, keysyms_per_code) == 8786, "WmHost.keysyms_per_code offset");
+_Static_assert(offsetof(WmHost, keysyms) == 8792, "WmHost.keysyms offset");
 _Static_assert(offsetof(WmHost, modmap) == 8800, "WmHost.modmap offset");
 _Static_assert(offsetof(WmHost, modmap_len) == 8864, "WmHost.modmap_len offset");
 _Static_assert(offsetof(WmHost, modmap_per) == 8868, "WmHost.modmap_per offset");

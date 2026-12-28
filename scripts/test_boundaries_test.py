@@ -37,6 +37,22 @@ class TestBoundaries(unittest.TestCase):
                 self.assertTrue(self.audit('@tag("integration")\ntest "bad" { provide { '
                                            + layer + '.Desktop } {} }'))
 
+    def test_empty_tests_are_rejected(self):
+        self.assertTrue(self.audit('test "placeholder" {\n    // later\n}\n'))
+        self.assertFalse(self.audit('test "checks" { assert 1u32 == 1u32 }'))
+
+    def test_triple_quoted_fixtures_are_inert(self):
+        source = ('test "fixture" {\n'
+                  '    let text = """\n'
+                  'test "fake" {\n'
+                  '  provide { std.sys.Host }\n'
+                  '  apply_effects({})\n'
+                  '}\n'
+                  '"""\n'
+                  '    assert text.len() > 0u64\n'
+                  '}\n')
+        self.assertFalse(self.audit(source))
+
     def test_comments_and_fixtures_are_inert(self):
         self.assertFalse(self.audit('test "fake" { // provide { std.sys.Host }\n'
                                     'let input = "apply_effects({})"\nprovide { std.sys.MemFs() } {} }'))

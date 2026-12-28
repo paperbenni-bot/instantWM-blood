@@ -208,8 +208,9 @@ stop_xvfb() {
 
 start_wm() {
     SESSION_SOCKET="$SESSION_DIR/wm.sock"
-    DISPLAY=$DISP INSTANTWM_SOCKET_BIND="$SESSION_SOCKET" \
-        "$WM_BIN" >"$SESSION_DIR/wm.log" 2>&1 &
+    env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET DISPLAY="$DISP" \
+        INSTANTWM_SOCKET_BIND="$SESSION_SOCKET" "$WM_BIN" --backend x11 \
+        >"$SESSION_DIR/wm.log" 2>&1 &
     WM_PID=$!
     # The bar is created during session setup; wait for it so the first
     # client is never launched before the WM handles events.
@@ -267,9 +268,19 @@ teardown_session() {
     log "warning: windows from the previous session are still mapped"
 }
 
+CAPTURE_ENV=$(mktemp -d)
+export HOME="$CAPTURE_ENV/home"
+export XDG_CONFIG_HOME="$CAPTURE_ENV/config"
+export XDG_RUNTIME_DIR="$CAPTURE_ENV/run"
+export INSTANTWM_AUTOSTART=0
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_RUNTIME_DIR"
+chmod 700 "$XDG_RUNTIME_DIR"
+unset WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS SWAYSOCK
+
 cleanup_all() {
     teardown_session
     stop_xvfb
+    rm -rf "$CAPTURE_ENV"
 }
 trap cleanup_all EXIT
 trap 'cleanup_all; exit 130' INT TERM
@@ -727,13 +738,15 @@ fi
 
 start_xvfb
 
-run_scenario tiling_1 1 1 0 body_tiling_1
-run_scenario tiling_2 1 2 3 body_tiling_2
-run_scenario tiling_3 1 3 3 body_tiling_3
-run_scenario tiling_4 1 4 3 body_tiling_4
-run_scenario floating 0 4 3 body_floating
-run_scenario tags 1 2 3 body_tags
-run_scenario overview 0 2 3 body_overview
-run_scenario menu 0 2 3 body_menu
+status=0
+run_scenario tiling_1 1 1 0 body_tiling_1 || status=1
+run_scenario tiling_2 1 2 3 body_tiling_2 || status=1
+run_scenario tiling_3 1 3 3 body_tiling_3 || status=1
+run_scenario tiling_4 1 4 3 body_tiling_4 || status=1
+run_scenario floating 0 4 3 body_floating || status=1
+run_scenario tags 1 2 3 body_tags || status=1
+run_scenario overview 0 2 3 body_overview || status=1
+run_scenario menu 0 2 3 body_menu || status=1
 
 log "captures written to $OUT"
+exit "$status"

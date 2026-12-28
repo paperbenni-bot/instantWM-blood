@@ -49,15 +49,18 @@ Raw `blood test` bypasses the wrapper.
 
 Run `scripts/check_test_isolation.sh` to probe both environments with
 a stand-in compiler. Run `python3 scripts/test_boundaries_test.py` to check
-the source guard against valid and invalid test fixtures.
+the source guard against valid and invalid test fixtures. `just check`
+runs `python3 scripts/check_static.py` (boundary inventory, backend
+conformance, generated ABI/event/keysym checks, Wayland protocol-wire checks
+and X11 offset checks) before compiling both packages.
 
-The two main selections overlap. Run both for complete coverage. On Blood 0.0.24 the VM
-refused 88 tests with host effects even with in-memory providers. Three
-large model explorations hit its allocation limit. The tag-view model
-timed out, then stopped without a verdict with a longer timeout. These
-92 tests carry the native tag. All four models still run exhaustively
-on the native engine. The VM tag selects the 12 tape tests unsupported
-by native execution. Recheck these choices on toolchain upgrades.
+The two main selections overlap. Run both for complete coverage. On Blood
+0.0.25 the VM refuses tests with host effects even with in-memory
+providers; three large model explorations also hit its allocation limit
+and the tag-view model stops without a verdict under a long timeout. Those
+tests carry the native tag and run exhaustively on the native engine. The
+VM tag selects the 13 tape tests unsupported by native execution. Recheck
+these choices on toolchain upgrades.
 
 Blood can refuse tests unsupported by the selected engine. Inspect the
 failed and refused counts separately. Check that the two engines together

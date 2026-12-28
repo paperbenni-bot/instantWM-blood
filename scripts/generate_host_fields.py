@@ -7,7 +7,9 @@ get/set/address shims until the owning state moves to Blood.
 """
 import argparse
 import json
+import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -26,8 +28,11 @@ STRUCTS = [
     "XwlClipboardState", "XwlDisplayFdState", "XwlSizeHints",
     "XwlSurfaceAssocState",
 ]
+CLANG = os.environ.get("BLOOD_CC") or shutil.which("clang-19") or shutil.which("clang")
+if not CLANG:
+    raise SystemExit("clang-19 or clang is required (or set BLOOD_CC)")
 CLANG_ARGS = [
-    "clang-19", "-std=c11", "-Iinstantwm", "-I/usr/include/freetype2",
+    CLANG, "-std=c11", "-Iinstantwm", "-I/usr/include/freetype2",
     "-I/usr/include/dbus-1.0", "-I/usr/lib/dbus-1.0/include",
     "-I/usr/lib/x86_64-linux-gnu/dbus-1.0/include", "-I/usr/include/libdrm",
     "-Xclang", "-ast-dump=json", "-Xclang", "-ast-dump-filter={name}",

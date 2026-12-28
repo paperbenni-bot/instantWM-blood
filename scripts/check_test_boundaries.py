@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TAG = '@tag("integration")'
 # Match the repository's top-level Blood declarations. Ignore string data
 # (including shell scripts and input fixtures) and comments when scanning code.
-LITERAL = re.compile(r'//[^\n]*|"(?:\\.|[^"\\])*"')
+LITERAL = re.compile(r'//[^\n]*|"""[\s\S]*?"""|"(?:\\.|[^"\\])*"')
 TEST = re.compile(r'^[ \t]*([ \t]*@\w+\([^\n]*\)\s*)*test\s+"([^"\n]+)"', re.M)
 PROVIDE = re.compile(r'\bprovide\s*\{([^{}]*)\}')
 FORBIDDEN = re.compile(r'\b(?:(?:PortalNotifications|ApplicationLaunch|SessionBus)\.Desktop|'
@@ -53,10 +53,17 @@ def check():
             errors.append(f'{relative}: desktop access {bad[0]} in test source')
         previous = 0
         helpers = []
+        literal_spans = [(m.start(), m.end()) for m in LITERAL.finditer(source)]
         for match in TEST.finditer(source):
+            if any(start <= match.start() < end for start, end in literal_spans):
+                continue
             total += 1
             helpers.append(source[previous:match.start()])
             previous = body(source, match.end())
+            opening = source.find('{', match.end())
+            raw_body = LITERAL.sub('', source[opening + 1:previous - 1])
+            if not raw_body.strip():
+                errors.append(f'{relative}:{match[2]} has an empty test body')
             block = LITERAL.sub('', source[match.end():previous])
             providers = {name for group in PROVIDE.findall(block)
                          for name in re.findall(r'[\w.]+', group)}

@@ -245,25 +245,33 @@ pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<E
     c.is_hidden = props.wm_state_iconic
     c.is_mapped = !props.wm_state_iconic
 
-    // identity scratchpad promotion before rules
+    // identity scratchpad promotion before rules. Promotion operates on the
+    // local client value because the client is only inserted after rules
+    // choose the final monitor/tags.
+    let pre_effects: Vec<Effect> = []
     let identity = scratchpad_identity_name(props.class_name.clone(), props.instance.clone())
     let promoted = false
-    let prior_selected: Option<u32> = .None
     match identity {
         .Some(name) => {
             if s.model.scratchpad_find(name.clone()).is_none() {
                 let content = Monitor.visible_content_rect(monitor)
-                prior_selected = monitor.selected
-                let promotion_effects = promote_to_scratchpad(mut s.model, props.win, name.clone(), .None, content)
-                let _ = promotion_effects
-                c = CoreState.client(s, props.win) ?? c
+                let border = c.border_width
+                let restore_focus = match monitor.selected {
+                    .Some(sel) => if sel != props.win { Option<u32>.Some(sel) } else { Option<u32>.None },
+                    .None => Option<u32>.None,
+                }
+                for e in promote_client_to_scratchpad(
+                    mut c, name.clone(), .None, content, monitor.id, border,
+                ).view_of() {
+                    pre_effects.push(e.clone())
+                }
+                Client.remember_scratchpad_focus(mut c, restore_focus)
                 promoted = true
                 position_explicit = false
             }
         }
         .None => {}
     }
-    let _ = prior_selected
 
     // existing scratchpad (same name already managed elsewhere): title only
     if !promoted {
@@ -317,13 +325,25 @@ pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<E
                         // Rust scratchpad_requested always uses Center spawn
                         // policy, including a duplicate-name fallback.
                         position_explicit = false
-                        if s.model.scratchpad_find(name.clone()).is_none() {
+                        if scratchpad_name_valid(name.clone())
+                            && s.model.scratchpad_find(name.clone()).is_none() {
                             let content = Monitor.visible_content_rect(monitor)
-                            let _ = promote_to_scratchpad(mut s.model, props.win, name.clone(), .None, content)
-                            c = CoreState.client(s, props.win) ?? c
+                            // Borderless rules compute the default scratchpad
+                            // rect with zero border, like Rust apply_rule.
+                            let border = if r.borderless { 0i32 } else { c.border_width }
+                            let restore_focus = match monitor.selected {
+                                .Some(sel) => if sel != props.win { Option<u32>.Some(sel) } else { Option<u32>.None },
+                                .None => Option<u32>.None,
+                            }
+                            for e in promote_client_to_scratchpad(
+                                mut c, name.clone(), .None, content, monitor.id, border,
+                            ).view_of() {
+                                pre_effects.push(e.clone())
+                            }
+                            Client.remember_scratchpad_focus(mut c, restore_focus)
                             scratchpad_promoted = true
                         } else {
-                            // duplicate name: stays FLOATING, never tiles
+                            // duplicate or invalid name: stays FLOATING, never tiles
                             c.mode.placement = .Floating
                             c.geo = Rect {
                                 x: Monitor.work_rect(monitor).x + (Monitor.work_rect(monitor).w - c.geo.w) / 2,
@@ -340,8 +360,9 @@ pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<E
                 let rule_effects = apply_rule_to_client(
                     mut c, r.clone(), props.class_name.clone(), work, monitor_rect, valid, true, scratchpad_promoted,
                 )
-                // the rule mutates the local client (not yet in the model)
-                let _ = rule_effects
+                // Rule effects apply to the local client before adoption; keep
+                // the emitted configure/border ordering for the caller.
+                for e in rule_effects.view_of() { pre_effects.push(e.clone()) }
                 // Mirror Rust InitialRulePosition: FloatCenter centers, a
                 // valid geometry rule preserves the explicit position, other
                 // float rules keep the backend's explicit-position flag.
@@ -370,7 +391,7 @@ pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<E
     }
     // _NET_WM_DESKTOP restore hint: index = monitor_pos * tag_count + tag
     match props.desktop_hint {
-        .Some(d) if !promoted => {
+        .Some(d) if !promoted && !Client.is_scratchpad(c) => {
             if d == ALL_DESKTOPS_SENTINEL {
                 c.is_sticky = true
             } else if d >= 0 {
@@ -425,7 +446,16 @@ pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<E
     // Float spawn sanity (Rust lifecycle -> sane_floating_spawn_rect +
     // record_client_geometry): adjust the adopted floating rect before arrange
     // and remember it as saved floating geometry, matching resolve_float_rect.
-    match sane_floating_spawn_rect(s.model.clone(), win, props.transient_for, position_explicit) {
+    // Scratchpads already own their centered/edge geometry; skip recentering.
+    let is_scratchpad = match CoreState.client(s, win) {
+        .Some(client) => Client.is_scratchpad(client),
+        .None => false,
+    }
+    match if is_scratchpad {
+        Option<Rect>.None
+    } else {
+        sane_floating_spawn_rect(s.model.clone(), win, props.transient_for, position_explicit)
+    } {
         .Some(rect) => {
             match Model.client_location(s.model.clone(), win) {
                 .Some((smi, sci)) => match s.model.monitors.get_cloned(smi) {
@@ -453,6 +483,7 @@ pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<E
     } else {
         [.MapWin(win), .RaiseWin(win)]
     }
+    for e in pre_effects.view_of() { effects.push(e.clone()) }
     let selected_before = CoreState.selected_window(s)
     // arrange the owning monitor
     let plan = arrange_monitor_with_policy(
@@ -617,24 +648,8 @@ pub fn push_client_border_effects(mut s: CoreState, win: u32, width: i32, mut ef
         .Some(v) => v,
         .None => return,
     }
-    let (focused, floating) = match s.model.monitors.get_view(mi) {
-        .Some(monitor) => {
-            let focused_now = monitor.selected == Option<u32>.Some(win)
-            let c = match monitor.clients.get_view(ci) { .Some(c) => c, .None => return }
-            let selected_tags = Monitor.visible_tags(monitor)
-            let lens_floating = match monitor.per_tag.get_view(selected_tags) {
-                .Some(pt) => pt.presentation != .Tiled,
-                .None => false,
-            }
-            (
-                focused_now,
-                ClientMode.is_normal_floating(c.mode)
-                    || ClientMode.is_maximized(c.mode)
-                    || lens_floating,
-            )
-        },
-        .None => return,
-    }
+    // One predicate definition for focus/floating colour state.
+    let (focused, floating) = Model.client_border_state(s.model, win)
     let (known, old_width, old_focused, old_floating) = match s.model.monitors.get_view(mi) {
         .Some(monitor) => match monitor.clients.get_view(ci) {
             .Some(c) => (
@@ -831,11 +846,8 @@ pub fn layout_all(mut s: CoreState) -> Vec<Effect> {
             s.config.window.border_width, s.config.window.resize_hints,
             s.config.layout.new_window_placement,
         )
-        // One SetBorder per client per arrange. This is deliberately not
-        // deduped here: only the backend knows what it has already applied to
-        // a window (a fresh window must still get its border colour even when
-        // the model's width already matches), and X11Backend.SetBorder skips
-        // the X round trips when width and colour are unchanged.
+        // Emit border/colour effects only when the model's applied state
+        // changed; backends also dedupe against their tracked server state.
         for (w, b) in plan.borders.view_of() {
             push_client_border_effects(mut s, w, b, mut effects)
         }

@@ -60,9 +60,15 @@ case "$cmd" in
             fi
         fi
         git -C "$REPO" worktree prune
-        # The merged branch is no longer needed once its worktree is gone.
+        # Deleting the worktree should never silently discard unmerged work.
         if git -C "$REPO" show-ref --verify --quiet "refs/heads/$branch"; then
-            git -C "$REPO" branch -D "$branch" >/dev/null
+            if [ "$force" = "--force" ]; then
+                git -C "$REPO" branch -D "$branch" >/dev/null
+            elif git -C "$REPO" merge-base --is-ancestor "$branch" HEAD; then
+                git -C "$REPO" branch -d "$branch" >/dev/null
+            else
+                echo "kept unmerged branch $branch (use --force to delete it)" >&2
+            fi
         fi
         echo "removed $path"
         git -C "$REPO" worktree list

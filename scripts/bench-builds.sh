@@ -28,7 +28,7 @@
 #                   git dependencies have not been fetched into ~/.cargo yet)
 #   RELEASE_BUDGET  seconds before the Rust release build is killed (default 1200)
 #
-# Results are appended to $WORK/logs/results.txt (name<TAB>seconds) and every
+# Results are written to $WORK/logs/results.txt (name<TAB>seconds) and every
 # raw /usr/bin/time -v log is kept in $WORK/logs/.
 
 set -uo pipefail
@@ -113,13 +113,13 @@ for i in $(seq 1 "$RUNS"); do
   PKG=$WORK/blood/instantwm
   rm -rf "$PKG/.blood"
   timed "blood-release-cold-$i" "$PKG" blood build instantwm.main --release
-  touch "$PKG/types.blood"
+  printf '\n// bench edit\n' >> "$PKG/core/types.blood"
   timed "blood-release-warm-$i" "$PKG" blood build instantwm.main --release
   timed "blood-release-noop-$i" "$PKG" blood build instantwm.main --release
 
   rm -rf "$PKG/.blood"
   timed "blood-dev-cold-$i" "$PKG" blood build instantwm.main
-  touch "$PKG/types.blood"
+  printf '\n// bench edit\n' >> "$PKG/core/types.blood"
   timed "blood-dev-warm-$i" "$PKG" blood build instantwm.main
   timed "blood-dev-noop-$i" "$PKG" blood build instantwm.main
 done

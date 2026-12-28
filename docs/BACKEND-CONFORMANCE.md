@@ -56,9 +56,11 @@ production layer changes.
 
 ## Behavioral coverage
 
-The checker compares the two Wayland method bodies after stripping comments
-and whitespace. Only event polling, file descriptors, flushing, screen and
-output queries, monitor configuration and input configuration may differ.
+Both Wayland stacks provide the same parameterized `WaylandBackend` layer;
+the checker verifies the production provider tables and method-body
+consistency for shared layers. Only event polling, file descriptors,
+flushing, screen and output queries, monitor configuration and input
+configuration may differ between transport paths.
 It also checks direct calls for focus reconciliation, frame completion,
 VT switching, seat cleanup, pad dispatch, tap dragging, scanout reuse and
 X11 RandR subscription. These are structural

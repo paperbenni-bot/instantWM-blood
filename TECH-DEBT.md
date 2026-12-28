@@ -1,5 +1,11 @@
 # TECH-DEBT — instantWM Blood port
 
+> Historical snapshot (2026-12-23). The working-tree warnings and line
+> counts below describe that revision; see `docs/DX-AUDIT.md` for the current
+> developer-experience pass and remaining follow-ups, and `docs/CODEMAP.md`
+> for the current module map.
+
+
 Audit of `/home/benjamin/stuff/instantWM-blood` (working tree, 2026-12-23).
 Read-only audit: nothing but this file was written. One `blood check` was run.
 

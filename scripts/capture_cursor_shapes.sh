@@ -12,7 +12,7 @@
 # compared against a cursor-free reference crop to isolate the cursor bitmap.
 #
 # Usage:
-#   WM_BIN=/path/to/instantwm ./cursor_shots.sh [--wm-bin PATH] [--out DIR]
+#   WM_BIN=/path/to/instantwm ./capture_cursor_shapes.sh [--wm-bin PATH] [--out DIR]
 #
 # Requirements: Xvfb, weston (with kiosk-shell.so), xdotool, ImageMagick
 # (import/convert), python3 with Pillow+numpy, weston-flower.
@@ -21,7 +21,7 @@
 set -euo pipefail
 
 BASE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export TMPDIR="${TMPDIR:-$BASE/../.tmp}"
+export TMPDIR="${TMPDIR:-/tmp}"
 mkdir -p "$TMPDIR"
 
 WM_BIN="${WM_BIN:-$BASE/../instantwm/instantwm}"
@@ -46,28 +46,28 @@ while [ "$#" -gt 0 ]; do
         --wm-bin) WM_BIN="$2"; shift 2 ;;
         --out) OUT="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
-        *) echo "cursor_shots.sh: unknown argument: $1" >&2; exit 2 ;;
+        *) echo "capture_cursor_shapes.sh: unknown argument: $1" >&2; exit 2 ;;
     esac
 done
 
 if [ ! -x "$WM_BIN" ]; then
-    echo "cursor_shots.sh: WM_BIN is not executable: $WM_BIN" >&2
+    echo "capture_cursor_shapes.sh: WM_BIN is not executable: $WM_BIN" >&2
     exit 2
 fi
 for cmd in Xvfb weston xdotool import convert python3 setsid; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
-        echo "cursor_shots.sh: missing required command: $cmd" >&2
+        echo "capture_cursor_shapes.sh: missing required command: $cmd" >&2
         exit 2
     fi
 done
 if ! command -v "$CLIENT_BIN" >/dev/null 2>&1; then
-    echo "cursor_shots.sh: missing client binary: $CLIENT_BIN" >&2
+    echo "capture_cursor_shapes.sh: missing client binary: $CLIENT_BIN" >&2
     exit 2
 fi
 if [ ! -f /usr/lib/x86_64-linux-gnu/weston/kiosk-shell.so ] && \
    [ ! -f /usr/lib64/weston/kiosk-shell.so ] && \
    [ ! -f /usr/lib/weston/kiosk-shell.so ]; then
-    echo "cursor_shots.sh: warning: weston kiosk-shell.so not found in usual paths" >&2
+    echo "capture_cursor_shapes.sh: warning: weston kiosk-shell.so not found in usual paths" >&2
 fi
 
 rm -rf "$OUT"
@@ -114,7 +114,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 die() {
-    echo "cursor_shots.sh: $*" >&2
+    echo "capture_cursor_shapes.sh: $*" >&2
     for log in "$OUT"/logs/*.log; do
         [ -f "$log" ] || continue
         echo "--- $log (tail) ---" >&2
@@ -145,7 +145,7 @@ wait_for_socket() {
 # --- IPC helper ------------------------------------------------------------
 cat > "$OUT/ipc_tool.py" <<'PY'
 #!/usr/bin/env python3
-"""Minimal instantwmctl JSON IPC client for cursor_shots.sh."""
+"""Minimal instantwmctl JSON IPC client for capture_cursor_shapes.sh."""
 import json
 import os
 import socket
@@ -341,7 +341,14 @@ start_bg wm "$OUT/logs/wm.log" \
         HOME="$OUT/home" TMPDIR="$TMPDIR" \
         "$WM_BIN" --backend nested
 WM_PID=$LAST_PID
-wait_for_socket "$RT/wayland-0" 100 || die "inner instantwm Wayland socket did not appear (pid $WM_PID)"
+sock=
+for _ in $(seq 1 100); do
+    sock=$(find "$RT" -maxdepth 1 -type s -name 'wayland-*' | head -1)
+    [ -n "$sock" ] && break
+    sleep 0.1
+done
+[ -n "$sock" ] || die "inner instantwm Wayland socket did not appear (pid $WM_PID)"
+INNER_SOCKET=$(basename "$sock")
 wait_for_socket "$OUT/iwm.sock" 100 || die "instantwm IPC socket did not appear (pid $WM_PID)"
 kill -0 "$WM_PID" 2>/dev/null || die "instantwm exited early"
 
@@ -357,7 +364,7 @@ python3 "$OUT/ipc_tool.py" status > "$OUT/logs/wm_status.json"
 # requests a text cursor via wp_cursor_shape_v1, so the pointer bitmap around
 # and inside the window is owned by instantwm's hover-offer cursor.
 start_bg client "$OUT/logs/client.log" \
-    env -u DISPLAY XDG_RUNTIME_DIR="$RT" WAYLAND_DISPLAY=wayland-0 \
+    env -u DISPLAY XDG_RUNTIME_DIR="$RT" WAYLAND_DISPLAY="$INNER_SOCKET" \
         HOME="$OUT/home" TMPDIR="$TMPDIR" "$CLIENT_BIN"
 CLIENT_PID=$LAST_PID
 
@@ -416,7 +423,7 @@ done
 # --- heuristic analysis --------------------------------------------------
 cat > "$OUT/analyze.py" <<'PY'
 #!/usr/bin/env python3
-"""Pixel/cursor heuristic over the screenshots captured by cursor_shots.sh."""
+"""Pixel/cursor heuristic over the screenshots captured by capture_cursor_shapes.sh."""
 import hashlib
 import itertools
 import json

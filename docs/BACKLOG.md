@@ -10,7 +10,8 @@ old OPEN or PARTIAL label.
 
 - [x] Add per-card discovery, hotplug and PRIME or CPU transfer to secondary
   KMS outputs. Exercise reused object IDs, failed commits and frame ownership
-  in the [transfer test](../scripts/check_drm_transfer.sh) and Blood tests.
+  by the route/card/copy tests in `drm_routes_tests.blood` and
+  `wayland_drm_tests.blood`.
 
 - [x] Defer client flushing until after Wayland dispatch. The nested gate
   checks a peer that stops reading with surface commits still queued.

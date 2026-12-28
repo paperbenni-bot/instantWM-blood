@@ -2,9 +2,10 @@
 
 Performance harness for the instantWM Blood port. Everything here is new
 files only: the benchmarks never change WM behaviour. The one exception is
-the round-trip counters in the C hosts (`wm_round_trips` in `x11_core.c`,
-`wmwl_round_trips` in `wayland_core.c` plus their service declarations) -
-counter increments only.
+the round-trip counters in the Blood hosts (`wm_round_trips` in
+`backend/x11_core_host.blood`, `wmwl_round_trips` in
+`backend/core_host.blood` plus their service declarations) - counter
+increments only.
 
 | File | What it measures |
 |---|---|

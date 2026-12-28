@@ -18,6 +18,38 @@ pub fn xdg_configure_track_host(mut pending: [u32], count: u32, serial: u32) -> 
     xdg_configure_track(mut pending, count, serial)
 }
 
+/// Pointer/capacity form used by the surface host fallback and indirect hook,
+/// sharing the exact consume/track rules with the slice helpers above.
+pub fn xdg_configure_track_raw(
+    pending_raw: u64, capacity: u64, count: u32, serial: u32,
+) -> u32 needs { std.Unsafe } {
+    if pending_raw == 0u64 || serial == 0u32 || count.to_u64() >= capacity { return count }
+    std.ffi.MutPtr.from_raw<u32>(pending_raw).write_at(count.to_u64(), serial)
+    count + 1u32
+}
+
+pub fn xdg_configure_consume_raw(
+    pending_raw: u64, capacity: u64, count: u32, serial: u32,
+) -> i32 needs { std.Unsafe } {
+    if serial == 0u32 || pending_raw == 0u64 { return -1i32 }
+    let cap32 = if capacity > 4294967295u64 { 4294967295u32 } else { capacity.to_u32() }
+    let limit = if count < cap32 { count } else { cap32 }
+    let ptr = std.ffi.MutPtr.from_raw<u32>(pending_raw)
+    let i: u32 = 0u32
+    while i < limit {
+        if ptr.read_at(i.to_u64()) == serial {
+            let j = i
+            while j + 1u32 < limit {
+                ptr.write_at(j.to_u64(), ptr.read_at((j + 1u32).to_u64()))
+                j += 1u32
+            }
+            return (limit - 1u32).to_i32()
+        }
+        i += 1u32
+    }
+    -1i32
+}
+
 /// Consume one acknowledged configure serial in place. Returns the new count,
 /// or -1 when the serial was not sent, zero, or was already acknowledged.
 pub fn xdg_configure_consume(mut pending: [u32], count: u32, serial: u32) -> i32 {
@@ -306,7 +338,7 @@ pub fn commit_set_geometry(s: CommitState, x: i32, y: i32, w: i32, h: i32) -> Co
 
 /// wl_surface.commit: latch geometry, decide whether ext (fifo/commit-timing)
 /// holds the buffer switch, then apply the role transition. Mirrors
-/// surface_commit_req in wayland_surface.c.
+/// surface_commit_req in old wayland_surface.c.
 pub fn commit_commit(s: CommitState, ext_hold: bool) -> CommitState {
     let cur = s
     if cur.geo_pending_valid {
@@ -361,9 +393,14 @@ pub fn commit_commit(s: CommitState, ext_hold: bool) -> CommitState {
                                             cur.buffer_scale, cur.sw)
                 cur.sh = commit_logical_len(cur.has_geometry, cur.geo_h, cur.bh,
                                             cur.buffer_scale, cur.sh)
-            } else if cur.sw <= 0i32 || cur.sh <= 0i32 {
-                cur.sw = if cur.min_w > 0i32 { cur.min_w } else { 1i32 }
-                cur.sh = if cur.min_h > 0i32 { cur.min_h } else { 1i32 }
+            } else {
+                // Shared with surface_host.blood: explicit xdg geometry wins,
+                // then min==max hints (fixed-size dialogs), then 1x1.
+                let (w, h) = toplevel_initial_size(
+                    cur.has_geometry, cur.geo_w, cur.geo_h, cur.min_w, cur.min_h,
+                )
+                cur.sw = w
+                cur.sh = h
             }
         }
         if actions & COMMIT_REQUEST_MAP != 0 { cur.map_requested = true }

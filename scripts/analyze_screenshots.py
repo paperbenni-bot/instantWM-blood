@@ -170,32 +170,26 @@ def motif_requests_borderless(text):
     return (flags & 2) != 0 and (decorations & (1 | 2 | 8)) == 0
 
 
-def read_meta(path):
-    meta = {}
+def read_key_values(path):
+    values = {}
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 line = line.strip()
                 if "=" in line:
                     key, _, value = line.partition("=")
-                    meta[key] = value
+                    values[key] = value
     except OSError:
         pass
-    return meta
+    return values
+
+
+def read_meta(path):
+    return read_key_values(path)
 
 
 def read_window_state(path):
-    state = {}
-    try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                line = line.strip()
-                if "=" in line:
-                    key, _, value = line.partition("=")
-                    state[key] = value
-    except OSError:
-        pass
-    return state
+    return read_key_values(path)
 
 
 def read_stack_order(path):
@@ -579,10 +573,15 @@ def main(argv):
         sys.stderr.write(f"analyze_screenshots: no scenario directories under {args.root}\n")
         return 2
     report = Report()
+    analyzed = 0
     for directory in dirs:
         if args.only and os.path.basename(os.path.normpath(directory)) not in args.only:
             continue
         check_scenario(directory, report, verbose=args.verbose)
+        analyzed += 1
+    if analyzed == 0:
+        sys.stderr.write("analyze_screenshots: --only matched no scenario directories\n")
+        return 2
     report.print_table()
     return 1 if report.failures() else 0
 

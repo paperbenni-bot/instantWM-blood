@@ -11,8 +11,7 @@ build:
     cd ctl && blood build --release
 
 check:
-    scripts/check_test_boundaries.py
-    python3 scripts/test_boundaries_test.py
+    python3 scripts/check_static.py
     cd instantwm && blood check
     cd ctl && blood check
 

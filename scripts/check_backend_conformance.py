@@ -67,10 +67,12 @@ def parse_stacks() -> dict[str, dict[str, str]]:
     session = "\n".join(map(strip_comment, (ROOT / "instantwm/session.blood").read_text().splitlines()))
     layers = {}
     for path in (ROOT / "instantwm").rglob("*.blood"):
-        if not path.is_file() or path.name.endswith("_tests.blood"):
+        if '.blood' in path.parts or not path.is_file() or path.name.endswith("_tests.blood"):
             continue
         source = "\n".join(map(strip_comment, path.read_text().splitlines()))
         for layer in LAYER_RE.finditer(source):
+            if layer[1] in layers:
+                raise SystemExit(f"duplicate backend layer {layer[1]}")
             body = block(source, layer.end() - 1)
             methods = {}
             for method in re.finditer(METHOD_RE.pattern, body, re.M):

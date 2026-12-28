@@ -97,6 +97,119 @@ test "impossible tiled minimum hints are ignored and keep slot sizes" {
     assert !arrange_fixture_overlap(arrange_fixture_outer(r10, 3), arrange_fixture_outer(r11, 3))
 }
 
+fn arrange_projection_with_selected(m: Model, mon_id: u64, win: Option<u32>) -> Vec<u32> {
+    let m = m.clone()
+    let mi = match Model.monitor_index(m.clone(), mon_id) { .Some(i) => i, .None => return [] }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    mon.selected = win
+    let _ = Model.update_monitor_at(mut m, mi, move mon)
+    z_order_projection(m, mon_id)
+}
+
+fn arrange_focus_change_never_misses_projection(m: Model, mon_id: u64) {
+    let wins: Vec<Option<u32>> = [Option<u32>.None, Option<u32>.Some(1u32),
+        Option<u32>.Some(2u32), Option<u32>.Some(3u32), Option<u32>.Some(4u32)]
+    for prev in wins.view_of() {
+        for target in wins.view_of() {
+            let p0 = arrange_projection_with_selected(m.clone(), mon_id, prev.clone())
+            let p1 = arrange_projection_with_selected(m.clone(), mon_id, target.clone())
+            if p0 != p1 {
+                assert focus_changes_stacking(m.clone(), mon_id, prev.clone(), target.clone())
+            }
+        }
+    }
+}
+
+test "focus stacking predicate covers every projected focus change" {
+    // Plain tiled focus changes do not reorder the projection.
+    let s = fixture_state_default_cfg(1u32, FX_RECT_800)
+    for win in 1u32..4u32 {
+        let c = Client.new(win)
+        c.tags = tag_single(1)
+        let _ = Model.add_client(mut s.model, 1u64, move c)
+    }
+    assert !focus_changes_stacking(s.model.clone(), 1u64,
+        Option<u32>.Some(1u32), Option<u32>.Some(2u32))
+    arrange_focus_change_never_misses_projection(s.model.clone(), 1u64)
+
+    // Floating layer changes the projected order when it owns focus.
+    let sf = fixture_state_default_cfg(1u32, FX_RECT_800)
+    for win in 1u32..4u32 {
+        let c = Client.new(win)
+        c.tags = tag_single(1)
+        let _ = Model.add_client(mut sf.model, 1u64, move c)
+    }
+    let float = Client.new(4u32)
+    float.tags = tag_single(1)
+    float.mode.placement = .Floating
+    let _ = Model.add_client(mut sf.model, 1u64, move float)
+    arrange_focus_change_never_misses_projection(sf.model.clone(), 1u64)
+
+    // Maximized lens promotes the selected tiled window.
+    let sm = fixture_state_default_cfg(1u32, FX_RECT_800)
+    for win in 1u32..4u32 {
+        let c = Client.new(win)
+        c.tags = tag_single(1)
+        let _ = Model.add_client(mut sm.model, 1u64, move c)
+    }
+    let pt = PerTagState.new()
+    pt.presentation = .Maximized
+    sm.model.monitors[0].per_tag.insert(tag_single(1), pt)
+    assert focus_changes_stacking(sm.model.clone(), 1u64,
+        Option<u32>.Some(1u32), Option<u32>.Some(2u32))
+    arrange_focus_change_never_misses_projection(sm.model.clone(), 1u64)
+
+    // True fullscreen on another layer must still re-assert stacking.
+    let sfm = fixture_state_default_cfg(1u32, FX_RECT_800)
+    for win in 1u32..4u32 {
+        let c = Client.new(win)
+        c.tags = tag_single(1)
+        let _ = Model.add_client(mut sfm.model, 1u64, move c)
+    }
+    let full = Client.new(4u32)
+    full.tags = tag_single(1)
+    full.mode = ClientMode.enter_real_fullscreen(ClientMode.floating())
+    let _ = Model.add_client(mut sfm.model, 1u64, move full)
+    arrange_focus_change_never_misses_projection(sfm.model.clone(), 1u64)
+}
+
+test "arrange minimums follow effective borders smart gaps and hint gate" {
+    let s = arrange_fixture_state()
+    // One CSD client with hints: single tiled client strips the border, smart
+    // gaps drop the inner gap, so the minimum is the bare hints.
+    let csd = Client.new(20u32)
+    csd.tags = tag_single(1)
+    csd.client_side_decorations = true
+    csd.border_width = 3i32
+    csd.old_border_width = 3i32
+    csd.size_hints_valid = true
+    csd.size_hints.min_width = 100i32
+    csd.size_hints.min_height = 50i32
+    let _ = Model.add_client(mut s.model, 1u64, move csd)
+    let gaps = GapConfig { inner_gap: 10i32, outer_gap: 0i32, smart_gaps: true, maximized_gaps: false }
+    let one = arrange_minimums(s.model.monitors[0].clone(), gaps, 3i32, true)
+    assert one.lookup(20u32) == Option<Size>.Some(Size { w: 100i32, h: 50i32 })
+    // Without hints only the bar-height floor remains.
+    let no_hints = arrange_minimums(s.model.monitors[0].clone(), gaps, 3i32, false)
+    assert no_hints.lookup(20u32) == Option<Size>.Some(Size {
+        w: s.model.monitors[0].bar_height, h: s.model.monitors[0].bar_height,
+    })
+
+    // Two tiled clients: smart gaps apply the inner gap and a normal client
+    // adds its two effective borders.
+    let normal = Client.new(21u32)
+    normal.tags = tag_single(1)
+    normal.border_width = 3i32
+    normal.old_border_width = 3i32
+    normal.size_hints_valid = true
+    normal.size_hints.min_width = 100i32
+    normal.size_hints.min_height = 50i32
+    let _ = Model.add_client(mut s.model, 1u64, move normal)
+    let two = arrange_minimums(s.model.monitors[0].clone(), gaps, 3i32, true)
+    assert two.lookup(20u32) == Option<Size>.Some(Size { w: 110i32, h: 60i32 })
+    assert two.lookup(21u32) == Option<Size>.Some(Size { w: 116i32, h: 66i32 })
+}
+
 test "resize_hints off ignores client minimums and packs slots" {
     let s = arrange_fixture_state()
     arrange_fixture_client(mut s, 10u32, 850, 100)

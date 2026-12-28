@@ -860,6 +860,46 @@ int32_t wmwl_test_xdg_shell_toplevel(uint64_t handle) {
         xt_top_destroy(&ft);
         xt_close(&fixed);
     }
+    /* Recreating a toplevel role on the same wl_surface/xdg_surface must not
+     * inherit old size hints, maximized/fullscreen or layout state. */
+    if (ok) {
+        XdgTestClient r;
+        if (!xt_open(h, handle, &r)) return 0;
+        xt_drain_events(h);
+        XdgTestTop rt;
+        if (!xt_top_create_sized(&r, &rt, "reopen-first", 300, 200, 400, 300)) {
+            xt_close(&r);
+            return 0;
+        }
+        xdg_toplevel_destroy(rt.tl);
+        rt.tl = NULL;
+        xt_pump(&r, 4);
+        rt.tl = xdg_surface_get_toplevel(rt.xs);
+        if (rt.tl == NULL) { ok = 0; }
+        if (ok) {
+            xdg_toplevel_add_listener(rt.tl, &xt_top_tl_listener, &rt);
+            wl_surface_commit(rt.surface);
+            xt_pump(&r, 6);
+            uint32_t reopen_win = 0;
+            WmwlProps props;
+            memset(&props, 0, sizeof props);
+            if (!xt_wait_map_request_full(h, &reopen_win, NULL, NULL)
+                || !wmwl_read_props(handle, reopen_win, &props)
+                || props.min_w != 0 || props.min_h != 0
+                || props.max_w != 0 || props.max_h != 0
+                || props.w != 1 || props.h != 1) {
+                fprintf(stderr,
+                        "instantwm[xdg-test]: reopen inherited role state min=%dx%d max=%dx%d geo=%dx%d\n",
+                        (int)props.min_w, (int)props.min_h, (int)props.max_w,
+                        (int)props.max_h, (int)props.w, (int)props.h);
+                ok = 0;
+            }
+        }
+        if (rt.tl != NULL) { xdg_toplevel_destroy(rt.tl); rt.tl = NULL; }
+        if (rt.xs != NULL) { xdg_surface_destroy(rt.xs); rt.xs = NULL; }
+        if (rt.surface != NULL) { wl_surface_destroy(rt.surface); rt.surface = NULL; }
+        xt_close(&r);
+    }
     return ok ? 1 : 0;
 }
 
