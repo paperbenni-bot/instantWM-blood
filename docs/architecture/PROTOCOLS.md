@@ -1,11 +1,10 @@
 # Wayland protocol coverage
 
-Target: everything Hyprland exposes (minus Hyprland-proprietary interfaces
-that make no sense for instantWM), implemented in the nested host and
-advertised only when functional. Verify each against the Hyprland source
-(`src/protocols/`) and the wayland-protocols / wlroots XMLs.
-
-Status: [x] implemented, [~] partial/stub, [ ] missing.
+Coverage target: everything Hyprland exposes (minus Hyprland-proprietary
+interfaces that make no sense for instantWM), implemented in the nested host and
+advertised only when functional. Status: [x] implemented, [~] partial/stub,
+[ ] missing. Implementation details live in the owning module headers and tests;
+dated protocol notes are in [`../archive/history/PROTOCOL-HISTORY.md`](../archive/history/PROTOCOL-HISTORY.md).
 
 ## Core / shell
 - [x] wl_compositor, wl_subcompositor, wl_shm, wl_seat, wl_output
@@ -49,15 +48,6 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 - [x] wp_primary_selection
 - [x] ext_data_control_v1
 - [x] zwlr_data_control_v1
-- [x] Nested Wayland and DRM probe EGL before publishing graphics globals.
-  With no importable formats, clients can use shared memory. With formats,
-  linux-dmabuf advertises v3 or v4 when the opened render node matches
-  the renderer. Only the matching case enables wl_drm v2 and, if supported,
-  syncobj timelines. Default and surface feedback advertise import support.
-  The optional scanout tranche is exercised with synthetic data only.
-  [Mesa wl_drm](https://wayland.app/protocols/wayland-drm) PRIME buffers
-  use implicit layout. Flink requests are rejected.
-
 ## Session / idle / power
 - [x] ext_idle_notifier_v1, zwp_idle_inhibit_manager_v1
 - [x] ext_session_lock (done), zwp_output_power_management
@@ -89,5 +79,14 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 ## Rendering
 - [x] EGL/GLES2 composition, shm buffers
 - [x] dmabuf import (linux-dmabuf) + explicit sync (linux-drm-syncobj)
+- [x] Nested Wayland and DRM probe EGL before publishing graphics globals.
+  With no importable formats, clients can use shared memory. With formats,
+  linux-dmabuf advertises v3 or v4 when the opened render node matches the
+  renderer. Only the matching case enables wl_drm v2 and, if supported,
+  syncobj timelines. Default and surface feedback advertise import support.
+  The optional scanout tranche is exercised with synthetic data only.
+  [Mesa wl_drm](https://wayland.app/protocols/wayland-drm) PRIME buffers use
+  implicit layout. Flink requests are rejected.
 
-See the [hardware checklist](../BACKLOG.md) and [implementation history](../history/PROTOCOL-HISTORY.md).
+See the [hardware checklist](../BACKLOG.md) and
+[dated protocol history](../archive/history/PROTOCOL-HISTORY.md).

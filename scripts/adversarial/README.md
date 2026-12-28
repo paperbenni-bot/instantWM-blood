@@ -5,8 +5,8 @@ Reusable client source: [`testclients/adv_x11.c`](../../testclients/adv_x11.c).
 Native regression tests live in
 [`instantwm/backend/x11/adversarial_x11_tests.blood`](../../instantwm/backend/x11/adversarial_x11_tests.blood);
 they compile the client into a temporary directory and run it against the
-real X11 backend under Xvfb (10 native tests + 1 VM layout test). Results and
-findings are in [`docs/audits/ADVERSARIAL-X11.md`](../../docs/audits/ADVERSARIAL-X11.md).
+real X11 backend under Xvfb (15 native tests + 2 VM layout tests). Results and
+findings are in [`docs/archive/audits/ADVERSARIAL-X11.md`](../../docs/archive/audits/ADVERSARIAL-X11.md).
 
 ## Build and run manually
 
@@ -38,20 +38,18 @@ Every mode appends unbuffered report lines (`WIN <id> <role>`, `READY`,
 
 ## Run the native adversarial tests
 
-From `instantwm/` with a scratch `TMPDIR` when `/tmp` is small:
+From `instantwm/`:
 
 ```sh
-export TMPDIR=/home/benjamin/stuff/.tmp
-printf '%s' "$PWD/.." > /home/benjamin/stuff/instantWM-blood/.blood/k2-cache/checkout-root.main
+printf '%s' "$PWD/.." > ../.blood/k2-cache/checkout-root.main
 xvfb-run -a -s "-screen 0 1280x800x24" \
   BLOOD_CC=clang-19 blood test --release --engine native \
-  --db /home/benjamin/stuff/instantWM-blood/.blood -k "adversarial x11"
+  --db ../.blood -k "adversarial x11"
 ```
 
 The pure layout-overflow test runs on the VM engine:
 
 ```sh
-BLOOD_CC=clang-19 blood test --engine vm \
-  --db /home/benjamin/stuff/instantWM-blood/.blood \
+BLOOD_CC=clang-19 blood test --engine vm --db ../.blood \
   -k "adversarial absurd size hints"
 ```

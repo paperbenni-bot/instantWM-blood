@@ -11,7 +11,7 @@ test lane and about **3 %** with the native test lane. Test execution dominates.
 Blood's incremental compilation already handles `.blood` edits in ~0.1 s; C only
 matters when you edit C, and even then one file costs at most ~0.7 s.
 
-Reproduce with [`scripts/bench-iteration.sh`](../../scripts/bench-iteration.sh).
+Reproduce with [`scripts/bench-iteration.sh`](../../../scripts/bench-iteration.sh).
 
 ## Refresh 2026-12-24 (`bf6adb3`, Blood 0.0.22)
 

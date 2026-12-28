@@ -15,6 +15,7 @@ scripts/check_backend_conformance.py        # machine-checked Backend service ma
 scripts/check_wayland_protocols.py          # protocol descriptors + Blood global versions
 scripts/check_x11_offsets.py                # WmHost raw offsets vs x11_host.h asserts
 scripts/check_test_isolation.sh             # sandbox probe for the test runner
+scripts/check_wayland_disconnect.py         # nested peer-disconnect regression probe
 scripts/generate_host_fields.py [--check]   # generated Wayland host accessors/offsets and host mirrors
 scripts/generate_wmwl_state.py [--check]    # generated host state slots
 scripts/generate_wayland_events.py [--check]# generated v1 event senders
@@ -24,13 +25,20 @@ scripts/capture_scenarios.sh [OUTDIR]       # run the WM, capture scenarios on X
 scripts/analyze_screenshots.py OUTDIR       # check captures, non-zero on FAIL
 scripts/capture_cursor_shapes.sh            # nested-session nine-cursor check
 scripts/check_nested_scale.sh               # move nested WM across headless Sway outputs
-scripts/check_nested_session.sh             # nested Westons/Wayland protocol gate
+scripts/check_nested_session.sh             # nested Weston/Wayland protocol + Kitty EGL gate
 scripts/check_randr_resize.sh               # switch Xvfb modes and verify monitor geometry
 scripts/check_floating_focus.sh             # Xvfb focus check with overlapping xterms
 scripts/bench-builds.sh                     # compilation-time benchmark vs Rust
 scripts/bench-iteration.sh                  # edit/test iteration benchmark
 scripts/bench-runtime.sh                    # runtime benchmark + optional regression gate
 scripts/agent_worktree.sh                   # shared-store git worktrees
+scripts/instantwm-debug.sh                  # debug DRM session launcher (logs to ~/.instantwm.log)
+scripts/startinstantos                      # restart-supervising X11 session entry
+scripts/with_test_bus.sh                    # private D-Bus wrapper for display harnesses
+scripts/with_test_x11.sh                    # private Xvfb/RandR wrapper for display harnesses
+scripts/test-bus.conf                       # private D-Bus configuration
+scripts/nested_capture.c                    # screencopy probe built by check_nested_session.sh
+scripts/adversarial/README.md               # adversarial X11 client harness notes
 ```
 
 `install.sh` (also `just install` / `just install-debug`) builds the release
@@ -49,9 +57,10 @@ Wayland compositor's `zwlr_screencopy_manager_v1`, spawns `xterm` via `ctl`, and
 asserts that switching to an empty tag removes its pixels from the composed
 scene and switching back restores them. If `instantmenu` is installed, the
 script launches an inert choice through the WM and checks the session
-environment, layer-shell request and keyboard enter event. `check_backend_conformance.py` checks
-[the Backend conformance matrix](../docs/BACKEND-CONFORMANCE.md) against
-`pub service Backend` and the production layers.
+environment, layer-shell request and keyboard enter event. It also launches
+Kitty when installed and checks that a Wayland EGL window maps.
+`check_backend_conformance.py` checks [the Backend conformance matrix](../docs/BACKEND-CONFORMANCE.md)
+against `pub service Backend` and the production layers.
 
 `capture_cursor_shapes.sh` runs the nested Wayland backend under
 Xvfb + weston with one floating window, moves the pointer over the interior

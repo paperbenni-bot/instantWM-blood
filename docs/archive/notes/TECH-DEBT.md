@@ -1,9 +1,9 @@
 # TECH-DEBT — instantWM Blood port
 
-> Historical snapshot (2026-12-23). The working-tree warnings and line
-> counts below describe that revision; see `docs/audits/DX-AUDIT.md` for the current
-> developer-experience pass and remaining follow-ups, and `docs/CODEMAP.md`
-> for the current module map.
+> Historical snapshot (2026-12-23). The warnings and line counts below
+> describe concurrent work at that revision (including a red `blood check`)
+> and are not current. See `docs/README.md` and `AGENTS.md` for current docs
+> and layout; this file is archived.
 
 
 Audit of `/home/benjamin/stuff/instantWM-blood` (working tree, 2026-12-23).
@@ -14,9 +14,9 @@ Sources read: `instantwm/**` (Blood + C), `ctl/`, `docs/`, `README.md`,
 `docs/architecture/PROTOCOLS.md`, plus the Rust original at `/home/benjamin/stuff/instantWM` for
 reference.
 
-## Working-tree snapshot (read this before assigning work)
+## Working-tree snapshot (2026-12-23; historical)
 
-- `blood check` is **currently red**, and it is not a baseline failure:
+- `blood check` was **red at that revision** (not a baseline failure):
   `instantwm/runtime/mouse_runtime.blood:1051:37` rejects
   `tag_drag_motion(mut d, …)` (`cannot_mutate_immutable_borrow`). That file is
   being edited by another agent. Re-run `blood check` after that agent lands

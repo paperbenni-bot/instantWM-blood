@@ -1,6 +1,6 @@
 # Wayland implementation history
 
-These are dated implementation notes. See [current coverage](../architecture/PROTOCOLS.md) for the latest status.
+These are dated implementation notes. See [current coverage](../../architecture/PROTOCOLS.md) for the latest status.
 
 ## Upright captures and WM cursor override (2026-12-25)
 

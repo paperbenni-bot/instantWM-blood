@@ -95,7 +95,7 @@ into checks and proofs. Historical snapshots live in `docs/notes/TECH-DEBT.md` a
   `backend/drm/drm_routes_tests.blood`/`backend/drm/wayland_drm_tests.blood` cover the synthetic
   routing/card/copy behavior and the docs no longer claim the dead script.
 - Fixed misleading stale-C references in production comments (marked
-  historical), `docs/CODEMAP.md`, `docs/architecture/PARITY.md`, bench/docs layout and
+  historical), `docs/architecture/PARITY.md`, bench/docs layout and
   toolchain/test counts.
 
 ## Tooling fixes
@@ -124,7 +124,7 @@ into checks and proofs. Historical snapshots live in `docs/notes/TECH-DEBT.md` a
   modules; `backend/wayland/tablet_host.blood` into host/announce/tools/pad/resources/parent/
   session; `backend/x11/xwayland_host.blood` into host/xcb/window/clipboard/process/session/
   api; `backend/wayland/surface_host.blood` into host/geometry/sync-cache/commit/requests/api.
-  `docs/CODEMAP.md` and `scripts/check_backend_conformance.py` (now locating
+  the repository layout and `scripts/check_backend_conformance.py` (now locating
   call edges across split modules) track the new boundaries.
 - **Test-only hooks gated to a `.Test` batch.** All test-only `@c_fn` adapters
   moved to `instantwm/backend/*_test_hooks.blood` files (`drm_host_test_hooks`

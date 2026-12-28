@@ -67,25 +67,22 @@ X11 RandR subscription. These are structural
 checks. A call in a dead branch can still satisfy them.
 
 - [Shared events](../instantwm/backend/common/event_parity_tests.blood) explores
-  20 common wire kinds, three target classes and two input variants. Both
+  the shared wire kinds, three target classes and two input variants. Both
   production translators must return the same nonempty event, including its
   payload. The model uses representative values and one activation message.
 - [Renderer publication](../instantwm/backend/wayland/wayland_tests.blood) checks
-  54 combinations of importable formats, expected and opened render nodes,
-  and timeline support. The C startup check requires renderer selection
+  importable-format, render-node and timeline-support combinations. The C startup check requires renderer selection
   before publishing GPU globals on both desktop backends. The native
   `wl_drm` test pins Mesa's PRIME signature independently of the paired
   headers. [Nested session testing](../scripts/check_nested_session.sh)
   also maps a real Kitty window when installed.
 - [Commit lifecycle](../instantwm/backend/wayland/wayland_lifecycle_tests.blood)
-  explores 30 states with replacement, state-only commits, deadlines and
-  eight flush conditions. The native DRM test compares attempted submissions,
-  presentations and remaining damage for all 16 combinations of seat,
-  damage, submission result and blocked work.
+  explores replacement, state-only commits, deadlines and flush conditions. The native DRM test compares attempted submissions,
+  presentations and remaining damage for every combination of seat, damage, submission result and blocked work.
 - [DRM session tests](../instantwm/backend/drm/wayland_drm_tests.blood) check every
   combination of active and pending state against pause, resume, hotplug,
   an ignored event and dispatch. A native fixture varies connector, CRTC,
-  plane, mode, lease and desktop status over 64 combinations. It checks
+  plane, mode, lease and desktop status over the connector/CRTC/plane/mode/lease/desktop-status combinations. It checks
   flip lookup after slot movement and retirement. It uses synthetic object
   IDs and exercises no kernel modeset.
 - The same fixture suite runs Ctrl+Alt+F3 through XKB without switching

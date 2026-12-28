@@ -98,12 +98,12 @@ failed=0 skipped=0 refused=0`). Focused native Wayland runs passed 364/364 with
 one expected VM-only refusal; Xvfb native X11 host tests passed 164/164 under `xvfb-run`.
 Re-run after any follow-up change.
 
-Prefer the [sandboxed runners](../TESTING.md). On this machine Bubblewrap
+Prefer the [sandboxed runners](../../TESTING.md). On this machine Bubblewrap
 0.8.0 failed with `loopback: Failed RTM_NEWADDR: Operation not permitted`.
 The successful workspace run used the following commands in a subshell.
 This isolates the runtime directory only. Use a disposable environment for
 desktop integration tests. Physical DRM, monitor and tablet acceptance remains
-open. See [the hardware backlog](../BACKLOG.md).
+open. See [the hardware backlog](../../BACKLOG.md).
 
 ```sh
 (
@@ -156,7 +156,7 @@ leaves every foreign call and callback ABI in the trusted boundary.
   ipc/ipc_socket.blood. The two identity checks narrow the race with a
   replacement. They cannot make a pathname unlink atomic with the check.
 - Selection and drag callbacks default to Blood even during startup.
-  The [offer model](../../instantwm/backend/wayland/drag_offer_tests.blood) explores
+  The [offer model](../../../instantwm/backend/wayland/drag_offer_tests.blood) explores
   three phases under leave, drop, source destruction and finish. Separate
   tests cover 256 combinations of source mask, target mask and preference.
   Native clients release an offer early or bind late and finish after the
@@ -226,7 +226,7 @@ null attachment across FIFO or timer delays. Blood's `toplevel_commit_plan`
 decides whether to request mapping, expose content or withdraw the window.
 The Blood FFI host executes those actions against live resources.
 
-The [lifecycle model](../../instantwm/backend/wayland/wayland_lifecycle_tests.blood)
+The [lifecycle model](../../../instantwm/backend/wayland/wayland_lifecycle_tests.blood)
 explores five phases under commit, attach, detach, show and hide operations.
 It checks the resulting phase against independent expectations. The native
 trace in `wayland_tests.c` also exercises buffer identity, delayed commits and
@@ -236,7 +236,7 @@ wiring errors, but only the independent expectations check the rule itself.
 ## Scene targeting
 
 The native pointer, drag and border queries share a reverse walk of live
-Wayland lists. The [Blood reference](../../instantwm/backend/wayland/wayland_scene.blood)
+Wayland lists. The [Blood reference](../../../instantwm/backend/wayland/wayland_scene.blood)
 assigns each root a paint pass and an order within it. Native tests compare
 the two on a grid, including overlapping bars and a popup over a window.
 A separate client test in `wayland_subsurface_tests.c` checks child-local
@@ -253,7 +253,7 @@ The native code owns timer handles, synchronized child caches and buffer
 references. It keeps a timestamp for the next commit separate from the
 active deadline.
 
-The [schedule model](../../instantwm/backend/wayland/wayland_lifecycle_tests.blood)
+The [schedule model](../../../instantwm/backend/wayland/wayland_lifecycle_tests.blood)
 explores 30 states with two buffer identities, null attachments and both
 completion orders. It checks which buffer remains visible during a hold.
 Native tests cover first content, superseded attachments, uncommitted
@@ -266,6 +266,6 @@ The XWM uses Blood defaults for launcher focus, EWMH state decoding,
 WM_STATE transitions, property flags and clipboard ownership. Null hook
 overrides restore those defaults. The old C rules live in `wayland_tests.c`
 as independent references behind the existing `*_fallback` test functions.
-The [differential tests](../../instantwm/backend/x11/xwayland_tests.blood) exercise
+The [differential tests](../../../instantwm/backend/x11/xwayland_tests.blood) exercise
 both implementations. The host still owns XCB connections, atoms, resource
 lifetimes and event delivery.

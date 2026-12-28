@@ -3,9 +3,9 @@
 Rewrite of instantWM (Rust, `../instantWM`) in Blood. Package: `instantwm/`
 (entry `instantwm.main`). Built with Blood 0.0.25; `BLOOD_CC=clang-19`
 (debug native linking currently needs `--release`; VM tests work in debug).
-Detailed parity/evidence lives in `docs/architecture/PARITY.md`, `docs/architecture/PROTOCOLS.md`,
-`docs/audits/RUST-PARITY-AUDIT-2.md`, `docs/notes/TECH-DEBT.md`, `docs/audits/C-AUDIT.md`,
-`docs/audits/QA-FINDINGS*.md` and `docs/BACKLOG.md`; layout and workflow in `AGENTS.md`.
+Current evidence lives in `docs/architecture/PARITY.md`, `docs/architecture/PROTOCOLS.md`,
+`docs/TESTING.md`, `docs/BACKEND-CONFORMANCE.md` and `docs/BACKLOG.md`; layout and
+workflow in `AGENTS.md`. Dated audits and investigations are in `docs/archive/`.
 
 ## Done
 
@@ -61,7 +61,7 @@ Detailed parity/evidence lives in `docs/architecture/PARITY.md`, `docs/architect
   `INSTANTWM`/`INSTANTWM_BACKEND`, display env, `XDG_ACTIVATION_TOKEN` on
   Wayland/DRM, pending-launch tracking); `INSTANTWM_LOG` leveled logger.
 - **Backends**:
-  - **X11**: xcb connection with C host for Xft/FreeType drawing, RandR
+  - **X11**: xcb connection with Blood FFI host for Xft/FreeType drawing, RandR
     mirror/refresh/VRR/lid policy, EWMH/ICCCM properties, `WM_STATE`,
     `WM_TAKE_FOCUS`, `_NET_WM_MOVERESIZE` (CSD grips), offscreen-parking
     visibility transactions, themed libxcb-cursor cache shared by root/bar and
@@ -103,9 +103,9 @@ Detailed parity/evidence lives in `docs/architecture/PARITY.md`, `docs/architect
 ## Remaining / limits
 
 Use the [current queue](docs/BACKLOG.md) for runtime gaps, hardware
-verification and pending UX decisions. Historical audits include closed
-items. [Protocol coverage](docs/architecture/PROTOCOLS.md) and [technical debt](docs/notes/TECH-DEBT.md)
-give more detail by subsystem.
+verification and pending UX decisions. [Protocol coverage](docs/architecture/PROTOCOLS.md)
+and the [backend conformance matrix](docs/BACKEND-CONFORMANCE.md) give more detail
+by subsystem; dated audits live in `docs/archive/`.
 
 - `instantwmctl` is provided via the `ctl` IPC client in this package; separate
   helper binaries (`instantwm-*`) are replaced by instantmenu/in-process paths.
@@ -113,8 +113,7 @@ give more detail by subsystem.
 ## Verification
 
 Built with Blood 0.0.25, clang-19 and `BLOOD_JOBS=1`. The current test
-inventory is checked by `python3 scripts/check_test_boundaries.py`
-(1,958 tests across VM/native engines, including 149 verification models);
+inventory and model count are printed by `python3 scripts/check_test_boundaries.py`;
 run `just check`, `just test`, and `just test-native` for the current
 pass/refusal matrix. Engine refusals are expected and reported separately
 from failures; the exhaustive tag-view model belongs to the native suite.
@@ -149,4 +148,4 @@ build (`instantwm` and `ctl`), `scripts/check_backend_conformance.py` and
 `scripts/check_nested_session.sh` (including an XWayland `xterm` tag-switch
 pixel check and a real Kitty Wayland EGL launch) passed.
 Lint still reports warnings and advice. See [Testing](docs/TESTING.md) for commands
-and [iteration notes](docs/notes/ITERATION.md) for benchmarks.
+and `scripts/bench-iteration.sh` / `scripts/bench-runtime.sh` for benchmarks.

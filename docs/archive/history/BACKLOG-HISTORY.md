@@ -1,6 +1,6 @@
 # Historical work queue
 
-Snapshot from earlier audits. See [the current queue](../BACKLOG.md) before picking work.
+Snapshot from earlier audits. See [the current queue](../../BACKLOG.md) before picking work.
 
 ## Confirmed UX decisions for the user
 

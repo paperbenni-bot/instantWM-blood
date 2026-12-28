@@ -2,8 +2,8 @@
 
 Use [implementation status](../../STATUS.md) for feature coverage and the
 [remaining work](../BACKLOG.md) for verification gaps. The
-[original audit](../history/PARITY-HISTORY.md) and
-[function audit](../audits/RUST-PARITY-AUDIT-2.md) compare specific revisions
+[original audit](../archive/history/PARITY-HISTORY.md) and
+[function audit](../archive/audits/RUST-PARITY-AUDIT-2.md) compare specific revisions
 against Rust `dc307359`. Their open labels are historical.
 
 ## Tracing the original high-severity findings
@@ -13,7 +13,7 @@ implementation to inspect when checking a regression.
 
 | Finding | Current implementation |
 | --- | --- |
-| H1–H3 focus and hover | `wm/focus.blood`, `runtime/events.blood`, `wm/hover.blood, wm/drags.blood, wm/model_helpers.blood` |
+| H1–H3 focus and hover | `wm/focus.blood`, `runtime/events.blood`, `wm/hover.blood`, `wm/drags.blood`, `wm/model_helpers.blood` |
 | H4–H6 snap, drop and mouse bindings | `wm/drags.blood`, `wm/title_drag.blood`, `runtime/input.blood`, `config/config_decode.blood` |
 | H7–H8 X11 messages and visibility | `backend/x11/x11_backend.blood`, `runtime/client_messages.blood`, `wm/manage.blood` |
 | H9 overview restore | `core/core_state.blood`, `wm/overview.blood` |

@@ -3,7 +3,8 @@
 Date: 2026-12-24.
 
 > Historical audit of the 0.0.22 tree. Current module ownership and
-> static checks are documented in `docs/CODEMAP.md` and `docs/audits/DX-AUDIT.md`. Scope: `instantwm/` (Blood + C hosts), `ctl/`, `scripts/`,
+> static checks are documented in `AGENTS.md` and `docs/TESTING.md`; this file
+> is archived. Scope: `instantwm/` (Blood + C hosts), `ctl/`, `scripts/`,
 `docs/`, root docs. This was a first-pass readability/navigability audit with
 safe mechanical renames, named constants, doc comments and contributor docs.
 Behavior was kept identical; stable external identifiers (IPC JSON keys/commands,
