@@ -3222,6 +3222,8 @@ static int32_t test_presentation_with_flush(uint64_t handle, int32_t (*flush)(ui
     if (h == NULL || h->socket[0] == 0) return -1;
     TClient *c = tc_open(h);
     if (c == NULL) return 0;
+    uint32_t saved_refresh = h->output_refresh;
+    h->output_refresh = 75000u; /* 75 Hz -> 13,333,333 ns */
     int32_t rc = 0;
     TMapWin mw;
     memset(&mw, 0, sizeof mw);
@@ -3257,13 +3259,16 @@ static int32_t test_presentation_with_flush(uint64_t handle, int32_t (*flush)(ui
     tc_pump(c, 6);
     wp_fifo_v1_destroy(fifo);
     wp_fifo_manager_v1_destroy(fm);
-    /* The protocol's clock id event uses CLOCK_MONOTONIC's value. */
-    if (p.done && !p.discarded && p.refresh > 0 && p.clock == (uint32_t)CLOCK_MONOTONIC) rc = 1;
+    /* The protocol's clock id event uses CLOCK_MONOTONIC's value, and the
+     * refresh interval follows the active output's refresh period. */
+    if (p.done && !p.discarded && p.refresh == 13333333u
+        && p.clock == (uint32_t)CLOCK_MONOTONIC) rc = 1;
     wl_buffer_destroy(buf);
 out:
     if (pres != NULL) wp_presentation_destroy(pres);
     tc_map_win_destroy(&mw);
     tc_close(c);
+    h->output_refresh = saved_refresh;
     return rc;
 }
 
