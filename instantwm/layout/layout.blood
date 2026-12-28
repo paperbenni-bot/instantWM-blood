@@ -42,12 +42,6 @@ pub fn LayoutTree.new() -> LayoutTree {
 
 pub fn LayoutTree.is_empty(t: LayoutTree) -> bool { t.root.is_none() }
 
-fn weight_sum(children: Vec<WeightedNode>) -> f64 {
-    let total = 0.0
-    for c in children.view_of() { total += c.weight }
-    total
-}
-
 fn split_weight(value: f64) -> f64 {
     if value.is_finite() && value > 0.0 { value } else { 0.000001 }
 }
@@ -67,19 +61,17 @@ fn normalized(move children: Vec<WeightedNode>) -> Vec<WeightedNode> {
         total = 0.0
         for child in children.view_of() { total += split_weight(child.weight) / scale }
     }
-    let out: Vec<WeightedNode> = []
-    for child in move children {
-        let weight = split_weight(child.weight) / scale / total
-        out.push(WeightedNode { node: child.node, weight })
+    for child in mut children {
+        child.weight = split_weight(child.weight) / scale / total
     }
-    out
+    children
 }
 
 /// The one split constructor. Enforces the tree invariants from the Rust
 /// original: <2 children collapses, same-axis children flatten (weights
 /// multiplied), weights normalized positive summing to 1.
 pub fn make_split(id: u64, axis: Axis, move children: Vec<WeightedNode>) -> Option<Node> {
-    let flat: Vec<WeightedNode> = []
+    let flat: Vec<WeightedNode> = Vec.with_capacity<WeightedNode>(children.len())
     for c in move children {
         match c.node {
             .Split { axis: child_axis, children: grandkids, .. } if child_axis == axis => {
@@ -99,11 +91,16 @@ pub fn make_split(id: u64, axis: Axis, move children: Vec<WeightedNode>) -> Opti
 }
 
 pub fn Node.leaves(move n: Node, move out: Vec<u32>) -> Vec<u32> {
+    collect_leaves(n, move out)
+}
+
+/// Borrow-friendly leaf collection in left-to-right order.
+fn collect_leaves(n: Node, move out: Vec<u32>) -> Vec<u32> {
     match n {
         .Window(w) => { out.push(w); out }
         .Split { children, .. } => {
             let acc = out
-            for c in move children { acc = Node.leaves(c.node, move acc) }
+            for c in children.view_of() { acc = collect_leaves(c.node, move acc) }
             acc
         }
     }
@@ -111,7 +108,7 @@ pub fn Node.leaves(move n: Node, move out: Vec<u32>) -> Vec<u32> {
 
 pub fn LayoutTree.leaves(t: LayoutTree) -> Vec<u32> {
     match t.root {
-        .Some(r) => Node.leaves(r.clone(), []),
+        .Some(r) => collect_leaves(r, []),
         .None => [],
     }
 }
@@ -478,11 +475,11 @@ fn ceil_sqrt(n: u64) -> u64 {
 pub fn root_leading_ratio(t: LayoutTree, axis: Axis) -> Option<f64> {
     match t.root {
         .Some(.Split { axis: ax, children, .. }) if ax == axis => {
-            let total = weight_sum(children)
-            if children.is_empty() || total <= 0.0 { return .None }
-            let first = 0.0
-            for c in children.view_of() { first = c.weight; break }
-            .Some(first / total)
+            if children.is_empty() { return .None }
+            let total = 0.0
+            for c in children.view_of() { total += c.weight }
+            if total <= 0.0 { return .None }
+            .Some(children[0].weight / total)
         }
         _ => .None,
     }
@@ -503,7 +500,7 @@ pub fn LayoutTree.apply_preset(move t: LayoutTree, preset: Preset, ordered: Vec<
         return LayoutTree { root: .None, next_split_id: t.next_split_id, untouched_force: [] }
     }
     let outer: Axis = match preset { .BottomStack => .Horizontal, _ => .Vertical }
-    let ratio = root_leading_ratio(t.clone(), outer) ?? 0.5
+    let ratio = root_leading_ratio(t, outer) ?? 0.5
     let (node, nid) = build_preset(preset, wins, master_count, ratio, t.next_split_id)
     LayoutTree { root: .Some(node), next_split_id: nid, untouched_force: [] }
 }
@@ -637,11 +634,11 @@ fn assign_map(t: LayoutTree, work: Rect) -> Map<u32, Rect> {
 fn automatic_insertion(
     root: Node, win: u32, work: Rect, hints: Map<u32, Size>,
 ) -> Option<AutoInsertion> {
-    let leaves = Node.leaves(root.clone(), [])
+    let leaves = collect_leaves(root, [])
     if leaves.is_empty() { return .None }
     let work_area = max_i32(work.w, 1).to_f64() * max_i32(work.h, 1).to_f64()
     let base = LayoutTree { root: .Some(root.clone()), next_split_id: 1, untouched_force: [] }
-    let (base_slots, base_fits) = soft_constrained_bounds(base, work, hints.clone())
+    let (base_slots, base_fits) = soft_constrained_bounds(base, work, hints)
     let newcomer_min = match hints.lookup(win) {
         .Some(s) => s,
         .None => Size { w: 1, h: 1 },
@@ -673,7 +670,7 @@ fn automatic_insertion(
             } else {
                 let cand_root = Node.split_leaf(root.clone(), target, win, axis, 1)
                 let cand = LayoutTree { root: .Some(cand_root), next_split_id: 2, untouched_force: [] }
-                let (cand_slots, cand_fits) = soft_constrained_bounds(cand.clone(), work, hints.clone())
+                let (cand_slots, cand_fits) = soft_constrained_bounds(cand, work, hints)
                 let use_slots = if cand_fits { cand_slots } else { assign_map(cand, work) }
                 let nw = match use_slots.lookup(win) { .Some(r) => r, .None => newcomer_slot }
                 let tw = match use_slots.lookup(target) { .Some(r) => r, .None => target_slot }
@@ -713,7 +710,7 @@ fn insert_new_absent(
     if policy == .Force {
         return insert_force_with_context(mut t, win, work, hints)
     }
-    let candidate = match automatic_insertion(root.clone(), win, work, hints.clone()) {
+    let candidate = match automatic_insertion(root, win, work, hints) {
         .Some(c) => c,
         .None => return LayoutTree { root: .Some(root), next_split_id: t.next_split_id, untouched_force: [] },
     }
@@ -722,7 +719,7 @@ fn insert_new_absent(
         let assisted_axis = preferred_axis(work, AUTO_RESIZE_NEW_ROOT_WEIGHT)
         let assisted = root_split(root.clone(), win, assisted_axis, AUTO_RESIZE_NEW_ROOT_WEIGHT, id)
         let assisted_tree = LayoutTree { root: .Some(assisted.clone()), next_split_id: id + 1, untouched_force: [] }
-        let (_, assisted_fits) = soft_constrained_bounds(assisted_tree, work, hints.clone())
+        let (_, assisted_fits) = soft_constrained_bounds(assisted_tree, work, hints)
         if assisted_fits || !candidate.fits_constraints {
             assisted
         } else {
@@ -820,9 +817,9 @@ fn best_force_packing(
             }
             let average = if penalties.is_empty() { 0.0 } else { sum / penalties.len().to_f64() }
             let (candidate, next_split_id) =
-                build_grouped_nodes(items.clone(), outer_axis, group_sizes, first_split_id)
+                build_grouped_nodes(items, outer_axis, group_sizes, first_split_id)
             let trial = LayoutTree { root: .Some(candidate.clone()), next_split_id, untouched_force: [] }
-            let (_, fits) = soft_constrained_bounds(trial, work_rect, minimums.clone())
+            let (_, fits) = soft_constrained_bounds(trial, work_rect, minimums)
             let score = worst * 2.0 + average + if fits { 0.0 } else { 1000.0 }
             if !have_best || score + INSERTION_EPSILON < best_score {
                 best_score = score
@@ -851,12 +848,14 @@ fn insert_force_with_context(
     let base: Option<Node> = .Some(root)
     let generated: Vec<u32> = []
     for candidate in old_untouched.view_of() {
-        match base.clone() {
+        match std.mem.take(mut base) {
             .Some(current) => {
-                if Node.contains(current.clone(), candidate) {
+                if Node.contains(current, candidate) {
                     generated.push(candidate)
                     let (removed, _) = Node.remove(current, candidate, 0)
                     base = removed
+                } else {
+                    base = .Some(current)
                 }
             }
             .None => {}
@@ -890,7 +889,7 @@ pub fn LayoutTree.reconcile_for_layout(
     }
     for w in wanted.view_of() {
         if !tree.contains(w) {
-            tree = insert_new_absent(mut tree, w, policy, work, hints.clone())
+            tree = insert_new_absent(mut tree, w, policy, work, hints)
         }
     }
     tree
@@ -915,7 +914,7 @@ pub fn Node.resize_in(move n: Node, source: u32, side: Side, delta: f64, min_wei
             let idx: i64 = -1
             let i: u64 = 0
             for c in children.view_of() {
-                if Node.contains(c.node.clone(), source) { idx = i.to_i64() }
+                if Node.contains(c.node, source) { idx = i.to_i64() }
                 i += 1
             }
             if idx < 0 { return .Split { id, axis, children } }
@@ -988,15 +987,14 @@ pub fn Node.resize_edge_in(move n: Node, source: u32, side: Side, delta: f64, mi
             let idx: i64 = -1
             let i: u64 = 0
             for c in children.view_of() {
-                if Node.contains(c.node.clone(), source) { idx = i.to_i64() }
+                if Node.contains(c.node, source) { idx = i.to_i64() }
                 i += 1
             }
             if idx < 0 { return .Split { id, axis, children } }
             let idx = idx.to_u64()
-            let target = children[idx].clone()
-            let resized = Node.resize_edge_in(target.node.clone(), source, side, delta, min_weight)
-            if resized != target.node {
-                let out: Vec<WeightedNode> = []
+            let resized = Node.resize_edge_in(children[idx].node.clone(), source, side, delta, min_weight)
+            if resized != children[idx].node {
+                let out: Vec<WeightedNode> = Vec.with_capacity<WeightedNode>(children.len())
                 let j: u64 = 0
                 for c in move children {
                     if j == idx { out.push(WeightedNode { node: resized.clone(), weight: c.weight }) }
