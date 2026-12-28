@@ -1,8 +1,16 @@
 namespace instantwm
 
 // wlr-screencopy_manager_v1 host: frame requests, copy/finish paths and event senders (shared state/helpers live in desktop_host.blood).
+//
+// Copies are incremental and time-sliced: the renderer keeps one offscreen
+// capture canvas updated from accumulated scene damage, and a desktop-level
+// event-loop pipe source drives bounded render/readback units so client input
+// and presentation keep running during active recording.
 
-// --- Screencopy host -------------------------------------------------------
+const DH_COPY_PUMP_FLAG: u8 = 1u8
+const DH_COPY_MAX_UNITS: i32 = 8i32
+const DH_COPY_BUDGET_NS: u64 = 2000000u64
+const DH_COPY_READ_CHUNK_BYTES: u64 = 65536u64
 
 fn dh_capture_size(host: u64) -> (i32, i32) needs { HostFieldAccessors } {
     let width = dh_host_width(host)
@@ -18,9 +26,17 @@ fn dh_output_scale(host: u64) -> f64 needs { HostFieldAccessors } {
 }
 
 fn dh_screencopy_frame_cleanup(raw: u64) needs {
-    WlServerDirect, WlHeap, std.Unsafe,
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+    DesktopHostSymbols, std.Unsafe,
 } {
     if raw == 0u64 { return }
+    let rec = dh_frame_load(raw)
+    if rec.job_state == DH_COPY_JOB_ACTIVE {
+        dh_screencopy_readd_damage(dh_host(), rec)
+    }
+    if rec.job_listener_added != 0i32 && rec.job_buffer_res != 0u64 {
+        WlServerDirect.list_remove(raw + DH_COPY_FRAME_LISTENER_OFF)
+    }
     WlServerDirect.list_remove(raw)
     dh_free(raw)
 }
@@ -28,7 +44,8 @@ fn dh_screencopy_frame_cleanup(raw: u64) needs {
 @c_fn("wmwl_desktop_screencopy_frame_destroyed")
 pub fn desktop_screencopy_frame_destroyed(res: WireResource) {
     provide {
-        WlServerDirect, WlHeap, std.Unsafe,
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopHostSymbols, std.Unsafe,
     } {
         let rec_raw = WlServerDirect.resource_get_user_data(res)
         if rec_raw == 0u64 { return }
@@ -36,11 +53,569 @@ pub fn desktop_screencopy_frame_destroyed(res: WireResource) {
     }
 }
 
+@c_fn("wmwl_desktop_screencopy_buffer_destroyed")
+pub fn desktop_screencopy_buffer_destroyed(listener: u64, _data: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopHostSymbols, std.Unsafe,
+    } {
+        if listener < DH_COPY_FRAME_LISTENER_OFF { return }
+        let rec_raw = listener - DH_COPY_FRAME_LISTENER_OFF
+        let rec = dh_frame_load(rec_raw)
+        rec.job_listener_added = 0i32
+        rec.job_buffer_res = 0u64
+        rec.job_buffer_record = 0u64
+        rec.job_buffer_alive = 0i32
+        if rec.job_state != DH_COPY_JOB_NONE {
+            rec.job_aborted = 1i32
+            if rec.job_state == DH_COPY_JOB_WAITING {
+                rec.job_state = DH_COPY_JOB_ACTIVE
+                rec.job_phase = DH_COPY_PHASE_PREPARE
+                rec.job_progress = 0i32
+            }
+            dh_frame_put(rec_raw, rec)
+            dh_screencopy_signal(dh_host())
+        } else {
+            dh_frame_put(rec_raw, rec)
+        }
+    }
+}
+
+// Re-insert a cancelled/failed job's damage snapshot into the host's
+// screencopy damage log so the next frame still updates the cache and reports
+// the change.
+fn dh_screencopy_readd_damage(host: u64, rec: DesktopCopyFrameRecord) needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    if host == 0u64 { return }
+    if rec.job_damage_full != 0i32 {
+        hostfield_set_WmwlHost_copy_damage_full(host, 1u64)
+        hostfield_set_WmwlHost_copy_damage_count(host, 0u64)
+        return
+    }
+    let count = if rec.job_damage_count > 32i32 {
+        32i32
+    } else if rec.job_damage_count < 0i32 {
+        0i32
+    } else {
+        rec.job_damage_count
+    }
+    if count == 0i32 { return }
+    if hostfield_get_WmwlHost_copy_damage_full(host).to_u32() != 0u32 {
+        return
+    }
+    let base = hostfield_addr_WmwlHost_copy_damage_rects(host)
+    if base == 0u64 {
+        hostfield_set_WmwlHost_copy_damage_full(host, 1u64)
+        hostfield_set_WmwlHost_copy_damage_count(host, 0u64)
+        return
+    }
+    let mut_list_count = hostfield_get_WmwlHost_copy_damage_count(host)
+        .to_u32().to_i32()
+    if mut_list_count < 0i32 { mut_list_count = 0i32 }
+    let mut_i = 0i32
+    while mut_i < count {
+        let mut_r = rec.job_damage_rects[mut_i.to_u64()]
+        let mut_changed = true
+        while mut_changed {
+            mut_changed = false
+            let mut_j = 0i32
+            while mut_j < mut_list_count {
+                let old = dh_rect_read(base + mut_j.to_u64() * 16u64)
+                match render_damage_rect_merge(old, mut_r) {
+                    .Some(m) => {
+                        mut_r = m
+                        let mut_k = mut_j
+                        while mut_k + 1i32 < mut_list_count {
+                            let src = base + (mut_k + 1i32).to_u64() * 16u64
+                            let dst = base + mut_k.to_u64() * 16u64
+                            dh_rect_write(dst, dh_rect_read(src))
+                            mut_k += 1i32
+                        }
+                        mut_list_count -= 1i32
+                        mut_changed = true
+                        break
+                    },
+                    .None => mut_j += 1i32,
+                }
+            }
+        }
+        if mut_list_count >= 32i32 {
+            hostfield_set_WmwlHost_copy_damage_full(host, 1u64)
+            hostfield_set_WmwlHost_copy_damage_count(host, 0u64)
+            return
+        }
+        dh_rect_write(base + mut_list_count.to_u64() * 16u64, mut_r)
+        mut_list_count += 1i32
+        mut_i += 1i32
+    }
+    hostfield_set_WmwlHost_copy_damage_count(host, mut_list_count.to_u64())
+}
+
+fn dh_screencopy_signal(host: u64) needs {
+    WlServerDirect, BloodGlobals, HostFieldAccessors, std.Unsafe,
+} {
+    if host == 0u64 { return }
+    let raw = dh_state_raw()
+    if raw == 0u64 { return }
+    let st = dh_state_at(raw)
+    if st.host != host { return }
+    if st.copy_pipe_wr < 0i32 || st.copy_pipe_signaled != 0i32 { return }
+    let flag: [u8; 1] = [DH_COPY_PUMP_FLAG]
+    let n = WlServerDirect.fd_write(st.copy_pipe_wr, flag)
+    if n > 0i64 {
+        st.copy_pipe_signaled = 1i32
+        dh_state_put(raw, st)
+    }
+}
+
+fn dh_screencopy_has_active(host: u64) -> bool needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    if host == 0u64 { return false }
+    let head = hostfield_addr_WmwlHost_copy_frames(host)
+    let cur = dh_list_first(head)
+    while cur != head && cur != 0u64 {
+        let rec = dh_frame_load(cur)
+        if rec.job_state == DH_COPY_JOB_ACTIVE { return true }
+        cur = rec.link_next
+    }
+    false
+}
+
+fn dh_screencopy_detach_listener(rec_raw: u64, rec: DesktopCopyFrameRecord) needs {
+    WlServerDirect, std.Unsafe,
+} {
+    if rec.job_listener_added != 0i32 && rec.job_buffer_res != 0u64 {
+        WlServerDirect.list_remove(rec_raw + DH_COPY_FRAME_LISTENER_OFF)
+    }
+}
+
+fn dh_screencopy_read_host_damage(mut rec: DesktopCopyFrameRecord, host: u64) needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    let full = hostfield_get_WmwlHost_copy_damage_full(host).to_u32() != 0u32
+    let count = hostfield_get_WmwlHost_copy_damage_count(host)
+        .to_u32().to_i32()
+    rec.job_damage_full = if full { 1i32 } else { 0i32 }
+    if full || count <= 0i32 {
+        rec.job_damage_count = 0i32
+    } else {
+        let clamped = if count > 32i32 { 32i32 } else { count }
+        let base = hostfield_addr_WmwlHost_copy_damage_rects(host)
+        let i = 0i32
+        while i < clamped && base != 0u64 {
+            rec.job_damage_rects[i.to_u64()] =
+                dh_rect_read(base + i.to_u64() * 16u64)
+            i += 1i32
+        }
+        rec.job_damage_count = if base != 0u64 { clamped } else { 0i32 }
+        if base == 0u64 { rec.job_damage_full = 1i32 }
+    }
+    rec.job_full = rec.job_damage_full
+}
+
+fn dh_screencopy_clear_host_damage(host: u64) needs { HostFieldAccessors } {
+    hostfield_set_WmwlHost_copy_damage_full(host, 0u64)
+    hostfield_set_WmwlHost_copy_damage_count(host, 0u64)
+    hostfield_set_WmwlHost_copy_damage_have_frame(host, 1u64)
+}
+
+fn dh_screencopy_buffer_dst(
+    rec: DesktopCopyFrameRecord,
+) -> (bool, u64, i32) needs { HostFieldAccessors, std.Unsafe } {
+    if rec.job_buffer_alive == 0i32 || rec.job_buffer_record == 0u64 {
+        return (false, 0u64, 0i32)
+    }
+    let b = rec.job_buffer_record
+    if hostfield_get_WmwlBuffer_resource(b) == 0u64 {
+        return (false, 0u64, 0i32)
+    }
+    if hostfield_get_WmwlBuffer_kind(b).to_u32() != 0u32 {
+        return (false, 0u64, 0i32)
+    }
+    let pool = hostfield_get_WmwlBuffer_pool(b)
+    if pool == 0u64 { return (false, 0u64, 0i32) }
+    let data = hostfield_get_WmwlShmPool_data(pool)
+    let pool_size = hostfield_get_WmwlShmPool_size(pool).to_i64()
+    if data == 0u64 { return (false, 0u64, 0i32) }
+    let offset = dh_u64_to_i32(hostfield_get_WmwlBuffer_offset(b))
+    let stride = dh_u64_to_i32(hostfield_get_WmwlBuffer_stride(b))
+    let bw = dh_u64_to_i32(hostfield_get_WmwlBuffer_w(b))
+    let bh = dh_u64_to_i32(hostfield_get_WmwlBuffer_h(b))
+    if bw != rec.w || bh != rec.h || stride != rec.w * 4i32 {
+        return (false, 0u64, 0i32)
+    }
+    if !shm_buffer_fits(pool_size, offset, stride, rec.h) {
+        return (false, 0u64, 0i32)
+    }
+    let dst = data + offset.to_i64().to_u64()
+    (true, dst, stride)
+}
+
+fn dh_screencopy_fail_job(host: u64, rec_raw: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+    DesktopHostSymbols, std.Unsafe,
+} {
+    let rec = dh_frame_load(rec_raw)
+    dh_screencopy_detach_listener(rec_raw, rec)
+    let was_active = rec.job_state == DH_COPY_JOB_ACTIVE
+    rec.job_listener_added = 0i32
+    rec.job_buffer_res = 0u64
+    rec.job_buffer_record = 0u64
+    rec.job_buffer_alive = 0i32
+    rec.job_aborted = 0i32
+    rec.job_state = DH_COPY_JOB_NONE
+    rec.job_phase = DH_COPY_PHASE_PREPARE
+    rec.job_progress = 0i32
+    dh_frame_put(rec_raw, rec)
+    if was_active {
+        dh_screencopy_readd_damage(host, rec)
+    }
+    if rec.resource != 0u64 {
+        wl_event_empty(wire_resource_of(rec.resource),
+            DESKTOP_SCREENCOPY_FRAME_EV_FAILED)
+    }
+}
+
+fn dh_screencopy_finish_job(host: u64, rec_raw: u64, mut rec: DesktopCopyFrameRecord) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+    DesktopHostSymbols, DesktopHostCHost, DesktopCaptureCache, std.Unsafe,
+} {
+    if rec.resource != 0u64 {
+        let res = wire_resource_of(rec.resource)
+        if rec.with_damage != 0i32 {
+            if rec.job_damage_full != 0i32 {
+                wl_event_quad_uint(
+                    res, DESKTOP_SCREENCOPY_FRAME_EV_DAMAGE,
+                    0u32, 0u32, rec.w.to_u32(), rec.h.to_u32(),
+                )
+            } else {
+                let n = if rec.job_damage_count > 32i32 {
+                    32i32
+                } else if rec.job_damage_count < 0i32 {
+                    0i32
+                } else {
+                    rec.job_damage_count
+                }
+                let i = 0i32
+                while i < n {
+                    let r = rec.job_damage_rects[i.to_u64()]
+                    let packed = DesktopCaptureCache.damage_rect(
+                        host, r.x, r.y, r.w, r.h,
+                        rec.x, rec.y, rec.w, rec.h,
+                    )
+                    if packed != 0u64 {
+                        let dx = (packed & 0xFFFFu64).to_u32()
+                        let dy = ((packed >> 16u64) & 0xFFFFu64).to_u32()
+                        let dw = ((packed >> 32u64) & 0xFFFFu64).to_u32()
+                        let dh = ((packed >> 48u64) & 0xFFFFu64).to_u32()
+                        wl_event_quad_uint(
+                            res, DESKTOP_SCREENCOPY_FRAME_EV_DAMAGE,
+                            dx, dy, dw, dh,
+                        )
+                    }
+                    i += 1i32
+                }
+            }
+        }
+        let ns = DesktopHostCHost.now_ns()
+        let sec = ns / 1000000000u64
+        let nsec = ns % 1000000000u64
+        wl_event_triple_uint(
+            res, DESKTOP_SCREENCOPY_FRAME_EV_READY,
+            (sec >> 32u64).to_u32(), (sec & 0xFFFFFFFFu64).to_u32(),
+            nsec.to_u32(),
+        )
+    }
+    dh_screencopy_detach_listener(rec_raw, rec)
+    rec.job_listener_added = 0i32
+    rec.job_buffer_res = 0u64
+    rec.job_buffer_record = 0u64
+    rec.job_buffer_alive = 0i32
+    rec.job_aborted = 0i32
+    rec.job_state = DH_COPY_JOB_NONE
+    rec.job_phase = DH_COPY_PHASE_PREPARE
+    rec.job_progress = 0i32
+    dh_frame_put(rec_raw, rec)
+}
+
+// Execute one bounded capture unit. Returns 1 while the job is active, 0
+// once it has finished or failed.
+fn dh_screencopy_job_unit(host: u64, rec_raw: u64) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+    DesktopHostSymbols, DesktopHostCHost, DesktopCaptureCache, std.Unsafe,
+} {
+    let rec = dh_frame_load(rec_raw)
+    if rec.job_state != DH_COPY_JOB_ACTIVE { return 0i32 }
+    if rec.job_aborted != 0i32 || rec.job_buffer_alive == 0i32 {
+        dh_screencopy_fail_job(host, rec_raw)
+        return 0i32
+    }
+    if rec.job_phase == DH_COPY_PHASE_PREPARE {
+        let cursors = if rec.overlay_cursor != 0i32 {
+            DESKTOP_CURSOR_PASS_ALL
+        } else {
+            DESKTOP_CURSOR_PASS_NONE
+        }
+        let begin = DesktopCaptureCache.begin(host, cursors)
+        if begin == 0i32 {
+            dh_screencopy_fail_job(host, rec_raw)
+            return 0i32
+        }
+        if begin == 1i32 && rec.with_damage != 0i32 {
+            // Cache was cold or changed projection/cursor mode: the visible
+            // pixels may differ beyond the pending scene damage rects.
+            rec.job_damage_full = 1i32
+        }
+        let (cw, ch) = dh_capture_size(host)
+        rec.job_canvas_w = cw
+        rec.job_canvas_h = ch
+        if begin == 1i32 || rec.job_damage_full != 0i32 || rec.job_full != 0i32 {
+            rec.job_full = 1i32
+            rec.job_phase = DH_COPY_PHASE_FULL
+            rec.job_progress = 0i32
+        } else {
+            rec.job_phase = DH_COPY_PHASE_DAMAGE
+            rec.job_progress = 0i32
+        }
+        dh_frame_put(rec_raw, rec)
+        return 1i32
+    }
+    if rec.job_phase == DH_COPY_PHASE_FULL {
+        let (cw, ch) = dh_capture_size(host)
+        if rec.job_canvas_w <= 0i32 || rec.job_canvas_h <= 0i32 {
+            rec.job_canvas_w = cw
+            rec.job_canvas_h = ch
+        }
+        if rec.job_canvas_w <= 0i32 || rec.job_canvas_h <= 0i32 {
+            dh_screencopy_fail_job(host, rec_raw)
+            return 0i32
+        }
+        let band = render_capture_band_height(rec.job_canvas_w)
+        let y = rec.job_progress
+        let mut_bh = if y + band > rec.job_canvas_h {
+            rec.job_canvas_h - y
+        } else {
+            band
+        }
+        if mut_bh <= 0i32 {
+            let _ = DesktopCaptureCache.mark_valid(host)
+            rec.job_phase = DH_COPY_PHASE_READ
+            rec.job_progress = 0i32
+            dh_frame_put(rec_raw, rec)
+            return 1i32
+        }
+        if DesktopCaptureCache.render_band(host, y, mut_bh) == 0i32 {
+            dh_screencopy_fail_job(host, rec_raw)
+            return 0i32
+        }
+        rec.job_progress = y + mut_bh
+        if rec.job_progress >= rec.job_canvas_h {
+            let _ = DesktopCaptureCache.mark_valid(host)
+            rec.job_phase = DH_COPY_PHASE_READ
+            rec.job_progress = 0i32
+        }
+        dh_frame_put(rec_raw, rec)
+        return 1i32
+    }
+    if rec.job_phase == DH_COPY_PHASE_DAMAGE {
+        let n = if rec.job_damage_count > 32i32 {
+            32i32
+        } else if rec.job_damage_count < 0i32 {
+            0i32
+        } else {
+            rec.job_damage_count
+        }
+        if rec.job_progress >= n {
+            rec.job_phase = DH_COPY_PHASE_READ
+            rec.job_progress = 0i32
+            dh_frame_put(rec_raw, rec)
+            return 1i32
+        }
+        let r = rec.job_damage_rects[rec.job_progress.to_u64()]
+        if DesktopCaptureCache.apply_damage(host, r.x, r.y, r.w, r.h) == 0i32 {
+            dh_screencopy_fail_job(host, rec_raw)
+            return 0i32
+        }
+        rec.job_progress += 1i32
+        if rec.job_progress >= n {
+            rec.job_phase = DH_COPY_PHASE_READ
+            rec.job_progress = 0i32
+        }
+        dh_frame_put(rec_raw, rec)
+        return 1i32
+    }
+    if rec.job_phase == DH_COPY_PHASE_READ {
+        if rec.job_progress >= rec.h {
+            rec.job_phase = DH_COPY_PHASE_FINISH
+            dh_frame_put(rec_raw, rec)
+            return 1i32
+        }
+        let (ok, dst, stride) = dh_screencopy_buffer_dst(rec)
+        if !ok {
+            dh_screencopy_fail_job(host, rec_raw)
+            return 0i32
+        }
+        let max_rows = render_capture_chunk_rows(
+            rec.w, rec.h, DH_COPY_READ_CHUNK_BYTES,
+        )
+        let remaining = rec.h - rec.job_progress
+        let rows = if max_rows <= 0i32 || max_rows > remaining {
+            remaining
+        } else {
+            max_rows
+        }
+        if rows <= 0i32 {
+            dh_screencopy_fail_job(host, rec_raw)
+            return 0i32
+        }
+        if DesktopCaptureCache.read_rows(
+            host, rec.x, rec.y, rec.w, rec.job_progress, rows, dst, stride,
+        ) == 0i32 {
+            dh_screencopy_fail_job(host, rec_raw)
+            return 0i32
+        }
+        rec.job_progress += rows
+        if rec.job_progress >= rec.h {
+            rec.job_phase = DH_COPY_PHASE_FINISH
+        }
+        dh_frame_put(rec_raw, rec)
+        return 1i32
+    }
+    if rec.job_phase == DH_COPY_PHASE_FINISH {
+        dh_screencopy_finish_job(host, rec_raw, mut rec)
+        return 0i32
+    }
+    dh_screencopy_fail_job(host, rec_raw)
+    0i32
+}
+
+@c_fn("wmwl_desktop_screencopy_pump_cb")
+pub fn desktop_screencopy_pump_cb(fd: i32, _mask: u32, data: u64) -> i32 {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopHostSymbols, DesktopHostCHost, DesktopCaptureCache,
+        std.Unsafe,
+    } {
+        let _ = fd
+        let host = data
+        if host == 0u64 { return 0i32 }
+        let start = DesktopHostCHost.now_ns()
+        let mut_units = 0i32
+        let mut_found = true
+        while mut_units < DH_COPY_MAX_UNITS && mut_found {
+            let elapsed = DesktopHostCHost.now_ns() - start
+            if mut_units > 0i32 && elapsed >= DH_COPY_BUDGET_NS { break }
+            mut_found = false
+            let head = hostfield_addr_WmwlHost_copy_frames(host)
+            let cur = dh_list_first(head)
+            while cur != head && cur != 0u64 {
+                let rec = dh_frame_load(cur)
+                let next = rec.link_next
+                if rec.job_state == DH_COPY_JOB_ACTIVE {
+                    mut_found = true
+                    let _ = dh_screencopy_job_unit(host, cur)
+                    break
+                }
+                cur = next
+            }
+            if mut_found { mut_units += 1i32 }
+        }
+        if !dh_screencopy_has_active(host) {
+            let raw = dh_state_raw()
+            if raw != 0u64 {
+                let st = dh_state_at(raw)
+                if st.copy_pipe_signaled != 0i32 {
+                    if st.copy_pipe_rd >= 0i32 {
+                        let drain: [u8; 1] = [0u8; 1]
+                        let _ = WlServerDirect.fd_read(st.copy_pipe_rd, mut drain)
+                    }
+                    st.copy_pipe_signaled = 0i32
+                    dh_state_put(raw, st)
+                }
+            }
+        }
+        0i32
+    }
+}
+
+// Poll waiting copy_with_damage frames after events/commits/flushes. If
+// damage accumulated, hand the same damage snapshot to every waiter and wake
+// the capture pump. Does not clear damage while no frame is waiting.
+pub fn desktop_screencopy_poll(host: u64) needs {
+    WlServerDirect, BloodGlobals, HostFieldAccessors, std.Unsafe,
+} {
+    if host == 0u64 { return }
+    let raw = dh_state_raw()
+    if raw == 0u64 { return }
+    let st = dh_state_at(raw)
+    if st.host != host { return }
+    let full = hostfield_get_WmwlHost_copy_damage_full(host).to_u32() != 0u32
+    let count = hostfield_get_WmwlHost_copy_damage_count(host)
+        .to_u32().to_i32()
+    if !full && count <= 0i32 { return }
+    let head = hostfield_addr_WmwlHost_copy_frames(host)
+    let cur = dh_list_first(head)
+    let mut_woke = false
+    while cur != head && cur != 0u64 {
+        let rec = dh_frame_load(cur)
+        let next = rec.link_next
+        if rec.job_state == DH_COPY_JOB_WAITING &&
+            rec.job_aborted == 0i32 && rec.job_buffer_alive != 0i32 {
+            dh_screencopy_read_host_damage(mut rec, host)
+            rec.job_state = DH_COPY_JOB_ACTIVE
+            rec.job_phase = DH_COPY_PHASE_PREPARE
+            rec.job_progress = 0i32
+            dh_frame_put(cur, rec)
+            mut_woke = true
+        }
+        cur = next
+    }
+    if mut_woke {
+        dh_screencopy_clear_host_damage(host)
+        dh_screencopy_signal(host)
+    }
+}
+
+fn dh_screencopy_bind_buffer(
+    rec_raw: u64, buffer: u64, buffer_raw: u64,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+    DesktopHostSymbols, std.Unsafe,
+} {
+    let rec = dh_frame_load(rec_raw)
+    if rec.job_listener_added != 0i32 && rec.job_buffer_res != 0u64 {
+        WlServerDirect.list_remove(rec_raw + DH_COPY_FRAME_LISTENER_OFF)
+    }
+    rec.listener_prev = 0u64
+    rec.listener_next = 0u64
+    rec.listener_notify = DesktopHostSymbols.screencopy_buffer_destroyed()
+    rec.job_listener_added = 0i32
+    rec.job_buffer_res = 0u64
+    rec.job_buffer_record = 0u64
+    rec.job_buffer_alive = 0i32
+    rec.job_aborted = 0i32
+    if buffer != 0u64 && buffer_raw != 0u64 {
+        rec.job_buffer_record = buffer
+        rec.job_buffer_alive = 1i32
+        rec.job_buffer_res = buffer_raw
+        rec.job_listener_added = 1i32
+        dh_frame_put(rec_raw, rec)
+        WlServerDirect.resource_add_destroy_listener(
+            buffer_raw, rec_raw + DH_COPY_FRAME_LISTENER_OFF,
+        )
+    } else {
+        dh_frame_put(rec_raw, rec)
+    }
+}
+
 fn dh_screencopy_copy_common(
     res: WireResource, buffer_raw: u64, with_damage: bool,
 ) needs {
     WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
-    DesktopHostCHost, std.Unsafe,
+    DesktopHostCHost, DesktopHostSymbols, DesktopCaptureCache,
+    std.Unsafe,
 } {
     let rec_raw = WlServerDirect.resource_get_user_data(res)
     if rec_raw == 0u64 { return }
@@ -100,63 +675,46 @@ fn dh_screencopy_copy_common(
         wl_event_empty(res, DESKTOP_SCREENCOPY_FRAME_EV_FAILED)
         return
     }
-    let len = frame.w.to_u64() * frame.h.to_u64() * 4u64
-    let rgba_raw = match wl_alloc_zeroed<u8>(len) {
-        .None => 0u64,
-        .Some(p) => p.raw(),
-    }
-    if rgba_raw == 0u64 {
-        wl_event_empty(res, DESKTOP_SCREENCOPY_FRAME_EV_FAILED)
-        return
-    }
-    let cursors = if frame.overlay_cursor != 0i32 {
-        DESKTOP_CURSOR_PASS_ALL
-    } else {
-        DESKTOP_CURSOR_PASS_NONE
-    }
-    if DesktopHostCHost.capture_scene_with_cursor(
-        host, frame.x, frame.y, frame.w, frame.h, rgba_raw, cursors,
-    ) == 0i32 {
-        dh_free(rgba_raw)
-        wl_event_empty(res, DESKTOP_SCREENCOPY_FRAME_EV_FAILED)
-        return
-    }
-    let dst_base = if has_pool {
-        pool_data + offset.to_i64().to_u64()
+    let buf_res_identity = if buffer_raw != 0u64 {
+        wire_resource_identity(wire_resource_of(buffer_raw))
     } else {
         0u64
     }
-    let row: i32 = 0i32
-    while row < frame.h {
-        let src_row = rgba_raw + row.to_u64() * frame.w.to_u64() * 4u64
-        let dst_row = dst_base + row.to_u64() * stride.to_u64()
-        let col: i32 = 0i32
-        while col < frame.w {
-            let s = src_row + col.to_u64() * 4u64
-            let d = dst_row + col.to_u64() * 4u64
-            dh_write_byte(d + 0u64, dh_read_byte(s + 2u64))
-            dh_write_byte(d + 1u64, dh_read_byte(s + 1u64))
-            dh_write_byte(d + 2u64, dh_read_byte(s + 0u64))
-            dh_write_byte(d + 3u64, dh_read_byte(s + 3u64))
-            col += 1i32
-        }
-        row += 1i32
-    }
-    dh_free(rgba_raw)
-    let ns = DesktopHostCHost.now_ns()
-    let sec = ns / 1000000000u64
-    let nsec = ns % 1000000000u64
-    if with_damage {
-        wl_event_quad_uint(
-            res, DESKTOP_SCREENCOPY_FRAME_EV_DAMAGE,
-            0u32, 0u32, frame.w.to_u32(), frame.h.to_u32(),
-        )
-    }
-    wl_event_triple_uint(
-        res, DESKTOP_SCREENCOPY_FRAME_EV_READY,
-        (sec >> 32u64).to_u32(), (sec & 0xFFFFFFFFu64).to_u32(),
-        nsec.to_u32(),
+    dh_screencopy_bind_buffer(rec_raw, buffer, buf_res_identity)
+    frame = dh_frame_load(rec_raw)
+    frame.with_damage = if with_damage { 1i32 } else { 0i32 }
+    let have_frame =
+        hostfield_get_WmwlHost_copy_damage_have_frame(host).to_u32() != 0u32
+    let damage_full =
+        hostfield_get_WmwlHost_copy_damage_full(host).to_u32() != 0u32
+    let damage_count = hostfield_get_WmwlHost_copy_damage_count(host)
+        .to_u32().to_i32()
+    let plan = screencopy_capture_plan(
+        with_damage, have_frame, damage_full, damage_count,
     )
+    if (plan & SCREENCOPY_CAPTURE_ACT_WAIT_DAMAGE) != 0u32 {
+        frame.job_state = DH_COPY_JOB_WAITING
+        frame.job_phase = DH_COPY_PHASE_PREPARE
+        frame.job_progress = 0i32
+        frame.job_aborted = 0i32
+        dh_frame_put(rec_raw, frame)
+        return
+    }
+    if with_damage && !have_frame {
+        hostfield_set_WmwlHost_copy_damage_full(host, 1u64)
+        hostfield_set_WmwlHost_copy_damage_count(host, 0u64)
+    }
+    dh_screencopy_read_host_damage(mut frame, host)
+    dh_screencopy_clear_host_damage(host)
+    let (cw, ch) = dh_capture_size(host)
+    frame.job_canvas_w = cw
+    frame.job_canvas_h = ch
+    frame.job_state = DH_COPY_JOB_ACTIVE
+    frame.job_phase = DH_COPY_PHASE_PREPARE
+    frame.job_progress = 0i32
+    frame.job_aborted = 0i32
+    dh_frame_put(rec_raw, frame)
+    dh_screencopy_signal(host)
 }
 
 @c_fn("wmwl_desktop_screencopy_copy")
@@ -165,7 +723,8 @@ pub fn desktop_screencopy_copy(
 ) {
     provide {
         WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
-        DesktopHostCHost, std.Unsafe,
+        DesktopHostCHost, DesktopHostSymbols, DesktopCaptureCache,
+        std.Unsafe,
     } {
         dh_screencopy_copy_common(res, buffer, false)
     }
@@ -177,7 +736,8 @@ pub fn desktop_screencopy_copy_with_damage(
 ) {
     provide {
         WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
-        DesktopHostCHost, std.Unsafe,
+        DesktopHostCHost, DesktopHostSymbols, DesktopCaptureCache,
+        std.Unsafe,
     } {
         dh_screencopy_copy_common(res, buffer, true)
     }
@@ -226,9 +786,13 @@ fn dh_screencopy_start(
                 WlServerDirect.client_post_no_memory(client)
                 return
             }
+            let zero_rect = WmwlRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
             let rec = DesktopCopyFrameRecord {
                 link_prev: 0u64,
                 link_next: 0u64,
+                listener_prev: 0u64,
+                listener_next: 0u64,
+                listener_notify: std.ffi.CFn.null(),
                 resource: raw,
                 x: plan.x,
                 y: plan.y,
@@ -237,6 +801,20 @@ fn dh_screencopy_start(
                 state: ScreencopyFrameState.empty(),
                 with_damage: 0i32,
                 overlay_cursor: if plan.overlay_cursor != 0u32 { 1i32 } else { 0i32 },
+                job_state: DH_COPY_JOB_NONE,
+                job_phase: DH_COPY_PHASE_PREPARE,
+                job_progress: 0i32,
+                job_full: 0i32,
+                job_damage_full: 0i32,
+                job_damage_count: 0i32,
+                job_buffer_record: 0u64,
+                job_buffer_res: 0u64,
+                job_listener_added: 0i32,
+                job_buffer_alive: 0i32,
+                job_aborted: 0i32,
+                job_canvas_w: 0i32,
+                job_canvas_h: 0i32,
+                job_damage_rects: [zero_rect; 32],
             }
             dh_frame_put(rec_raw, rec)
             WlServerDirect.list_insert(

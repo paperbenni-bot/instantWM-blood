@@ -1752,6 +1752,16 @@ struct WmwlHost {
     int frame_damage_full;
     int frame_damage_count;
     WmwlRect frame_damage_rects[32];
+    /* Accumulated screencopy damage since the last copied frame, in root
+     * logical scene coordinates. Kept separate from frame_damage so present
+     * completion never discards damage a waiting copy_with_damage frame needs.
+     * copy_damage_have_frame is 0 before the first copied frame (whose damage
+     * covers the whole requested frame). */
+    int copy_damage_full;
+    int copy_damage_count;
+    int copy_damage_have_frame;
+    int copy_damage_pad;
+    WmwlRect copy_damage_rects[32];
     /* Set while a surface with an unsignalled explicit-sync acquire point was
      * skipped: the frame is re-queued instead of cleared. */
     int sync_blocked;
@@ -2887,6 +2897,7 @@ int32_t wmwl_test_session_lock(uint64_t handle);
 int32_t wmwl_test_spawn_client(uint64_t handle);
 int32_t wmwl_test_extra_globals(uint64_t handle);
 int32_t wmwl_test_screencopy(uint64_t handle);
+int32_t wmwl_test_screencopy_damage(uint64_t handle);
 int32_t wmwl_test_axis_forward(uint64_t handle);
 int32_t wmwl_test_axis_vptr(uint64_t handle);
 int32_t wmwl_test_axis_wheel_buttons(uint64_t handle);

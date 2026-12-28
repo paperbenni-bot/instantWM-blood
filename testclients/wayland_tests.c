@@ -2119,6 +2119,293 @@ out:
     return rc;
 }
 
+
+/* --- screencopy damage and event-loop yielding regression ---------------- */
+
+#define TC_SC_MAX_DAMAGE 8
+typedef struct TScFrame {
+    TClient *client;
+    struct wl_proxy *proxy;
+    struct wl_buffer *buffer;
+    uint8_t *data;
+    uint32_t format, w, h, stride;
+    int have_buffer, buffer_done, ready, failed;
+    int damage_count;
+    uint32_t damage[TC_SC_MAX_DAMAGE][4];
+} TScFrame;
+
+static void tc_sc_buffer(void *data, struct wl_proxy *p, uint32_t format,
+                         uint32_t w, uint32_t h, uint32_t stride) {
+    (void)p;
+    TScFrame *f = data;
+    f->format = format; f->w = w; f->h = h; f->stride = stride;
+    f->buffer = tc_shm_buffer(f->client, (int32_t)w, (int32_t)h, &f->data);
+    f->have_buffer = f->buffer != NULL;
+}
+static void tc_sc_flags(void *data, struct wl_proxy *p, uint32_t flags) {
+    (void)data; (void)p; (void)flags;
+}
+static void tc_sc_ready(void *data, struct wl_proxy *p, uint32_t hi,
+                        uint32_t lo, uint32_t nsec) {
+    (void)p; (void)hi; (void)lo; (void)nsec;
+    ((TScFrame *)data)->ready = 1;
+}
+static void tc_sc_failed(void *data, struct wl_proxy *p) {
+    (void)p;
+    ((TScFrame *)data)->failed = 1;
+}
+static void tc_sc_damage(void *data, struct wl_proxy *p, uint32_t x,
+                         uint32_t y, uint32_t w, uint32_t h) {
+    (void)p;
+    TScFrame *f = data;
+    if (f->damage_count < TC_SC_MAX_DAMAGE) {
+        f->damage[f->damage_count][0] = x;
+        f->damage[f->damage_count][1] = y;
+        f->damage[f->damage_count][2] = w;
+        f->damage[f->damage_count][3] = h;
+    }
+    f->damage_count++;
+}
+static void tc_sc_dmabuf(void *data, struct wl_proxy *p, uint32_t format,
+                         uint32_t plane) {
+    (void)data; (void)p; (void)format; (void)plane;
+}
+static void tc_sc_buffer_done(void *data, struct wl_proxy *p) {
+    (void)p;
+    ((TScFrame *)data)->buffer_done = 1;
+}
+static const struct {
+    void (*buffer)(void *, struct wl_proxy *, uint32_t, uint32_t, uint32_t, uint32_t);
+    void (*flags)(void *, struct wl_proxy *, uint32_t);
+    void (*ready)(void *, struct wl_proxy *, uint32_t, uint32_t, uint32_t);
+    void (*failed)(void *, struct wl_proxy *);
+    void (*damage)(void *, struct wl_proxy *, uint32_t, uint32_t, uint32_t, uint32_t);
+    void (*linux_dmabuf)(void *, struct wl_proxy *, uint32_t, uint32_t);
+    void (*buffer_done)(void *, struct wl_proxy *);
+} tc_sc_frame_listener = {
+    tc_sc_buffer, tc_sc_flags, tc_sc_ready, tc_sc_failed,
+    tc_sc_damage, tc_sc_dmabuf, tc_sc_buffer_done,
+};
+
+static int tc_sc_pump_until_done_rounds(TClient *c, TScFrame *f,
+                                        int max_rounds, int *rounds_out) {
+    int n = 0;
+    while (n < max_rounds && !f->ready && !f->failed) {
+        if (!tc_pump(c, 1)) break;
+        n++;
+    }
+    if (rounds_out != NULL) *rounds_out = n;
+    return f->ready || f->failed;
+}
+
+static int tc_sc_pump_until_done(TClient *c, TScFrame *f, int max_rounds) {
+    return tc_sc_pump_until_done_rounds(c, f, max_rounds, NULL);
+}
+
+static void tc_sc_destroy_frame(TScFrame *f) {
+    if (f->proxy != NULL) {
+        wl_proxy_marshal_flags(f->proxy, 1 /* destroy */, NULL,
+                               wl_proxy_get_version(f->proxy),
+                               WL_MARSHAL_FLAG_DESTROY);
+        f->proxy = NULL;
+    }
+    if (f->data != NULL) {
+        munmap(f->data, (size_t)f->stride * (size_t)f->h);
+        f->data = NULL;
+    }
+    if (f->buffer != NULL) {
+        wl_buffer_destroy(f->buffer);
+        f->buffer = NULL;
+    }
+}
+
+static int tc_sc_start_frame(TClient *c, TScFrame *f) {
+    memset(f, 0, sizeof *f);
+    f->client = c;
+    f->proxy = wl_proxy_marshal_flags(
+        c->screencopy, 1 /* capture_output_region */,
+        &zwlr_screencopy_frame_v1_interface,
+        wl_proxy_get_version(c->screencopy), 0,
+        NULL, 0, c->output, 0, 0, 0, 0);
+    if (f->proxy == NULL) return 0;
+    wl_proxy_add_listener(f->proxy, (void (**)(void))&tc_sc_frame_listener, f);
+    if (!tc_pump(c, 4) || !f->have_buffer || !f->buffer_done) return 0;
+    wl_proxy_marshal_flags(f->proxy, 2 /* copy_with_damage */, NULL,
+                           wl_proxy_get_version(f->proxy), 0, f->buffer);
+    return 1;
+}
+
+int32_t wmwl_test_screencopy_damage(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    int32_t rc = 0;
+    TLayer layer;
+    memset(&layer, 0, sizeof layer);
+    int stage = 0;
+    struct wl_buffer *layer_buf = NULL;
+    uint8_t *layer_data = NULL;
+    TScFrame fr;
+    memset(&fr, 0, sizeof fr);
+    if (c == NULL) return 0;
+    if (c->screencopy == NULL || c->output == NULL || c->compositor == NULL ||
+        c->shm == NULL || c->layer_shell == NULL) goto out;
+
+    /* A 200x100 top-left overlay layer with a uniform red buffer. */
+    struct wl_surface *surf = wl_compositor_create_surface(c->compositor);
+    if (surf == NULL) goto out;
+    struct wl_proxy *ls = wl_proxy_marshal_flags(
+        c->layer_shell, LAYER_GET_SURFACE, &zwlr_layer_surface_v1_interface,
+        wl_proxy_get_version(c->layer_shell), 0, NULL, surf, c->output,
+        3u /* overlay */, "sc-damage");
+    if (ls == NULL) goto out;
+    wl_proxy_add_listener(ls, (void (**)(void))&tc_layer_listener, &layer);
+    layer.proxy = ls;
+    layer.surface = surf;
+    wl_proxy_marshal_flags(ls, LAYER_SET_ANCHOR, NULL,
+                           wl_proxy_get_version(ls), 0, 1u | 4u);
+    wl_proxy_marshal_flags(ls, LAYER_SET_EXCLUSIVE, NULL,
+                           wl_proxy_get_version(ls), 0, 0);
+    wl_proxy_marshal_flags(ls, LAYER_SET_SIZE, NULL,
+                           wl_proxy_get_version(ls), 0, 200u, 100u);
+    wl_proxy_marshal_flags(ls, LAYER_SET_KEYBOARD, NULL,
+                           wl_proxy_get_version(ls), 0, 0u);
+    wl_surface_commit(surf);
+    if (!tc_pump(c, 6) || !layer.configured) goto out;
+    layer_buf = tc_shm_buffer(c, 200, 100, &layer_data);
+    if (layer_buf == NULL || layer_data == NULL) goto out;
+    uint32_t red = 0xFFFF0000u;
+    for (int i = 0; i < 200 * 100; i++)
+        memcpy(layer_data + (size_t)i * 4u, &red, 4u);
+    wl_surface_attach(surf, layer_buf, 0, 0);
+    wl_surface_damage(surf, 0, 0, 200, 100);
+    wl_surface_commit(surf);
+    if (!tc_pump(c, 8)) goto out;
+    /* Clear the initial map's full-damage flag so repeated-capture checks
+     * observe only what the capture path itself changes. */
+    h->frame_damage_full = 0;
+    h->frame_damage_count = 0;
+
+    stage = 1;
+    /* First copy_with_damage reports damage covering the whole frame. It is
+     * time-sliced across event-loop turns instead of blocking one dispatch. */
+    int first_rounds = 0;
+    if (!tc_sc_start_frame(c, &fr)) goto out;
+    if (!tc_sc_pump_until_done_rounds(c, &fr, 600, &first_rounds) ||
+        fr.failed || !fr.ready) goto out;
+    if (first_rounds <= 1) goto out;
+    if (fr.damage_count != 1 || fr.damage[0][0] != 0u ||
+        fr.damage[0][1] != 0u || fr.damage[0][2] != (uint32_t)h->width ||
+        fr.damage[0][3] != (uint32_t)h->height) goto out;
+    tc_sc_destroy_frame(&fr);
+
+    stage = 2;
+    /* A waiting copy_with_damage must stay pending until a commit damages
+     * the scene, then report only the changed rectangle (not full output). */
+    if (!tc_sc_start_frame(c, &fr)) goto out;
+    if (!tc_pump(c, 12) || fr.ready || fr.failed) goto out;
+    uint32_t green = 0xFF00FF00u;
+    for (int y = 20; y < 33; y++) {
+        for (int x = 10; x < 22; x++) {
+            memcpy(layer_data + ((size_t)y * 200u + (size_t)x) * 4u,
+                   &green, 4u);
+        }
+    }
+    wl_surface_attach(surf, layer_buf, 0, 0);
+    wl_surface_damage(surf, 10, 20, 12, 13);
+    wl_surface_commit(surf);
+    if (!tc_sc_pump_until_done(c, &fr, 300) || fr.failed || !fr.ready) goto out;
+    if (fr.damage_count != 1 || fr.damage[0][0] != 10u ||
+        fr.damage[0][1] != 20u || fr.damage[0][2] != 12u ||
+        fr.damage[0][3] != 13u) goto out;
+    if (fr.data == NULL) goto out;
+    {
+        size_t inside = (25u * (size_t)fr.stride) + 15u * 4u;
+        size_t outside = (25u * (size_t)fr.stride) + 150u * 4u;
+        int iok = fr.data[inside + 1] > 200u && fr.data[inside + 2] < 60u;
+        int ook = fr.data[outside + 2] > 200u && fr.data[outside + 1] < 60u;
+        if (!iok || !ook) goto out;
+    }
+    tc_sc_destroy_frame(&fr);
+
+    stage = 3;
+    /* Repeated captures do not advertise full damage or mutate host frame
+     * damage into a full invalidation. */
+    if (!tc_sc_start_frame(c, &fr)) goto out;
+    if (!tc_pump(c, 12) || fr.ready || fr.failed) goto out;
+    if (h->frame_damage_full != 0 || h->copy_damage_full != 0) goto out;
+    uint32_t blue = 0xFF0000FFu;
+    for (int y = 40; y < 47; y++) {
+        for (int x = 50; x < 58; x++) {
+            memcpy(layer_data + ((size_t)y * 200u + (size_t)x) * 4u,
+                   &blue, 4u);
+        }
+    }
+    wl_surface_attach(surf, layer_buf, 0, 0);
+    wl_surface_damage(surf, 50, 40, 8, 7);
+    wl_surface_commit(surf);
+    if (!tc_sc_pump_until_done(c, &fr, 300) || fr.failed || !fr.ready) goto out;
+    if (fr.damage_count != 1 || fr.damage[0][0] != 50u ||
+        fr.damage[0][1] != 40u || fr.damage[0][2] != 8u ||
+        fr.damage[0][3] != 7u) goto out;
+    if (h->frame_damage_full != 0 || h->copy_damage_full != 0) goto out;
+    tc_sc_destroy_frame(&fr);
+
+    stage = 4;
+    /* Copy work is deferred out of the copy request dispatch: one event-loop
+     * pump after sending the request must not synchronously finish it (and
+     * other event-loop sources get a turn before ready). */
+    {
+        memset(&fr, 0, sizeof fr);
+        fr.client = c;
+        fr.proxy = wl_proxy_marshal_flags(
+            c->screencopy, 1, &zwlr_screencopy_frame_v1_interface,
+            wl_proxy_get_version(c->screencopy), 0,
+            NULL, 0, c->output, 0, 0, 0, 0);
+        if (fr.proxy == NULL) goto out;
+        wl_proxy_add_listener(fr.proxy, (void (**)(void))&tc_sc_frame_listener, &fr);
+        if (!tc_pump(c, 4) || !fr.have_buffer || !fr.buffer_done) goto out;
+        /* The previous damage was still pending before this request; trigger
+         * another small commit so the copy has work to do. */
+        uint32_t yellow = 0xFFFFFF00u;
+        for (int y = 60; y < 63; y++)
+            for (int x = 60; x < 65; x++)
+                memcpy(layer_data + ((size_t)y * 200u + (size_t)x) * 4u,
+                       &yellow, 4u);
+        wl_surface_attach(surf, layer_buf, 0, 0);
+        wl_surface_damage(surf, 60, 60, 5, 3);
+        wl_surface_commit(surf);
+        if (!tc_pump(c, 2)) goto out;
+        wl_display_flush(c->display);
+        wl_proxy_marshal_flags(fr.proxy, 2, NULL,
+                               wl_proxy_get_version(fr.proxy), 0, fr.buffer);
+        /* Dispatch only the client request; capture must run on later pump
+         * turns via the event-loop source, not synchronously here. */
+        wl_display_flush(c->display);
+        host_pump_events(h);
+        wl_display_dispatch_pending(c->display);
+        if (fr.ready || fr.failed) goto out;
+        if (!tc_sc_pump_until_done(c, &fr, 300) || fr.failed || !fr.ready) goto out;
+        if (fr.damage_count != 1 || fr.damage[0][0] != 60u ||
+            fr.damage[0][1] != 60u || fr.damage[0][2] != 5u ||
+            fr.damage[0][3] != 3u) goto out;
+        tc_sc_destroy_frame(&fr);
+    }
+    rc = 1;
+out:
+    if (rc != 1) fprintf(stderr, "instantwm[test]: screencopy damage fail stage %d\n", stage);
+    tc_sc_destroy_frame(&fr);
+    if (layer_buf != NULL) wl_buffer_destroy(layer_buf);
+    if (layer.proxy != NULL)
+        wl_proxy_marshal_flags(layer.proxy, LAYER_DESTROY, NULL,
+                               wl_proxy_get_version(layer.proxy),
+                               WL_MARSHAL_FLAG_DESTROY);
+    if (surf != NULL) wl_surface_destroy(surf);
+    if (layer_data != NULL) munmap(layer_data, (size_t)200u * 100u * 4u);
+    tc_close(c);
+    return rc;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Registry helper for the newer protocol tests                               */
 /* ------------------------------------------------------------------------- */

@@ -132,6 +132,11 @@ pub struct DesktopHostState {
     pub screencopy_frame_impl: u64,
     pub ready: u32,
     pub pad: u32,
+    pub copy_pipe_rd: i32,
+    pub copy_pipe_wr: i32,
+    pub copy_pipe_signaled: i32,
+    pub copy_pipe_pad: i32,
+    pub copy_source: u64,
 }
 
 // wl_list link at offset 0, then the legacy controller fields.
@@ -162,10 +167,29 @@ pub struct DesktopIdleNotificationRecord {
     pub state: IdleState,
 }
 
+// Screencopy job phases (bounded per event-loop slice in screencopy_host).
+const DH_COPY_JOB_NONE: i32 = 0i32
+const DH_COPY_JOB_WAITING: i32 = 1i32
+const DH_COPY_JOB_ACTIVE: i32 = 2i32
+
+const DH_COPY_PHASE_PREPARE: i32 = 0i32
+const DH_COPY_PHASE_FULL: i32 = 1i32
+const DH_COPY_PHASE_DAMAGE: i32 = 2i32
+const DH_COPY_PHASE_READ: i32 = 3i32
+const DH_COPY_PHASE_FINISH: i32 = 4i32
+const DH_COPY_PHASE_FAIL: i32 = 5i32
+
+// The wl_listener at listener_prev/listener_next/listener_notify starts at
+// offset 16 after the host->copy_frames link at offset 0.
+const DH_COPY_FRAME_LISTENER_OFF: u64 = 16u64;
+
 @repr(C) @derive(std.Copy)
 pub struct DesktopCopyFrameRecord {
     pub link_prev: u64,
     pub link_next: u64,
+    pub listener_prev: u64,
+    pub listener_next: u64,
+    pub listener_notify: std.ffi.CFn<fn(u64, u64)>,
     pub resource: u64,
     pub x: i32,
     pub y: i32,
@@ -174,6 +198,20 @@ pub struct DesktopCopyFrameRecord {
     pub state: ScreencopyFrameState,
     pub with_damage: i32,
     pub overlay_cursor: i32,
+    pub job_state: i32,
+    pub job_phase: i32,
+    pub job_progress: i32,
+    pub job_full: i32,
+    pub job_damage_full: i32,
+    pub job_damage_count: i32,
+    pub job_buffer_record: u64,
+    pub job_buffer_res: u64,
+    pub job_listener_added: i32,
+    pub job_buffer_alive: i32,
+    pub job_aborted: i32,
+    pub job_canvas_w: i32,
+    pub job_canvas_h: i32,
+    pub job_damage_rects: [WmwlRect; 32],
 }
 
 // --- Static dispatch tables (CFn structs allocated through WlHeap) ---------
@@ -310,6 +348,10 @@ extern service DesktopHostSymbols {
     fn screencopy_copy_with_damage() -> std.ffi.CFn<fn(WireClient, WireResource, u64)>
     @c_symbol("wmwl_desktop_screencopy_frame_destroyed")
     fn screencopy_frame_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_desktop_screencopy_buffer_destroyed")
+    fn screencopy_buffer_destroyed() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("wmwl_desktop_screencopy_pump_cb")
+    fn screencopy_pump_cb() -> std.ffi.CFn<fn(i32, u32, u64) -> i32>
 }
 
 extern service DesktopHostCHost {
@@ -328,6 +370,22 @@ extern service DesktopHostCHost {
     fn capture_scene_with_cursor(
         host: u64, x: i32, y: i32, w: i32, ht: i32, out: u64, cursors: i32,
     ) -> i32 = "capture_scene_with_cursor"
+}
+
+extern service DesktopCaptureCache {
+    fn begin(host: u64, cursors: i32) -> i32 = "wmwl_capture_cache_begin"
+    fn mark_valid(host: u64) -> i32 = "wmwl_capture_cache_mark_valid"
+    fn render_band(host: u64, y: i32, ht: i32) -> i32 = "wmwl_capture_cache_render_band"
+    fn apply_damage(host: u64, x: i32, y: i32, w: i32, ht: i32) -> i32 =
+        "wmwl_capture_cache_apply_damage"
+    fn read_rows(
+        host: u64, fx: i32, fy: i32, fw: i32,
+        start_row: i32, rows: i32, dst: u64, stride: i32,
+    ) -> i32 = "wmwl_capture_cache_read_rows"
+    fn damage_rect(
+        host: u64, dx: i32, dy: i32, dw: i32, dh: i32,
+        fx: i32, fy: i32, fw: i32, fh: i32,
+    ) -> u64 = "wmwl_capture_cache_damage_rect"
 }
 
 extern service DesktopHostCompatGlobals {
@@ -358,6 +416,16 @@ fn dh_read_u64(addr: u64) -> u64 needs { std.Unsafe } {
 fn dh_write_u64(addr: u64, value: u64) needs { std.Unsafe } {
     if addr == 0u64 { return }
     std.ffi.MutPtr.from_raw<u64>(addr).write(value)
+}
+
+fn dh_rect_read(addr: u64) -> WmwlRect needs { std.Unsafe } {
+    if addr == 0u64 { return WmwlRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 } }
+    std.ffi.Ptr.from_raw<WmwlRect>(addr).read_at(0u64)
+}
+
+fn dh_rect_write(addr: u64, value: WmwlRect) needs { std.Unsafe } {
+    if addr == 0u64 { return }
+    std.ffi.MutPtr.from_raw<WmwlRect>(addr).write_at(0u64, value)
 }
 
 fn dh_read_byte(addr: u64) -> u8 needs { std.Unsafe } {
@@ -707,6 +775,16 @@ fn dh_teardown_internal() needs {
     if raw == 0u64 { return }
     let state = dh_state_at(raw)
     let host = state.host
+    if host != 0u64 && state.copy_source != 0u64 &&
+        hostfield_get_WmwlHost_display(host) == state.display {
+        let _ = WlServerDirect.event_source_remove(state.copy_source)
+    }
+    if state.copy_pipe_rd >= 0i32 {
+        let _ = WlServerDirect.fd_close(state.copy_pipe_rd)
+    }
+    if state.copy_pipe_wr >= 0i32 {
+        let _ = WlServerDirect.fd_close(state.copy_pipe_wr)
+    }
     if state.layer_pending_head != 0u64 {
         dh_free_list_records(state.layer_pending_head)
         dh_free(state.layer_pending_head)
@@ -833,10 +911,31 @@ pub fn desktop_host_register(host: u64) {
                 screencopy_manager_impl: copy_mgr_impl,
                 screencopy_frame_impl: copy_frame_impl,
                 ready: 0u32, pad: 0u32,
+                copy_pipe_rd: -1i32, copy_pipe_wr: -1i32,
+                copy_pipe_signaled: 0i32, copy_pipe_pad: 0i32,
+                copy_source: 0u64,
             }
             dh_clear_partial(partial)
             dh_free(state_ptr.raw())
             return
+        }
+        let mut_copy_rd = -1i32
+        let mut_copy_wr = -1i32
+        let mut_copy_source = 0u64
+        let pipe_fds: [i32; 2] = [0i32, 0i32]
+        if WlServerDirect.pipe2(mut pipe_fds, 0i32) == 0i32 {
+            let src = WlServerDirect.event_loop_add_fd(
+                event_loop, pipe_fds[0u64], 1u32,
+                DesktopHostSymbols.screencopy_pump_cb().raw(), host,
+            )
+            if src != 0u64 {
+                mut_copy_rd = pipe_fds[0u64]
+                mut_copy_wr = pipe_fds[1u64]
+                mut_copy_source = src
+            } else {
+                let _ = WlServerDirect.fd_close(pipe_fds[0u64])
+                let _ = WlServerDirect.fd_close(pipe_fds[1u64])
+            }
         }
         let release = DesktopHostSymbols.release()
         std.ffi.MutPtr.from_raw<DesktopLayerShellImpl>(shell_impl).write(
@@ -928,6 +1027,11 @@ pub fn desktop_host_register(host: u64) {
             screencopy_frame_impl: copy_frame_impl,
             ready: 1u32,
             pad: 0u32,
+            copy_pipe_rd: mut_copy_rd,
+            copy_pipe_wr: mut_copy_wr,
+            copy_pipe_signaled: 0i32,
+            copy_pipe_pad: 0i32,
+            copy_source: mut_copy_source,
         }
         state_ptr.write(st)
         blood_slot_write(BLOOD_SLOT_DESKTOP, state_ptr.raw())
