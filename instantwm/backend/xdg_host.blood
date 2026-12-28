@@ -863,15 +863,24 @@ fn xdh_push_property_event(host: u64, win: u32, mode: u32) needs { XdgCHost } {
     xdh_push_event(host, move ev)
 }
 
-fn xdh_push_configure_request(
-    host: u64, win: u32, mode: u32, on: i32,
-) needs { XdgCHost } {
+// Keep the connector index, never a borrowed wl_output resource, until map.
+// Zero means unset, one leaves placement to the WM, and indices start at two.
+pub fn fullscreen_request_event(host: u64, win: u32, pending: u64) -> WmwlEvent
+    needs { HostFieldAccessors, std.Unsafe } {
     let ev = WmwlEvent.zero()
     ev.kind = WLEV_CONFIGURE_REQUEST
     ev.win = win
-    ev.mode = mode
-    ev.data[0] = on.to_i64()
-    xdh_push_event(host, move ev)
+    ev.mode = WM_CONFIGURE_FULLSCREEN
+    ev.data[0] = if pending != 0u64 { 1i64 } else { 0i64 }
+    if pending >= 2u64 && pending - 2u64 < hostfield_get_WmwlHost_connector_count(host) {
+        let out = connector_output(host, pending - 2u64)
+        if out.enabled != 0u32 {
+            ev.data[1] = 1i64
+            ev.x = out.x
+            ev.y = out.y
+        }
+    }
+    ev
 }
 
 // ---------------------------------------------------------------------------
@@ -2296,7 +2305,7 @@ pub fn xdh_toplevel_set_min_size(
 
 fn xdh_toplevel_request_event(
     s: u64, event: u32, on: bool, kind: u32,
-) needs { HostFieldAccessors, XdgCHost } {
+) needs { HostFieldAccessors, XdgCHost, std.Unsafe } {
     let st = xdh_toplevel_state_load(s)
     let a: i32 = if on { 1i32 } else { 0i32 }
     let (next, act) = xdg_toplevel_transition(st, event, a, 0i32, 0i32)
@@ -2309,11 +2318,20 @@ fn xdh_toplevel_request_event(
     }
     let host = hostfield_get_WmwlSurface_host(s)
     let win = hostfield_get_WmwlSurface_id(s).to_u32()
-    if kind == WM_CONFIGURE_FULLSCREEN && hostfield_get_WmwlSurface_map_requested(s) == 0u64 {
-        hostfield_set_WmwlSurface_pending_fullscreen(s, actual_on.to_u64())
+    if kind == WM_CONFIGURE_FULLSCREEN {
+        if actual_on == 0i32 { hostfield_set_WmwlSurface_pending_fullscreen(s, 0u64) }
+        if hostfield_get_WmwlSurface_map_requested(s) == 0u64 { return }
+        let pending = hostfield_get_WmwlSurface_pending_fullscreen(s)
+        hostfield_set_WmwlSurface_pending_fullscreen(s, 0u64)
+        xdh_push_event(host, fullscreen_request_event(host, win, pending))
         return
     }
-    xdh_push_configure_request(host, win, kind, actual_on)
+    let ev = WmwlEvent.zero()
+    ev.kind = WLEV_CONFIGURE_REQUEST
+    ev.win = win
+    ev.mode = kind
+    ev.data[0] = actual_on.to_i64()
+    xdh_push_event(host, move ev)
 }
 
 @c_fn("wmwl_xdg_host_toplevel_set_maximized")
@@ -2346,13 +2364,19 @@ pub fn xdh_toplevel_unset_maximized(_client: WireClient, res: WireResource) {
 
 @c_fn("wmwl_xdg_host_toplevel_set_fullscreen")
 pub fn xdh_toplevel_set_fullscreen(
-    _client: WireClient, res: WireResource, _output: u64,
+    _client: WireClient, res: WireResource, output: u64,
 ) {
     provide {
         WlServerDirect, HostFieldAccessors, XdgCHost, std.Unsafe,
     } {
         let s = WlServerDirect.resource_get_user_data(res)
         if s != 0u64 {
+            let pending = 1u64
+            if output != 0u64 {
+                let bound = WlServerDirect.resource_get_user_data(wire_resource_of(output))
+                if bound != 0u64 { pending = 2u64 + hostfield_get_WmwlOutputRes_connector_index(bound) }
+            }
+            hostfield_set_WmwlSurface_pending_fullscreen(s, pending)
             xdh_toplevel_request_event(
                 s, XDG_TL_EV_SET_FULLSCREEN, true, WM_CONFIGURE_FULLSCREEN,
             )
