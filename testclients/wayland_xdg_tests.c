@@ -1782,3 +1782,100 @@ int32_t wmwl_test_xdg_shell_grab(uint64_t handle) {
     }
     return ok ? 1 : 0;
 }
+
+int32_t wmwl_test_xdg_surface_reuse_destroy(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    XdgTestClient c;
+    if (!xt_open(h, handle, &c)) return 0;
+    int ok = 1;
+    xt_drain_events(h);
+    XdgTestTop t;
+    if (!xt_top_create(&c, &t, "reuse-first")) { xt_close(&c); return 0; }
+    if (!xt_top_map(&c, &t, 0, 0, 120, 80)
+        || !xt_top_attach(&c, &t, 120, 80, 0xFF112233u)) {
+        xt_top_destroy(&t);
+        xt_close(&c);
+        return 0;
+    }
+    uint32_t first_win = t.win;
+    struct wl_surface *surf = t.surface;
+    xt_drain_events(h);
+
+    /* Hide-to-tray teardown: destroy the xdg role objects while leaving the
+     * wl_surface alive with a null-buffer commit. */
+    xdg_toplevel_destroy(t.tl);
+    t.tl = NULL;
+    xdg_surface_destroy(t.xs);
+    t.xs = NULL;
+    wl_surface_attach(surf, NULL, 0, 0);
+    wl_surface_commit(surf);
+    xt_pump(&c, 5);
+    int first_destroy = 0;
+    WmwlEvent ev;
+    for (int i = 0; i < 4096; i++) {
+        if (!pop_event(h, &ev)) break;
+        if (ev.kind == WM_EVENT_DESTROY_NOTIFY && ev.win == first_win)
+            first_destroy++;
+    }
+    if (first_destroy != 1) {
+        fprintf(stderr, "instantwm[xdg-test]: first role destroy emitted %d events\n",
+                first_destroy);
+        ok = 0;
+    }
+    xt_buf_destroy(&t.buf);
+    t.has_buf = 0;
+
+    /* Reopen by assigning a new xdg_surface/toplevel to the same wl_surface. */
+    if (ok) {
+        t.xs = xdg_wm_base_get_xdg_surface(c.xdg, surf);
+        if (t.xs == NULL) ok = 0;
+        else xdg_surface_add_listener(t.xs, &xt_top_xs_listener, &t);
+    }
+    if (ok) {
+        t.tl = xdg_surface_get_toplevel(t.xs);
+        if (t.tl == NULL) ok = 0;
+        else xdg_toplevel_add_listener(t.tl, &xt_top_tl_listener, &t);
+    }
+    if (ok) {
+        xdg_toplevel_set_title(t.tl, "reuse-second");
+        wl_surface_commit(surf);
+        xt_pump(&c, 6);
+        if (!xt_wait_map_request(h, &t.win) || t.win == first_win) {
+            fprintf(stderr, "instantwm[xdg-test]: reused surface did not map a new window\n");
+            ok = 0;
+        }
+    }
+    if (ok && !xt_top_map(&c, &t, 0, 0, 120, 80)) ok = 0;
+    if (ok && !xt_top_attach(&c, &t, 120, 80, 0xFF445566u)) ok = 0;
+    if (ok) {
+        uint32_t second_win = t.win;
+        xt_drain_events(h);
+        xdg_toplevel_destroy(t.tl);
+        t.tl = NULL;
+        xdg_surface_destroy(t.xs);
+        t.xs = NULL;
+        wl_surface_attach(surf, NULL, 0, 0);
+        wl_surface_commit(surf);
+        xt_pump(&c, 5);
+        int second_destroy = 0;
+        for (int i = 0; i < 4096; i++) {
+            if (!pop_event(h, &ev)) break;
+            if (ev.kind == WM_EVENT_DESTROY_NOTIFY && ev.win == second_win)
+                second_destroy++;
+        }
+        if (second_destroy != 1) {
+            fprintf(stderr, "instantwm[xdg-test]: remapped role destroy emitted %d events\n",
+                    second_destroy);
+            ok = 0;
+        }
+    }
+
+    if (t.tl != NULL) { xdg_toplevel_destroy(t.tl); t.tl = NULL; }
+    if (t.xs != NULL) { xdg_surface_destroy(t.xs); t.xs = NULL; }
+    xt_buf_destroy(&t.buf);
+    t.has_buf = 0;
+    if (surf != NULL) wl_surface_destroy(surf);
+    xt_close(&c);
+    return ok ? 1 : 0;
+}
