@@ -38,18 +38,13 @@ Every mode appends unbuffered report lines (`WIN <id> <role>`, `READY`,
 
 ## Run the native adversarial tests
 
-From `instantwm/`:
+From the repository root:
 
 ```sh
-printf '%s' "$PWD/.." > ../.blood/k2-cache/checkout-root.main
-xvfb-run -a -s "-screen 0 1280x800x24" \
-  BLOOD_CC=clang-19 blood test --release --engine native \
-  --db ../.blood -k "adversarial x11"
+scripts/test.sh native -k "adversarial x11"
+scripts/test.sh vm -k "adversarial absurd size hints"
 ```
 
-The pure layout-overflow test runs on the VM engine:
-
-```sh
-BLOOD_CC=clang-19 blood test --engine vm --db ../.blood \
-  -k "adversarial absurd size hints"
-```
+For raw runs (which bypass the sandbox), use the environment from
+[`docs/TESTING.md`](../../docs/TESTING.md) and run from `instantwm/`. No
+`.blood` marker or `--db` flag is needed with Blood's default cache.

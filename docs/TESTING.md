@@ -26,8 +26,16 @@ The test runner requires Linux
 user namespaces and Bubblewrap. Native runs also require Xvfb, xauth, xrandr and
 dbus-run-session. Install xev, xmessage, xterm and xdotool for the full
 X11 suite. The runner also accepts these clients from the caller’s PATH.
-Fetch the locked Blood packages before the first offline run. Set
-`BLOOD_DB` to the shared store for a linked worktree.
+Fetch the locked Blood packages before the first offline run.
+
+Blood keeps its workspace store and package receipts in the user cache
+(`${XDG_CACHE_HOME:-$HOME/.cache}/blood`), so linked worktrees need no
+`BLOOD_DB` or checkout marker. `scripts/test.sh` uses that cache by default;
+passing `BLOOD_DB=/path/store` selects an explicit store and updates its
+marker before invoking Blood. If you relocate the cache with
+`BLOOD_CACHE_DIR` (raw `blood` only), make it private (`chmod 700`) and run
+`blood pkg fetch --offline` once so a fresh cache gets `package.lock` receipts
+(or set `BLOOD_PKG_CACHE` to an existing package cache).
 
 | Command | Scope |
 | --- | --- |
@@ -45,7 +53,17 @@ shared. Use a disposable store and cache for untrusted code. The runner
 fails if the sandbox cannot start. It never uses the active Wayland session.
 Native tests run serially because they share one private Xvfb display
 and one private D-Bus session with desktop service activation disabled. A test can still affect other tests in that run.
-Raw `blood test` bypasses the wrapper.
+Raw `blood test` bypasses the wrapper. If Bubblewrap cannot start in this
+environment, run raw tests with a private runtime directory and no display
+variables; `--show-output` is native-only and `blood build` needs a package
+directory:
+
+```sh
+export XDG_RUNTIME_DIR="$(mktemp -d)" BLOOD_CC=clang-19 BLOOD_JOBS=1
+unset WAYLAND_DISPLAY DISPLAY BLOOD_DB
+blood test --engine vm -k 'approval model'
+blood test --release --engine native --show-output -k 'clipboard roundtrip'
+```
 
 Run `scripts/check_test_isolation.sh` to probe both environments with
 a stand-in compiler. Run `python3 scripts/test_boundaries_test.py` to check

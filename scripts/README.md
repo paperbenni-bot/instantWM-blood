@@ -32,7 +32,7 @@ scripts/check_floating_focus.sh             # Xvfb focus check with overlapping 
 scripts/bench-builds.sh                     # compilation-time benchmark vs Rust
 scripts/bench-iteration.sh                  # edit/test iteration benchmark
 scripts/bench-runtime.sh                    # runtime benchmark + optional regression gate
-scripts/agent_worktree.sh                   # shared-store git worktrees
+scripts/agent_worktree.sh                   # per-agent git worktrees
 scripts/instantwm-debug.sh                  # debug DRM session launcher (logs to ~/.instantwm.log)
 scripts/startinstantos                      # restart-supervising X11 session entry
 scripts/with_test_bus.sh                    # private D-Bus wrapper for display harnesses
@@ -77,21 +77,29 @@ scripts/agent_worktree.sh list
 ```
 
 The helper creates linked checkouts under `../.worktrees/NAME` by default.
-A checkout can use its own store. To reuse the main checkout’s cache,
-pass its absolute path explicitly. Blood rejects symlinked stores.
+Blood keeps workspace stores and package receipts in the user cache
+(`${XDG_CACHE_HOME:-$HOME/.cache}/blood`), so a linked checkout needs no
+`.blood` directory, `BLOOD_DB`, or checkout marker. Run the normal commands
+from the worktree root:
 
 ```sh
-# From the linked checkout root
-export BLOOD_DB="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.blood"
-printf '%s' "$PWD" > "$BLOOD_DB/k2-cache/checkout-root.main"
-blood check --db "$BLOOD_DB"
+just check
 scripts/test.sh vm services/portal_prompt.blood
+blood test --engine vm services/portal_prompt.blood
 ```
 
-The runner sets the shared checkout marker before invoking Blood. Avoid
-simultaneous runs against one store because a different checkout can
-supersede a run. Use `BLOOD_CC` to choose an installed compiler and
-`TMPDIR` for extra scratch space when building outside the sandbox.
+`scripts/test.sh` uses that cache by default. Passing `BLOOD_DB=/absolute/path`
+selects an explicit store and updates its checkout marker; avoid concurrent
+runs against one explicit store. Do not set `BLOOD_DB` to a `.blood` directory
+inside another checkout: raw `blood` commands reject caches inside another
+checkout, and `--db` then checks that other checkout unless its marker points
+back to the worktree.
+
+If the default cache is on a small filesystem, relocate raw `blood` runs with
+`BLOOD_CACHE_DIR=/path/cache` (mode 700) and run `blood pkg fetch --offline`
+once so the fresh cache has `package.lock` provenance receipts, or point
+`BLOOD_PKG_CACHE` at an existing package cache. Use `BLOOD_CC` to choose an
+installed compiler and `TMPDIR` for extra scratch space.
 
 `OUTDIR` defaults to `/tmp/instantwm-scenarios`.
 

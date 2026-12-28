@@ -2,7 +2,7 @@
 # Xvfb can create a 1280x800 framebuffer with a 1280x1024 RandR output.
 # Align both on a private server before opening any WM connection.
 set -euo pipefail
-exec xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' bash -ec '
+exec xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset -extension GLX' bash -ec '
     modes=$(xrandr --query)
     if ! grep -Eq "^screen connected (primary )?1280x800\\+" <<<"$modes"; then
         if ! grep -Eq "^[[:space:]]+1280x800[[:space:]]" <<<"$modes"; then

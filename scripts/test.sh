@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Keep the compiler store and caches warm, but give tests their own desktop.
+# Keep Blood's user cache warm, but give tests their own desktop.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 cd "$root"
@@ -20,17 +20,26 @@ for arg in "$@"; do
 done
 scripts/check_test_boundaries.py >&2
 blood=$(realpath "$(command -v blood)")
-db=$(realpath -m "${BLOOD_DB:-$root/.blood}")
 cache=$(realpath -m "${XDG_CACHE_HOME:-$HOME/.cache}/blood")
-mkdir -p "$db/k2-cache" "$cache"
-printf '%s' "$root" > "$db/k2-cache/checkout-root.main"
+mkdir -p "$cache"
+chmod go-w "$cache"
+db_mount=()
+db_args=()
+if [[ -n ${BLOOD_DB:-} ]]; then
+    db=$(realpath -m "$BLOOD_DB")
+    mkdir -p "$db/k2-cache"
+    printf '%s' "$root" > "$db/k2-cache/checkout-root.main"
+    db_mount=(--bind "$db" "$db")
+    db_args=(--db "$db")
+fi
 cc=${BLOOD_CC:-clang-19}
 if ! command -v "$cc" >/dev/null && [[ -z ${BLOOD_CC:-} ]]; then cc=clang; fi
 command -v "$cc" >/dev/null
 # No inherited sockets, credentials, display names, host /tmp, devices or
 # abstract Unix sockets. Never fall back to a live desktop on setup failure.
 mounts=(--ro-bind /usr /usr --ro-bind /etc /etc --dev /dev --proc /proc
-        --tmpfs /tmp --tmpfs /run --dir /run/test --dir /var/tmp)
+        --tmpfs /tmp --dir /tmp/.X11-unix --chmod 1777 /tmp --chmod 1777 /tmp/.X11-unix
+        --tmpfs /run --dir /run/test --dir /var/tmp)
 for dir in /bin /sbin /lib /lib64; do
     if [[ -L $dir ]]; then mounts+=(--symlink "$(readlink "$dir")" "$dir")
     elif [[ -d $dir ]]; then mounts+=(--ro-bind "$dir" "$dir"); fi
@@ -56,7 +65,7 @@ if [[ $mode != vm ]]; then
 fi
 if [[ -d /var/cache/fontconfig ]]; then mounts+=(--ro-bind /var/cache/fontconfig /var/cache/fontconfig); fi
 exec bwrap --die-with-parent --new-session --unshare-all --clearenv \
-    "${mounts[@]}" --ro-bind "$root" "$root" --bind "$db" "$db" \
+    "${mounts[@]}" --ro-bind "$root" "$root" "${db_mount[@]}" \
     --bind "$cache" "$HOME/.cache/blood" --chdir "$root/instantwm" \
     --setenv HOME "$HOME" --setenv PATH /test-bin:/usr/local/bin:/usr/bin:/bin \
     --setenv INSTANTWM_STRICT_PERF "${INSTANTWM_STRICT_PERF:-0}" \
@@ -80,4 +89,4 @@ exec bwrap --die-with-parent --new-session --unshare-all --clearenv \
             export WAYLAND_DISPLAY=bench-weston
         fi
         exec dbus-run-session --config-file=../scripts/test-bus.conf -- ../scripts/with_test_x11.sh "$@"
-    ' test "$mode" "$blood" test --db "$db" "${engine[@]}" "${selection[@]}" "$@"
+    ' test "$mode" "$blood" test "${db_args[@]}" "${engine[@]}" "${selection[@]}" "$@"

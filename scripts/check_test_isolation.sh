@@ -15,6 +15,7 @@ set -euo pipefail
 [[ -z ${TEST_SENTINEL:-} && -z ${WAYLAND_DISPLAY:-} ]]
 [[ ! -e $(dirname "$0")/outside && ! -S /run/outside ]]
 [[ -w "$HOME" && -w /tmp && ! -w package.blood ]]
+[[ -d /tmp/.X11-unix && -w /tmp/.X11-unix ]]
 [[ $(stat -c %a "$XDG_RUNTIME_DIR") == 700 ]]
 [[ ! -e /dev/dri && ! -e /dev/input ]]
 case " $* " in
