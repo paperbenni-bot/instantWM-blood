@@ -554,16 +554,23 @@ fn reserve(edge: u32, amount: i32) -> WmwlReserve {
     WmwlReserve { edge, amount }
 }
 
-test "wayland layer reserve edges follow wlroots priority" {
+test "wayland layer reserve edges follow wlroots anchor cases" {
     assert layer_reserve_edge(0u32) == 0u32
     assert layer_reserve_edge(WM_EDGE_TOP) == WM_EDGE_TOP
+    assert layer_reserve_edge(WM_EDGE_TOP | WM_EDGE_LEFT | WM_EDGE_RIGHT) == WM_EDGE_TOP
     assert layer_reserve_edge(WM_EDGE_BOTTOM) == WM_EDGE_BOTTOM
+    assert layer_reserve_edge(WM_EDGE_BOTTOM | WM_EDGE_LEFT | WM_EDGE_RIGHT) == WM_EDGE_BOTTOM
     assert layer_reserve_edge(WM_EDGE_LEFT) == WM_EDGE_LEFT
+    assert layer_reserve_edge(WM_EDGE_TOP | WM_EDGE_BOTTOM | WM_EDGE_LEFT) == WM_EDGE_LEFT
     assert layer_reserve_edge(WM_EDGE_RIGHT) == WM_EDGE_RIGHT
-    // Top wins over bottom, left over right, when both are anchored.
-    assert layer_reserve_edge(WM_EDGE_TOP | WM_EDGE_BOTTOM) == WM_EDGE_TOP
-    assert layer_reserve_edge(WM_EDGE_LEFT | WM_EDGE_RIGHT) == WM_EDGE_LEFT
-    assert layer_reserve_edge(WM_EDGE_BOTTOM | WM_EDGE_RIGHT) == WM_EDGE_BOTTOM
+    assert layer_reserve_edge(WM_EDGE_TOP | WM_EDGE_BOTTOM | WM_EDGE_RIGHT) == WM_EDGE_RIGHT
+    // Surfaces anchored to opposite edges (backgrounds, full-screen overlays)
+    // and other partial combinations do not reserve an edge.
+    assert layer_reserve_edge(WM_EDGE_TOP | WM_EDGE_BOTTOM) == 0u32
+    assert layer_reserve_edge(WM_EDGE_LEFT | WM_EDGE_RIGHT) == 0u32
+    assert layer_reserve_edge(WM_EDGE_TOP | WM_EDGE_BOTTOM | WM_EDGE_LEFT | WM_EDGE_RIGHT) == 0u32
+    assert layer_reserve_edge(WM_EDGE_BOTTOM | WM_EDGE_RIGHT) == 0u32
+    assert layer_reserve_edge(WM_EDGE_TOP | WM_EDGE_LEFT) == 0u32
 }
 
 test "wayland layer work area reserves anchored edges" {
@@ -588,10 +595,11 @@ test "wayland layer work area reserves anchored edges" {
 }
 
 test "wayland layer reserve rule covers anchors, margins and negative zones" {
-    // Independent statement of the wlroots rule the host used to apply:
-    // first anchored edge in top,bottom,left,right order; amount is the
-    // exclusive zone when positive, else the surface extent on that axis,
-    // plus that edge's margin. Zero exclusive reserves nothing.
+    // Independent statement of the wlroots rule the host applies: only a
+    // positive exclusive zone reserves; the edge must be one of the eight
+    // single-edge/side-panel anchor patterns; the amount is exclusive plus
+    // that edge's margin. Negative zones (including -1 full-output surfaces)
+    // and zero reserve nothing.
     for anchor in 0u32..16u32 {
         for exclusive in [-40i32, -1i32, 0i32, 1i32, 25i32] {
             let info = WmwlLayerInfo.zero()
@@ -604,26 +612,39 @@ test "wayland layer reserve rule covers anchors, margins and negative zones" {
             info.margin_left = 3i32
             info.margin_right = 4i32
             let r = layer_reserve(info)
-            let edge: u32 = if anchor & WM_EDGE_TOP != 0u32 { WM_EDGE_TOP }
-                else if anchor & WM_EDGE_BOTTOM != 0u32 { WM_EDGE_BOTTOM }
-                else if anchor & WM_EDGE_LEFT != 0u32 { WM_EDGE_LEFT }
-                else if anchor & WM_EDGE_RIGHT != 0u32 { WM_EDGE_RIGHT }
+            let edge: u32 = if anchor == WM_EDGE_TOP ||
+                anchor == (WM_EDGE_TOP | WM_EDGE_LEFT | WM_EDGE_RIGHT) { WM_EDGE_TOP }
+                else if anchor == WM_EDGE_BOTTOM ||
+                anchor == (WM_EDGE_BOTTOM | WM_EDGE_LEFT | WM_EDGE_RIGHT) { WM_EDGE_BOTTOM }
+                else if anchor == WM_EDGE_LEFT ||
+                anchor == (WM_EDGE_TOP | WM_EDGE_BOTTOM | WM_EDGE_LEFT) { WM_EDGE_LEFT }
+                else if anchor == WM_EDGE_RIGHT ||
+                anchor == (WM_EDGE_TOP | WM_EDGE_BOTTOM | WM_EDGE_RIGHT) { WM_EDGE_RIGHT }
                 else { 0u32 }
-            if edge == 0u32 || exclusive == 0i32 {
-                assert r.edge == 0u32
+            if edge == 0u32 || exclusive <= 0i32 {
+                assert r.edge == 0u32 && r.amount == 0i32
             } else {
-                let base = if exclusive > 0i32 { exclusive }
-                    else if edge == WM_EDGE_TOP || edge == WM_EDGE_BOTTOM { 40i32 }
-                    else { 60i32 }
                 let margin = if edge == WM_EDGE_TOP { 1i32 }
                     else if edge == WM_EDGE_BOTTOM { 2i32 }
                     else if edge == WM_EDGE_LEFT { 3i32 }
                     else { 4i32 }
                 assert r.edge == edge
-                assert r.amount == base + margin
+                assert r.amount == exclusive + margin
             }
         }
     }
+    // A swaybg-style background (all four anchors, exclusive -1, full output
+    // size) must leave the output work area untouched.
+    let bg = WmwlLayerInfo.zero()
+    bg.anchor = WM_EDGE_TOP | WM_EDGE_BOTTOM | WM_EDGE_LEFT | WM_EDGE_RIGHT
+    bg.exclusive = -1i32
+    bg.w = 1280i32
+    bg.h = 720i32
+    let bg_r = layer_reserve(bg)
+    assert bg_r.edge == 0u32 && bg_r.amount == 0i32
+    let full = Rect { x: 0i32, y: 0i32, w: 1280i32, h: 720i32 }
+    let bg_reserves: [WmwlReserve; 1] = [bg_r]
+    assert layer_work_area(full, bg_reserves, 1u64) == full
     // Collection skips zero zones, keeps order and never overruns `out`.
     let infos: [WmwlLayerInfo; 3] = [WmwlLayerInfo.zero(); 3]
     infos[0].anchor = WM_EDGE_TOP

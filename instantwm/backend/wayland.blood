@@ -1016,9 +1016,13 @@ pub fn xdg_positioner_solve(p: XdgPositioner, target: Rect) -> Rect {
 //
 // wayland_desktop.c tracks live layer surfaces and exposes their reservations;
 // the work area itself is computed here so the policy is testable on the VM
-// engine. Semantics follow wlroots' arrange_layers: for each surface with an
-// exclusive zone, the first anchored edge in top, bottom, left, right order
-// reserves space (a surface anchored to opposite edges does not reserve).
+// engine. Semantics follow wlroots' scene layer-shell configure: only a
+// positive exclusive zone reserves space, and only for one of the eight
+// single-edge/side-panel anchor patterns (top, top+horizontal,
+// bottom, bottom+horizontal, left, left+vertical, right, right+vertical).
+// Surfaces anchored to opposite edges (backgrounds, full-screen overlays)
+// never reserve, and negative exclusive zones (for example -1 "use full
+// output area") do not reserve either.
 
 pub const WM_EDGE_TOP: u32 = 1
 pub const WM_EDGE_BOTTOM: u32 = 2
@@ -1026,8 +1030,7 @@ pub const WM_EDGE_LEFT: u32 = 4
 pub const WM_EDGE_RIGHT: u32 = 8
 
 /// One layer surface's reservation: the edge it reserves on and how many
-/// logical pixels. `exclusive_zone == -1` is already resolved to the surface
-/// size by the host.
+/// logical pixels.
 @repr(C) @derive(Copy)
 pub struct WmwlReserve {
     pub edge: u32,
@@ -1058,38 +1061,55 @@ pub fn WmwlLayerInfo.zero() -> WmwlLayerInfo {
     }
 }
 
-/// The edge a layer surface reserves on from its anchor bits: top, then
-/// bottom, then left, then right; 0 when it cannot reserve.
+/// The edge a layer surface reserves on for its current anchor bits. Mirrors
+/// wlroots' `layer_surface_exclusive_zone` switch: an edge must be anchored
+/// without its opposite edge, and any other combination reserves nothing.
 pub fn layer_reserve_edge(anchor: u32) -> u32 {
-    if anchor & WM_EDGE_TOP != 0u32 { return WM_EDGE_TOP }
-    if anchor & WM_EDGE_BOTTOM != 0u32 { return WM_EDGE_BOTTOM }
-    if anchor & WM_EDGE_LEFT != 0u32 { return WM_EDGE_LEFT }
-    if anchor & WM_EDGE_RIGHT != 0u32 { return WM_EDGE_RIGHT }
+    if anchor == WM_EDGE_TOP ||
+        anchor == (WM_EDGE_TOP | WM_EDGE_LEFT | WM_EDGE_RIGHT) {
+        return WM_EDGE_TOP
+    }
+    if anchor == WM_EDGE_BOTTOM ||
+        anchor == (WM_EDGE_BOTTOM | WM_EDGE_LEFT | WM_EDGE_RIGHT) {
+        return WM_EDGE_BOTTOM
+    }
+    if anchor == WM_EDGE_LEFT ||
+        anchor == (WM_EDGE_TOP | WM_EDGE_BOTTOM | WM_EDGE_LEFT) {
+        return WM_EDGE_LEFT
+    }
+    if anchor == WM_EDGE_RIGHT ||
+        anchor == (WM_EDGE_TOP | WM_EDGE_BOTTOM | WM_EDGE_RIGHT) {
+        return WM_EDGE_RIGHT
+    }
     0u32
 }
 
-/// The reservation one layer surface makes: no exclusive zone reserves
-/// nothing; otherwise the edge comes from the anchor priority and the amount
-/// is the exclusive zone (or the surface's height/width for a negative one)
-/// plus that edge's margin.
+/// The reservation one layer surface makes: only a positive exclusive zone
+/// reserves; zero/negative zones (including -1, full-output surfaces such as
+/// swaybg backgrounds) reserve nothing. The amount is the exclusive zone plus
+/// the reserved edge's margin.
 pub fn layer_reserve(info: WmwlLayerInfo) -> WmwlReserve {
-    if info.exclusive == 0i32 { return WmwlReserve.zero() }
+    if info.exclusive <= 0i32 { return WmwlReserve.zero() }
     let edge = layer_reserve_edge(info.anchor)
     if edge == WM_EDGE_TOP {
-        let base = if info.exclusive > 0i32 { info.exclusive.to_i64() } else { info.h.to_i64() }
-        return WmwlReserve { edge, amount: clamp_i64_to_i32(base + info.margin_top.to_i64()) }
+        return WmwlReserve {
+            edge, amount: clamp_i64_to_i32(info.exclusive.to_i64() + info.margin_top.to_i64()),
+        }
     }
     if edge == WM_EDGE_BOTTOM {
-        let base = if info.exclusive > 0i32 { info.exclusive.to_i64() } else { info.h.to_i64() }
-        return WmwlReserve { edge, amount: clamp_i64_to_i32(base + info.margin_bottom.to_i64()) }
+        return WmwlReserve {
+            edge, amount: clamp_i64_to_i32(info.exclusive.to_i64() + info.margin_bottom.to_i64()),
+        }
     }
     if edge == WM_EDGE_LEFT {
-        let base = if info.exclusive > 0i32 { info.exclusive.to_i64() } else { info.w.to_i64() }
-        return WmwlReserve { edge, amount: clamp_i64_to_i32(base + info.margin_left.to_i64()) }
+        return WmwlReserve {
+            edge, amount: clamp_i64_to_i32(info.exclusive.to_i64() + info.margin_left.to_i64()),
+        }
     }
     if edge == WM_EDGE_RIGHT {
-        let base = if info.exclusive > 0i32 { info.exclusive.to_i64() } else { info.w.to_i64() }
-        return WmwlReserve { edge, amount: clamp_i64_to_i32(base + info.margin_right.to_i64()) }
+        return WmwlReserve {
+            edge, amount: clamp_i64_to_i32(info.exclusive.to_i64() + info.margin_right.to_i64()),
+        }
     }
     WmwlReserve.zero()
 }
