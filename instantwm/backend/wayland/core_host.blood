@@ -1196,6 +1196,120 @@ fn core_surface_at_filtered(h: u64, x: i32, y: i32, query: u32) -> u64 needs {
     0u64
 }
 
+/// Stack-band border ring test, matching core_surface_at_filtered's
+/// CORE_QUERY_BORDER ring branch.
+fn core_stack_border_ring_contains(s: u64, x: i32, y: i32) -> bool needs { HostFieldAccessors } {
+    if hostfield_get_WmwlSurface_wm_mapped(s).to_u32() == 0u32 { return false }
+    if hostfield_get_WmwlSurface_buffer(s) == 0u64 { return false }
+    let border = core_i32(hostfield_get_WmwlSurface_border_w(s)).to_i64()
+    if border <= 0i64 { return false }
+    let dx = x.to_i64() - core_i32(hostfield_get_WmwlSurface_sx(s)).to_i64()
+    let dy = y.to_i64() - core_i32(hostfield_get_WmwlSurface_sy(s)).to_i64()
+    let sw = core_i32(hostfield_get_WmwlSurface_sw(s))
+    let sh = core_i32(hostfield_get_WmwlSurface_sh(s))
+    let width = if sw > 0i32 { sw } else {
+        core_i32(hostfield_get_WmwlSurface_bw(s))
+    }
+    let height = if sh > 0i32 { sh } else {
+        core_i32(hostfield_get_WmwlSurface_bh(s))
+    }
+    dx >= -border && dx < width.to_i64() + border &&
+        dy >= -border && dy < height.to_i64() + border
+}
+
+/// One scene walk for the pointer path: returns (border_ring_surface,
+/// pointer_surface, window_id). `window_id` is the bar id under the point or
+/// the root surface id of the pointer surface, matching window_at. When a
+/// border ring is hit, `pointer_surface` stays 0: the ring routes pointer
+/// input to the WM, and callers use the ring surface as the hover window.
+/// This replaces the separate border-ring and window_at walks done for every
+/// pointer motion and button press.
+pub fn core_pointer_scene_hit(h: u64, x: i32, y: i32) -> (u64, u64, u32) needs {
+    HostFieldAccessors, CoreHostBridge, std.Unsafe,
+} {
+    if h == 0u64 { return (0u64, 0u64, 0u32) }
+    let bar = core_bar_at_point_impl(h, x, y)
+    if bar != 0u64 { return (0u64, 0u64, core_u32(hostfield_get_WmwlBar_id(bar))) }
+    let hit: u64 = 0u64
+    let ring: u64 = 0u64
+    let border_blocked = false
+    let mut_step: u32 = 0u32
+    while true {
+        if hit != 0u64 && border_blocked { break }
+        let band = scene_band_step(mut_step)
+        mut_step += 1u32
+        if band == CORE_SCENE_BAND_NONE { break }
+        let kind = band & CORE_SCENE_BAND_KIND_MASK
+        let layer = (band >> CORE_SCENE_BAND_LAYER_SHIFT) & CORE_SCENE_BAND_LAYER_MASK
+        let reverse = (band & CORE_SCENE_BAND_REVERSE) != 0u32
+        if kind == CORE_SCENE_BAND_LAYER {
+            if layer >= 4u32 { continue }
+            let head = hostfield_addr_WmwlHost_layers(h) + layer.to_u64() * 16u64
+            let link_off = hostfield_addr_WmwlSurface_link_layer(0u64)
+            let mut_link = if reverse { core_list_prev(head) } else { core_list_first(head) }
+            while mut_link != head && mut_link != 0u64 {
+                let s = mut_link - link_off
+                if !border_blocked && core_surface_visible_at(s, x, y) {
+                    border_blocked = true
+                }
+                if hit == 0u64 {
+                    let sub = core_surface_tree_hit_root(h, s, x, y, false)
+                    if sub != 0u64 { hit = sub }
+                }
+                if hit != 0u64 && border_blocked { break }
+                mut_link = if reverse { core_list_prev(mut_link) } else { core_list_next(mut_link) }
+            }
+            if hit != 0u64 && border_blocked { break }
+        } else if kind == CORE_SCENE_BAND_POPUP {
+            let head = hostfield_addr_WmwlHost_popups(h)
+            let link_off = hostfield_addr_WmwlSurface_link_popup(0u64)
+            let mut_link = if reverse { core_list_prev(head) } else { core_list_first(head) }
+            while mut_link != head && mut_link != 0u64 {
+                let s = mut_link - link_off
+                if !border_blocked && core_surface_visible_at(s, x, y) {
+                    border_blocked = true
+                }
+                if hit == 0u64 {
+                    let sub = core_surface_tree_hit_root(h, s, x, y, false)
+                    if sub != 0u64 { hit = sub }
+                }
+                if hit != 0u64 && border_blocked { break }
+                mut_link = if reverse { core_list_prev(mut_link) } else { core_list_next(mut_link) }
+            }
+            if hit != 0u64 && border_blocked { break }
+        } else if kind == CORE_SCENE_BAND_STACK {
+            let head = hostfield_addr_WmwlHost_stack(h)
+            let link_off = hostfield_addr_WmwlSurface_link_stack(0u64)
+            let mut_link = if reverse { core_list_prev(head) } else { core_list_first(head) }
+            while mut_link != head && mut_link != 0u64 {
+                let s = mut_link - link_off
+                if hit == 0u64 {
+                    let sub = core_surface_tree_hit_root(h, s, x, y, false)
+                    if sub != 0u64 { hit = sub }
+                }
+                if ring == 0u64 && !border_blocked {
+                    if core_surface_visible_at(s, x, y) {
+                        border_blocked = true
+                    } else if core_stack_border_ring_contains(s, x, y) {
+                        ring = s
+                        break
+                    }
+                }
+                if hit != 0u64 && border_blocked { break }
+                mut_link = if reverse { core_list_prev(mut_link) } else { core_list_next(mut_link) }
+            }
+            if ring != 0u64 || hit != 0u64 { break }
+        }
+    }
+    if ring != 0u64 { return (ring, 0u64, 0u32) }
+    let wid: u32 = 0u32
+    if hit != 0u64 {
+        let root = CoreHostBridge.surface_root(hit)
+        if root != 0u64 { wid = core_u32(hostfield_get_WmwlSurface_id(root)) }
+    }
+    (0u64, hit, wid)
+}
+
 fn core_window_at_impl(h: u64, x: i32, y: i32) -> u32 needs {
     HostFieldAccessors, CoreHostBridge, std.Unsafe,
 } {
