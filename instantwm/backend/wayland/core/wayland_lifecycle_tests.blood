@@ -353,3 +353,196 @@ test "commit model uses shared bufferless toplevel sizing" {
     geo = commit_commit(geo, false)
     assert geo.sw == 640i32 && geo.sh == 360i32
 }
+
+// Exhaustive model of wl_surface attach/commit buffer replacement and
+// drawable state (wayland_commit.blood commit_attach/commit_commit). The old
+// replacement-buffer bug cleared drawable during attach, which an intermediate
+// mapped/committed state exposes even when the following commit re-exposes.
+// State records the displayed/held/pending buffer identities 0..2 and the
+// observable toplevel flags; every transition calls the real commit functions.
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct CommitAttachState {
+    pub buffer: u8,
+    pub held_prev: u8,
+    pub pending_buffer: u8,
+    pub attach_pending: bool,
+    pub attach_same: bool,
+    pub ever_committed: bool,
+    pub committed_content: bool,
+    pub map_requested: bool,
+    pub wm_mapped: bool,
+    pub drawable: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum CommitAttachAction {
+    Attach(u8),
+    Commit(bool),
+    Map,
+    Unmap,
+}
+
+@derive(std.Copy)
+pub struct CommitAttachModel {}
+
+fn commit_attach_model_state(state: CommitAttachState) -> CommitState {
+    let s = CommitState.new(WM_ROLE_TOPLEVEL)
+    s.buffer = state.buffer.to_u32()
+    s.held_prev = state.held_prev.to_u32()
+    s.pending_buffer = state.pending_buffer.to_u32()
+    s.attach_pending = state.attach_pending
+    s.attach_same = state.attach_same
+    s.ever_committed = state.ever_committed
+    s.committed_content = state.committed_content
+    s.map_requested = state.map_requested
+    s.wm_mapped = state.wm_mapped
+    s.drawable = state.drawable
+    s.bw = if state.buffer != 0u8 { 64i32 } else { 0i32 }
+    s.bh = if state.buffer != 0u8 { 48i32 } else { 0i32 }
+    s.held_w = if state.held_prev != 0u8 { 64i32 } else { 0i32 }
+    s.held_h = if state.held_prev != 0u8 { 48i32 } else { 0i32 }
+    s.pending_w = if state.pending_buffer != 0u8 { 64i32 } else { 0i32 }
+    s.pending_h = if state.pending_buffer != 0u8 { 48i32 } else { 0i32 }
+    s
+}
+
+fn commit_attach_model_project(s: CommitState, prev: CommitAttachState) -> CommitAttachState {
+    let out = prev
+    out.buffer = s.buffer.to_u8()
+    out.held_prev = s.held_prev.to_u8()
+    out.pending_buffer = s.pending_buffer.to_u8()
+    out.attach_pending = s.attach_pending
+    out.attach_same = s.attach_pending && s.attach_same
+    out.ever_committed = s.ever_committed
+    out.committed_content = s.committed_content
+    out.map_requested = s.map_requested
+    out.wm_mapped = s.wm_mapped
+    out.drawable = s.drawable
+    out
+}
+
+fn commit_attach_model_valid(state: CommitAttachState) -> bool {
+    if state.buffer > 2u8 || state.held_prev > 2u8 || state.pending_buffer > 2u8 {
+        return false
+    }
+    if state.drawable && (!state.wm_mapped || state.buffer == 0u8) {
+        return false
+    }
+    // A replacing attach on a mapped committed surface must keep the surface
+    // drawable while the old committed content is still what is displayed.
+    if state.wm_mapped && state.committed_content && state.buffer != 0u8
+        && !state.drawable {
+        return false
+    }
+    true
+}
+
+impl verify.Model<CommitAttachState, CommitAttachAction> for CommitAttachModel {
+    fn init(_model: Self, mut out: Vec<CommitAttachState>) {
+        out.push(CommitAttachState {
+            buffer: 0u8, held_prev: 0u8, pending_buffer: 0u8,
+            attach_pending: false, attach_same: false,
+            ever_committed: false, committed_content: false,
+            map_requested: false, wm_mapped: false, drawable: false,
+            invalid: false,
+        })
+    }
+
+    fn actions(_model: Self, state: CommitAttachState, mut out: Vec<CommitAttachAction>) {
+        out.push(CommitAttachAction.Attach(0u8))
+        out.push(CommitAttachAction.Attach(1u8))
+        out.push(CommitAttachAction.Attach(2u8))
+        if !state.attach_pending { out.push(CommitAttachAction.Map) }
+        out.push(CommitAttachAction.Commit(false))
+        out.push(CommitAttachAction.Commit(true))
+        out.push(CommitAttachAction.Unmap)
+    }
+
+    fn step(
+        _model: Self, state: CommitAttachState, action: CommitAttachAction,
+    ) -> Option<CommitAttachState> {
+        let surface = commit_attach_model_state(state)
+        let prior_drawable = state.drawable
+        let prior_mapped = state.wm_mapped
+        let prior_content = state.committed_content
+        let prior_buffer = state.buffer
+        let actual = match action {
+            .Attach(buf) => {
+                let w = if buf == 0u8 { 0i32 } else { 64i32 }
+                let h = if buf == 0u8 { 0i32 } else { 48i32 }
+                commit_attach(surface, buf.to_u32(), w, h)
+            },
+            .Commit(ext_hold) => commit_commit(surface, ext_hold),
+            .Map => commit_map(surface),
+            .Unmap => commit_unmap(surface),
+        }
+        let next = commit_attach_model_project(actual, state)
+        // Replacing a buffer must not blank already committed content.
+        let replacement = match action {
+            .Attach(buf) => buf != 0u8,
+            _ => false,
+        }
+        if replacement && prior_drawable && prior_mapped && prior_content
+            && prior_buffer != 0u8 && !next.drawable {
+            next.invalid = true
+        }
+        match action {
+            .Map => {
+                if !next.wm_mapped || (next.buffer != 0u8 && !next.drawable) {
+                    next.invalid = true
+                }
+            },
+            .Unmap => {
+                if next.wm_mapped || next.drawable { next.invalid = true }
+            },
+            .Commit(ext_hold) => {
+                if next.attach_pending { next.invalid = true }
+                if !ext_hold && next.committed_content != (next.buffer != 0u8) {
+                    next.invalid = true
+                }
+                // A committed null attachment after content withdraws the
+                // toplevel completely.
+                if !ext_hold && state.attach_pending && state.buffer == 0u8
+                    && state.committed_content {
+                    if next.ever_committed || next.map_requested || next.wm_mapped
+                        || next.drawable || next.committed_content {
+                        next.invalid = true
+                    }
+                }
+            },
+            .Attach(_) => {},
+        }
+        if !commit_attach_model_valid(next) { next.invalid = true }
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: CommitAttachState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || !commit_attach_model_valid(state) {
+            broken.push(verify.FailureId.invariant(
+                "commit_attach", verify.FailureKind.Custom("drawable-preserved-and-withdraw"),
+            ))
+        }
+    }
+}
+
+test "commit attach model preserves drawable across replacement and withdraws on null" {
+    let spec = verify.spec<CommitAttachModel, CommitAttachState, CommitAttachAction>(
+        CommitAttachModel {},
+    )
+    let space = spec.explore(.{ name: "commit_attach" })
+    assert space.is_exhausted() && space.states_len() >= 20u64
+    let saw_visible = false
+    let saw_held = false
+    let saw_unmapped = false
+    let i: u64 = 0
+    while i < space.states_len() {
+        let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        if s.wm_mapped && s.drawable && s.buffer != 0u8 { saw_visible = true }
+        if s.pending_buffer != 0u8 { saw_held = true }
+        if !s.wm_mapped && !s.ever_committed { saw_unmapped = true }
+        i += 1u64
+    }
+    assert saw_visible && saw_held && saw_unmapped
+}

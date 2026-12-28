@@ -191,9 +191,12 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `TagViewModel` | Change views, move clients, toggle sticky and scratch visibility | Finite monitor and client fixture |
 | `FocusModel` | Focus, visibility and ordering after view changes | Backend focus delivery needs native tests |
 | `ModeModel` | Placement, fullscreen and maximize restore targets | One client |
+| `ConfigureReplyModel` | ConfigureRequest reply geometry/border across every mode presentation | One client and fixed output; native X11/XWayland tests exercise real requests |
 | `TitleBorderModel` | Hide and restore either tile, checking borders and work area after requested layout passes | Two normal tiles on one tag, settled geometry only |
 | `ScratchpadModel` | Promote, hide, finish slide and restore | Six canonical phases |
 | `OutputTopology` | Hotplug, output identity, client geometry and focus | Synthetic monitor snapshots |
+| `HookTrackerModel` | Startup silence, empty snapshot retention and ordered hotplug events | Six synthetic topologies |
+| `RawMotionModel` | Core-motion suppression window and raw-motion rate limiting | Symbolic millisecond samples |
 | `FrameVisibilityModel` | Animation, overview and fullscreen frame selection | Logical frame, no pixel sampling |
 | `PointerStackModel` | Pointer targeting across overlapping frames | Finite stacking combinations |
 | `HoverModel` | Enter, leave, capture, cursor and border offers | Discrete pointer zones |
@@ -201,7 +204,13 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `MotionModel` | Animation progression, interruption and completion | Sampled positions and times |
 | `TagDragModel` | Press, leave, transfer, release and cancel | Two modeled tag cells |
 | `DragModel` | Floating move, resize, release and cursor | Bounded pointer grid |
+| `TitleDragModel` | Title drag armed/reorder/move phases, reorder targets and click plans | Two pointer thresholds and title/client origins |
+| `OverviewCardModel` | Overview card tap, upward-close and cancel gesture transitions | Two thresholds and pointer offsets |
+| `HotCornerModel` | Top-right hot-corner latch, startup silence, monitor jump and rearm | Two monitor ids and four zone classes |
+| `BottomBarGestureModel` | Bottom-bar swipe direction latch and click/hold/wrap resolution | Two thresholds and pointer grid |
+| `SidebarSwipeModel` | Sidebar threshold steps, residual bound and cumulative anchor invariant | Two thresholds and five pointer samples |
 | `EventParity` | Translate shared host events into backend events | Excludes backend-specific events |
+| `InputSerialModel` | Interaction-serial push/lookup/take, kind refresh and client isolation | Four serial/client slots; production capacity/eviction direct-tested |
 | `DockModel` | Attach, remove, replace, reprobe and import failure | Device labels, no physical scanout |
 | `ParamsModel` | Add DMA-BUF planes and validate creation errors | Plane membership, no actual imports |
 | `KeyLifecycle` | Press, repeat, consume, focus loss and release | One key history |
@@ -334,9 +343,14 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `TouchContactModel` | Slot allocation/reuse, focus lock across motion/up, native vs pointer-emulation selection, stale motion, cancel and surface-gone cleanup | Two point slots, three contact ids, two surface ids; live resources, pointer wire events, coordinate conversion and surface hit testing are in `backend/wayland/touch/touch_host.blood` and host exports |
 | `TouchPendingModel` | WM pending down, pending-ring FIFO and take mismatch, verdict deliver/consume/capture, pseudo release 251/252, cancel/surface-gone/lock-reset, ring-full drop and other-claimed | One point slot, two contact ids, two-slot ring with one usable entry, WM mode fixed on, symbolic coordinates; full capacities covered by direct and native tests; wire emission and container records live in `backend/wayland/touch/touch_host.blood` |
 | `CommitSchedule` | FIFO, timed commits and buffer replacement | Two buffer identities |
+| `CommitAttachModel` | Attach/commit buffer replacement, drawable preservation and null withdraw | Three buffer identities, commit/map/unmap cycles |
 | `ClientStartup` | Bind, enter, leave, layout, selection updates and withdrawal | One client. Native configure and clipboard roundtrips check wire events and stale offers |
 | `ApprovalModel` | Edit, reject conflicts, allow, cancel and late replies | One shortcut. Native D-Bus tests check grants and cancellation |
+| `PortalSessionModel` | Create/bind/close session with stale request/handle replies and intent gates | Two request tokens and two session handles |
+| `PortalStoreModel` | Per-app and empty-app save generations, stale-save rejection | Two generation values plus payloads; disk durability direct-tested |
 | `WallpaperLifecycle` | Queue, coalesce, start, fail, exit and stop | One owner. Native helper tests check signals and reaping |
+| `PendingLaunchModel` | Launch TTL boundary, startup-id/pid matching order and one-shot consumption | Two queued entries; production capacity direct-tested |
+| `PendingTmpRuleModel` | One-shot rule timeout boundary, pruning, first-match consumption | Two rules; IPC timeout validation direct-tested |
 
 Unmodeled interactions include concurrent multi-seat clipboard ownership,
 arbitrary protocol interleavings, persistence across crashes, and kernel

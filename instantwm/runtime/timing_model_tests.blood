@@ -1,0 +1,122 @@
+namespace instantwm
+
+// Exhaustive timing model of the raw-motion throttle window
+// (runtime/loop.blood raw_motion_allowed). The state records the last core and
+// raw timestamps plus the current sample time; actions advance the clock,
+// inject core motion, or feed raw motion. Accepted raw samples update the raw
+// timestamp exactly once; suppressed samples leave both timestamps untouched.
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct RawMotionState {
+    pub now: u16,
+    pub core: u16,
+    pub raw: u16,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum RawMotionAction {
+    At(u8),
+    Core,
+    Raw,
+}
+
+@derive(std.Copy)
+pub struct RawMotionModel {}
+
+fn raw_model_time(code: u8) -> u16 {
+    match code {
+        1u8 => 100u16,
+        2u8 => 115u16,
+        3u8 => 116u16,
+        4u8 => 131u16,
+        5u8 => 132u16,
+        6u8 => 133u16,
+        7u8 => 150u16,
+        8u8 => 151u16,
+        9u8 => 166u16,
+        10u8 => 167u16,
+        11u8 => 200u16,
+        _ => 0u16,
+    }
+}
+
+impl verify.Model<RawMotionState, RawMotionAction> for RawMotionModel {
+    fn init(_model: Self, mut out: Vec<RawMotionState>) {
+        out.push(RawMotionState { now: 0u16, core: 0u16, raw: 0u16, invalid: false })
+    }
+
+    fn actions(_model: Self, _state: RawMotionState, mut out: Vec<RawMotionAction>) {
+        let code: u8 = 0u8
+        while code < 12u8 {
+            out.push(RawMotionAction.At(code))
+            code += 1u8
+        }
+        out.push(RawMotionAction.Core)
+        out.push(RawMotionAction.Raw)
+    }
+
+    fn step(
+        _model: Self, state: RawMotionState, action: RawMotionAction,
+    ) -> Option<RawMotionState> {
+        let next = state
+        let now = state.now.to_u64()
+        let core = state.core.to_u64()
+        let raw = state.raw.to_u64()
+        let core_suppressed = core != 0u64 && now >= core
+            && now - core <= CORE_MOTION_SUPPRESS_MS
+        let raw_suppressed = raw != 0u64 && now >= raw
+            && now - raw < RAW_MOTION_MIN_MS
+        let expected_allowed = !core_suppressed && !raw_suppressed
+        match action {
+            .At(code) => {
+                next.now = raw_model_time(code)
+            },
+            .Core => {
+                next.core = state.now
+            },
+            .Raw => {
+                let allowed = raw_motion_allowed(
+                    state.core.to_u64(), state.raw.to_u64(), state.now.to_u64(),
+                )
+                if allowed != expected_allowed { next.invalid = true }
+                if expected_allowed {
+                    next.raw = state.now
+                }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: RawMotionState, mut broken: Vec<verify.FailureId>) {
+        let range_ok = state.now <= 200u16 && state.core <= 200u16 && state.raw <= 200u16
+        if state.invalid || !range_ok {
+            broken.push(verify.FailureId.invariant(
+                "raw_motion", verify.FailureKind.Custom("core-suppress-and-raw-rate"),
+            ))
+        }
+    }
+}
+
+test "raw motion timing model enforces suppression windows exactly" {
+    let spec = verify.spec<RawMotionModel, RawMotionState, RawMotionAction>(RawMotionModel {})
+    let space = spec.explore(.{ name: "raw_motion_timing" })
+    assert space.is_exhausted() && space.states_len() >= 20u64
+    let saw_core_suppress = false
+    let saw_raw_window = false
+    let i: u64 = 0
+    while i < space.states_len() {
+        let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        let now = s.now.to_u64()
+        let core = s.core.to_u64()
+        let raw = s.raw.to_u64()
+        if core != 0u64 && now >= core && now - core == CORE_MOTION_SUPPRESS_MS {
+            saw_core_suppress = true
+        }
+        if raw != 0u64 && now >= raw && now - raw == RAW_MOTION_MIN_MS - 1u64 {
+            saw_raw_window = true
+        }
+        i += 1u64
+    }
+    assert saw_core_suppress && saw_raw_window
+}

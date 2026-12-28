@@ -914,3 +914,481 @@ test "hot corner ignored while pointer captured re-arms latch" {
         Runtime.close(move rt)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Gesture state models: hot-corner latch, bottom-bar latch, sidebar steps
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct HotCornerModelState {
+    /// 0 Unseen, 1 Ready, 2 Latched(1), 3 Latched(2).
+    pub phase: u8,
+    pub sample: u8,
+    pub fired: u8,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum HotCornerModelAction { Sample(u8) }
+
+@derive(std.Copy)
+pub struct HotCornerModel {}
+
+fn hot_corner_model_state(code: u8) -> HotCornerState {
+    match code {
+        2u8 => HotCornerState.Latched { monitor_id: 1u64 },
+        3u8 => HotCornerState.Latched { monitor_id: 2u64 },
+        1u8 => HotCornerState.Ready,
+        _ => HotCornerState.Unseen,
+    }
+}
+
+fn hot_corner_model_code(state: HotCornerState) -> u8 {
+    match state {
+        .Unseen => 0u8,
+        .Ready => 1u8,
+        .Latched { monitor_id } => if monitor_id == 2u64 { 3u8 } else { 2u8 },
+    }
+}
+
+fn hot_corner_model_sample(code: u8) -> (Option<u64>, bool, bool) {
+    match code {
+        1u8 => (Option<u64>.Some(1u64), false, false),
+        2u8 => (Option<u64>.Some(1u64), false, true),
+        3u8 => (Option<u64>.Some(1u64), true, true),
+        4u8 => (Option<u64>.Some(2u64), false, false),
+        5u8 => (Option<u64>.Some(2u64), false, true),
+        6u8 => (Option<u64>.Some(2u64), true, true),
+        _ => (Option<u64>.None, false, false),
+    }
+}
+
+impl verify.Model<HotCornerModelState, HotCornerModelAction> for HotCornerModel {
+    fn init(_model: Self, mut out: Vec<HotCornerModelState>) {
+        out.push(HotCornerModelState { phase: 0u8, sample: 0u8, fired: 0u8, invalid: false })
+    }
+
+    fn actions(_model: Self, _state: HotCornerModelState, mut out: Vec<HotCornerModelAction>) {
+        let s: u8 = 0u8
+        while s < 7u8 {
+            out.push(HotCornerModelAction.Sample(s))
+            s += 1u8
+        }
+    }
+
+    fn step(
+        _model: Self, state: HotCornerModelState, action: HotCornerModelAction,
+    ) -> Option<HotCornerModelState> {
+        let HotCornerModelAction.Sample(code) = action
+        let (monitor, inside_activation, inside_keep) = hot_corner_model_sample(code)
+        let (actual_state, actual_fired) = HotCornerState.update(
+            hot_corner_model_state(state.phase), monitor, inside_activation, inside_keep,
+        )
+        let actual_phase = hot_corner_model_code(actual_state)
+        let actual_fired_code = match actual_fired {
+            .Some(id) => if id == 2u64 { 2u8 } else { 1u8 },
+            .None => 0u8,
+        }
+        let expected = state
+        let expected_phase: u8 = 1u8
+        let expected_fired: u8 = 0u8
+        if state.phase == 0u8 {
+            // Startup sample: inside the keep zone latches silently.
+            if monitor.is_some() && inside_keep {
+                expected_phase = if monitor == Option<u64>.Some(2u64) { 3u8 } else { 2u8 }
+            }
+        } else if state.phase == 1u8 {
+            if monitor.is_some() && inside_activation {
+                expected_phase = if monitor == Option<u64>.Some(2u64) { 3u8 } else { 2u8 }
+                expected_fired = if monitor == Option<u64>.Some(2u64) { 2u8 } else { 1u8 }
+            }
+        } else {
+            let latched = if state.phase == 3u8 { 2u64 } else { 1u64 }
+            if monitor == Option<u64>.Some(latched) && inside_keep {
+                expected_phase = state.phase
+            }
+        }
+        expected.phase = expected_phase
+        expected.sample = code
+        expected.fired = expected_fired
+        if actual_phase != expected_phase || actual_fired_code != expected_fired
+            || actual_phase == 0u8 {
+            expected.invalid = true
+        }
+        .Some(expected)
+    }
+
+    fn check(_model: Self, state: HotCornerModelState, mut broken: Vec<verify.FailureId>) {
+        let range_ok = state.phase <= 3u8 && state.sample <= 6u8 && state.fired <= 2u8
+        let latch_ok = (state.fired == 1u8 && state.phase == 2u8)
+            || (state.fired == 2u8 && state.phase == 3u8)
+            || state.fired == 0u8
+        if state.invalid || !range_ok || !latch_ok {
+            broken.push(verify.FailureId.invariant(
+                "hot_corner", verify.FailureKind.Custom("single-latch-fire"),
+            ))
+        }
+    }
+}
+
+test "hot corner latch model: one fire per entry and silent startup" {
+    let spec = verify.spec<HotCornerModel, HotCornerModelState, HotCornerModelAction>(
+        HotCornerModel {},
+    )
+    let space = spec.explore(.{ name: "hot_corner_latch" })
+    assert space.is_exhausted() && space.states_len() >= 10u64
+    let phases: [bool; 4] = [false; 4]
+    let fired: [bool; 3] = [false; 3]
+    let i: u64 = 0
+    while i < space.states_len() {
+        let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        if s.phase < 4u8 { phases[s.phase.to_u64()] = true }
+        if s.fired < 3u8 { fired[s.fired.to_u64()] = true }
+        i += 1u64
+    }
+    assert phases[0] && phases[1] && phases[2] && phases[3]
+    assert fired[0] && fired[1] && fired[2]
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct BottomBarModelState {
+    pub active: bool,
+    /// 0: target threshold 0 (clamped to 1), 1: threshold 30.
+    pub threshold: u8,
+    /// 0 none, 1 left, 2 right, 3 up.
+    pub direction: u8,
+    pub pointer: u8,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum BottomBarModelAction {
+    Begin(u8),
+    Move(u8),
+    Finish(u8, u8),
+}
+
+@derive(std.Copy)
+pub struct BottomBarGestureModel {}
+
+fn bottom_bar_model_threshold(code: u8) -> i32 {
+    if code == 0u8 { 1i32 } else { 30i32 }
+}
+
+fn bottom_bar_model_point(code: u8) -> Point {
+    match code {
+        1u8 => Point { x: 429i32, y: 590i32 },
+        2u8 => Point { x: 371i32, y: 590i32 },
+        3u8 => Point { x: 430i32, y: 590i32 },
+        4u8 => Point { x: 370i32, y: 590i32 },
+        5u8 => Point { x: 400i32, y: 619i32 },
+        6u8 => Point { x: 400i32, y: 561i32 },
+        7u8 => Point { x: 400i32, y: 620i32 },
+        8u8 => Point { x: 400i32, y: 560i32 },
+        9u8 => Point { x: 431i32, y: 590i32 },
+        10u8 => Point { x: 369i32, y: 590i32 },
+        11u8 => Point { x: 400i32, y: 559i32 },
+        12u8 => Point { x: 420i32, y: 569i32 },
+        13u8 => Point { x: 380i32, y: 569i32 },
+        14u8 => Point { x: 421i32, y: 570i32 },
+        15u8 => Point { x: 379i32, y: 570i32 },
+        16u8 => Point { x: 430i32, y: 620i32 },
+        17u8 => Point { x: 370i32, y: 620i32 },
+        _ => Point { x: 400i32, y: 590i32 },
+    }
+}
+
+fn bottom_bar_model_time(code: u8) -> u64 {
+    match code {
+        1u8 => 1399u64,
+        2u8 => 1400u64,
+        3u8 => 9999u64,
+        4u8 => 200u64,
+        5u8 => 0u64,
+        _ => 1000u64,
+    }
+}
+
+fn bottom_bar_model_dir(direction: Option<SwipeDirection>) -> u8 {
+    match direction {
+        .Some(.Left) => 1u8,
+        .Some(.Right) => 2u8,
+        .Some(.Up) => 3u8,
+        .None => 0u8,
+    }
+}
+
+fn bottom_bar_model_dir_of(code: u8) -> Option<SwipeDirection> {
+    match code {
+        1u8 => Option<SwipeDirection>.Some(.Left),
+        2u8 => Option<SwipeDirection>.Some(.Right),
+        3u8 => Option<SwipeDirection>.Some(.Up),
+        _ => Option<SwipeDirection>.None,
+    }
+}
+
+fn bottom_bar_model_drag(state: BottomBarModelState) -> BottomBarDrag {
+    BottomBarDrag {
+        button: 1u8,
+        monitor_id: 1u64,
+        anchor_x: 400i32,
+        anchor_y: 590i32,
+        threshold: bottom_bar_model_threshold(state.threshold),
+        press_time_ms: 1000u64,
+        direction: bottom_bar_model_dir_of(state.direction),
+    }
+}
+
+fn bottom_bar_model_cursor(direction: u8) -> u32 {
+    match direction {
+        3u8 => CURSOR_SB_V,
+        1u8 | 2u8 => CURSOR_SB_H,
+        _ => CURSOR_GRABBING,
+    }
+}
+
+impl verify.Model<BottomBarModelState, BottomBarModelAction> for BottomBarGestureModel {
+    fn init(_model: Self, mut out: Vec<BottomBarModelState>) {
+        out.push(BottomBarModelState {
+            active: false, threshold: 0u8, direction: 0u8, pointer: 0u8, invalid: false,
+        })
+    }
+
+    fn actions(_model: Self, state: BottomBarModelState, mut out: Vec<BottomBarModelAction>) {
+        if !state.active {
+            out.push(BottomBarModelAction.Begin(0u8))
+            out.push(BottomBarModelAction.Begin(1u8))
+            return
+        }
+        let p: u8 = 0u8
+        while p < 18u8 {
+            out.push(BottomBarModelAction.Move(p))
+            p += 1u8
+        }
+        out.push(BottomBarModelAction.Finish(1u8, 0u8))
+        out.push(BottomBarModelAction.Finish(1u8, 1u8))
+        out.push(BottomBarModelAction.Finish(1u8, 2u8))
+        out.push(BottomBarModelAction.Finish(1u8, 3u8))
+        out.push(BottomBarModelAction.Finish(1u8, 4u8))
+        out.push(BottomBarModelAction.Finish(1u8, 5u8))
+        out.push(BottomBarModelAction.Finish(2u8, 2u8))
+        out.push(BottomBarModelAction.Finish(3u8, 0u8))
+    }
+
+    fn step(
+        _model: Self, state: BottomBarModelState, action: BottomBarModelAction,
+    ) -> Option<BottomBarModelState> {
+        let next = state
+        match action {
+            .Begin(code) => {
+                if state.active { return Option<BottomBarModelState>.None }
+                let target_threshold: i32 = if code == 0u8 { 0i32 } else { 30i32 }
+                let drag = BottomBarDrag.new(
+                    1u8, BottomBarTarget { monitor_id: 1u64, gesture_threshold: target_threshold },
+                    Point { x: 400i32, y: 590i32 }, 1000u64,
+                )
+                let expected_threshold = bottom_bar_model_threshold(code)
+                if drag.threshold != expected_threshold || drag.button != 1u8
+                    || drag.monitor_id != 1u64 || drag.anchor_x != 400i32
+                    || drag.anchor_y != 590i32 || drag.press_time_ms != 1000u64
+                    || drag.direction.is_some()
+                    || bottom_bar_gesture_cursor(drag) != CURSOR_GRABBING {
+                    next.invalid = true
+                }
+                next.active = true
+                next.threshold = code
+                next.direction = 0u8
+                next.pointer = 0u8
+            },
+            .Move(code) => {
+                if !state.active { return Option<BottomBarModelState>.None }
+                let d = bottom_bar_model_drag(state)
+                let root = bottom_bar_model_point(code)
+                let (actual, latched) = BottomBarDrag.update(d, root)
+                let actual_dir = bottom_bar_model_dir(actual.direction)
+                let actual_latched = bottom_bar_model_dir(latched)
+                let dx = root.x - 400i32
+                let up = 590i32 - root.y
+                let threshold = bottom_bar_model_threshold(state.threshold)
+                let expected_dir: u8 = if state.direction != 0u8 {
+                    state.direction
+                } else if abs_i32(dx) < threshold && up < threshold {
+                    0u8
+                } else if up >= abs_i32(dx) {
+                    3u8
+                } else if dx > 0i32 {
+                    2u8
+                } else {
+                    1u8
+                }
+                let expected_latched: u8 = if state.direction == 0u8 { expected_dir } else { 0u8 }
+                if actual_dir != expected_dir || actual_latched != expected_latched
+                    || actual.anchor_x != d.anchor_x || actual.anchor_y != d.anchor_y
+                    || actual.press_time_ms != d.press_time_ms
+                    || actual.direction != bottom_bar_model_dir_of(expected_dir)
+                    || bottom_bar_gesture_cursor(actual) != bottom_bar_model_cursor(expected_dir) {
+                    next.invalid = true
+                }
+                next.direction = expected_dir
+                next.pointer = code
+            },
+            .Finish(button, time_code) => {
+                if !state.active { return Option<BottomBarModelState>.None }
+                let d = bottom_bar_model_drag(state)
+                let release_ms = bottom_bar_model_time(time_code)
+                let actual_action = bottom_bar_gesture_action(d, release_ms)
+                let elapsed = bottom_bar_elapsed_ms(1000u64, release_ms)
+                let expected_action: BottomBarGestureAction = match state.direction {
+                    1u8 => .Left,
+                    2u8 => .Right,
+                    3u8 => .Up,
+                    _ => if elapsed >= 400u64 { .Hold } else { .Click },
+                }
+                if actual_action != expected_action
+                    || bottom_bar_gesture_cursor(d) != bottom_bar_model_cursor(state.direction) {
+                    next.invalid = true
+                }
+                if button == 1u8 {
+                    next.active = false
+                    next.direction = 0u8
+                    next.pointer = 0u8
+                }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: BottomBarModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.threshold > 1u8 || state.direction > 3u8
+            || state.pointer >= 18u8
+            || (!state.active && (state.direction != 0u8 || state.pointer != 0u8)) {
+            broken.push(verify.FailureId.invariant(
+                "bottom_bar", verify.FailureKind.Custom("single-swipe-or-click"),
+            ))
+        }
+    }
+}
+
+test "bottom bar gesture model latches one direction and resolves once" {
+    let spec = verify.spec<BottomBarGestureModel, BottomBarModelState, BottomBarModelAction>(
+        BottomBarGestureModel {},
+    )
+    let space = spec.explore(.{ name: "bottom_bar_gesture" })
+    assert space.is_exhausted() && space.states_len() >= 40u64
+    let dirs: [bool; 4] = [false; 4]
+    let i: u64 = 0
+    while i < space.states_len() {
+        let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        if s.direction < 4u8 { dirs[s.direction.to_u64()] = true }
+        i += 1u64
+    }
+    assert dirs[0] && dirs[1] && dirs[2] && dirs[3]
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct SidebarSwipeModelState {
+    pub threshold: u8,
+    pub anchor: i32,
+    pub pointer: u8,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum SidebarSwipeModelAction { Move(u8) }
+
+@derive(std.Copy)
+pub struct SidebarSwipeModel {}
+
+fn sidebar_model_root(code: u8) -> i32 {
+    match code {
+        1u8 => 490i32,
+        2u8 => 493i32,
+        3u8 => 507i32,
+        4u8 => 510i32,
+        _ => 500i32,
+    }
+}
+
+fn sidebar_model_threshold(code: u8) -> i32 {
+    if code == 0u8 { 1i32 } else { 10i32 }
+}
+
+impl verify.Model<SidebarSwipeModelState, SidebarSwipeModelAction> for SidebarSwipeModel {
+    fn init(_model: Self, mut out: Vec<SidebarSwipeModelState>) {
+        out.push(SidebarSwipeModelState {
+            threshold: 0u8, anchor: 500i32, pointer: 0u8, invalid: false,
+        })
+        out.push(SidebarSwipeModelState {
+            threshold: 1u8, anchor: 500i32, pointer: 0u8, invalid: false,
+        })
+    }
+
+    fn actions(_model: Self, _state: SidebarSwipeModelState, mut out: Vec<SidebarSwipeModelAction>) {
+        let p: u8 = 0u8
+        while p < 5u8 {
+            out.push(SidebarSwipeModelAction.Move(p))
+            p += 1u8
+        }
+    }
+
+    fn step(
+        _model: Self, state: SidebarSwipeModelState, action: SidebarSwipeModelAction,
+    ) -> Option<SidebarSwipeModelState> {
+        let SidebarSwipeModelAction.Move(code) = action
+        let root_y = sidebar_model_root(code)
+        let threshold = sidebar_model_threshold(state.threshold)
+        let target_threshold: i32 = if state.threshold == 0u8 { 0i32 } else { 10i32 }
+        let target = SidebarTarget {
+            monitor_id: 1u64,
+            edge: EdgeDirection.Right,
+            rect: Rect { x: 750i32, y: 90i32, w: 50i32, h: 510i32 },
+            gesture_threshold: target_threshold,
+        }
+        let d = SidebarDrag.new(1u8, target, state.anchor)
+        let (actual, steps) = SidebarDrag.update(d, root_y)
+        let delta = state.anchor - root_y
+        let sign: i32 = if delta < 0i32 { -1i32 } else { 1i32 }
+        let expected_steps = sign * (abs_i32(delta) / threshold)
+        let expected_anchor = state.anchor - expected_steps * threshold
+        let next = state
+        if steps != expected_steps || actual.anchor_y != expected_anchor
+            || actual.threshold != threshold || actual.button != 1u8
+            || actual.monitor_id != 1u64
+            || abs_i32(actual.anchor_y - root_y) >= threshold {
+            next.invalid = true
+        }
+        next.anchor = expected_anchor
+        next.pointer = code
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: SidebarSwipeModelState, mut broken: Vec<verify.FailureId>) {
+        let threshold = sidebar_model_threshold(state.threshold)
+        let residual_ok = abs_i32(state.anchor - sidebar_model_root(state.pointer)) < threshold
+        let step_ok = abs_i32(500i32 - state.anchor) % threshold == 0i32
+        if state.invalid || state.threshold > 1u8 || state.pointer >= 5u8
+            || !residual_ok || !step_ok {
+            broken.push(verify.FailureId.invariant(
+                "sidebar", verify.FailureKind.Custom("threshold-no-drift"),
+            ))
+        }
+    }
+}
+
+test "sidebar swipe model consumes whole thresholds without drift" {
+    let spec = verify.spec<SidebarSwipeModel, SidebarSwipeModelState, SidebarSwipeModelAction>(
+        SidebarSwipeModel {},
+    )
+    let space = spec.explore(.{ name: "sidebar_swipe" })
+    assert space.is_exhausted() && space.states_len() >= 10u64
+    let saw_up = false
+    let saw_down = false
+    let i: u64 = 0
+    while i < space.states_len() {
+        let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        if s.anchor > 500i32 { saw_down = true }
+        if s.anchor < 500i32 { saw_up = true }
+        i += 1u64
+    }
+    assert saw_up && saw_down
+}

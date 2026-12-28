@@ -104,3 +104,442 @@ test "portal approval model checks edits conflicts and terminal replies" {
     let space = spec.explore(.{ name: "portal_approval" })
     assert space.is_exhausted() && space.states_len() == 11u64
 }
+
+// ---------------------------------------------------------------------------
+// GlobalShortcuts portal session model: late/stale replies and intent gates
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct PortalSessionState {
+    /// 0 Closed; 1/2 Creating(req a/b); 3/4 Bound(session a, empty/list);
+    /// 5/6 Bound(session b, empty/list).
+    pub phase: u8,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum PortalSessionAction {
+    Create(u8),
+    SessionCreated(u8, u8),
+    CreateFailed(u8),
+    BindFailed(u8),
+    ShortcutsBound(u8, u8),
+    Activated(u8),
+    Deactivated(u8),
+    ShortcutsChanged(u8, u8),
+    SessionClosed(u8),
+    ConfigChanged,
+}
+
+@derive(std.Copy)
+pub struct PortalSessionModel {}
+
+fn portal_model_shortcut() -> PortalShortcut {
+    let sc = PortalShortcut.new("zoom", "Zoom", "Super+z")
+    sc.trigger = "Super+z"
+    sc
+}
+
+fn portal_model_req(code: u8) -> str {
+    if code == 2u8 { "req-b".clone() } else { "req-a".clone() }
+}
+
+fn portal_model_handle(code: u8) -> str {
+    if code == 2u8 { "/session/b".clone() } else { "/session/a".clone() }
+}
+
+fn portal_model_state(code: u8) -> PortalState {
+    match code {
+        1u8 => PortalState.Creating("req-a".clone()),
+        2u8 => PortalState.Creating("req-b".clone()),
+        3u8 => PortalState.Bound("/session/a".clone(), []),
+        4u8 => PortalState.Bound("/session/a".clone(), [portal_model_shortcut()]),
+        5u8 => PortalState.Bound("/session/b".clone(), []),
+        6u8 => PortalState.Bound("/session/b".clone(), [portal_model_shortcut()]),
+        _ => PortalState.Closed,
+    }
+}
+
+fn portal_model_code(state: PortalState) -> u8 {
+    match state {
+        .Closed => 0u8,
+        .Creating(request) => if request == "req-b" { 2u8 } else if request == "req-a" { 1u8 } else { 255u8 },
+        .Bound(handle, shortcuts) => {
+            let has = !shortcuts.is_empty()
+            if handle == "/session/a" { if has { 4u8 } else { 3u8 } }
+            else if handle == "/session/b" { if has { 6u8 } else { 5u8 } }
+            else { 255u8 }
+        },
+    }
+}
+
+fn portal_model_intent_code(intents: Vec<PortalIntent>) -> u32 {
+    let flags: u32 = 0u32
+    for intent in intents.view_of() {
+        match intent.clone() {
+            .None => {},
+            .CreateSession(_) => { flags |= 1u32 },
+            .BindShortcuts(_) => { flags |= 2u32 },
+            .Rebind(_) => { flags |= 4u32 },
+            .ListShortcuts(_) => { flags |= 8u32 },
+            .Activate(_, _) => { flags |= 16u32 },
+            .Deactivate(_, _) => { flags |= 32u32 },
+        }
+    }
+    flags
+}
+
+fn portal_model_bound_code(handle: u8, has_list: bool) -> u8 {
+    if handle == 2u8 {
+        if has_list { 6u8 } else { 5u8 }
+    } else if has_list {
+        4u8
+    } else {
+        3u8
+    }
+}
+
+fn portal_model_bound_handle(phase: u8) -> u8 {
+    if phase >= 5u8 { 2u8 } else { 1u8 }
+}
+
+fn portal_model_bound_list(phase: u8) -> bool {
+    phase == 4u8 || phase == 6u8
+}
+
+fn portal_model_expected(
+    state: PortalSessionState, action: PortalSessionAction,
+) -> (u8, u32) {
+    match action {
+        .Create(req) => {
+            if state.phase == 0u8 { (req, 1u32) } else { (state.phase, 0u32) }
+        },
+        .SessionCreated(req, handle) => {
+            if state.phase == 1u8 || state.phase == 2u8 {
+                let current: u8 = if state.phase == 2u8 { 2u8 } else { 1u8 }
+                if req == current {
+                    (portal_model_bound_code(handle, false), 2u32)
+                } else {
+                    (state.phase, 0u32)
+                }
+            } else {
+                (state.phase, 0u32)
+            }
+        },
+        .CreateFailed(req) => {
+            if state.phase == 1u8 || state.phase == 2u8 {
+                let current: u8 = if state.phase == 2u8 { 2u8 } else { 1u8 }
+                if req == current { (0u8, 0u32) } else { (state.phase, 0u32) }
+            } else {
+                (state.phase, 0u32)
+            }
+        },
+        .BindFailed(handle) => {
+            if state.phase >= 3u8 && state.phase <= 6u8
+                && handle == portal_model_bound_handle(state.phase) {
+                (portal_model_bound_code(handle, false), 0u32)
+            } else {
+                (state.phase, 0u32)
+            }
+        },
+        .ShortcutsBound(handle, list) => {
+            if state.phase >= 3u8 && state.phase <= 6u8
+                && handle == portal_model_bound_handle(state.phase) {
+                (portal_model_bound_code(handle, list != 0u8), 0u32)
+            } else {
+                (state.phase, 0u32)
+            }
+        },
+        .Activated(handle) => {
+            if state.phase >= 3u8 && state.phase <= 6u8
+                && handle == portal_model_bound_handle(state.phase) {
+                (state.phase, 16u32)
+            } else {
+                (state.phase, 0u32)
+            }
+        },
+        .Deactivated(handle) => {
+            if state.phase >= 3u8 && state.phase <= 6u8
+                && handle == portal_model_bound_handle(state.phase) {
+                (state.phase, 32u32)
+            } else {
+                (state.phase, 0u32)
+            }
+        },
+        .ShortcutsChanged(handle, list) => {
+            if state.phase >= 3u8 && state.phase <= 6u8
+                && handle == portal_model_bound_handle(state.phase) {
+                (portal_model_bound_code(handle, list != 0u8), 0u32)
+            } else {
+                (state.phase, 0u32)
+            }
+        },
+        .SessionClosed(handle) => {
+            if state.phase >= 3u8 && state.phase <= 6u8
+                && handle == portal_model_bound_handle(state.phase) {
+                (0u8, 0u32)
+            } else {
+                (state.phase, 0u32)
+            }
+        },
+        .ConfigChanged => {
+            if state.phase >= 3u8 && state.phase <= 6u8 {
+                (state.phase, 12u32)
+            } else {
+                (state.phase, 0u32)
+            }
+        },
+    }
+}
+
+impl verify.Model<PortalSessionState, PortalSessionAction> for PortalSessionModel {
+    fn init(_model: Self, mut out: Vec<PortalSessionState>) {
+        out.push(PortalSessionState { phase: 0u8, invalid: false })
+    }
+
+    fn actions(_model: Self, _state: PortalSessionState, mut out: Vec<PortalSessionAction>) {
+        for req in [1u8, 2u8] {
+            out.push(PortalSessionAction.Create(req))
+            out.push(PortalSessionAction.CreateFailed(req))
+            for handle in [1u8, 2u8] {
+                out.push(PortalSessionAction.SessionCreated(req, handle))
+                out.push(PortalSessionAction.ShortcutsBound(handle, 0u8))
+                out.push(PortalSessionAction.ShortcutsBound(handle, 1u8))
+                out.push(PortalSessionAction.ShortcutsChanged(handle, 0u8))
+                out.push(PortalSessionAction.ShortcutsChanged(handle, 1u8))
+            }
+        }
+        for handle in [1u8, 2u8] {
+            out.push(PortalSessionAction.BindFailed(handle))
+            out.push(PortalSessionAction.Activated(handle))
+            out.push(PortalSessionAction.Deactivated(handle))
+            out.push(PortalSessionAction.SessionClosed(handle))
+        }
+        out.push(PortalSessionAction.ConfigChanged)
+    }
+
+    fn step(
+        _model: Self, state: PortalSessionState, action: PortalSessionAction,
+    ) -> Option<PortalSessionState> {
+        let event: PortalEvent = match action {
+            .Create(req) => PortalEvent.CreateRequested(portal_model_req(req)),
+            .SessionCreated(req, handle) => {
+                PortalEvent.SessionCreated(portal_model_req(req), portal_model_handle(handle))
+            },
+            .CreateFailed(req) => PortalEvent.CreateFailed(portal_model_req(req)),
+            .BindFailed(handle) => PortalEvent.BindFailed(portal_model_handle(handle)),
+            .ShortcutsBound(handle, list) => {
+                let shortcuts: Vec<PortalShortcut> = if list == 0u8 { [] } else { [portal_model_shortcut()] }
+                PortalEvent.ShortcutsBound(portal_model_handle(handle), shortcuts)
+            },
+            .Activated(handle) => PortalEvent.Activated(
+                portal_model_handle(handle), "zoom".clone(), 10u64,
+            ),
+            .Deactivated(handle) => PortalEvent.Deactivated(
+                portal_model_handle(handle), "zoom".clone(), 11u64,
+            ),
+            .ShortcutsChanged(handle, list) => {
+                let shortcuts: Vec<PortalShortcut> = if list == 0u8 { [] } else { [portal_model_shortcut()] }
+                PortalEvent.ShortcutsChanged(portal_model_handle(handle), shortcuts)
+            },
+            .SessionClosed(handle) => PortalEvent.SessionClosed(portal_model_handle(handle)),
+            .ConfigChanged => PortalEvent.ConfigChanged,
+        }
+        let (actual_state, intents) = portal_step(portal_model_state(state.phase), event)
+        let actual_phase = portal_model_code(actual_state)
+        let actual_intents = portal_model_intent_code(intents)
+        let (expected_phase, expected_intents) = portal_model_expected(state, action)
+        let next = state
+        if actual_phase != expected_phase || actual_intents != expected_intents {
+            next.invalid = true
+        }
+        next.phase = expected_phase
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: PortalSessionState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.phase > 6u8 {
+            broken.push(verify.FailureId.invariant(
+                "portal_session", verify.FailureKind.Custom("stale-reply-and-session"),
+            ))
+        }
+    }
+}
+
+test "portal session model rejects stale replies and gates bound events" {
+    let spec = verify.spec<PortalSessionModel, PortalSessionState, PortalSessionAction>(
+        PortalSessionModel {},
+    )
+    let space = spec.explore(.{ name: "portal_session" })
+    assert space.is_exhausted() && space.states_len() >= 7u64
+    let seen: [bool; 7] = [false; 7]
+    let i: u64 = 0
+    while i < space.states_len() {
+        let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        if s.phase < 7u8 { seen[s.phase.to_u64()] = true }
+        i += 1u64
+    }
+    let k: u64 = 0
+    while k < 7u64 {
+        assert seen[k]
+        k += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Portal shortcut store generation model: stale saves never overwrite newer
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct PortalStoreState {
+    /// -1 absent, otherwise last accepted generation 0..2.
+    pub app_gen: i32,
+    /// 0 empty saved list, 1/2 marker shortcut payload.
+    pub app_payload: u8,
+    /// Empty app-id generation counter (-1 absent, 0..2).
+    pub empty_gen: i32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum PortalStoreAction {
+    Record(u8, u8),
+    RecordEmpty(u8),
+}
+
+@derive(std.Copy)
+pub struct PortalStoreModel {}
+
+fn portal_store_model_store(state: PortalStoreState) -> PortalStore {
+    let store = PortalStore.new()
+    if state.app_gen >= 0i32 {
+        store.generations.insert("app".clone(), state.app_gen.to_u64())
+        let saved: Vec<PortalSavedShortcut> = if state.app_payload == 0u8 {
+            []
+        } else {
+            [PortalSavedShortcut {
+                id: "id${state.app_payload}".clone(),
+                description: "shortcut".clone(),
+                trigger: Option<str>.Some("Super+x".clone()),
+            }]
+        }
+        store.apps.insert("app".clone(), saved)
+    }
+    if state.empty_gen >= 0i32 {
+        store.generations.insert("".clone(), state.empty_gen.to_u64())
+    }
+    store
+}
+
+fn portal_store_model_shortcuts(payload: u8) -> Vec<PortalShortcut> {
+    if payload == 0u8 {
+        []
+    } else {
+        [PortalShortcut.new(
+            "id${payload}".clone(), "shortcut".clone(), "Super+x".clone(),
+        )]
+    }
+}
+
+impl verify.Model<PortalStoreState, PortalStoreAction> for PortalStoreModel {
+    fn init(_model: Self, mut out: Vec<PortalStoreState>) {
+        out.push(PortalStoreState {
+            app_gen: -1i32, app_payload: 0u8, empty_gen: -1i32, invalid: false,
+        })
+    }
+
+    fn actions(_model: Self, _state: PortalStoreState, mut out: Vec<PortalStoreAction>) {
+        for gen in 0u8..3u8 {
+            for payload in 0u8..3u8 {
+                out.push(PortalStoreAction.Record(gen, payload))
+            }
+            out.push(PortalStoreAction.RecordEmpty(gen))
+        }
+    }
+
+    fn step(
+        _model: Self, state: PortalStoreState, action: PortalStoreAction,
+    ) -> Option<PortalStoreState> {
+        let next = state
+        match action {
+            .Record(gen_code, payload) => {
+                let gen = gen_code.to_u64()
+                let store = portal_store_model_store(state)
+                let accepted = portal_store_record(
+                    mut store, "app".clone(), portal_store_model_shortcuts(payload), gen,
+                )
+                let should_accept = state.app_gen < 0i32 || gen_code.to_i32() >= state.app_gen
+                if accepted != should_accept { next.invalid = true }
+                if should_accept {
+                    next.app_gen = gen_code.to_i32()
+                    next.app_payload = payload
+                }
+                let stored_gen = match store.generations.lookup("app".clone()) {
+                    .Some(g) => g.to_i32(),
+                    .None => -1i32,
+                }
+                if stored_gen != next.app_gen { next.invalid = true }
+                let stored_payload = match store.apps.lookup("app".clone()) {
+                    .Some(list) => if list.is_empty() {
+                        0u8
+                    } else if list[0u64].id == "id1" {
+                        1u8
+                    } else if list[0u64].id == "id2" {
+                        2u8
+                    } else {
+                        255u8
+                    },
+                    .None => if next.app_gen < 0i32 { 0u8 } else { 255u8 },
+                }
+                if stored_payload != next.app_payload { next.invalid = true }
+            },
+            .RecordEmpty(gen_code) => {
+                let gen = gen_code.to_u64()
+                let store = portal_store_model_store(state)
+                let accepted = portal_store_record(
+                    mut store, "".clone(), [], gen,
+                )
+                let should_accept = state.empty_gen < 0i32 || gen_code.to_i32() >= state.empty_gen
+                if accepted != should_accept { next.invalid = true }
+                if should_accept { next.empty_gen = gen_code.to_i32() }
+                let stored_gen = match store.generations.lookup("".clone()) {
+                    .Some(g) => g.to_i32(),
+                    .None => -1i32,
+                }
+                if stored_gen != next.empty_gen { next.invalid = true }
+                if store.apps.lookup("app".clone()).is_some() != (state.app_gen >= 0i32) {
+                    next.invalid = true
+                }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: PortalStoreState, mut broken: Vec<verify.FailureId>) {
+        let ranges = state.app_gen >= -1i32 && state.app_gen <= 2i32
+            && state.empty_gen >= -1i32 && state.empty_gen <= 2i32
+            && state.app_payload <= 2u8
+            && (state.app_gen >= 0i32 || state.app_payload == 0u8)
+        if state.invalid || !ranges {
+            broken.push(verify.FailureId.invariant(
+                "portal_store", verify.FailureKind.Custom("newer-generation-wins"),
+            ))
+        }
+    }
+}
+
+test "portal store generation model ignores stale saves" {
+    let spec = verify.spec<PortalStoreModel, PortalStoreState, PortalStoreAction>(
+        PortalStoreModel {},
+    )
+    let space = spec.explore(.{ name: "portal_store_generations" })
+    assert space.is_exhausted() && space.states_len() >= 10u64
+    let saw_high = false
+    let i: u64 = 0
+    while i < space.states_len() {
+        let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        if s.app_gen == 2i32 && s.app_payload == 2u8 { saw_high = true }
+        i += 1u64
+    }
+    assert saw_high
+}

@@ -1,0 +1,196 @@
+namespace instantwm
+
+// Exhaustive model of the title-bar drag phase/click policy
+// (wm/title_drag.blood). The state records the one-way Armed -> Reordering /
+// Moving phase, the pointer distance/strip relation, whether reordering is
+// allowed and the click-policy case (origin, button, focus/visibility,
+// suppression). Every transition calls the real title_drag_step,
+// title_reorder_target and title_click_plan.
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct TitleDragModelState {
+    /// 0 Armed, 1 Reordering, 2 Moving.
+    pub phase: u8,
+    /// 0..5: distance 0/5/6 and on-strip true/false.
+    pub pointer: u8,
+    pub can_reorder: bool,
+    /// 0 focused bar-left, 1 unfocused bar-left, 2 hidden bar-left,
+    /// 3 bar-right, 4 client-left, 5 client-right, 6 suppressed bar-left.
+    pub click_case: u8,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum TitleDragModelAction { Move(u8) }
+
+@derive(std.Copy)
+pub struct TitleDragModel {}
+
+const TITLE_MODEL_WIN: u32 = 7u32;
+const TITLE_MODEL_OTHER: u32 = 8u32;
+const TITLE_MODEL_THRESHOLD: i32 = 5i32;
+
+fn title_model_point(code: u8) -> (Point, bool) {
+    match code {
+        1u8 => (Point { x: 105i32, y: 100i32 }, true),
+        2u8 => (Point { x: 106i32, y: 100i32 }, true),
+        3u8 => (Point { x: 106i32, y: 100i32 }, false),
+        4u8 => (Point { x: 105i32, y: 100i32 }, false),
+        5u8 => (Point { x: 100i32, y: 100i32 }, false),
+        _ => (Point { x: 100i32, y: 100i32 }, true),
+    }
+}
+
+fn title_model_phase(code: u8) -> TitleDragPhase {
+    match code {
+        1u8 => TitleDragPhase.Reordering,
+        2u8 => TitleDragPhase.Moving,
+        _ => TitleDragPhase.Armed,
+    }
+}
+
+fn title_model_phase_code(phase: TitleDragPhase) -> u8 {
+    match phase {
+        .Armed => 0u8,
+        .Reordering => 1u8,
+        .Moving => 2u8,
+    }
+}
+
+fn title_model_drag(state: TitleDragModelState, last: Point) -> TitleDrag {
+    let start = Point { x: 100i32, y: 100i32 }
+    let button: u8 = if state.click_case == 3u8 || state.click_case == 5u8 { 3u8 } else { 1u8 }
+    let origin: TitleDragOrigin = if state.click_case >= 4u8 && state.click_case <= 5u8 {
+        TitleDragOrigin.Client
+    } else {
+        TitleDragOrigin.BarTitle
+    }
+    TitleDrag {
+        win: TITLE_MODEL_WIN,
+        button,
+        origin,
+        start,
+        last,
+        monitor_id: 1u64,
+        tags: tag_single(1),
+        was_focused: state.click_case == 0u8 || state.click_case == 2u8
+            || (state.click_case >= 3u8 && state.click_case <= 6u8),
+        was_hidden: state.click_case == 2u8,
+        suppress_click_action: state.click_case == 6u8,
+        phase: title_model_phase(state.phase),
+        move_kind: TitleMoveKind.None,
+        grab_geo: Rect { x: 10i32, y: 10i32, w: 200i32, h: 120i32 },
+        move_start: start,
+        resize_edges: ResizeEdges.none(),
+    }
+}
+
+fn title_model_click_expected(state: TitleDragModelState, crossed: bool) -> TitleClick {
+    if state.click_case == 6u8 { return TitleClick.None }
+    if state.click_case == 3u8 {
+        return if crossed { TitleClick.None } else { TitleClick.Properties(TITLE_MODEL_WIN) }
+    }
+    if state.click_case == 5u8 { return TitleClick.Focus(TITLE_MODEL_WIN) }
+    if state.click_case == 2u8 || state.click_case == 1u8 {
+        return TitleClick.Focus(TITLE_MODEL_WIN)
+    }
+    TitleClick.Hide(TITLE_MODEL_WIN)
+}
+
+impl verify.Model<TitleDragModelState, TitleDragModelAction> for TitleDragModel {
+    fn init(_model: Self, mut out: Vec<TitleDragModelState>) {
+        let click: u8 = 0u8
+        while click < 7u8 {
+            out.push(TitleDragModelState {
+                phase: 0u8, pointer: 0u8, can_reorder: false,
+                click_case: click, invalid: false,
+            })
+            out.push(TitleDragModelState {
+                phase: 0u8, pointer: 0u8, can_reorder: true,
+                click_case: click, invalid: false,
+            })
+            click += 1u8
+        }
+    }
+
+    fn actions(_model: Self, _state: TitleDragModelState, mut out: Vec<TitleDragModelAction>) {
+        let p: u8 = 0u8
+        while p < 6u8 {
+            out.push(TitleDragModelAction.Move(p))
+            p += 1u8
+        }
+    }
+
+    fn step(
+        _model: Self, state: TitleDragModelState, action: TitleDragModelAction,
+    ) -> Option<TitleDragModelState> {
+        let TitleDragModelAction.Move(code) = action
+        let (root, on_strip) = title_model_point(code)
+        let (prev, _) = title_model_point(state.pointer)
+        let d = title_model_drag(state, prev)
+        let actual = title_drag_step(
+            d, root, on_strip, state.can_reorder, TITLE_MODEL_THRESHOLD,
+        )
+        let actual_phase = title_model_phase_code(actual.phase)
+        let crossed = title_drag_crossed(d, root, TITLE_MODEL_THRESHOLD)
+        let expected_crossed = code != 0u8 && code != 1u8 && code != 4u8 && code != 5u8
+        let expected_phase: u8 = if state.phase == 0u8 {
+            if !expected_crossed {
+                0u8
+            } else if state.can_reorder && on_strip {
+                1u8
+            } else {
+                2u8
+            }
+        } else if state.phase == 1u8 && !on_strip {
+            2u8
+        } else {
+            state.phase
+        }
+        let expected_reorder: Option<u32> = if expected_phase == 1u8 {
+            Option<u32>.Some(TITLE_MODEL_OTHER)
+        } else {
+            Option<u32>.None
+        }
+        let expected_self: Option<u32> = Option<u32>.None
+        let expected_none: Option<u32> = Option<u32>.None
+        let expected_click = title_model_click_expected(state, expected_crossed)
+        let next = state
+        if actual_phase != expected_phase || crossed != expected_crossed
+            || actual.last != root
+            || title_reorder_target(actual, Option<u32>.Some(TITLE_MODEL_OTHER)) != expected_reorder
+            || title_reorder_target(actual, Option<u32>.Some(TITLE_MODEL_WIN)) != expected_self
+            || title_reorder_target(actual, Option<u32>.None) != expected_none
+            || title_click_plan(actual, root, TITLE_MODEL_THRESHOLD) != expected_click {
+            next.invalid = true
+        }
+        next.phase = expected_phase
+        next.pointer = code
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: TitleDragModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.phase > 2u8 || state.pointer >= 6u8
+            || state.click_case > 6u8 {
+            broken.push(verify.FailureId.invariant(
+                "title_drag", verify.FailureKind.Custom("one-way-phase-and-click"),
+            ))
+        }
+    }
+}
+
+test "title drag model keeps phases one-way and click plans exact" {
+    let spec = verify.spec<TitleDragModel, TitleDragModelState, TitleDragModelAction>(
+        TitleDragModel {},
+    )
+    let space = spec.explore(.{ name: "title_drag_policy" })
+    assert space.is_exhausted() && space.states_len() >= 20u64
+    let phases: [bool; 3] = [false; 3]
+    let i: u64 = 0
+    while i < space.states_len() {
+        let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        if s.phase < 3u8 { phases[s.phase.to_u64()] = true }
+        i += 1u64
+    }
+    assert phases[0] && phases[1] && phases[2]
+}

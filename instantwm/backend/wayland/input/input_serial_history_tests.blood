@@ -107,3 +107,178 @@ test "input serial history take consumes exactly one entry" {
         again, 0u32, 1u64,
     ) == INPUT_SERIAL_KIND_NONE
 }
+
+// ---------------------------------------------------------------------------
+// Finite model of the interaction-serial history: four (serial, client)
+// slots with kind updates, per-client lookup and single-use take. Production
+// capacity 16 and oldest-entry eviction are bounded separately by the tests
+// above; the model exhausts every combination of slot presence and kind.
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct InputSerialModelState {
+    /// 2 bits per slot: 0 absent, 1 pointer, 2 key, 3 touch.
+    pub bits: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum InputSerialModelAction {
+    Push(u8, u32),
+    Lookup(u8),
+    Take(u8),
+}
+
+@derive(std.Copy)
+pub struct InputSerialModel {}
+
+fn input_serial_model_serial(slot: u8) -> u32 {
+    if slot >= 2u8 { 2u32 } else { 1u32 }
+}
+
+fn input_serial_model_client(slot: u8) -> u64 {
+    if slot == 1u8 || slot == 3u8 { 2u64 } else { 1u64 }
+}
+
+fn input_serial_model_kind(state: InputSerialModelState, slot: u8) -> u32 {
+    (state.bits >> (slot.to_u32() * 2u32)) & 3u32
+}
+
+fn input_serial_model_set(state: InputSerialModelState, slot: u8, kind: u32) -> InputSerialModelState {
+    let out = state
+    let shift = slot.to_u32() * 2u32
+    out.bits = (state.bits & ~(3u32 << shift)) | (kind << shift)
+    out
+}
+
+fn input_serial_model_history(state: InputSerialModelState) -> WmwlInputSerialHistory {
+    let h = WmwlInputSerialHistory.empty()
+    let slot: u8 = 0u8
+    while slot < 4u8 {
+        let kind = input_serial_model_kind(state, slot)
+        if kind != 0u32 {
+            h = input_serial_history_push(
+                h, input_serial_model_serial(slot), kind,
+                input_serial_model_client(slot),
+            )
+        }
+        slot += 1u8
+    }
+    h
+}
+
+fn input_serial_model_count(bits: u32) -> u32 {
+    let count: u32 = 0u32
+    let slot: u8 = 0u8
+    while slot < 4u8 {
+        if ((bits >> (slot.to_u32() * 2u32)) & 3u32) != 0u32 {
+            count += 1u32
+        }
+        slot += 1u8
+    }
+    count
+}
+
+fn input_serial_model_matches(bits: u32, history: WmwlInputSerialHistory) -> bool {
+    if history.count != input_serial_model_count(bits) { return false }
+    let probe = InputSerialModelState { bits, invalid: false }
+    let slot: u8 = 0u8
+    while slot < 4u8 {
+        let want = input_serial_model_kind(probe, slot)
+        let got = input_serial_history_lookup(
+            history, input_serial_model_serial(slot),
+            input_serial_model_client(slot),
+        )
+        if got != want { return false }
+        slot += 1u8
+    }
+    true
+}
+
+impl verify.Model<InputSerialModelState, InputSerialModelAction> for InputSerialModel {
+    fn init(_model: Self, mut out: Vec<InputSerialModelState>) {
+        out.push(InputSerialModelState { bits: 0u32, invalid: false })
+    }
+
+    fn actions(_model: Self, _state: InputSerialModelState, mut out: Vec<InputSerialModelAction>) {
+        let slot: u8 = 0u8
+        while slot < 4u8 {
+            let kind: u32 = 0u32
+            while kind < 6u32 {
+                out.push(InputSerialModelAction.Push(slot, kind))
+                kind += 1u32
+            }
+            out.push(InputSerialModelAction.Lookup(slot))
+            out.push(InputSerialModelAction.Take(slot))
+            slot += 1u8
+        }
+    }
+
+    fn step(
+        _model: Self, state: InputSerialModelState, action: InputSerialModelAction,
+    ) -> Option<InputSerialModelState> {
+        let history = input_serial_model_history(state)
+        let next = state
+        match action {
+            .Push(slot, kind) => {
+                let serial = input_serial_model_serial(slot)
+                let client = input_serial_model_client(slot)
+                let actual = input_serial_history_push(history, serial, kind, client)
+                let valid_kind = input_serial_history_lookup(
+                    input_serial_model_history(state), serial, client,
+                )
+                let expected_kind = valid_kind
+                if kind >= 1u32 && kind <= 3u32 {
+                    expected_kind = kind
+                }
+                next.bits = input_serial_model_set(state, slot, expected_kind).bits
+                if !input_serial_model_matches(next.bits, actual) {
+                    next.invalid = true
+                }
+            },
+            .Lookup(slot) => {
+                let kind = input_serial_history_lookup(
+                    history, input_serial_model_serial(slot),
+                    input_serial_model_client(slot),
+                )
+                if kind != input_serial_model_kind(state, slot) {
+                    next.invalid = true
+                }
+            },
+            .Take(slot) => {
+                let (actual, kind) = input_serial_history_take(
+                    history, input_serial_model_serial(slot),
+                    input_serial_model_client(slot),
+                )
+                let expected_kind = input_serial_model_kind(state, slot)
+                if kind != expected_kind {
+                    next.invalid = true
+                }
+                next.bits = input_serial_model_set(state, slot, 0u32).bits
+                if !input_serial_model_matches(next.bits, actual) {
+                    next.invalid = true
+                }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: InputSerialModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || !input_serial_model_matches(
+            state.bits, input_serial_model_history(state),
+        ) {
+            broken.push(verify.FailureId.invariant(
+                "input_serial", verify.FailureKind.Custom("bounded-single-use-history"),
+            ))
+        }
+    }
+}
+
+test "input serial history model enforces client isolation and single use" {
+    let spec = verify.spec<InputSerialModel, InputSerialModelState, InputSerialModelAction>(
+        InputSerialModel {},
+    )
+    let space = spec.explore(.{ name: "input_serial_history" })
+    // Four slots with four values (absent + three interaction kinds).
+    assert space.is_exhausted() && space.states_len() == 256u64
+}
