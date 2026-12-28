@@ -77,12 +77,10 @@ hooks live in `instantwm/**/*_test_hooks.blood` and are excluded from
 production builds by the `test_hooks` batch.
 
 The two main selections overlap. Run both for complete coverage. On Blood
-0.0.25 the VM refuses tests with host effects even with in-memory
-providers; three large model explorations also hit its allocation limit
-and the tag-view model stops without a verdict under a long timeout. Those
-tests carry the native tag and run exhaustively on the native engine. The
-VM tag selects the 13 tape tests unsupported by native execution. Recheck
-these choices on toolchain upgrades.
+0.0.26 the full VM selection runs end-to-end without refusals; host-effect
+and large-allocation model explorations that need the native engine still
+carry the native tag. The VM tag selects the 13 tape tests unsupported by
+native execution. Recheck these choices on toolchain upgrades.
 
 Blood can refuse tests unsupported by the selected engine. Inspect the
 failed and refused counts separately. Check that the two engines together
