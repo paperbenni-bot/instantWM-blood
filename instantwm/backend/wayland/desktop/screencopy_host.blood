@@ -491,11 +491,38 @@ fn dh_screencopy_job_unit(host: u64, rec_raw: u64) -> i32 needs {
     0i32
 }
 
+@c_fn("wmwl_desktop_screencopy_retry_cb")
+pub fn desktop_screencopy_retry_cb(host: u64) -> i32 {
+    provide { WlServerDirect, BloodGlobals, HostFieldAccessors, std.Unsafe } {
+        if dh_screencopy_has_active(host) { dh_screencopy_signal(host) }
+        0i32
+    }
+}
+
+// Disarm the level-triggered pipe while yielding to input. Leave the job,
+// listener and damage snapshot intact. Fall back to the pipe on timer failure.
+fn dh_screencopy_pause(host: u64) -> bool needs {
+    DesktopHostSymbols, WlServerDirect, BloodGlobals, std.Unsafe,
+} {
+    let raw = dh_state_raw()
+    if raw == 0u64 { return false }
+    let st = dh_state_at(raw)
+    if st.host != host { return false }
+    if st.copy_retry == 0u64 {
+        st.copy_retry = WlServerDirect.event_loop_add_timer(
+            st.event_loop, DesktopHostSymbols.screencopy_retry_cb().raw(), host,
+        )
+        dh_state_put(raw, st)
+    }
+    st.copy_retry != 0u64 &&
+        WlServerDirect.event_source_timer_update(st.copy_retry, 8i32) == 0i32
+}
+
 @c_fn("wmwl_desktop_screencopy_pump_cb")
 pub fn desktop_screencopy_pump_cb(fd: i32, _mask: u32, data: u64) -> i32 {
     provide {
         WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
-        DesktopHostSymbols, DesktopHostCHost, DesktopCaptureCache,
+        DesktopHostSymbols, DesktopHostCHost, DesktopCaptureCache, DrmNative,
         std.Unsafe,
     } {
         let _ = fd
@@ -504,7 +531,9 @@ pub fn desktop_screencopy_pump_cb(fd: i32, _mask: u32, data: u64) -> i32 {
         let start = DesktopHostCHost.now_ns()
         let mut_units = 0i32
         let mut_found = true
-        while mut_units < DH_COPY_MAX_UNITS && mut_found {
+        let paused = drm_capture_input_pending(host) &&
+            dh_screencopy_has_active(host) && dh_screencopy_pause(host)
+        while !paused && mut_units < DH_COPY_MAX_UNITS && mut_found {
             let elapsed = DesktopHostCHost.now_ns() - start
             if mut_units > 0i32 && elapsed >= DH_COPY_BUDGET_NS { break }
             mut_found = false
@@ -522,7 +551,7 @@ pub fn desktop_screencopy_pump_cb(fd: i32, _mask: u32, data: u64) -> i32 {
             }
             if mut_found { mut_units += 1i32 }
         }
-        if !dh_screencopy_has_active(host) {
+        if paused || !dh_screencopy_has_active(host) {
             let raw = dh_state_raw()
             if raw != 0u64 {
                 let st = dh_state_at(raw)

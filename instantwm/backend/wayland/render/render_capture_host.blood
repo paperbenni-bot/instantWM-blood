@@ -565,6 +565,10 @@ fn rl_capture_cache_begin_impl(h: u64, cursors: i32) -> i32 needs {
         rl_proj_same(mut_cs.proj, p) && mut_cs.cursors == cursors {
         if mut_cs.valid != 0u32 { return 2i32 } else { return 1i32 }
     }
+    if st.capture_rows != 0u64 {
+        WlHeap.free(st.capture_rows)
+        st.capture_rows = 0u64
+    }
     if mut_cs.fbo != 0u32 || mut_cs.tex != 0u32 {
         RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, 0u32)
         if mut_cs.fbo != 0u32 { rl_fbo_delete(mut_cs.fbo) }
@@ -661,6 +665,22 @@ pub fn rl_capture_cache_mark_valid_export(h: u64) -> i32 {
     }
 }
 
+// Invalidate in canvas coordinates at the actual FBO write. This also
+// covers interrupted jobs, region requests and changes between pump turns.
+fn rl_capture_invalidate_rows(raw: u64, y: i32, rows: i32) needs { std.Unsafe } {
+    let st = rl_state_load(raw)
+    if st.capture_rows == 0u64 { return }
+    let p = st.capture.proj
+    let flags = std.ffi.MutPtr.from_raw<u8>(
+        st.capture_rows + p.mode_w.to_u64() * p.mode_h.to_u64() * 4u64,
+    )
+    let i = y
+    while i < y + rows {
+        flags.write_at(i.to_u64(), 0u8)
+        i += 1i32
+    }
+}
+
 fn rl_capture_cache_render_band_impl(h: u64, y: i32, hh: i32) -> i32 needs {
     HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
     RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
@@ -699,6 +719,7 @@ fn rl_capture_cache_render_band_impl(h: u64, y: i32, hh: i32) -> i32 needs {
         mut_pd.base_clip_w = band.w
         mut_pd.base_clip_h = band.h
     }
+    rl_capture_invalidate_rows(raw, mut_pd.base_clip_y, mut_pd.base_clip_h)
     RenderBridge.cursor_surface_sync(h, 0i32)
     rl_set_proj(RenderProjection.empty())
     RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, cs.fbo)
@@ -751,6 +772,7 @@ fn rl_capture_cache_apply_damage_impl(
     mut_pd.base_clip_y = clip.y
     mut_pd.base_clip_w = clip.w
     mut_pd.base_clip_h = clip.h
+    rl_capture_invalidate_rows(raw, mut_pd.base_clip_y, mut_pd.base_clip_h)
     RenderBridge.cursor_surface_sync(h, 0i32)
     rl_set_proj(RenderProjection.empty())
     RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, cs.fbo)
@@ -801,7 +823,46 @@ fn rl_capture_cache_read_rows_impl(
         frame_y + start_row + rows > p.mode_h {
         return 0i32
     }
-    let need = frame_w.to_u64() * rows.to_u64() * 4u64
+    // Recorder buffers can rotate. Always populate the entire destination,
+    // but avoid GPU synchronization and swizzling for unchanged row groups.
+    // Small region captures keep the original bounded staging path.
+    let row_bytes = frame_w.to_u64() * 4u64
+    let canvas_bytes = p.mode_w.to_u64() * p.mode_h.to_u64() * 4u64
+    let full_width = frame_x == 0i32 && frame_w == p.mode_w
+    if full_width && st.capture_rows == 0u64 && canvas_bytes <= 67108864u64 {
+        match WlHeap.calloc(1u64, canvas_bytes + p.mode_h.to_u64()) {
+            .Some(ptr) => {
+                st.capture_rows = ptr.raw()
+                rl_state_store(raw, st)
+            },
+            .None => {},
+        }
+    }
+    let cached = full_width && st.capture_rows != 0u64
+    let y = frame_y + start_row
+    if cached {
+        let flags = std.ffi.Ptr.from_raw<u8>(st.capture_rows + canvas_bytes)
+        let i = 0i32
+        while i < rows && flags.read_at((y + i).to_u64()) != 0u8 {
+            i += 1i32
+        }
+        if i == rows {
+            let from = st.capture_rows + y.to_u64() * row_bytes
+            let to = dst_base + start_row.to_u64() * dst_stride.to_u64()
+            if dst_stride.to_u64() == row_bytes {
+                RenderLibc.memcpy_raw(to, from, row_bytes * rows.to_u64())
+            } else {
+                let j = 0u64
+                while j < rows.to_u64() {
+                    RenderLibc.memcpy_raw(to + j * dst_stride.to_u64(),
+                        from + j * row_bytes, row_bytes)
+                    j += 1u64
+                }
+            }
+            return 1i32
+        }
+    }
+    let need = row_bytes * rows.to_u64()
     if st.capture_stage_cap < need {
         let new_cap = if need < 65536u64 { 65536u64 } else { need }
         match WlHeap.realloc(st.capture_stage, new_cap) {
@@ -824,21 +885,28 @@ fn rl_capture_cache_read_rows_impl(
     // glReadPixels rows are bottom-up; write top-down ARGB8888 (BGRA bytes)
     // with one 32-bit channel swap per pixel.
     let src = std.ffi.Ptr.from_raw<u32>(stage)
-    let dst = std.ffi.MutPtr.from_raw<u32>(dst_base)
-    let stride_words = (dst_stride.to_i64() / 4i64).to_u64()
+
     let row: i32 = 0i32
     while row < rows {
         let stage_row = (rows - 1i32 - row).to_u64()
         let sbase = stage_row * frame_w.to_u64()
-        let dbase = (start_row + row).to_i64().to_u64() * stride_words
+        let out = dst_base + (start_row + row).to_u64() * dst_stride.to_u64()
+        let index = (y + row).to_u64()
+        // Never import mutable client SHM into the shared canvas.
+        let target = if cached { st.capture_rows + index * row_bytes } else { out }
+        let dst = std.ffi.MutPtr.from_raw<u32>(target)
         let col: i32 = 0i32
         while col < frame_w {
             let v = src.read_at(sbase + col.to_u64())
             let swizzled = (v & 0xFF00FF00u32) |
                 ((v & 0x00FF0000u32) >> 16u32) |
                 ((v & 0x000000FFu32) << 16u32)
-            dst.write_at(dbase + col.to_u64(), swizzled)
+            dst.write_at(col.to_u64(), swizzled)
             col += 1i32
+        }
+        if cached {
+            RenderLibc.memcpy_raw(out, target, row_bytes)
+            std.ffi.MutPtr.from_raw<u8>(st.capture_rows + canvas_bytes).write_at(index, 1u8)
         }
         row += 1i32
     }

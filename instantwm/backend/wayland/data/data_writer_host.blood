@@ -1,0 +1,126 @@
+namespace instantwm
+
+// Compositor-owned selection transfers. A receiver may drain its pipe only
+// after another Wayland round trip. Never wait for it in request dispatch.
+// Each pending writer owns its fd and a snapshot of the remaining bytes.
+@repr(C) @derive(std.Copy)
+struct DataWriter {
+    slot: u64,
+    source: u64,
+    timer: u64,
+    len: u64,
+    sent: u64,
+    fd: i32,
+}
+
+// Limit backpressure across clients. A stalled reader cannot retain a slot
+// forever or cause unbounded copies of a large imported selection.
+const DATA_WRITER_LIMIT: u64 = 67108864u64
+const DATA_WRITE_IDLE_MS: i32 = 30000i32
+
+fn data_writer_finish(raw: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, DataHostLibc, std.Unsafe,
+} {
+    let w = std.ffi.Ptr.from_raw<DataWriter>(raw).read_at(0u64)
+    if w.source != 0u64 { let _ = WlServerDirect.event_source_remove(w.source) }
+    if w.timer != 0u64 { let _ = WlServerDirect.event_source_remove(w.timer) }
+    let _ = DataHostLibc.close(w.fd)
+    let state_raw = data_state_raw()
+    let state = data_state_load(state_raw)
+    state.writers[w.slot] = 0u64
+    state.queued_bytes -= w.len
+    data_state_store(state_raw, state)
+    data_free_raw(raw)
+}
+
+@c_fn("wmwl_data_write_timeout")
+pub fn data_write_timeout(raw: u64) -> i32 {
+    provide { WlServerDirect, WlHeap, BloodGlobals, DataHostLibc, std.Unsafe } {
+        data_writer_finish(raw)
+        0i32
+    }
+}
+
+// Return zero for EAGAIN/EINTR, negative for permanent failure or EOF.
+fn data_write_once(fd: i32, buf: u64, len: u64) -> i64 needs {
+    DataHostLibc, std.Unsafe,
+} {
+    let n = DataHostLibc.write(fd, buf, len)
+    if n > 0i64 { return n }
+    if n < 0i64 {
+        let err = std.ffi.Ptr.from_raw<i32>(DataHostLibc.errno_location()).read_at(0u64)
+        if err == 11i32 || err == 4i32 { return 0i64 }
+    }
+    -1i64
+}
+
+@c_fn("wmwl_data_write_ready")
+pub fn data_write_ready(fd: i32, mask: u32, raw: u64) -> i32 {
+    provide { WlServerDirect, WlHeap, BloodGlobals, DataHostLibc, std.Unsafe } {
+        let ptr = std.ffi.MutPtr.from_raw<DataWriter>(raw)
+        let w = ptr.read()
+        if (mask & 12u32) == 0u32 {
+            let left = w.len - w.sent
+            let count = if left > 65536u64 { 65536u64 } else { left }
+            let n = data_write_once(fd, raw + std.mem.size_of<DataWriter>() + w.sent, count)
+            if n == 0i64 { return 0i32 }
+            if n > 0i64 && n.to_u64() < left &&
+                WlServerDirect.event_source_timer_update(w.timer, DATA_WRITE_IDLE_MS) == 0i32 {
+                w.sent += n.to_u64()
+                ptr.write(w)
+                return 0i32
+            }
+        }
+        data_writer_finish(raw)
+        0i32
+    }
+}
+
+fn data_write_selection(fd: i32, buf: u64, len: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, DataHostLibc, DataHostSymbols,
+    HostFieldAccessors, std.Unsafe,
+} {
+    let flags = DataHostLibc.fcntl(fd, 3i32, 0i32) // F_GETFL
+    if flags < 0i32 || buf == 0u64 || len == 0u64 ||
+        DataHostLibc.fcntl(fd, 4i32, flags | 2048i32) < 0i32 { // F_SETFL O_NONBLOCK
+        let _ = DataHostLibc.close(fd)
+        return
+    }
+    let n = data_write_once(fd, buf, len)
+    if n < 0i64 || n.to_u64() == len {
+        let _ = DataHostLibc.close(fd)
+        return
+    }
+    let left = len - n.to_u64()
+    let state_raw = data_state_raw()
+    let state = data_state_load(state_raw)
+    let slot = 0u64
+    while slot < 16u64 && state.writers[slot] != 0u64 { slot += 1u64 }
+    if slot == 16u64 || left > DATA_WRITER_LIMIT - state.queued_bytes {
+        let _ = DataHostLibc.close(fd)
+        return
+    }
+    let raw = data_alloc_zeroed_bytes(std.mem.size_of<DataWriter>() + left)
+    if raw == 0u64 {
+        let _ = DataHostLibc.close(fd)
+        return
+    }
+    DataHostLibc.memcpy_raw(raw + std.mem.size_of<DataWriter>(), buf + n.to_u64(), left)
+    let event_loop = hostfield_get_WmwlHost_loop(state.host)
+    let source = WlServerDirect.event_loop_add_fd(
+        event_loop, fd, 2u32, DataHostSymbols.write_ready().raw(), raw,
+    )
+    let timer = WlServerDirect.event_loop_add_timer(
+        event_loop, DataHostSymbols.write_timeout().raw(), raw,
+    )
+    std.ffi.MutPtr.from_raw<DataWriter>(raw).write(DataWriter {
+        slot: slot, source: source, timer: timer, len: left, sent: 0u64, fd: fd,
+    })
+    state.writers[slot] = raw
+    state.queued_bytes += left
+    data_state_store(state_raw, state)
+    if source == 0u64 || timer == 0u64 ||
+        WlServerDirect.event_source_timer_update(timer, DATA_WRITE_IDLE_MS) != 0i32 {
+        data_writer_finish(raw)
+    }
+}
