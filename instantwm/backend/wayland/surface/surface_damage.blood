@@ -1,0 +1,821 @@
+namespace instantwm
+
+// wl_surface damage protocol state and commit-time damage resolution:
+// request accumulation (surface-local vs buffer-local kept separate until
+// commit), synchronized-subsurface caching, shm texture update hints, and
+// translation into the host's logical scene damage list.
+
+// ---------------------------------------------------------------------------
+// Constants and save record
+
+const SD_MAX_RECTS: i32 = 64i32
+const SD_WM_BUF_SHM: u32 = 0u32
+const SD_WM_BUF_SOLID: u32 = 2u32
+const SD_WM_ROLE_SUBSURFACE: u32 = 4u32
+const SD_WM_ROLE_LOCK: u32 = 5u32
+const SD_WM_ROLE_CURSOR: u32 = 6u32
+
+@repr(C) @derive(std.Copy)
+pub struct SurfaceDamageSave {
+    pub surface_ptr: u64,
+    pub surface_count: i32,
+    pub surface_cap: i32,
+    pub surface_full: i32,
+    pub buffer_ptr: u64,
+    pub buffer_count: i32,
+    pub buffer_cap: i32,
+    pub buffer_full: i32,
+}
+
+// Snapshot of every surface field that affects rendered scene pixels or the
+// mapping of damage. Buffer pointer swaps with identical buffer metadata are
+// allowed to stay on the partial path; all other state changes force a full
+// scene redraw. Pending flags are included so latching any render-affecting
+// state invalidates conservatively.
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct SurfaceRenderSnapshot {
+    pub role: u32,
+    pub wm_mapped: u32,
+    pub layer_mapped: u32,
+    pub drawable: u32,
+    pub wm_presentation_hidden: u32,
+    pub wm_minimized: u32,
+    pub buffer: u64,
+    pub has_buffer: u32,
+    pub buffer_kind: u32,
+    pub buffer_format: u32,
+    pub buffer_solid_argb: u32,
+    pub bw: i32,
+    pub bh: i32,
+    pub buffer_scale: i32,
+    pub buffer_transform: i32,
+    pub has_geometry: u32,
+    pub geo_x: i32,
+    pub geo_y: i32,
+    pub geo_w: i32,
+    pub geo_h: i32,
+    pub geo_pending_valid: u32,
+    pub sx: i32,
+    pub sy: i32,
+    pub sw: i32,
+    pub sh: i32,
+    pub alpha_modifier: u32,
+    pub alpha_pending: u32,
+    pub opaque_region_set: u32,
+    pub opaque_count: i32,
+    pub opaque_pending: u32,
+    pub vp_src_set: u32,
+    pub vp_dst_set: u32,
+    pub vp_src_x_bits: u64,
+    pub vp_src_y_bits: u64,
+    pub vp_src_w_bits: u64,
+    pub vp_src_h_bits: u64,
+    pub vp_dst_w: i32,
+    pub vp_dst_h: i32,
+    pub vp_pending_reset: u32,
+    pub vp_pending_src: u32,
+    pub vp_pending_dst: u32,
+    pub layer: u32,
+    pub anchor: u32,
+    pub parent: u64,
+    pub sub_x: i32,
+    pub sub_y: i32,
+    pub border_w: i32,
+    pub border_argb: u32,
+    pub attach_offset_pending: u32,
+}
+
+// ---------------------------------------------------------------------------
+// List helpers
+
+fn sd_rect_read(addr: u64) -> WmwlRect needs { HostFieldAccessors } {
+    WmwlRect {
+        x: hostfield_get_WmwlRegionRect_x(addr).to_u32().to_i32(),
+        y: hostfield_get_WmwlRegionRect_y(addr).to_u32().to_i32(),
+        w: hostfield_get_WmwlRegionRect_w(addr).to_u32().to_i32(),
+        h: hostfield_get_WmwlRegionRect_h(addr).to_u32().to_i32(),
+    }
+}
+
+fn sd_rect_write(addr: u64, r: WmwlRect) needs { HostFieldAccessors } {
+    hostfield_set_WmwlRegionRect_x(addr, host_i32_bits(r.x))
+    hostfield_set_WmwlRegionRect_y(addr, host_i32_bits(r.y))
+    hostfield_set_WmwlRegionRect_w(addr, host_i32_bits(r.w))
+    hostfield_set_WmwlRegionRect_h(addr, host_i32_bits(r.h))
+}
+
+fn sd_list_append(
+    ptr: u64, count_in: i32, cap_in: i32, full_in: i32,
+    x: i32, y: i32, w: i32, h: i32,
+) -> (u64, i32, i32, i32) needs { HostFieldAccessors, WlHeap, std.Unsafe } {
+    if full_in != 0i32 { return (ptr, count_in, cap_in, full_in) }
+    let (rect, ok) = region_bounds(x, y, w, h)
+    if !ok { return (ptr, count_in, cap_in, full_in) }
+    let mut_count = if count_in > 0i32 { count_in } else { 0i32 }
+    if mut_count >= SD_MAX_RECTS {
+        return (ptr, 0i32, cap_in, 1i32)
+    }
+    let mut_ptr = ptr
+    let mut_cap = if cap_in > 0i32 { cap_in } else { 0i32 }
+    if mut_count >= mut_cap {
+        let next_cap = if mut_cap > 0i32 { mut_cap * 2i32 } else { 8i32 }
+        match WlHeap.realloc(mut_ptr, next_cap.to_u64() * 16u64) {
+            .None => return (ptr, 0i32, cap_in, 1i32),
+            .Some(p) => {
+                mut_ptr = p.raw()
+                mut_cap = next_cap
+            },
+        }
+    }
+    let dest = mut_ptr + mut_count.to_u64() * 16u64
+    sd_rect_write(dest, WmwlRect {
+        x: rect.x, y: rect.y, w: rect.w, h: rect.h,
+    })
+    (mut_ptr, mut_count + 1i32, mut_cap, 0i32)
+}
+
+// Move pending list rectangles into a cached list, preserving accumulated
+// damage across multiple synchronized-subpartition commits.
+fn sd_cache_transfer(
+    p_ptr: u64, p_count_in: i32, p_cap: i32, p_full: i32,
+    c_ptr: u64, c_count_in: i32, c_cap: i32, c_full: i32,
+) -> (u64, i32, i32, i32, u64, i32, i32, i32) needs {
+    HostFieldAccessors, WlHeap, std.Unsafe,
+} {
+    let p_count = if p_count_in > 0i32 { p_count_in } else { 0i32 }
+    let mut_c_count = if c_count_in > 0i32 { c_count_in } else { 0i32 }
+    if p_count == 0i32 && p_full == 0i32 {
+        return (p_ptr, p_count, p_cap, p_full, c_ptr, mut_c_count, c_cap, c_full)
+    }
+    if p_full != 0i32 || c_full != 0i32 {
+        if p_ptr != 0u64 { WlHeap.free(p_ptr) }
+        return (0u64, 0i32, 0i32, 0i32, c_ptr, 0i32, c_cap, 1i32)
+    }
+    if mut_c_count == 0i32 && c_ptr == 0u64 {
+        return (0u64, 0i32, 0i32, 0i32, p_ptr, p_count, p_cap, 0i32)
+    }
+    let mut_ptr = c_ptr
+    let mut_count = mut_c_count
+    let mut_cap = c_cap
+    let mut_full = 0i32
+    let i: i32 = 0i32
+    while i < p_count && mut_full == 0i32 {
+        let r = sd_rect_read(p_ptr + i.to_u64() * 16u64)
+        let (np, nc, ncap, nf) = sd_list_append(
+            mut_ptr, mut_count, mut_cap, mut_full, r.x, r.y, r.w, r.h,
+        )
+        mut_ptr = np
+        mut_count = nc
+        mut_cap = ncap
+        mut_full = nf
+        if mut_full != 0i32 { mut_count = 0i32 }
+        i += 1i32
+    }
+    if p_ptr != 0u64 { WlHeap.free(p_ptr) }
+    (0u64, 0i32, 0i32, 0i32, mut_ptr, mut_count, mut_cap, mut_full)
+}
+
+// ---------------------------------------------------------------------------
+// Request accumulation and lifecycle
+
+pub fn sf_damage_request(
+    s: u64, buffer_coords: bool, x: i32, y: i32, w: i32, h: i32,
+) needs {
+    HostFieldAccessors, WlHeap, std.Unsafe,
+} {
+    if s == 0u64 { return }
+    if buffer_coords {
+        let ptr = hostfield_get_WmwlSurface_damage_buffer_pending(s)
+        let count = hostfield_get_WmwlSurface_damage_buffer_pending_count(s)
+            .to_u32().to_i32()
+        let cap = hostfield_get_WmwlSurface_damage_buffer_pending_cap(s)
+            .to_u32().to_i32()
+        let full = hostfield_get_WmwlSurface_damage_buffer_pending_full(s)
+            .to_u32().to_i32()
+        let (np, nc, ncap, nf) = sd_list_append(ptr, count, cap, full, x, y, w, h)
+        hostfield_set_WmwlSurface_damage_buffer_pending(s, np)
+        hostfield_set_WmwlSurface_damage_buffer_pending_count(s, nc.to_u64())
+        hostfield_set_WmwlSurface_damage_buffer_pending_cap(s, ncap.to_u64())
+        hostfield_set_WmwlSurface_damage_buffer_pending_full(s, nf.to_u64())
+    } else {
+        let ptr = hostfield_get_WmwlSurface_damage_surface_pending(s)
+        let count = hostfield_get_WmwlSurface_damage_surface_pending_count(s)
+            .to_u32().to_i32()
+        let cap = hostfield_get_WmwlSurface_damage_surface_pending_cap(s)
+            .to_u32().to_i32()
+        let full = hostfield_get_WmwlSurface_damage_surface_pending_full(s)
+            .to_u32().to_i32()
+        let (np, nc, ncap, nf) = sd_list_append(ptr, count, cap, full, x, y, w, h)
+        hostfield_set_WmwlSurface_damage_surface_pending(s, np)
+        hostfield_set_WmwlSurface_damage_surface_pending_count(s, nc.to_u64())
+        hostfield_set_WmwlSurface_damage_surface_pending_cap(s, ncap.to_u64())
+        hostfield_set_WmwlSurface_damage_surface_pending_full(s, nf.to_u64())
+    }
+    let host = hostfield_get_WmwlSurface_host(s)
+    if host != 0u64 { host_damage_mark_keep(host) }
+}
+
+pub fn sf_damage_save_pending(s: u64) -> SurfaceDamageSave needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    let sv = SurfaceDamageSave {
+        surface_ptr: hostfield_get_WmwlSurface_damage_surface_pending(s),
+        surface_count: hostfield_get_WmwlSurface_damage_surface_pending_count(s)
+            .to_u32().to_i32(),
+        surface_cap: hostfield_get_WmwlSurface_damage_surface_pending_cap(s)
+            .to_u32().to_i32(),
+        surface_full: hostfield_get_WmwlSurface_damage_surface_pending_full(s)
+            .to_u32().to_i32(),
+        buffer_ptr: hostfield_get_WmwlSurface_damage_buffer_pending(s),
+        buffer_count: hostfield_get_WmwlSurface_damage_buffer_pending_count(s)
+            .to_u32().to_i32(),
+        buffer_cap: hostfield_get_WmwlSurface_damage_buffer_pending_cap(s)
+            .to_u32().to_i32(),
+        buffer_full: hostfield_get_WmwlSurface_damage_buffer_pending_full(s)
+            .to_u32().to_i32(),
+    }
+    hostfield_set_WmwlSurface_damage_surface_pending(s, 0u64)
+    hostfield_set_WmwlSurface_damage_surface_pending_count(s, 0u64)
+    hostfield_set_WmwlSurface_damage_surface_pending_cap(s, 0u64)
+    hostfield_set_WmwlSurface_damage_surface_pending_full(s, 0u64)
+    hostfield_set_WmwlSurface_damage_buffer_pending(s, 0u64)
+    hostfield_set_WmwlSurface_damage_buffer_pending_count(s, 0u64)
+    hostfield_set_WmwlSurface_damage_buffer_pending_cap(s, 0u64)
+    hostfield_set_WmwlSurface_damage_buffer_pending_full(s, 0u64)
+    sv
+}
+
+pub fn sf_damage_restore_pending(s: u64, sv: SurfaceDamageSave) needs {
+    HostFieldAccessors, WlHeap, std.Unsafe,
+} {
+    let cur_s = hostfield_get_WmwlSurface_damage_surface_pending(s)
+    if cur_s != 0u64 { WlHeap.free(cur_s) }
+    let cur_b = hostfield_get_WmwlSurface_damage_buffer_pending(s)
+    if cur_b != 0u64 { WlHeap.free(cur_b) }
+    hostfield_set_WmwlSurface_damage_surface_pending(s, sv.surface_ptr)
+    hostfield_set_WmwlSurface_damage_surface_pending_count(
+        s, sv.surface_count.to_u64(),
+    )
+    hostfield_set_WmwlSurface_damage_surface_pending_cap(
+        s, sv.surface_cap.to_u64(),
+    )
+    hostfield_set_WmwlSurface_damage_surface_pending_full(
+        s, sv.surface_full.to_u64(),
+    )
+    hostfield_set_WmwlSurface_damage_buffer_pending(s, sv.buffer_ptr)
+    hostfield_set_WmwlSurface_damage_buffer_pending_count(
+        s, sv.buffer_count.to_u64(),
+    )
+    hostfield_set_WmwlSurface_damage_buffer_pending_cap(
+        s, sv.buffer_cap.to_u64(),
+    )
+    hostfield_set_WmwlSurface_damage_buffer_pending_full(
+        s, sv.buffer_full.to_u64(),
+    )
+}
+
+pub fn sf_damage_cache_record_all(s: u64) needs {
+    HostFieldAccessors, WlHeap, std.Unsafe,
+} {
+    if s == 0u64 { return }
+    let (psp, psc, pscap, psf, csp, csc, cscap, csf) = sd_cache_transfer(
+        hostfield_get_WmwlSurface_damage_surface_pending(s),
+        hostfield_get_WmwlSurface_damage_surface_pending_count(s)
+            .to_u32().to_i32(),
+        hostfield_get_WmwlSurface_damage_surface_pending_cap(s)
+            .to_u32().to_i32(),
+        hostfield_get_WmwlSurface_damage_surface_pending_full(s)
+            .to_u32().to_i32(),
+        hostfield_get_WmwlSurface_sub_cached_damage_surface(s),
+        hostfield_get_WmwlSurface_sub_cached_damage_surface_count(s)
+            .to_u32().to_i32(),
+        hostfield_get_WmwlSurface_sub_cached_damage_surface_cap(s)
+            .to_u32().to_i32(),
+        hostfield_get_WmwlSurface_sub_cached_damage_surface_full(s)
+            .to_u32().to_i32(),
+    )
+    hostfield_set_WmwlSurface_damage_surface_pending(s, psp)
+    hostfield_set_WmwlSurface_damage_surface_pending_count(s, psc.to_u64())
+    hostfield_set_WmwlSurface_damage_surface_pending_cap(s, pscap.to_u64())
+    hostfield_set_WmwlSurface_damage_surface_pending_full(s, psf.to_u64())
+    hostfield_set_WmwlSurface_sub_cached_damage_surface(s, csp)
+    hostfield_set_WmwlSurface_sub_cached_damage_surface_count(s, csc.to_u64())
+    hostfield_set_WmwlSurface_sub_cached_damage_surface_cap(s, cscap.to_u64())
+    hostfield_set_WmwlSurface_sub_cached_damage_surface_full(s, csf.to_u64())
+    let (pbp, pbc, pbcap, pbf, cbp, cbc, cbcap, cbf) = sd_cache_transfer(
+        hostfield_get_WmwlSurface_damage_buffer_pending(s),
+        hostfield_get_WmwlSurface_damage_buffer_pending_count(s)
+            .to_u32().to_i32(),
+        hostfield_get_WmwlSurface_damage_buffer_pending_cap(s)
+            .to_u32().to_i32(),
+        hostfield_get_WmwlSurface_damage_buffer_pending_full(s)
+            .to_u32().to_i32(),
+        hostfield_get_WmwlSurface_sub_cached_damage_buffer(s),
+        hostfield_get_WmwlSurface_sub_cached_damage_buffer_count(s)
+            .to_u32().to_i32(),
+        hostfield_get_WmwlSurface_sub_cached_damage_buffer_cap(s)
+            .to_u32().to_i32(),
+        hostfield_get_WmwlSurface_sub_cached_damage_buffer_full(s)
+            .to_u32().to_i32(),
+    )
+    hostfield_set_WmwlSurface_damage_buffer_pending(s, pbp)
+    hostfield_set_WmwlSurface_damage_buffer_pending_count(s, pbc.to_u64())
+    hostfield_set_WmwlSurface_damage_buffer_pending_cap(s, pbcap.to_u64())
+    hostfield_set_WmwlSurface_damage_buffer_pending_full(s, pbf.to_u64())
+    hostfield_set_WmwlSurface_sub_cached_damage_buffer(s, cbp)
+    hostfield_set_WmwlSurface_sub_cached_damage_buffer_count(s, cbc.to_u64())
+    hostfield_set_WmwlSurface_sub_cached_damage_buffer_cap(s, cbcap.to_u64())
+    hostfield_set_WmwlSurface_sub_cached_damage_buffer_full(s, cbf.to_u64())
+}
+
+pub fn sf_damage_cache_apply(s: u64) needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    if s == 0u64 { return }
+    hostfield_set_WmwlSurface_damage_surface_pending(
+        s, hostfield_get_WmwlSurface_sub_cached_damage_surface(s),
+    )
+    hostfield_set_WmwlSurface_damage_surface_pending_count(
+        s, hostfield_get_WmwlSurface_sub_cached_damage_surface_count(s),
+    )
+    hostfield_set_WmwlSurface_damage_surface_pending_cap(
+        s, hostfield_get_WmwlSurface_sub_cached_damage_surface_cap(s),
+    )
+    hostfield_set_WmwlSurface_damage_surface_pending_full(
+        s, hostfield_get_WmwlSurface_sub_cached_damage_surface_full(s),
+    )
+    hostfield_set_WmwlSurface_sub_cached_damage_surface(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_damage_surface_count(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_damage_surface_cap(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_damage_surface_full(s, 0u64)
+    hostfield_set_WmwlSurface_damage_buffer_pending(
+        s, hostfield_get_WmwlSurface_sub_cached_damage_buffer(s),
+    )
+    hostfield_set_WmwlSurface_damage_buffer_pending_count(
+        s, hostfield_get_WmwlSurface_sub_cached_damage_buffer_count(s),
+    )
+    hostfield_set_WmwlSurface_damage_buffer_pending_cap(
+        s, hostfield_get_WmwlSurface_sub_cached_damage_buffer_cap(s),
+    )
+    hostfield_set_WmwlSurface_damage_buffer_pending_full(
+        s, hostfield_get_WmwlSurface_sub_cached_damage_buffer_full(s),
+    )
+    hostfield_set_WmwlSurface_sub_cached_damage_buffer(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_damage_buffer_count(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_damage_buffer_cap(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_damage_buffer_full(s, 0u64)
+}
+
+pub fn sf_damage_cache_clear(s: u64) needs {
+    HostFieldAccessors, WlHeap, std.Unsafe,
+} {
+    if s == 0u64 { return }
+    let sp = hostfield_get_WmwlSurface_sub_cached_damage_surface(s)
+    if sp != 0u64 { WlHeap.free(sp) }
+    hostfield_set_WmwlSurface_sub_cached_damage_surface(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_damage_surface_count(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_damage_surface_cap(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_damage_surface_full(s, 0u64)
+    let bp = hostfield_get_WmwlSurface_sub_cached_damage_buffer(s)
+    if bp != 0u64 { WlHeap.free(bp) }
+    hostfield_set_WmwlSurface_sub_cached_damage_buffer(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_damage_buffer_count(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_damage_buffer_cap(s, 0u64)
+    hostfield_set_WmwlSurface_sub_cached_damage_buffer_full(s, 0u64)
+}
+
+pub fn sf_damage_free_surface(s: u64) needs {
+    HostFieldAccessors, WlHeap, std.Unsafe,
+} {
+    if s == 0u64 { return }
+    let sp = hostfield_get_WmwlSurface_damage_surface_pending(s)
+    if sp != 0u64 { WlHeap.free(sp) }
+    let bp = hostfield_get_WmwlSurface_damage_buffer_pending(s)
+    if bp != 0u64 { WlHeap.free(bp) }
+    sf_damage_cache_clear(s)
+    hostfield_set_WmwlSurface_damage_surface_pending(s, 0u64)
+    hostfield_set_WmwlSurface_damage_surface_pending_count(s, 0u64)
+    hostfield_set_WmwlSurface_damage_surface_pending_cap(s, 0u64)
+    hostfield_set_WmwlSurface_damage_surface_pending_full(s, 0u64)
+    hostfield_set_WmwlSurface_damage_buffer_pending(s, 0u64)
+    hostfield_set_WmwlSurface_damage_buffer_pending_count(s, 0u64)
+    hostfield_set_WmwlSurface_damage_buffer_pending_cap(s, 0u64)
+    hostfield_set_WmwlSurface_damage_buffer_pending_full(s, 0u64)
+}
+
+fn sd_clear_pending_lists(s: u64) needs { HostFieldAccessors } {
+    hostfield_set_WmwlSurface_damage_surface_pending_count(s, 0u64)
+    hostfield_set_WmwlSurface_damage_surface_pending_full(s, 0u64)
+    hostfield_set_WmwlSurface_damage_buffer_pending_count(s, 0u64)
+    hostfield_set_WmwlSurface_damage_buffer_pending_full(s, 0u64)
+}
+
+pub fn sf_damage_has_cached(s: u64) -> bool needs { HostFieldAccessors } {
+    if s == 0u64 { return false }
+    hostfield_get_WmwlSurface_sub_cached_damage_surface(s) != 0u64 ||
+        hostfield_get_WmwlSurface_sub_cached_damage_surface_count(s) != 0u64 ||
+        hostfield_get_WmwlSurface_sub_cached_damage_surface_full(s) != 0u64 ||
+        hostfield_get_WmwlSurface_sub_cached_damage_buffer(s) != 0u64 ||
+        hostfield_get_WmwlSurface_sub_cached_damage_buffer_count(s) != 0u64 ||
+        hostfield_get_WmwlSurface_sub_cached_damage_buffer_full(s) != 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Shm texture damage bookkeeping
+
+fn sd_shm_add(b: u64, x: i32, y: i32, w: i32, h: i32) needs {
+    HostFieldAccessors, WlHeap, std.Unsafe,
+} {
+    if b == 0u64 || w <= 0i32 || h <= 0i32 { return }
+    if hostfield_get_WmwlBuffer_kind(b).to_u32() != SD_WM_BUF_SHM { return }
+    if hostfield_get_WmwlBuffer_shm_damage_full(b).to_u32() != 0u32 { return }
+    let ptr = hostfield_get_WmwlBuffer_shm_damage_rects(b)
+    let count = hostfield_get_WmwlBuffer_shm_damage_count(b)
+        .to_u32().to_i32()
+    let cap = hostfield_get_WmwlBuffer_shm_damage_cap(b)
+        .to_u32().to_i32()
+    let full = hostfield_get_WmwlBuffer_shm_damage_full(b)
+        .to_u32().to_i32()
+    let (np, nc, ncap, nf) = sd_list_append(ptr, count, cap, full, x, y, w, h)
+    hostfield_set_WmwlBuffer_shm_damage_rects(b, np)
+    hostfield_set_WmwlBuffer_shm_damage_count(b, nc.to_u64())
+    hostfield_set_WmwlBuffer_shm_damage_cap(b, ncap.to_u64())
+    hostfield_set_WmwlBuffer_shm_damage_full(b, nf.to_u64())
+}
+
+pub fn sf_shm_damage_mark_full(b: u64) needs { HostFieldAccessors } {
+    if b == 0u64 { return }
+    if hostfield_get_WmwlBuffer_kind(b).to_u32() != SD_WM_BUF_SHM { return }
+    hostfield_set_WmwlBuffer_shm_damage_full(b, 1u64)
+    hostfield_set_WmwlBuffer_shm_damage_count(b, 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// Commit snapshot and resolution
+
+pub fn sf_render_snapshot(s: u64) -> SurfaceRenderSnapshot needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    let buf = hostfield_get_WmwlSurface_buffer(s)
+    let kind = if buf != 0u64 {
+        hostfield_get_WmwlBuffer_kind(buf).to_u32()
+    } else { 0u32 }
+    let format = if buf != 0u64 {
+        hostfield_get_WmwlBuffer_format(buf).to_u32()
+    } else { 0u32 }
+    let solid_argb = if buf != 0u64 &&
+        hostfield_get_WmwlBuffer_kind(buf).to_u32() == SD_WM_BUF_SOLID {
+        hostfield_get_WmwlBuffer_solid_argb(buf).to_u32()
+    } else { 0u32 }
+    SurfaceRenderSnapshot {
+        role: hostfield_get_WmwlSurface_role(s).to_u32(),
+        wm_mapped: hostfield_get_WmwlSurface_wm_mapped(s).to_u32(),
+        layer_mapped: hostfield_get_WmwlSurface_layer_mapped(s).to_u32(),
+        drawable: hostfield_get_WmwlSurface_drawable(s).to_u32(),
+        wm_presentation_hidden:
+            hostfield_get_WmwlSurface_wm_presentation_hidden(s).to_u32(),
+        wm_minimized: hostfield_get_WmwlSurface_wm_minimized(s).to_u32(),
+        buffer: buf,
+        has_buffer: if buf != 0u64 { 1u32 } else { 0u32 },
+        buffer_kind: kind,
+        buffer_format: format,
+        buffer_solid_argb: solid_argb,
+        bw: hostfield_get_WmwlSurface_bw(s).to_u32().to_i32(),
+        bh: hostfield_get_WmwlSurface_bh(s).to_u32().to_i32(),
+        buffer_scale: hostfield_get_WmwlSurface_buffer_scale(s)
+            .to_u32().to_i32(),
+        buffer_transform: hostfield_get_WmwlSurface_buffer_transform(s)
+            .to_u32().to_i32(),
+        has_geometry: hostfield_get_WmwlSurface_has_geometry(s).to_u32(),
+        geo_x: hostfield_get_WmwlSurface_geo_x(s).to_u32().to_i32(),
+        geo_y: hostfield_get_WmwlSurface_geo_y(s).to_u32().to_i32(),
+        geo_w: hostfield_get_WmwlSurface_geo_w(s).to_u32().to_i32(),
+        geo_h: hostfield_get_WmwlSurface_geo_h(s).to_u32().to_i32(),
+        geo_pending_valid:
+            hostfield_get_WmwlSurface_geo_pending_valid(s).to_u32(),
+        sx: hostfield_get_WmwlSurface_sx(s).to_u32().to_i32(),
+        sy: hostfield_get_WmwlSurface_sy(s).to_u32().to_i32(),
+        sw: hostfield_get_WmwlSurface_sw(s).to_u32().to_i32(),
+        sh: hostfield_get_WmwlSurface_sh(s).to_u32().to_i32(),
+        alpha_modifier: hostfield_get_WmwlSurface_alpha_modifier(s).to_u32(),
+        alpha_pending: hostfield_get_WmwlSurface_alpha_pending(s).to_u32(),
+        opaque_region_set:
+            hostfield_get_WmwlSurface_opaque_region_set(s).to_u32(),
+        opaque_count: hostfield_get_WmwlSurface_opaque_count(s)
+            .to_u32().to_i32(),
+        opaque_pending: hostfield_get_WmwlSurface_opaque_pending(s).to_u32(),
+        vp_src_set: hostfield_get_WmwlSurface_vp_src_set(s).to_u32(),
+        vp_dst_set: hostfield_get_WmwlSurface_vp_dst_set(s).to_u32(),
+        vp_src_x_bits: hostfield_get_WmwlSurface_vp_src_x(s),
+        vp_src_y_bits: hostfield_get_WmwlSurface_vp_src_y(s),
+        vp_src_w_bits: hostfield_get_WmwlSurface_vp_src_w(s),
+        vp_src_h_bits: hostfield_get_WmwlSurface_vp_src_h(s),
+        vp_dst_w: hostfield_get_WmwlSurface_vp_dst_w(s).to_u32().to_i32(),
+        vp_dst_h: hostfield_get_WmwlSurface_vp_dst_h(s).to_u32().to_i32(),
+        vp_pending_reset:
+            hostfield_get_WmwlSurface_vp_pending_reset(s).to_u32(),
+        vp_pending_src: hostfield_get_WmwlSurface_vp_pending_src(s).to_u32(),
+        vp_pending_dst: hostfield_get_WmwlSurface_vp_pending_dst(s).to_u32(),
+        layer: hostfield_get_WmwlSurface_layer(s).to_u32(),
+        anchor: hostfield_get_WmwlSurface_anchor(s).to_u32(),
+        parent: hostfield_get_WmwlSurface_parent(s),
+        sub_x: hostfield_get_WmwlSurface_sub_x(s).to_u32().to_i32(),
+        sub_y: hostfield_get_WmwlSurface_sub_y(s).to_u32().to_i32(),
+        border_w: hostfield_get_WmwlSurface_border_w(s).to_u32().to_i32(),
+        border_argb: hostfield_get_WmwlSurface_border_argb(s).to_u32(),
+        attach_offset_pending:
+            hostfield_get_WmwlSurface_attach_offset_pending(s).to_u32(),
+    }
+}
+
+fn sd_snapshot_state_same(a: SurfaceRenderSnapshot, b: SurfaceRenderSnapshot) -> bool {
+    let mut_x = a
+    let mut_y = b
+    mut_x.buffer = 0u64
+    mut_y.buffer = 0u64
+    mut_x == mut_y
+}
+
+fn sd_surface_render_size(s: u64) -> (i32, i32) needs { HostFieldAccessors } {
+    let buf = hostfield_get_WmwlSurface_buffer(s)
+    let solid = buf != 0u64 &&
+        hostfield_get_WmwlBuffer_kind(buf).to_u32() == SD_WM_BUF_SOLID
+    let scale = surface_scale_factor(
+        hostfield_get_WmwlSurface_buffer_scale(s).to_u32().to_i32(),
+    )
+    render_surface_render_size(
+        hostfield_get_WmwlSurface_bw(s).to_u32().to_i32(),
+        hostfield_get_WmwlSurface_bh(s).to_u32().to_i32(),
+        hostfield_get_WmwlSurface_buffer_transform(s).to_u32().to_i32(),
+        scale,
+        solid,
+        hostfield_get_WmwlSurface_sw(s).to_u32().to_i32(),
+        hostfield_get_WmwlSurface_sh(s).to_u32().to_i32(),
+        hostfield_get_WmwlSurface_vp_dst_set(s).to_u32() != 0u32,
+        hostfield_get_WmwlSurface_vp_dst_w(s).to_u32().to_i32(),
+        hostfield_get_WmwlSurface_vp_dst_h(s).to_u32().to_i32(),
+    )
+}
+
+fn sd_surface_visible(s: u64) -> bool needs { HostFieldAccessors } {
+    if s == 0u64 { return false }
+    let role = hostfield_get_WmwlSurface_role(s).to_u32()
+    let mut_root = s
+    let mut_guard = 0i32
+    while mut_root != 0u64 && mut_guard < 4096i32 {
+        if hostfield_get_WmwlSurface_role(mut_root).to_u32() !=
+            SD_WM_ROLE_SUBSURFACE {
+            break
+        }
+        let p = hostfield_get_WmwlSurface_parent(mut_root)
+        if p == 0u64 { return false }
+        mut_root = p
+        mut_guard += 1i32
+    }
+    if mut_root == 0u64 { return false }
+    if mut_guard >= 4096i32 { return false }
+    let root_role = hostfield_get_WmwlSurface_role(mut_root).to_u32()
+    if root_role == SD_WM_ROLE_CURSOR || root_role == SD_WM_ROLE_LOCK {
+        return false
+    }
+    render_surface_draw_visible(
+        hostfield_get_WmwlSurface_wm_mapped(mut_root).to_u32() != 0u32,
+        hostfield_get_WmwlSurface_layer_mapped(mut_root).to_u32() != 0u32,
+        root_role,
+    )
+}
+
+fn sd_surface_origin(s: u64) -> (i32, i32) needs { HostFieldAccessors } {
+    if s == 0u64 { return (0i32, 0i32) }
+    if hostfield_get_WmwlSurface_role(s).to_u32() == SD_WM_ROLE_SUBSURFACE &&
+        hostfield_get_WmwlSurface_parent(s) != 0u64 {
+        let p = hostfield_get_WmwlSurface_parent(s)
+        let (px, py) = sd_surface_origin(p)
+        return (
+            layer_clamp_coord(
+                px.to_i64() +
+                hostfield_get_WmwlSurface_sub_x(s).to_u32().to_i32().to_i64(),
+            ),
+            layer_clamp_coord(
+                py.to_i64() +
+                hostfield_get_WmwlSurface_sub_y(s).to_u32().to_i32().to_i64(),
+            ),
+        )
+    }
+    let sx = hostfield_get_WmwlSurface_sx(s).to_u32().to_i32()
+    let sy = hostfield_get_WmwlSurface_sy(s).to_u32().to_i32()
+    let mut_gx = 0i32
+    let mut_gy = 0i32
+    if hostfield_get_WmwlSurface_has_geometry(s).to_u32() != 0u32 {
+        mut_gx = hostfield_get_WmwlSurface_geo_x(s).to_u32().to_i32()
+        mut_gy = hostfield_get_WmwlSurface_geo_y(s).to_u32().to_i32()
+    }
+    (
+        layer_clamp_coord(sx.to_i64() - mut_gx.to_i64()),
+        layer_clamp_coord(sy.to_i64() - mut_gy.to_i64()),
+    )
+}
+
+fn sd_add_scene_rect(
+    host: u64, ox: i32, oy: i32, r: WmwlRect,
+) needs { HostFieldAccessors, std.Unsafe } {
+    if r.w <= 0i32 || r.h <= 0i32 { return }
+    let sx = layer_clamp_coord(ox.to_i64() + r.x.to_i64())
+    let sy = layer_clamp_coord(oy.to_i64() + r.y.to_i64())
+    host_damage_add_rect(host, sx, sy, r.w, r.h)
+}
+
+fn sd_apply_scene_damage(
+    s: u64, host: u64,
+    s_ptr: u64, s_count: i32, s_full: i32,
+    b_ptr: u64, b_count: i32, b_full: i32,
+) needs { HostFieldAccessors, std.Unsafe } {
+    let (rw, rh) = sd_surface_render_size(s)
+    if rw <= 0i32 || rh <= 0i32 { return }
+    let (ox, oy) = sd_surface_origin(s)
+    let buf = hostfield_get_WmwlSurface_buffer(s)
+    let solid = buf != 0u64 &&
+        hostfield_get_WmwlBuffer_kind(buf).to_u32() == SD_WM_BUF_SOLID
+    let bw = hostfield_get_WmwlSurface_bw(s).to_u32().to_i32()
+    let bh = hostfield_get_WmwlSurface_bh(s).to_u32().to_i32()
+    let transform = hostfield_get_WmwlSurface_buffer_transform(s)
+        .to_u32().to_i32()
+    let scale = surface_scale_factor(
+        hostfield_get_WmwlSurface_buffer_scale(s).to_u32().to_i32(),
+    )
+    let vp_src_set = hostfield_get_WmwlSurface_vp_src_set(s).to_u32() != 0u32
+    let vx = std.f64.from_bits(hostfield_get_WmwlSurface_vp_src_x(s))
+    let vy = std.f64.from_bits(hostfield_get_WmwlSurface_vp_src_y(s))
+    let vw = std.f64.from_bits(hostfield_get_WmwlSurface_vp_src_w(s))
+    let vh = std.f64.from_bits(hostfield_get_WmwlSurface_vp_src_h(s))
+
+    if s_full != 0i32 {
+        sd_add_scene_rect(host, ox, oy, WmwlRect {
+            x: 0i32, y: 0i32, w: rw, h: rh,
+        })
+    } else if s_ptr != 0u64 {
+        let i: i32 = 0i32
+        while i < s_count {
+            let r = sd_rect_read(s_ptr + i.to_u64() * 16u64)
+            match render_surface_damage_rect(r.x, r.y, r.w, r.h, rw, rh) {
+                .Some(c) => sd_add_scene_rect(host, ox, oy, c),
+                .None => {},
+            }
+            i += 1i32
+        }
+    }
+    if b_full != 0i32 {
+        sd_add_scene_rect(host, ox, oy, WmwlRect {
+            x: 0i32, y: 0i32, w: rw, h: rh,
+        })
+    } else if b_ptr != 0u64 {
+        if solid {
+            sd_add_scene_rect(host, ox, oy, WmwlRect {
+                x: 0i32, y: 0i32, w: rw, h: rh,
+            })
+        } else {
+            let i: i32 = 0i32
+            while i < b_count {
+                let r = sd_rect_read(b_ptr + i.to_u64() * 16u64)
+                match render_buffer_damage_rect(
+                    r.x, r.y, r.w, r.h, bw, bh, transform, scale,
+                    vp_src_set, vx, vy, vw, vh, rw, rh,
+                ) {
+                    .Some(c) => sd_add_scene_rect(host, ox, oy, c),
+                    .None => {},
+                }
+                i += 1i32
+            }
+        }
+    }
+}
+
+fn sd_update_shm_buffer(
+    s: u64, ext_hold: i32, had_attach: bool,
+    s_ptr: u64, s_count: i32, s_full: i32,
+    b_ptr: u64, b_count: i32, b_full: i32,
+) needs { HostFieldAccessors, WlHeap, std.Unsafe } {
+    let target = if ext_hold != 0i32 {
+        hostfield_get_WmwlSurface_pending_buffer(s)
+    } else {
+        hostfield_get_WmwlSurface_buffer(s)
+    }
+    if target == 0u64 { return }
+    if hostfield_get_WmwlBuffer_kind(target).to_u32() != SD_WM_BUF_SHM {
+        return
+    }
+    if ext_hold != 0i32 {
+        if had_attach { sf_shm_damage_mark_full(target) }
+        return
+    }
+    let has_damage = s_full != 0i32 || b_full != 0i32 ||
+        (s_ptr != 0u64 && s_count > 0i32) ||
+        (b_ptr != 0u64 && b_count > 0i32)
+    if !has_damage {
+        if had_attach { sf_shm_damage_mark_full(target) }
+        return
+    }
+    if s_full != 0i32 || b_full != 0i32 {
+        sf_shm_damage_mark_full(target)
+        return
+    }
+    let bw = hostfield_get_WmwlSurface_bw(s).to_u32().to_i32()
+    let bh = hostfield_get_WmwlSurface_bh(s).to_u32().to_i32()
+    if bw <= 0i32 || bh <= 0i32 { sf_shm_damage_mark_full(target); return }
+    let (rw, rh) = sd_surface_render_size(s)
+    let transform = hostfield_get_WmwlSurface_buffer_transform(s)
+        .to_u32().to_i32()
+    let scale = surface_scale_factor(
+        hostfield_get_WmwlSurface_buffer_scale(s).to_u32().to_i32(),
+    )
+    let vp_src_set = hostfield_get_WmwlSurface_vp_src_set(s).to_u32() != 0u32
+    let vx = std.f64.from_bits(hostfield_get_WmwlSurface_vp_src_x(s))
+    let vy = std.f64.from_bits(hostfield_get_WmwlSurface_vp_src_y(s))
+    let vw = std.f64.from_bits(hostfield_get_WmwlSurface_vp_src_w(s))
+    let vh = std.f64.from_bits(hostfield_get_WmwlSurface_vp_src_h(s))
+    if s_ptr != 0u64 {
+        let i: i32 = 0i32
+        while i < s_count && rw > 0i32 && rh > 0i32 {
+            let r = sd_rect_read(s_ptr + i.to_u64() * 16u64)
+            match render_surface_to_buffer_damage_rect(
+                r.x, r.y, r.w, r.h, rw, rh, bw, bh,
+                transform, scale, vp_src_set, vx, vy, vw, vh,
+            ) {
+                .Some(c) => sd_shm_add(target, c.x, c.y, c.w, c.h),
+                .None => {},
+            }
+            i += 1i32
+        }
+    }
+    if b_ptr != 0u64 {
+        let i: i32 = 0i32
+        while i < b_count {
+            let r = sd_rect_read(b_ptr + i.to_u64() * 16u64)
+            match render_rect_clip(r.x, r.y, r.w, r.h, bw, bh) {
+                .Some(c) => sd_shm_add(target, c.x, c.y, c.w, c.h),
+                .None => {},
+            }
+            i += 1i32
+        }
+    }
+}
+
+pub fn sf_damage_commit_finish(
+    s: u64, host: u64, snap: SurfaceRenderSnapshot,
+    ext_hold: i32, had_attach: bool,
+) needs {
+    HostFieldAccessors, WlHeap, std.Unsafe,
+} {
+    if s == 0u64 || host == 0u64 { return }
+    let after = sf_render_snapshot(s)
+    let state_same = sd_snapshot_state_same(snap, after)
+    let role = hostfield_get_WmwlSurface_role(s).to_u32()
+    let mut_force_full = !state_same || ext_hold != 0i32 ||
+        role == SD_WM_ROLE_CURSOR || role == SD_WM_ROLE_LOCK
+    let visible = sd_surface_visible(s)
+
+    let s_ptr = hostfield_get_WmwlSurface_damage_surface_pending(s)
+    let s_count = hostfield_get_WmwlSurface_damage_surface_pending_count(s)
+        .to_u32().to_i32()
+    let s_full = hostfield_get_WmwlSurface_damage_surface_pending_full(s)
+        .to_u32().to_i32()
+    let b_ptr = hostfield_get_WmwlSurface_damage_buffer_pending(s)
+    let b_count = hostfield_get_WmwlSurface_damage_buffer_pending_count(s)
+        .to_u32().to_i32()
+    let b_full = hostfield_get_WmwlSurface_damage_buffer_pending_full(s)
+        .to_u32().to_i32()
+    let clamped_sc = if s_count > 0i32 { s_count } else { 0i32 }
+    let clamped_bc = if b_count > 0i32 { b_count } else { 0i32 }
+    let has_damage = s_full != 0i32 || b_full != 0i32 ||
+        (s_ptr != 0u64 && clamped_sc > 0i32) ||
+        (b_ptr != 0u64 && clamped_bc > 0i32)
+
+    sd_update_shm_buffer(
+        s, ext_hold, had_attach,
+        s_ptr, clamped_sc, s_full, b_ptr, clamped_bc, b_full,
+    )
+    sd_clear_pending_lists(s)
+
+    if mut_force_full {
+        host_damage_mark_full(host)
+        return
+    }
+    if !visible {
+        host_damage_mark_keep(host)
+        return
+    }
+    if has_damage {
+        sd_apply_scene_damage(
+            s, host, s_ptr, clamped_sc, s_full, b_ptr, clamped_bc, b_full,
+        )
+    } else if had_attach {
+        let (rw, rh) = sd_surface_render_size(s)
+        if rw > 0i32 && rh > 0i32 {
+            let (ox, oy) = sd_surface_origin(s)
+            sd_add_scene_rect(host, ox, oy, WmwlRect {
+                x: 0i32, y: 0i32, w: rw, h: rh,
+            })
+        }
+    }
+    host_damage_mark_keep(host)
+}

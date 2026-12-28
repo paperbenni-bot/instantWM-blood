@@ -10,6 +10,8 @@ fn sf_assign_buffer(s: u64, nb: u64) needs {
     WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
         SurfaceCHost, SurfaceSymbols, std.Unsafe,
 } {
+    let host = hostfield_get_WmwlSurface_host(s)
+    let old_buf = hostfield_get_WmwlSurface_buffer(s)
     hostfield_set_WmwlSurface_pending_detach(s, 0u64)
     let pending = hostfield_get_WmwlSurface_pending_buffer(s)
     if pending != 0u64 {
@@ -39,6 +41,25 @@ fn sf_assign_buffer(s: u64, nb: u64) needs {
     let same = nb != 0u64 && hostfield_get_WmwlSurface_buffer(s) == nb
     hostfield_set_WmwlSurface_attach_same(s, sf_bool_u64(same))
     if same { return }
+    if host != 0u64 && old_buf != nb {
+        let mut_meta_same = old_buf != 0u64 && nb != 0u64
+        if mut_meta_same {
+            let (ow, oh) = sf_buffer_dims(old_buf)
+            let (nw, nh) = sf_buffer_dims(nb)
+            mut_meta_same = ow == nw && oh == nh &&
+                hostfield_get_WmwlBuffer_kind(old_buf).to_u32() ==
+                    hostfield_get_WmwlBuffer_kind(nb).to_u32() &&
+                hostfield_get_WmwlBuffer_format(old_buf).to_u32() ==
+                    hostfield_get_WmwlBuffer_format(nb).to_u32()
+        }
+        if !mut_meta_same { host_damage_mark_full(host) }
+    }
+    // A shm texture only holds the previous contents of its own buffer.
+    // Switching surface buffers invalidates the partial-upload assumption
+    // unless the new buffer gets a fresh full upload.
+    if nb != 0u64 && old_buf != nb {
+        sf_shm_damage_mark_full(nb)
+    }
     hostfield_set_WmwlSurface_held_prev(
         s, hostfield_get_WmwlSurface_buffer(s),
     )
@@ -50,7 +71,9 @@ fn sf_assign_buffer(s: u64, nb: u64) needs {
         hostfield_set_WmwlSurface_buffer(s, nb)
         hostfield_set_WmwlBuffer_busy(nb, 1u64)
         hostfield_set_WmwlBuffer_attached_to(nb, s)
-        hostfield_set_WmwlBuffer_tex_valid(nb, 0u64)
+        if hostfield_get_WmwlBuffer_kind(nb).to_u32() != 0u32 {
+            hostfield_set_WmwlBuffer_tex_valid(nb, 0u64)
+        }
         let (w, ht) = sf_buffer_dims(nb)
         hostfield_set_WmwlSurface_bw(s, host_i32_bits(w))
         hostfield_set_WmwlSurface_bh(s, host_i32_bits(ht))
@@ -455,6 +478,9 @@ fn sf_commit_apply_now(s: u64) needs {
 } {
     if s == 0u64 { return }
     let host = hostfield_get_WmwlSurface_host(s)
+    let snap = sf_render_snapshot(s)
+    let had_attach =
+        hostfield_get_WmwlSurface_attach_pending(s).to_u32() != 0u32
     let offset_valid =
         hostfield_get_WmwlSurface_attach_offset_pending(s).to_u32() != 0u32
     let offset_x = sf_u64_i32(hostfield_get_WmwlSurface_attach_offset_x(s))
@@ -485,11 +511,14 @@ fn sf_commit_apply_now(s: u64) needs {
     }
     let ext_hold = SurfaceCHost.surface_ext_commit(s)
     if ext_hold < 0i32 { return }
-    // A client can update pixels while reusing its buffer. Invalidate once
-    // at commit, before a FIFO hold can restore the old displayed buffer.
-    // Layer layout must leave already uploaded textures alone.
+    // A client can update pixels while reusing its buffer. For solid/dmabuf
+    // buffers invalidate the imported texture once at commit, before a FIFO
+    // hold can restore the old displayed buffer. Shm keeps its texture cache
+    // and records damage rects for partial glTexSubImage2D uploads in
+    // sf_damage_commit_finish. Layer layout must leave textures alone.
     let committed = hostfield_get_WmwlSurface_buffer(s)
-    if committed != 0u64 {
+    if committed != 0u64 &&
+        hostfield_get_WmwlBuffer_kind(committed).to_u32() != 0u32 {
         hostfield_set_WmwlBuffer_tex_valid(committed, 0u64)
     }
     SurfaceCHost.pointer_constraint_commit(s)
@@ -569,7 +598,7 @@ fn sf_commit_apply_now(s: u64) needs {
         SurfaceCHost.xwl_surface_serial_committed(host, s)
     }
     SurfaceCHost.sync_surface_commit(s)
-    sf_mark_dirty(host)
+    sf_damage_commit_finish(s, host, snap, ext_hold, had_attach)
 }
 
 fn sf_record_sync_commit(s: u64) needs {
@@ -674,6 +703,7 @@ fn sf_record_sync_commit(s: u64) needs {
         hostfield_set_WmwlSurface_fifo_set_pending(s, 0u64)
     }
     hostfield_set_WmwlSurface_fifo_wait_pending(s, 0u64)
+    sf_damage_cache_record_all(s)
 }
 
 fn sf_save_pending(s: u64) -> SurfacePendingSave needs {
@@ -755,6 +785,7 @@ fn sf_save_pending(s: u64) -> SurfacePendingSave needs {
         fifo_wait: hostfield_get_WmwlSurface_fifo_wait_pending(s).to_u32(),
         timestamp_pending: hostfield_get_WmwlSurface_timestamp_pending(s).to_u32(),
         pending_deadline: hostfield_get_WmwlSurface_pending_deadline(s),
+        damage: sf_damage_save_pending(s),
     }
     hostfield_set_WmwlSurface_timestamp_pending(s, 0u64)
     hostfield_set_WmwlSurface_geo_pending_valid(s, 0u64)
@@ -840,6 +871,7 @@ fn sf_restore_pending(s: u64, sv: SurfacePendingSave) needs {
     hostfield_set_WmwlSurface_pending_deadline(s, sv.pending_deadline)
     hostfield_set_WmwlSurface_fifo_set_pending(s, sv.fifo_set.to_u64())
     hostfield_set_WmwlSurface_fifo_wait_pending(s, sv.fifo_wait.to_u64())
+    sf_damage_restore_pending(s, sv.damage)
 }
 
 fn sf_apply_sync_cache(s: u64) needs {
@@ -929,6 +961,7 @@ fn sf_apply_sync_cache(s: u64) needs {
         hostfield_set_WmwlSurface_sub_cached_fifo_set(s, 0u64)
         hostfield_set_WmwlSurface_fifo_set_pending(s, 1u64)
     }
+    sf_damage_cache_apply(s)
     sf_commit_apply_now(s)
     let position_pending =
         hostfield_get_WmwlSurface_sub_position_pending(s).to_u32() != 0u32
@@ -943,6 +976,8 @@ fn sf_apply_sync_cache(s: u64) needs {
         hostfield_set_WmwlSurface_sub_x(s, host_i32_bits(px))
         hostfield_set_WmwlSurface_sub_y(s, host_i32_bits(py))
         hostfield_set_WmwlSurface_sub_position_pending(s, 0u64)
+        let host = hostfield_get_WmwlSurface_host(s)
+        if host != 0u64 { host_damage_mark_full(host) }
     }
     sf_restore_pending(s, sv)
 }
@@ -983,6 +1018,8 @@ fn sf_after_state_applied(parent: u64) needs {
             hostfield_set_WmwlSurface_sub_x(child, host_i32_bits(px))
             hostfield_set_WmwlSurface_sub_y(child, host_i32_bits(py))
             hostfield_set_WmwlSurface_sub_position_pending(child, 0u64)
+            let host = hostfield_get_WmwlSurface_host(parent)
+            if host != 0u64 { host_damage_mark_full(host) }
         }
         mut_count += 1i32
         link = next
@@ -1051,6 +1088,8 @@ fn sf_commit_req_impl(s: u64) needs {
             hostfield_set_WmwlSurface_sub_x(s, host_i32_bits(px))
             hostfield_set_WmwlSurface_sub_y(s, host_i32_bits(py))
             hostfield_set_WmwlSurface_sub_position_pending(s, 0u64)
+            let host = hostfield_get_WmwlSurface_host(s)
+            if host != 0u64 { host_damage_mark_full(host) }
         }
     }
     if (actions & SUBSURFACE_COMMIT_ACT_AFTER_APPLIED) != 0u32 {

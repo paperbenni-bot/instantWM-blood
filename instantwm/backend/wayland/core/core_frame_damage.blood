@@ -1,0 +1,112 @@
+namespace instantwm
+
+// Host frame damage bookkeeping for backend/wayland/render. Damage rectangles
+// are accumulated in root logical scene coordinates and consumed by the
+// retained-scene renderer. A full-damage flag conservatively invalidates the
+// whole scene for structural/window-manager/cursor changes.
+
+// ---------------------------------------------------------------------------
+// Damage flags and rectangle list
+
+pub const HOST_FRAME_DAMAGE_MAX: i32 = 32i32
+
+// Schedule a frame without changing what pixels are known dirty. Used by
+// frame callbacks and explicit-sync retries that keep pending damage intact.
+pub fn host_damage_mark_keep(h: u64) needs { HostFieldAccessors } {
+    if h != 0u64 { hostfield_set_WmwlHost_dirty(h, 1u64) }
+}
+
+// Schedule a frame and force a full scene redraw.
+pub fn host_damage_mark_full(h: u64) needs { HostFieldAccessors } {
+    if h == 0u64 { return }
+    hostfield_set_WmwlHost_dirty(h, 1u64)
+    hostfield_set_WmwlHost_frame_damage_full(h, 1u64)
+    hostfield_set_WmwlHost_frame_damage_count(h, 0u64)
+}
+
+// Clear accumulated frame damage after a successful present.
+pub fn host_damage_clear(h: u64) needs { HostFieldAccessors } {
+    if h == 0u64 { return }
+    hostfield_set_WmwlHost_frame_damage_full(h, 0u64)
+    hostfield_set_WmwlHost_frame_damage_count(h, 0u64)
+}
+
+fn hd_i64_clamp(v: i64) -> i32 {
+    if v > 1000000000i64 { return 1000000000i32 }
+    if v < -1000000000i64 { return -1000000000i32 }
+    v.to_i32()
+}
+
+fn hd_rect_read(addr: u64) -> WmwlRect needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<WmwlRect>(addr).read_at(0u64)
+}
+
+fn hd_rect_write(addr: u64, r: WmwlRect) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<WmwlRect>(addr).write_at(0u64, r)
+}
+
+// Append a logical scene rectangle to the host's frame damage list. Touching or
+// overlapping rectangles coalesce. Overflow falls back to full damage.
+pub fn host_damage_add_rect(
+    h: u64, x: i32, y: i32, w: i32, hh: i32,
+) needs { HostFieldAccessors, std.Unsafe } {
+    if h == 0u64 { return }
+    if w <= 0i32 || hh <= 0i32 { return }
+    hostfield_set_WmwlHost_dirty(h, 1u64)
+    if hostfield_get_WmwlHost_frame_damage_full(h).to_u32() != 0u32 {
+        return
+    }
+    let x0 = x.to_i64()
+    let y0 = y.to_i64()
+    let x1 = x0 + w.to_i64()
+    let y1 = y0 + hh.to_i64()
+    let cx0 = hd_i64_clamp(x0)
+    let cy0 = hd_i64_clamp(y0)
+    let cx1 = hd_i64_clamp(x1)
+    let cy1 = hd_i64_clamp(y1)
+    if cx1 <= cx0 || cy1 <= cy0 { return }
+    let mut_new = WmwlRect {
+        x: cx0, y: cy0, w: cx1 - cx0, h: cy1 - cy0,
+    }
+    let base = hostfield_addr_WmwlHost_frame_damage_rects(h)
+    if base == 0u64 { return }
+    let mut_count = hostfield_get_WmwlHost_frame_damage_count(h).to_u32().to_i32()
+    if mut_count < 0i32 { mut_count = 0i32 }
+    let mut_i = 0i32
+    let mut_changed = true
+    while mut_changed {
+        mut_changed = false
+        mut_i = 0i32
+        while mut_i < mut_count {
+            let addr = base + mut_i.to_u64() * 16u64
+            let old = hd_rect_read(addr)
+            match render_damage_rect_merge(old, mut_new) {
+                .Some(m) => {
+                    mut_new = m
+                    // Remove the merged slot; keep scanning from the start so
+                    // the widened rect can absorb others.
+                    let mut_j = mut_i
+                    while mut_j + 1i32 < mut_count {
+                        let src = base + (mut_j + 1i32).to_u64() * 16u64
+                        let dst = base + mut_j.to_u64() * 16u64
+                        hd_rect_write(dst, hd_rect_read(src))
+                        mut_j += 1i32
+                    }
+                    mut_count -= 1i32
+                    mut_changed = true
+                    break
+                },
+                .None => mut_i += 1i32,
+            }
+        }
+    }
+    if mut_count >= HOST_FRAME_DAMAGE_MAX {
+        hostfield_set_WmwlHost_frame_damage_full(h, 1u64)
+        hostfield_set_WmwlHost_frame_damage_count(h, 0u64)
+        return
+    }
+    hd_rect_write(base + mut_count.to_u64() * 16u64, mut_new)
+    hostfield_set_WmwlHost_frame_damage_count(
+        h, (mut_count + 1i32).to_u64(),
+    )
+}

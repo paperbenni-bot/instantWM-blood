@@ -1576,6 +1576,148 @@ static const struct wl_callback_listener tc_lifecycle_frame_listener = { tc_life
  * come back as exactly one wl_buffer.release, including a re-attach of the
  * buffer that is already current (busy was cleared by the last present and
  * must be re-armed, or single-buffered clients stall forever). */
+/* Partial-damage pipeline regression: real shm layer commits exercise the
+ * retained scene FBO, wl_surface.damage/damage_buffer, partial shm texture
+ * uploads, and full-damage invalidation on detach. Pixels are read from an
+ * output-sized presentation pbuffer, not from a fresh capture path. */
+static int damage_px_near(const uint8_t *px, int32_t w, int32_t x, int32_t y,
+                          int r, int g, int b) {
+    const uint8_t *p = px + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+    return abs((int)p[0] - r) < 12 && abs((int)p[1] - g) < 12
+        && abs((int)p[2] - b) < 12;
+}
+
+int32_t wmwl_test_damage_partial(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    uint8_t *data = NULL;
+    uint8_t *px = NULL;
+    struct wl_buffer *buf = NULL;
+    TLayer menu = { 0, 0, 0, 0, 0, NULL, NULL };
+    if (!tc_layer_map(c, 1u | 4u, -1, 48, 3u, 0u, &menu)) goto out;
+    buf = tc_shm_buffer(c, 64, 48, &data);
+    if (buf == NULL || data == NULL) goto out;
+    size_t len = (size_t)h->width * 4u * (size_t)h->height;
+    px = calloc(1, len);
+    if (px == NULL) goto out;
+
+    uint32_t red = 0xFFFF0000u;
+    for (int i = 0; i < 64 * 48; i++) memcpy(data + (size_t)i * 4u, &red, 4u);
+    wl_surface_attach(menu.surface, buf, 0, 0);
+    wl_surface_damage(menu.surface, 0, 0, 64, 48);
+    wl_surface_commit(menu.surface);
+    tc_pump(c, 6);
+    if (wmwl_test_present_read(handle, px, len) != 1) goto out;
+    tc_pump(c, 2);
+    if (!damage_px_near(px, h->width, 5, 5, 255, 0, 0)) goto out;
+
+    /* Small surface-local damage: retained FBO rebuilds once, then updates. */
+    uint32_t green = 0xFF00FF00u;
+    for (int y = 10; y < 20; y++) {
+        for (int x = 10; x < 20; x++) {
+            memcpy(data + ((size_t)y * 64u + (size_t)x) * 4u, &green, 4u);
+        }
+    }
+    wl_surface_attach(menu.surface, buf, 0, 0);
+    wl_surface_damage(menu.surface, 10, 10, 10, 10);
+    wl_surface_commit(menu.surface);
+    tc_pump(c, 6);
+    int32_t dmg = wmwl_test_frame_damage(handle);
+    if ((dmg & 0x10000) != 0 || (dmg & 0xffff) <= 0) goto out;
+    if (wmwl_test_present_read(handle, px, len) != 1) goto out;
+    tc_pump(c, 2);
+    if (!damage_px_near(px, h->width, 15, 15, 0, 255, 0)) goto out;
+    if (!damage_px_near(px, h->width, 40, 10, 255, 0, 0)) goto out;
+
+    /* Second partial frame: slot is valid, only the damage rect is redrawn. */
+    uint32_t blue = 0xFF0000FFu;
+    for (int y = 30; y < 40; y++) {
+        for (int x = 30; x < 40; x++) {
+            memcpy(data + ((size_t)y * 64u + (size_t)x) * 4u, &blue, 4u);
+        }
+    }
+    wl_surface_attach(menu.surface, buf, 0, 0);
+    wl_surface_damage(menu.surface, 30, 30, 10, 10);
+    wl_surface_commit(menu.surface);
+    tc_pump(c, 6);
+    dmg = wmwl_test_frame_damage(handle);
+    if ((dmg & 0x10000) != 0 || (dmg & 0xffff) <= 0) goto out;
+    if (wmwl_test_present_read(handle, px, len) != 1) goto out;
+    tc_pump(c, 2);
+    if (!damage_px_near(px, h->width, 35, 35, 0, 0, 255)) goto out;
+    if (!damage_px_near(px, h->width, 15, 15, 0, 255, 0)) goto out;
+    if (!damage_px_near(px, h->width, 5, 30, 255, 0, 0)) goto out;
+
+    /* wl_surface.damage_buffer: buffer coordinates upload/redraw the rect. */
+    uint32_t yellow = 0xFFFFFF00u;
+    for (int y = 5; y < 10; y++) {
+        for (int x = 5; x < 10; x++) {
+            memcpy(data + ((size_t)y * 64u + (size_t)x) * 4u, &yellow, 4u);
+        }
+    }
+    wl_surface_attach(menu.surface, buf, 0, 0);
+    wl_surface_damage_buffer(menu.surface, 5, 5, 5, 5);
+    wl_surface_commit(menu.surface);
+    tc_pump(c, 6);
+    dmg = wmwl_test_frame_damage(handle);
+    if ((dmg & 0x10000) != 0 || (dmg & 0xffff) <= 0) goto out;
+    if (wmwl_test_present_read(handle, px, len) != 1) goto out;
+    tc_pump(c, 2);
+    if (!damage_px_near(px, h->width, 7, 7, 255, 255, 0)) goto out;
+    if (!damage_px_near(px, h->width, 15, 15, 0, 255, 0)) goto out;
+    if (!damage_px_near(px, h->width, 35, 35, 0, 0, 255)) goto out;
+
+    /* Alternating shm buffers: switching buffers must not reuse stale pixels
+     * from the new buffer's previous texture contents outside the damage. */
+    uint8_t *data2 = NULL;
+    struct wl_buffer *buf2 = tc_shm_buffer(c, 64, 48, &data2);
+    if (buf2 == NULL || data2 == NULL) goto out;
+    for (int i = 0; i < 64 * 48; i++) memcpy(data2 + (size_t)i * 4u, &red, 4u);
+    wl_surface_attach(menu.surface, buf2, 0, 0);
+    wl_surface_damage(menu.surface, 0, 0, 64, 48);
+    wl_surface_commit(menu.surface);
+    tc_pump(c, 6);
+    if (wmwl_test_present_read(handle, px, len) != 1) goto out;
+    tc_pump(c, 2);
+    if (!damage_px_near(px, h->width, 15, 15, 255, 0, 0)) goto out;
+    for (int i = 0; i < 64 * 48; i++) memcpy(data + (size_t)i * 4u, &red, 4u);
+    for (int y = 10; y < 20; y++) {
+        for (int x = 10; x < 20; x++) {
+            memcpy(data + ((size_t)y * 64u + (size_t)x) * 4u, &green, 4u);
+        }
+    }
+    wl_surface_attach(menu.surface, buf, 0, 0);
+    wl_surface_damage(menu.surface, 10, 10, 10, 10);
+    wl_surface_commit(menu.surface);
+    tc_pump(c, 6);
+    dmg = wmwl_test_frame_damage(handle);
+    if ((dmg & 0x10000) != 0 || (dmg & 0xffff) <= 0) goto out;
+    if (wmwl_test_present_read(handle, px, len) != 1) goto out;
+    tc_pump(c, 2);
+    if (!damage_px_near(px, h->width, 15, 15, 0, 255, 0)) goto out;
+    if (!damage_px_near(px, h->width, 35, 35, 255, 0, 0)) goto out;
+    if (!damage_px_near(px, h->width, 7, 7, 255, 0, 0)) goto out;
+
+    /* Detach is structural: the old surface pixels must disappear. */
+    wl_surface_attach(menu.surface, NULL, 0, 0);
+    wl_surface_commit(menu.surface);
+    tc_pump(c, 6);
+    dmg = wmwl_test_frame_damage(handle);
+    if ((dmg & 0x10000) == 0) goto out;
+    if (wmwl_test_present_read(handle, px, len) != 1) goto out;
+    tc_pump(c, 2);
+    if (!damage_px_near(px, h->width, 15, 15, 23, 26, 33)) goto out;
+    rc = 1;
+out:
+    if (rc != 1) fprintf(stderr, "instantwm[test]: partial damage check failed\n");
+    free(px);
+    tc_close(c);
+    return rc;
+}
+
 int32_t wmwl_test_reattach_redraw(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;
@@ -4960,7 +5102,9 @@ int32_t wmwl_test_commit_trace(uint64_t handle, WmwlCommitSnapshot *out, size_t 
     wl_surface_damage(surf, 0, 0, 64, 48);
     wl_surface_commit(surf);
     tc_pump(c, 3);
-    if (ds->buffer != tokens[1] || ds->buffer->tex_valid) goto out;
+    if (ds->buffer != tokens[1]) goto out;
+    if (ds->buffer->tex_valid && !ds->buffer->shm_damage_full
+        && ds->buffer->shm_damage_count <= 0) goto out;
     /* A held NULL attach must withdraw exactly when the barrier clears. */
     ds->fifo_barrier = 1;
     wp_fifo_v1_wait_barrier(fifo);

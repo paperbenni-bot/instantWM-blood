@@ -46,8 +46,26 @@ fn rl_prepare_bars(h: u64) needs { HostFieldAccessors, RenderGl } {
     }
 }
 
+fn rl_clear_with_clip(
+    h: u64, vp_h: i32, r: f32, g: f32, b: f32, a: f32,
+    clip_active: i32, clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32,
+) needs { HostFieldAccessors, RenderGl } {
+    let _ = h
+    RenderGl.clear_color(r, g, b, a)
+    if clip_active != 0i32 && clip_w > 0i32 && clip_h > 0i32 {
+        RenderGl.enable(RL_GL_SCISSOR_TEST)
+        RenderGl.scissor(clip_x, vp_h - (clip_y + clip_h), clip_w, clip_h)
+        RenderGl.clear(RL_GL_COLOR_BUFFER_BIT)
+        RenderGl.disable(RL_GL_SCISSOR_TEST)
+    } else {
+        RenderGl.disable(RL_GL_SCISSOR_TEST)
+        RenderGl.clear(RL_GL_COLOR_BUFFER_BIT)
+    }
+}
+
 fn rl_render_scene_run(
     h: u64, p: RenderProjection, cursors: i32,
+    clip_active: i32, clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32,
 ) needs {
     HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
     RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
@@ -63,18 +81,34 @@ fn rl_render_scene_run(
     if hostfield_get_WmwlHost_output_power_off(h).to_u32() != 0u32 ||
         hostfield_get_WmwlHost_output_enabled(h).to_u32() == 0u32 {
         hostfield_set_WmwlHost_gamma_draw_enabled(h, 0u64)
-        RenderGl.clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
-        RenderGl.clear(RL_GL_COLOR_BUFFER_BIT)
+        rl_clear_with_clip(
+            h, vp_h, 0.0f32, 0.0f32, 0.0f32, 1.0f32,
+            clip_active, clip_x, clip_y, clip_w, clip_h,
+        )
         return
     }
     let gamma_on = rl_gamma_prepare(h)
     if gamma_on != 0i32 {
-        RenderGl.clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
-        RenderGl.clear(RL_GL_COLOR_BUFFER_BIT)
-        rl_draw_raw_solid(h, p, 0i32, 0i32, vp_w, vp_h, 0xFF171A21u32)
+        rl_clear_with_clip(
+            h, vp_h, 0.0f32, 0.0f32, 0.0f32, 1.0f32,
+            clip_active, clip_x, clip_y, clip_w, clip_h,
+        )
+        if clip_active != 0i32 {
+            rl_draw_raw_solid(
+                h, p, 0i32, 0i32, vp_w, vp_h, 0xFF171A21u32,
+                1i32, clip_x, clip_y, clip_w, clip_h,
+            )
+        } else {
+            rl_draw_raw_solid(
+                h, p, 0i32, 0i32, vp_w, vp_h, 0xFF171A21u32,
+                0i32, 0i32, 0i32, 0i32, 0i32,
+            )
+        }
     } else {
-        RenderGl.clear_color(0.09f32, 0.10f32, 0.13f32, 1.0f32)
-        RenderGl.clear(RL_GL_COLOR_BUFFER_BIT)
+        rl_clear_with_clip(
+            h, vp_h, 0.09f32, 0.10f32, 0.13f32, 1.0f32,
+            clip_active, clip_x, clip_y, clip_w, clip_h,
+        )
     }
     let lock = hostfield_get_WmwlHost_session_lock(h)
     if lock != 0u64 && hostfield_get_WmwlSessionLock_active(lock).to_u32() != 0u32 {
@@ -176,7 +210,7 @@ fn rl_render_output_scene_impl(
         mirror.enabled != 0i32, mirror.content_w, mirror.content_h, mirror.fit,
     )
     rl_set_proj(p)
-    rl_render_scene_run(h, p, cursors)
+    rl_render_scene_run(h, p, cursors, 0i32, 0i32, 0i32, 0i32, 0i32)
     rl_set_proj(RenderProjection.empty())
 }
 
@@ -191,7 +225,7 @@ pub fn rl_render_output_scene_export(
         RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
         BloodGlobals, std.Unsafe, std.os.Libc,
     } {
-        rl_render_output_scene_impl(
+        rl_render_output_scene_present_impl(
             h, width, height, x, y, transform, scale, mirror, cursors,
         )
     }
@@ -249,13 +283,330 @@ pub fn rl_set_output_mirror_export(
     }
 }
 
+fn rl_proj_same(a: RenderProjection, b: RenderProjection) -> bool {
+    a.active == b.active && a.mirror == b.mirror &&
+        a.mode_w == b.mode_w && a.mode_h == b.mode_h &&
+        a.origin_x == b.origin_x && a.origin_y == b.origin_y &&
+        a.transform == b.transform && a.scale == b.scale &&
+        a.mirror_scale == b.mirror_scale &&
+        a.mirror_off_x == b.mirror_off_x &&
+        a.mirror_off_y == b.mirror_off_y &&
+        a.mirror_src_x == b.mirror_src_x &&
+        a.mirror_src_y == b.mirror_src_y &&
+        a.mirror_src_w == b.mirror_src_w &&
+        a.mirror_src_h == b.mirror_src_h &&
+        a.base_clip == b.base_clip &&
+        a.base_clip_x == b.base_clip_x &&
+        a.base_clip_y == b.base_clip_y &&
+        a.base_clip_w == b.base_clip_w &&
+        a.base_clip_h == b.base_clip_h
+}
+
+fn rl_slot_read(addr: u64) -> RenderRetainedSlot needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<RenderRetainedSlot>(addr).read_at(0u64)
+}
+
+fn rl_slot_write(addr: u64, slot: RenderRetainedSlot) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<RenderRetainedSlot>(addr).write_at(0u64, slot)
+}
+
+fn rl_retained_slots_base() -> u64 needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let raw = rl_state_raw()
+    if raw == 0u64 { return 0u64 }
+    rl_state_load(raw).retained
+}
+
+fn rl_retained_acquire_slot(
+    h: u64, p: RenderProjection, cursors: i32,
+) -> u64 needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let _ = h
+    let base = rl_retained_slots_base()
+    if base == 0u64 { return 0u64 }
+    let slot_size = std.mem.size_of<RenderRetainedSlot>()
+    let free_addr = 0u64
+    let first_addr = base
+    let i: u64 = 0u64
+    while i < RL_RETAINED_SLOTS {
+        let addr = base + i * slot_size
+        let slot = rl_slot_read(addr)
+        if slot.fbo != 0u32 && rl_proj_same(slot.proj, p) &&
+            slot.cursors == cursors {
+            return addr
+        }
+        if slot.fbo == 0u32 && free_addr == 0u64 { free_addr = addr }
+        i += 1u64
+    }
+    if free_addr != 0u64 { return free_addr }
+    first_addr
+}
+
+fn rl_retained_prepare(
+    h: u64, p: RenderProjection, cursors: i32, addr: u64,
+) -> RenderRetainedSlot needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let mut_slot = rl_slot_read(addr)
+    let same_proj = mut_slot.fbo != 0u32 &&
+        rl_proj_same(mut_slot.proj, p) && mut_slot.cursors == cursors
+    let same_size = mut_slot.fbo != 0u32 &&
+        mut_slot.proj.mode_w == p.mode_w &&
+        mut_slot.proj.mode_h == p.mode_h
+    if mut_slot.fbo != 0u32 && (same_proj || same_size) {
+        if !same_proj { mut_slot.valid = 0u32 }
+        mut_slot.proj = p
+        mut_slot.cursors = cursors
+        rl_slot_write(addr, mut_slot)
+        return mut_slot
+    }
+    if mut_slot.fbo != 0u32 {
+        let fbox = HostU32Box { value: mut_slot.fbo }
+        RenderGl.delete_framebuffers(1i32, mut fbox)
+        if mut_slot.tex != 0u32 {
+            let tbox = HostU32Box { value: mut_slot.tex }
+            RenderGl.delete_textures(1i32, mut tbox)
+        }
+        mut_slot.fbo = 0u32
+        mut_slot.tex = 0u32
+        mut_slot.valid = 0u32
+    }
+    if p.mode_w <= 0i32 || p.mode_h <= 0i32 {
+        rl_slot_write(addr, mut_slot)
+        return mut_slot
+    }
+    let tbox = HostU32Box { value: 0u32 }
+    RenderGl.gen_textures(1i32, mut tbox)
+    let tex = tbox.value
+    let fbox = HostU32Box { value: 0u32 }
+    RenderGl.gen_framebuffers(1i32, mut fbox)
+    let fbo = fbox.value
+    if tex == 0u32 || fbo == 0u32 {
+        if tex != 0u32 {
+            let tb = HostU32Box { value: tex }
+            RenderGl.delete_textures(1i32, mut tb)
+        }
+        if fbo != 0u32 {
+            let fb = HostU32Box { value: fbo }
+            RenderGl.delete_framebuffers(1i32, mut fb)
+        }
+        rl_slot_write(addr, mut_slot)
+        return mut_slot
+    }
+    RenderGl.bind_texture(RL_GL_TEXTURE_2D, tex)
+    RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MIN_FILTER, RL_GL_NEAREST)
+    RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MAG_FILTER, RL_GL_NEAREST)
+    RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_WRAP_S, RL_GL_CLAMP_TO_EDGE)
+    RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_WRAP_T, RL_GL_CLAMP_TO_EDGE)
+    RenderGl.tex_image_2d(
+        RL_GL_TEXTURE_2D, 0i32, RL_GL_RGBA.to_i32(), p.mode_w, p.mode_h,
+        0i32, RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, 0u64,
+    )
+    RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, fbo)
+    RenderGl.framebuffer_texture_2d(
+        RL_GL_FRAMEBUFFER, RL_GL_COLOR_ATTACHMENT0, RL_GL_TEXTURE_2D, tex, 0i32,
+    )
+    let ok = RenderGl.check_framebuffer_status(RL_GL_FRAMEBUFFER) ==
+        RL_GL_FRAMEBUFFER_COMPLETE
+    RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, 0u32)
+    if !ok {
+        let fb = HostU32Box { value: fbo }
+        RenderGl.delete_framebuffers(1i32, mut fb)
+        let tb = HostU32Box { value: tex }
+        RenderGl.delete_textures(1i32, mut tb)
+        rl_slot_write(addr, mut_slot)
+        return mut_slot
+    }
+    mut_slot.fbo = fbo
+    mut_slot.tex = tex
+    mut_slot.valid = 0u32
+    mut_slot.proj = p
+    mut_slot.cursors = cursors
+    rl_slot_write(addr, mut_slot)
+    mut_slot
+}
+
+fn rl_retained_invalidate_for(
+    h: u64, p: RenderProjection, cursors: i32,
+) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let _ = h
+    let base = rl_retained_slots_base()
+    if base == 0u64 { return }
+    let slot_size = std.mem.size_of<RenderRetainedSlot>()
+    let i: u64 = 0u64
+    while i < RL_RETAINED_SLOTS {
+        let addr = base + i * slot_size
+        let slot = rl_slot_read(addr)
+        if slot.fbo != 0u32 && rl_proj_same(slot.proj, p) &&
+            slot.cursors == cursors {
+            slot.valid = 0u32
+            rl_slot_write(addr, slot)
+        }
+        i += 1u64
+    }
+}
+
+fn rl_render_output_scene_present_impl(
+    h: u64, width: i32, height: i32, x: i32, y: i32,
+    transform: i32, scale: f64, mirror: WmwlMirror, cursors: i32,
+) needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    RenderBridge.cursor_surface_sync(h, 0i32)
+    rl_set_proj(RenderProjection.empty())
+    let p = render_projection_build(
+        width, height, x, y, transform, scale,
+        mirror.enabled != 0i32, mirror.content_w, mirror.content_h, mirror.fit,
+    )
+    rl_set_proj(p)
+
+    let gl_ready = hostfield_get_WmwlHost_gl_ready(h).to_u32() != 0u32
+    let power_ok =
+        hostfield_get_WmwlHost_output_power_off(h).to_u32() == 0u32 &&
+        hostfield_get_WmwlHost_output_enabled(h).to_u32() != 0u32
+    let damage_full =
+        hostfield_get_WmwlHost_frame_damage_full(h).to_u32() != 0u32
+    let damage_count = hostfield_get_WmwlHost_frame_damage_count(h)
+        .to_u32().to_i32()
+    let hd_base = hostfield_addr_WmwlHost_frame_damage_rects(h)
+    let mut_covers = false
+    if !damage_full && damage_count > 0i32 && hd_base != 0u64 {
+        let i: i32 = 0i32
+        while i < damage_count {
+            let r = std.ffi.Ptr.from_raw<WmwlRect>(
+                hd_base + i.to_u64() * 16u64,
+            ).read_at(0u64)
+            match render_projection_clip(
+                p, true, r.x.to_f64(), r.y.to_f64(),
+                r.w.to_f64(), r.h.to_f64(),
+            ) {
+                .Some(raw) => {
+                    if raw.w > 0i32 && raw.h > 0i32 &&
+                        render_damage_covers_output(raw, p.mode_w, p.mode_h) {
+                        mut_covers = true
+                    }
+                },
+                .None => {},
+            }
+            i += 1i32
+        }
+    }
+    let partial_ok = gl_ready && power_ok && p.active != 0i32 &&
+        !damage_full && !mut_covers
+    if partial_ok {
+        let slot_addr = rl_retained_acquire_slot(h, p, cursors)
+        if slot_addr != 0u64 {
+            let mut_slot = rl_retained_prepare(h, p, cursors, slot_addr)
+            if mut_slot.fbo != 0u32 {
+                if mut_slot.valid == 0u32 {
+                    RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, mut_slot.fbo)
+                    RenderGl.viewport(0i32, 0i32, p.mode_w, p.mode_h)
+                    rl_render_scene_run(
+                        h, p, cursors, 0i32, 0i32, 0i32, 0i32, 0i32,
+                    )
+                    if hostfield_get_WmwlHost_sync_blocked(h).to_u32() != 0u32 {
+                        RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, 0u32)
+                        rl_set_proj(RenderProjection.empty())
+                        return
+                    }
+                    mut_slot.valid = 1u32
+                    rl_slot_write(slot_addr, mut_slot)
+                } else if damage_count > 0i32 && hd_base != 0u64 {
+                    RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, mut_slot.fbo)
+                    RenderGl.viewport(0i32, 0i32, p.mode_w, p.mode_h)
+                    let i: i32 = 0i32
+                    let mut_blocked = false
+                    while i < damage_count && !mut_blocked {
+                        let r = std.ffi.Ptr.from_raw<WmwlRect>(
+                            hd_base + i.to_u64() * 16u64,
+                        ).read_at(0u64)
+                        match render_projection_clip(
+                            p, true, r.x.to_f64(), r.y.to_f64(),
+                            r.w.to_f64(), r.h.to_f64(),
+                        ) {
+                            .Some(raw) => {
+                                if raw.w > 0i32 && raw.h > 0i32 {
+                                    let mut_pd = p
+                                    mut_pd.base_clip = 1i32
+                                    if p.base_clip != 0i32 {
+                                        let base_rect = WmwlRect {
+                                            x: p.base_clip_x, y: p.base_clip_y,
+                                            w: p.base_clip_w, h: p.base_clip_h,
+                                        }
+                                        match render_rect_intersect(raw, base_rect) {
+                                            .Some(c) => {
+                                                mut_pd.base_clip_x = c.x
+                                                mut_pd.base_clip_y = c.y
+                                                mut_pd.base_clip_w = c.w
+                                                mut_pd.base_clip_h = c.h
+                                            },
+                                            .None => {
+                                                mut_pd.base_clip_x = 0i32
+                                                mut_pd.base_clip_y = 0i32
+                                                mut_pd.base_clip_w = 0i32
+                                                mut_pd.base_clip_h = 0i32
+                                            },
+                                        }
+                                    } else {
+                                        mut_pd.base_clip_x = raw.x
+                                        mut_pd.base_clip_y = raw.y
+                                        mut_pd.base_clip_w = raw.w
+                                        mut_pd.base_clip_h = raw.h
+                                    }
+                                    rl_render_scene_run(
+                                        h, mut_pd, cursors,
+                                        1i32, raw.x, raw.y, raw.w, raw.h,
+                                    )
+                                    if hostfield_get_WmwlHost_sync_blocked(h)
+                                        .to_u32() != 0u32 {
+                                        mut_blocked = true
+                                    }
+                                }
+                            },
+                            .None => {},
+                        }
+                        i += 1i32
+                    }
+                    if mut_blocked {
+                        RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, 0u32)
+                        rl_set_proj(RenderProjection.empty())
+                        return
+                    }
+                }
+                rl_blit_texture_to_surface(h, p, mut_slot.tex)
+                rl_set_proj(RenderProjection.empty())
+                return
+            }
+        }
+    }
+    RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, 0u32)
+    rl_retained_invalidate_for(h, p, cursors)
+    rl_render_output_scene_impl(
+        h, width, height, x, y, transform, scale, mirror, cursors,
+    )
+}
+
 fn rl_render_scene_impl(h: u64, cursors: i32) needs {
     HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
     RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
     BloodGlobals, std.Unsafe, std.os.Libc,
 } {
     let m = rl_get_mirror()
-    rl_render_output_scene_impl(
+    rl_render_output_scene_present_impl(
         h,
         hostfield_get_WmwlHost_width(h).to_u32().to_i32(),
         hostfield_get_WmwlHost_height(h).to_u32().to_i32(),
@@ -302,6 +653,7 @@ pub fn rl_frame_presented_export(h: u64) {
         hostfield_set_WmwlHost_sync_blocked(
             h, if pending_sync { 1u64 } else { 0u64 },
         )
+        let mut_keep_damage = sync_blocked
         let time = RenderBridge.now_ms()
         RenderBridge.presentation_present(h)
         let head = hostfield_addr_WmwlHost_surfaces(h)
@@ -327,7 +679,8 @@ pub fn rl_frame_presented_export(h: u64) {
                 acquire_set, has_buffer, is_pending, attached, busy,
             )
             if (plan & RENDER_PRESENT_ACT_RETRY_DIRTY) != 0u32 {
-                RenderBridge.mark_dirty(h)
+                mut_keep_damage = true
+                host_damage_mark_keep(h)
             } else {
                 if (plan & RENDER_PRESENT_ACT_SEND_DONE) != 0u32 {
                     RenderBridge.surface_send_frame_done(s, time)
@@ -341,6 +694,9 @@ pub fn rl_frame_presented_export(h: u64) {
                 }
             }
             link = next
+        }
+        if !mut_keep_damage {
+            host_damage_clear(h)
         }
     }
     }
