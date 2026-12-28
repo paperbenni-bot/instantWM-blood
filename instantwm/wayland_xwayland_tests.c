@@ -239,18 +239,34 @@ int32_t wmwl_test_xwayland_input(uint64_t handle) {
         xwl_configure_win(h, w, 30, 30, 200, 120);
         xwl_map_win(h, w);
         xwl_focus_win(h, w);
+        /* Focus arrives before Xwayland's asynchronous surface association.
+         * Force an X round trip after mapping so Xwayland processes the map
+         * and emits the association while this window stays focused. */
+        xcb_get_input_focus_reply_t *wf =
+            xcb_get_input_focus_reply(h->xwl.conn,
+                xcb_get_input_focus(h->xwl.conn), NULL);
+        if (wf != NULL) free(wf);
         /* The wl_surface association arrives asynchronously (serial client
          * message), and the client's first buffer later still; input can only
          * be routed once both exist. */
         uint64_t adeadline = (uint64_t)now_ms() + 3000u;
         while ((w->surface == NULL || w->surface->buffer == NULL)
                && (uint64_t)now_ms() < adeadline) {
+            /* Xwayland emits the association on its Wayland-side map path;
+             * a WM X round trip flushes the queued client message to us. */
+            xcb_get_input_focus_reply_t *flush =
+                xcb_get_input_focus_reply(h->xwl.conn,
+                    xcb_get_input_focus(h->xwl.conn), NULL);
+            if (flush != NULL) free(flush);
             wl_event_loop_dispatch(h->loop, 10);
+            wl_display_flush_clients(h->display);
+            xwl_process_pending(h);
         }
         NESTED_DEBUG("xev surface=%p buffer=%p\n", (void *)w->surface,
                      w->surface != NULL ? (void *)w->surface->buffer : NULL);
         if (w->surface != NULL) {
-            xwl_focus_win(h, w);
+            /* Do not call xwl_focus_win again: association itself must
+             * restore the Xwayland keyboard focus. */
             host_pointer_motion(h, 60, 60);
             host_key(h, 38 /* KEY_A */, 1);
             host_key(h, 38, 0);

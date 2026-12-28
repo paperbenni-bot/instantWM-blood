@@ -1584,6 +1584,28 @@ fn xwh_apply_surface_association(h: u64, w: u64, s: u64) needs {
     } else if (acts & XWL_ASSOC_ACT_PLACE) != 0u32 {
         xwh_surface_place_fields(h, w)
     }
+    // The WM often focuses an X11 window before Xwayland's asynchronous
+    // surface association arrives. Re-apply Wayland keyboard focus now that
+    // the surface exists and has a WM id (keyboard target resolution uses
+    // that id); otherwise X11 gets X input focus and pointer events but
+    // wl_keyboard never enters Xwayland.
+    if (acts & XWL_ASSOC_ACT_BIND) != 0u32 && next.override_redirect == 0u32 {
+        let xwl = xwh_xwl_of(h)
+        let focused_xid = xwh_u64_to_i32(
+            hostfield_get_Xwl_focused_xid(xwl),
+        ).to_u32()
+        if focused_xid == xwh_win_xid(w) && xwh_host_focused(h) != s {
+            // Only update the keyboard target here: the X window was already
+            // focused and its activation state was settled before Xwayland
+            // attached the surface, so avoid re-advertising state changes.
+            let old = xwh_host_focused(h)
+            if old != 0u64 && old != s {
+                hostfield_set_WmwlSurface_state_activated(old, 0u64)
+            }
+            xwh_host_focused_set(h, s)
+            XwlCHost.keyboard_focus_update(h)
+        }
+    }
     if (acts & XWL_ASSOC_ACT_OVERLAY_FOCUS) != 0u32 {
         xwh_overlay_focus(h, w)
     }
@@ -2651,8 +2673,16 @@ fn xwh_process_pending_impl(h: u64) needs {
     WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
 } {
     let xwl = xwh_xwl_of(h)
-    let clip = xwh_clip_load(xwl)
     let ready = hostfield_get_Xwl_ready(xwl).to_u32() != 0u32
+    // libxcb reads ahead while servicing synchronous replies (for example
+    // WM_TAKE_FOCUS checks), leaving events such as WL_SURFACE_SERIAL in its
+    // internal queue even though the connection fd is no longer readable.
+    // Drain that queue on every host pump so association/focus events are
+    // never stranded.
+    if ready && hostfield_get_Xwl_conn(xwl) != 0u64 {
+        xwh_xcb_dispatch(h)
+    }
+    let clip = xwh_clip_load(xwl)
     let (next, acts) = xwl_clipboard_pending_transition(clip, ready)
     xwh_clip_store(xwl, next)
     if (acts & XWL_CLIP_ACT_CHECK_X11) != 0u32 {
