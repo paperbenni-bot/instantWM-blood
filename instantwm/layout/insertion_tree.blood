@@ -173,6 +173,48 @@ fn replace_key(move n: Node, key: NodeKey, move replacement: Node) -> Node {
     out
 }
 
+/// Path-copy replacement from a borrowed tree: clones each untouched sibling
+/// once and never clones the replaced subtree (unlike clone + replace_key).
+fn replace_key_cloned(root: Node, key: NodeKey, move replacement: Node) -> Node {
+    if node_key(root) == key { return replacement }
+    match root {
+        .Window(_) => root.clone(),
+        .Split { id, axis, children } => {
+            let target_idx: i64 = -1
+            let i: u64 = 0
+            while i < children.len() {
+                if target_idx < 0 && node_contains_key(children[i].node, key) {
+                    target_idx = i.to_i64()
+                }
+                i += 1
+            }
+            if target_idx < 0 {
+                return replace_key(root.clone(), key, move replacement)
+            }
+            let target_i = target_idx.to_u64()
+            let out: Vec<WeightedNode> = Vec.with_capacity<WeightedNode>(children.len())
+            let pending: Option<Node> = .Some(replacement)
+            let k: u64 = 0
+            while k < children.len() {
+                if k == target_i {
+                    let rep = std.mem.take(mut pending) ?? .Window(0)
+                    out.push(WeightedNode {
+                        node: replace_key_cloned(children[k].node, key, move rep),
+                        weight: children[k].weight,
+                    })
+                } else {
+                    out.push(WeightedNode {
+                        node: children[k].node.clone(),
+                        weight: children[k].weight,
+                    })
+                }
+                k += 1
+            }
+            make_split(id, axis, move out) ?? .Window(0)
+        }
+    }
+}
+
 /// Like `replace_key`, but carries the replacement as an Option so it is
 /// cloned/moved at most once (None once the key has been substituted).
 fn replace_key_opt(move n: Node, key: NodeKey, move replacement: Option<Node>) -> (Node, Option<Node>) {
@@ -411,17 +453,46 @@ fn path_to_rev(n: Node, target: u32) -> Option<Vec<PathEntry>> {
     }
 }
 
-/// Children of the split with `id` (no subtree clone).
-fn split_children_by_id(n: Node, id: u64) -> Option<Vec<WeightedNode>> {
+/// Children of the split with `id`, borrowed (no subtree clone).
+fn split_children_by_id_view(n: Node, id: u64) -> Option<[WeightedNode]> {
     match n {
         .Window(_) => .None,
         .Split { id: sid, children, .. } => {
-            if sid == id { return .Some(children.clone()) }
-            for c in children.view_of() {
-                match split_children_by_id(c.node, id) {
+            if sid == id { return .Some(children.view_of()) }
+            let i: u64 = 0
+            while i < children.len() {
+                match split_children_by_id_view(children[i].node, id) {
                     .Some(found) => return .Some(found),
                     .None => {}
                 }
+                i += 1
+            }
+            .None
+        }
+    }
+}
+
+/// Children of the split with `id` as an owned vector (for rewrites).
+fn split_children_by_id(n: Node, id: u64) -> Option<Vec<WeightedNode>> {
+    match split_children_by_id_view(n, id) {
+        .Some(children) => .Some(children.to_vec()),
+        .None => .None,
+    }
+}
+
+/// Axis of the split with `id`, without cloning children.
+fn split_axis_by_id(n: Node, id: u64) -> Option<Axis> {
+    match n {
+        .Window(_) => .None,
+        .Split { id: sid, axis, children, .. } => {
+            if sid == id { return .Some(axis) }
+            let i: u64 = 0
+            while i < children.len() {
+                match split_axis_by_id(children[i].node, id) {
+                    .Some(found) => return .Some(found),
+                    .None => {}
+                }
+                i += 1
             }
             .None
         }
@@ -463,55 +534,63 @@ fn bounding_rect(rects: Vec<FRect>) -> Option<FRect> {
     .Some(FRect { x: left, y: top, w: right - left, h: bottom - top })
 }
 
-/// Per child of one split: its leaves' extents along `axis` (window, start,
-/// end), plus whether every leaf had a rectangle. Computed once per split so
-/// range scans never re-walk or clone subtrees.
-fn child_leaf_spans(
-    children: Vec<WeightedNode>, axis: Axis, rects: Map<NodeKey, FRect>,
-) -> (Vec<Vec<(u32, f64, f64)>>, Vec<bool>) {
-    let spans: Vec<Vec<(u32, f64, f64)>> = Vec.with_capacity<Vec<(u32, f64, f64)>>(children.len())
-    let valid: Vec<bool> = Vec.with_capacity<bool>(children.len())
-    for c in children.view_of() {
-        let leaves = collect_leaves(c.node, [])
-        let one: Vec<(u32, f64, f64)> = Vec.with_capacity<(u32, f64, f64)>(leaves.len())
-        let ok = true
-        for w in leaves.view_of() {
-            match rects.lookup(.Window(w)) {
-                .Some(r) => {
-                    let start = float_rect_axis_start(r, axis)
-                    one.push((w, start, start + float_rect_axis_size(r, axis)))
+/// Partition leaves of one node by `seam`, preserving leaf order. Returns
+/// (leaves strictly before the seam, whether any leaf starts after it); None
+/// when a leaf straddles the seam or lacks a rectangle.
+fn seam_partition_node(
+    n: Node, seam: f64, axis: Axis, tolerance: f64,
+    rects: Map<NodeKey, FRect>, move before: Vec<u32>,
+) -> Option<(Vec<u32>, bool)> {
+    match n {
+        .Window(w) => match rects.lookup(.Window(w)) {
+            .Some(r) => {
+                let start = float_rect_axis_start(r, axis)
+                let end = start + float_rect_axis_size(r, axis)
+                if end <= seam + tolerance {
+                    before.push(w)
+                    .Some((before, false))
+                } else if start >= seam - tolerance {
+                    .Some((before, true))
+                } else {
+                    .None
                 }
-                .None => ok = false,
             }
+            .None => .None,
+        },
+        .Split { children, .. } => {
+            let acc = before
+            let after = false
+            for c in children.view_of() {
+                match seam_partition_node(c.node, seam, axis, tolerance, rects, move acc) {
+                    .Some((next, has_after)) => {
+                        acc = next
+                        if has_after { after = true }
+                    }
+                    .None => return .None,
+                }
+            }
+            .Some((acc, after))
         }
-        spans.push(move one)
-        valid.push(ok)
     }
-    (spans, valid)
 }
 
 /// Windows strictly before `seam` and whether any window starts after it, for
 /// children `first..=last` of one split. None when a window straddles the seam
 /// (Rust seam_partition).
 fn seam_partition_range(
-    spans: Vec<Vec<(u32, f64, f64)>>, valid: Vec<bool>,
-    first: u64, last: u64, seam: f64, tolerance: f64,
+    children: [WeightedNode], first: u64, last: u64, seam: f64, axis: Axis,
+    tolerance: f64, rects: Map<NodeKey, FRect>,
 ) -> Option<Vec<u32>> {
     let before: Vec<u32> = []
     let after = false
     let i = first
     while i <= last {
-        if !valid[i] { return .None }
-        for s in spans[i].view_of() {
-            let start = s.1
-            let end = s.2
-            if end <= seam + tolerance {
-                before.push(s.0)
-            } else if start >= seam - tolerance {
-                after = true
-            } else {
-                return .None
+        match seam_partition_node(children[i].node, seam, axis, tolerance, rects, move before) {
+            .Some((next, has_after)) => {
+                before = next
+                if has_after { after = true }
             }
+            .None => return .None,
         }
         i += 1
     }
