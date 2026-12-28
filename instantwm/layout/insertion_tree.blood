@@ -334,6 +334,34 @@ fn required_size(n: Node, minimums: Map<u32, Size>) -> Size {
     }
 }
 
+/// required_size with the implicit 1x1 minimums (empty hints map), skipping
+/// hash lookups on every leaf.
+fn required_size_default(n: Node) -> Size {
+    match n {
+        .Window(_) => Size { w: 1, h: 1 },
+        .Split { axis, children, .. } => {
+            let total = match axis {
+                .Vertical => Size { w: 0, h: 1 },
+                .Horizontal => Size { w: 1, h: 0 },
+            }
+            for child in children.view_of() {
+                let size = required_size_default(child.node)
+                match axis {
+                    .Vertical => {
+                        total.w = sat_add(total.w, size.w)
+                        if size.h > total.h { total.h = size.h }
+                    }
+                    .Horizontal => {
+                        total.h = sat_add(total.h, size.h)
+                        if size.w > total.w { total.w = size.w }
+                    }
+                }
+            }
+            total
+        }
+    }
+}
+
 /// Always solve every split. A failure anywhere selects the fallback
 /// layout, even when a plan only needs the source window's rectangle.
 fn constrained_node_bounds(
@@ -384,18 +412,111 @@ fn constrained_node_bounds(
     }
 }
 
-fn constrained_bounds(
-    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, only: Option<u32>,
-) -> Option<Map<u32, Rect>> {
+/// Source-only constrained solve: same spans and failure semantics as
+/// constrained_node_bounds, but never builds the result map.
+fn constrained_node_slot(
+    n: Node, rect: FRect, minimums: Map<u32, Size>, source: u32,
+    move slot: Option<Rect>, has_mins: bool,
+) -> (bool, Option<Rect>) {
+    match n {
+        .Window(w) => {
+            if w == source { (true, .Some(FRect.to_rect(rect))) } else { (true, slot) }
+        }
+        .Split { axis, children, .. } => {
+            let available = float_rect_axis_size(rect, axis)
+            let weights: Vec<f64> = Vec.with_capacity<f64>(children.len())
+            let required: Vec<f64> = Vec.with_capacity<f64>(children.len())
+            for c in children.view_of() {
+                weights.push(c.weight)
+                let size = if has_mins {
+                    required_size(c.node, minimums)
+                } else {
+                    required_size_default(c.node)
+                }
+                required.push(match axis {
+                    .Vertical => size.w.to_f64(),
+                    .Horizontal => size.h.to_f64(),
+                })
+            }
+            match solve_spans(available, weights, required) {
+                .Some(spans) => {
+                    let offset = 0.0
+                    let index: u64 = 0
+                    let current = slot
+                    for c in children.view_of() {
+                        let span = spans[index]
+                        let child = match axis {
+                            .Vertical => FRect {
+                                x: rect.x + offset, y: rect.y, w: span, h: rect.h,
+                            },
+                            .Horizontal => FRect {
+                                x: rect.x, y: rect.y + offset, w: rect.w, h: span,
+                            },
+                        }
+                        let (ok, next) = constrained_node_slot(
+                            c.node, child, minimums, source, move current, has_mins,
+                        )
+                        if !ok { return (false, next) }
+                        current = next
+                        offset += span
+                        index += 1
+                    }
+                    (true, current)
+                }
+                .None => (false, slot),
+            }
+        }
+    }
+}
+
+fn constrained_slot_bounds(
+    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, source: u32,
+) -> Option<Option<Rect>> {
     match t.root {
         .None => .None,
         .Some(root) => {
-            let required = required_size(root, minimums)
+            let has_mins = !minimums.is_empty()
+            let required = if has_mins {
+                required_size(root, minimums)
+            } else {
+                required_size_default(root)
+            }
             if required.w > rect.w || required.h > rect.h { return .None }
-            let out: Map<u32, Rect> = Map.new()
-            if !constrained_node_bounds(root, to_float_rect(rect), minimums, only, mut out) { return .None }
-            .Some(out)
+            let (ok, slot) = constrained_node_slot(
+                root, to_float_rect(rect), minimums, source, .None, has_mins,
+            )
+            if ok { .Some(slot) } else { .None }
         }
+    }
+}
+
+fn constrained_bounds(
+    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, only: Option<u32>,
+) -> Option<Map<u32, Rect>> {
+    match only {
+        .Some(source) => match constrained_slot_bounds(t, rect, minimums, source) {
+            .Some(slot) => {
+                let out: Map<u32, Rect> = Map.new()
+                match slot {
+                    .Some(r) => { out.insert(source, r) }
+                    .None => {}
+                }
+                .Some(out)
+            }
+            .None => .None,
+        },
+        .None => match t.root {
+            .None => .None,
+            .Some(root) => {
+                let required = required_size(root, minimums)
+                if required.w > rect.w || required.h > rect.h { return .None }
+                let out: Map<u32, Rect> = Map.new()
+                if !constrained_node_bounds(root, to_float_rect(rect), minimums, only, mut out) {
+                    return .None
+                }
+                .Some(out)
+            }
+        },
     }
 }
 
@@ -407,18 +528,52 @@ pub fn soft_constrained_bounds(
     soft_bounds_for(t, rect, minimums, .None)
 }
 
+/// Source-only view of soft_bounds_for: returns (source slot, constrained fit).
+fn soft_source_slot(
+    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, source: u32,
+) -> (Option<Rect>, bool) {
+    match constrained_slot_bounds(t, rect, minimums, source) {
+        .Some(slot) => (slot, true),
+        .None => {
+            if !minimums.is_empty() {
+                match constrained_slot_bounds(t, rect, Map.new(), source) {
+                    .Some(slot) => return (slot, false),
+                    .None => {}
+                }
+            }
+            let found: Option<Rect> = .None
+            for (w, r) in t.assign(rect).view_of() {
+                if w == source { found = .Some(r); break }
+            }
+            (found, false)
+        }
+    }
+}
+
 fn soft_bounds_for(
     t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, only: Option<u32>,
 ) -> (Map<u32, Rect>, bool) {
-    match constrained_bounds(t, rect, minimums, only) {
-        .Some(bounds) => (bounds, true),
-        .None => match constrained_bounds(t, rect, Map.new(), only) {
-            .Some(bounds) => (bounds, false),
+    match only {
+        .Some(source) => {
+            let (slot, fits) = soft_source_slot(t, rect, minimums, source)
+            let bounds: Map<u32, Rect> = Map.new()
+            match slot {
+                .Some(r) => { bounds.insert(source, r) }
+                .None => {}
+            }
+            (bounds, fits)
+        }
+        .None => match constrained_bounds(t, rect, minimums, .None) {
+            .Some(bounds) => (bounds, true),
             .None => {
-                let bounds: Map<u32, Rect> = Map.new()
-                for (w, r) in t.assign(rect).view_of() {
-                    if only.is_none() || only == .Some(w) { bounds.insert(w, r) }
+                if !minimums.is_empty() {
+                    match constrained_bounds(t, rect, Map.new(), .None) {
+                        .Some(bounds) => return (bounds, false),
+                        .None => {}
+                    }
                 }
+                let bounds: Map<u32, Rect> = Map.new()
+                for (w, r) in t.assign(rect).view_of() { bounds.insert(w, r) }
                 (bounds, false)
             }
         },
