@@ -329,7 +329,10 @@ test "icon lookup renders svg to rgba" {
 
 @tag("native")
 test "icon cache is bounded and misses are remembered" {
-    provide { std.sys.MemFs() } {
+    let usage = Shared.new_mutex<FsUsage>(FsUsage.zero())
+    defer { Shared.release_mutex(move usage) }
+    let counter = Shared.share(usage)
+    provide { std.sys.MemFs(), CountFileAccess(move counter) } {
         icon_test_theme("/usr/share/icons", "Test", "", [("16x16", 16u64)])
         icon_test_write("/usr/share/icons/Test/16x16/app.png", icon_test_png())
         let t = IconTheme.load("Test", ["/usr/share"])
@@ -352,9 +355,37 @@ test "icon cache is bounded and misses are remembered" {
             i += 1u64
         }
         assert t.miss_len() == ICON_MISS_CACHE_CAP
+        // One theme index, one source image and a single hicolor miss.
+        // Size changes must not reread the same file.
+        let io = fs_usage(usage)
+        assert io.reads <= 3 && io.bytes <= io.written
+        assert io.metadata < 1000
         t.clear_cache()
         assert t.cache_len() == 0u64
         assert t.miss_len() == 0u64
+    }
+}
+
+@tag("native")
+test "icon lookup stops at a hit and reload invalidates filesystem caches" {
+    let usage = Shared.new_mutex<FsUsage>(FsUsage.zero())
+    defer { Shared.release_mutex(move usage) }
+    let counter = Shared.share(usage)
+    provide { std.sys.MemFs(), CountFileAccess(move counter) } {
+        icon_test_theme("/data/icons", "Test", "Unused", [("16", 16)])
+        icon_test_write("/data/icons/Test/16/app.png", icon_solid_png(1, 2, 3))
+        let t = IconTheme.load("Test", ["/data", "/data"])
+        let first = t.lookup("app", 16) ?? []
+        assert first[0] == 1
+        let cold = fs_usage(usage)
+        assert cold.reads == 2 && cold.metadata == 2
+        assert t.lookup("app", 16).is_some()
+        assert fs_usage(usage) == cold
+        icon_test_write("/data/icons/Test/16/app.png", icon_solid_png(9, 8, 7))
+        t.clear_cache()
+        let refreshed = t.lookup("app", 16) ?? []
+        assert refreshed[0] == 9
+        assert fs_usage(usage).reads == 4
     }
 }
 

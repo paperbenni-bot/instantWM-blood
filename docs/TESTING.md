@@ -90,6 +90,43 @@ cover every selected test. Native tests that return early for missing
 optional programs or hardware count as passes. Use the separate nested
 Weston harness for real client startup and display scale changes.
 
+## Filesystem I/O checks
+
+Blood's `std.sys.MemFs()` keeps files in process memory. A kernel trace
+cannot count those accesses. Blood's general step and allocation budgets
+can catch expensive work indirectly. They do not impose a file access or
+byte quota on MemFs.
+
+For a regression test, put `CountFileAccess` after MemFs in the same
+`provide` block. Take a snapshot before and after the operation under
+test to exclude fixture setup. For example, a warm lookup should leave
+the counters unchanged.
+
+```blood
+let usage = Shared.new_mutex<FsUsage>(FsUsage.zero())
+defer { Shared.release_mutex(move usage) }
+let counter = Shared.share(usage)
+provide { std.sys.MemFs(), CountFileAccess(move counter) } {
+    // Set up the fixture and warm the cache here.
+    let before = fs_usage(usage)
+    // Repeat the lookup here.
+    assert fs_usage(usage) == before
+}
+```
+
+The layer in `instantwm/fs_usage_tests.blood` counts attempted reads
+(`read`, `read_text`, `read_at`), successful read bytes, metadata probes
+(`exists`, `stat`), and attempted writes (`write`, `write_all`) with
+requested bytes. Other operations pass through uncounted. Run
+`scripts/test.sh native -k "icon cache is bounded"` for a concrete budget.
+Use `dbg(fs_usage(usage))` with `--show-output` to investigate a change.
+
+For a native process, including one using a tmpfs mount, run
+`strace -f -c -e trace=%file,read,write -- COMMAND` for syscall totals.
+Replace `-c` with `-s 0 -o "$TMPDIR/io.trace"` to see repeated paths.
+Trace the executable directly to exclude compiler and test runner I/O.
+Reads and writes also include pipes and sockets.
+
 ## Capability audit
 
 | Boundary | Default or substitute | Integration coverage |
