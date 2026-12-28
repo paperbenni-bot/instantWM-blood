@@ -4,24 +4,25 @@ namespace instantwm
 // motion routing and hover focus. Split from runtime/runtime.blood (W6).
 
 /// Button press routing: bar windows first, then client title/interaction
-/// areas, then root bindings.
-fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32, y: i32, mods: u16) -> Vec<Effect> needs { Backend } {
+/// areas, then root bindings. The returned flag is true when the WM consumed
+/// the press: consumed presses must not be delivered to the focused client.
+fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32, y: i32, mods: u16) -> (Vec<Effect>, bool) needs { Backend } {
     let cleaned = mod_clean(mods, rt.numlock)
     rt.pointer.last_mods = cleaned
     rt.state.pointer_pos = Option<Point>.Some(Point { x, y })
     // A drawing gesture started by a key ends at the next press.
-    if rt.pointer.slop.is_some() { return finish_slop(mut rt, button) }
-    if rt.state.sidebar_drag.is_some() || rt.state.bottom_bar_drag.is_some() { return [] }
+    if rt.pointer.slop.is_some() { return (finish_slop(mut rt, button), true) }
+    if rt.state.sidebar_drag.is_some() || rt.state.bottom_bar_drag.is_some() { return ([], true) }
     match target {
         .Bar(win) => {
             // The tray strip owns its cells; the bottom strip uses the
             // BottomBar binding target, the top bar resolves per-cell config.
             if tray_press_record(mut rt, x, y, button) {
-                []
+                ([], true)
             } else {
                 match bar_owner(rt.state.model, win) {
-                    .Some((_, true)) => apply_bottom_bar_press(mut rt, button, x, y, cleaned),
-                    _ => apply_bar_press(mut rt, win, button, x, y, cleaned),
+                    .Some((_, true)) => (apply_bottom_bar_press(mut rt, button, x, y, cleaned), true),
+                    _ => (apply_bar_press(mut rt, win, button, x, y, cleaned), true),
                 }
             }
         }
@@ -32,7 +33,7 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
             if rt.tray_menu.is_some() {
                 rt.tray_menu = Option<Menu>.None
                 rt.dirty_bar = true
-                return []
+                return ([], true)
             }
             if rt.state.mode == .Overview {
                 // Overview cards capture the pointer like Rust
@@ -43,12 +44,12 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
                     && begin_card_gesture(mut rt.state, win, button, Point { x, y }) {
                     clear_hover_offer(mut rt)
                     Backend.grab_drag_pointer(CURSOR_LEFT_PTR)
-                    return []
+                    return ([], true)
                 }
                 if button == 1u8 && cleaned == 0u16 {
-                    return overview_cancel(mut rt.state)
+                    return (overview_cancel(mut rt.state), true)
                 }
-                return []
+                return ([], true)
             }
             client_press(mut rt, win, button, x, y, cleaned)
         }
@@ -56,21 +57,21 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
             // Grabbed button events are reported on the root window even when
             // the pointer is over a bar or a client, so resolve those first.
             if tray_press_record(mut rt, x, y, button) {
-                return []
+                return ([], true)
             }
             // A click on the desktop dismisses an open tray menu (the first
             // click closes, as in a popup menu).
             if rt.tray_menu.is_some() {
                 rt.tray_menu = Option<Menu>.None
                 rt.dirty_bar = true
-                return []
+                return ([], true)
             }
             match bar_position_at_root(rt.state, x, y) {
                 .Some(hit) => {
                     if hit.1 {
-                        apply_bottom_bar_press(mut rt, button, x, y, cleaned)
+                        (apply_bottom_bar_press(mut rt, button, x, y, cleaned), true)
                     } else {
-                        apply_bar_position(mut rt, hit.0, hit.2, button, x, y, cleaned)
+                        (apply_bar_position(mut rt, hit.0, hit.2, button, x, y, cleaned), true)
                     }
                 }
                 .None => {
@@ -81,15 +82,15 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
                                     && begin_card_gesture(mut rt.state, win, button, Point { x, y }) {
                                     clear_hover_offer(mut rt)
                                     Backend.grab_drag_pointer(CURSOR_LEFT_PTR)
-                                    return []
+                                    return ([], true)
                                 }
                             }
                             .None => {}
                         }
                         if button == 1u8 && cleaned == 0u16 {
-                            return overview_cancel(mut rt.state)
+                            return (overview_cancel(mut rt.state), true)
                         }
-                        return []
+                        return ([], true)
                     }
                     match client_at_root(rt.state, Point { x, y }) {
                         .Some(win) => client_press(mut rt, win, button, x, y, cleaned),
@@ -103,7 +104,7 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
                                     .Some(st) => {
                                         let sel_fx = select_monitor_at_point(mut rt, p)
                                         let _ = begin_sidebar_gesture(mut rt, button, st, p)
-                                        return sel_fx
+                                        return (sel_fx, true)
                                     }
                                     .None => {}
                                 }
@@ -112,13 +113,13 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
                             // invalidates) a hover offer before bindings run.
                             if cleaned == 0u16 {
                                 match hover_press(mut rt, Point { x, y }, button) {
-                                    .Some(fx) => return fx,
+                                    .Some(fx) => return (fx, true),
                                     .None => {}
                                 }
                             }
                             let key = chord_action(rt.state.config, .Root, cleaned, button)
                             match key {
-                                .Some(a) => execute_action(mut rt.state, a),
+                                .Some(a) => (execute_action(mut rt.state, a), true),
                                 .None => {
                                     // clicking an empty monitor area selects that monitor
                                     let target_mon: Option<u64> = .None
@@ -129,11 +130,11 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
                                         .Some(id) => {
                                             let previous = CoreState.selected_window(rt.state)
                                             rt.state.model.selected_mon = id
-                                            focus_resolve_commit_previous(
+                                            (focus_resolve_commit_previous(
                                                 mut rt.state, id, previous, Option<u32>.None,
-                                            )
+                                            ), true)
                                         }
-                                        .None => [],
+                                        .None => ([], true),
                                     }
                                 }
                             }
@@ -243,10 +244,11 @@ fn client_begin_resize_drag(
 /// Press on a client: plain hover/border interactions first, then the
 /// configured ClientWin mouse binding (Super+Shift+LMB toggle, Super+drag
 /// move/resize, custom chords), or plain focus+raise when no binding matches.
-fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: u16) -> Vec<Effect> needs { Backend } {
+/// Returns (effects, consumed): only unbound content presses reach the client.
+fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: u16) -> (Vec<Effect>, bool) needs { Backend } {
     let mode = match managed_client_view(rt.state.model, win) {
         .Some(c) => c.mode,
-        .None => return [],
+        .None => return ([], false),
     }
     let p = Point { x, y }
     // A plain press commits the passive hover offer first (Rust press policy
@@ -254,13 +256,13 @@ fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: 
     // invalidates a stale border offer and falls through. No offer, no drag.
     if cleaned == 0u16 {
         match hover_press(mut rt, p, button) {
-            .Some(fx) => return fx,
+            .Some(fx) => return (fx, true),
             .None => {}
         }
         // A visible border-ring click without a prior motion sample still
         // starts its resize/move/close; content clicks are never caught here.
         match direct_border_press(mut rt, p, button) {
-            .Some(fx) => return fx,
+            .Some(fx) => return (fx, true),
             .None => {}
         }
     }
@@ -268,29 +270,29 @@ fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: 
     match action {
         .Some(a) => match a.clone() {
             .Named(call) if call.name == BTN_CLIENT_MOVE_DRAG => {
-                let c = match rt.state.client(win) { .Some(c) => c, .None => return [] }
-                client_begin_move_drag(mut rt, win, button, p, c)
+                let c = match rt.state.client(win) { .Some(c) => c, .None => return ([], true) }
+                (client_begin_move_drag(mut rt, win, button, p, c), true)
             }
             .Named(call) if call.name == BTN_RESIZE_MOUSE_FROM_CURSOR => {
-                let c = match rt.state.client(win) { .Some(c) => c, .None => return [] }
-                client_begin_resize_drag(mut rt, win, button, p, c, false)
+                let c = match rt.state.client(win) { .Some(c) => c, .None => return ([], true) }
+                (client_begin_resize_drag(mut rt, win, button, p, c, false), true)
             }
             .Named(call) if call.name == BTN_RESIZE_SELECTED_ASPECT => {
-                let c = match rt.state.client(win) { .Some(c) => c, .None => return [] }
-                client_begin_resize_drag(mut rt, win, button, p, c, true)
+                let c = match rt.state.client(win) { .Some(c) => c, .None => return ([], true) }
+                (client_begin_resize_drag(mut rt, win, button, p, c, true), true)
             }
             .Named(call) if call.name == "draw_window" => {
                 let fx = client_press_focus(mut rt, win, button, mode)
                 let _ = slop_start(mut rt, win, button, p)
-                fx
+                (fx, true)
             }
             _ => {
                 let fx = client_press_focus(mut rt, win, button, mode)
                 for e in execute_action(mut rt.state, a).view_of() { fx.push(e.clone()) }
-                fx
+                (fx, true)
             }
         },
-        .None => client_press_focus(mut rt, win, button, mode),
+        .None => (client_press_focus(mut rt, win, button, mode), false),
     }
 }
 

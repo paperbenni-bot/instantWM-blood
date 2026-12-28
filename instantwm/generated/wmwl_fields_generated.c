@@ -1502,6 +1502,34 @@ uint64_t wmwl_field_addr_WmwlHost_key_policy(WmwlHost *p) {
 uint64_t wmwl_field_offset_WmwlHost_key_policy(void) {
     return (uint64_t)offsetof(WmwlHost, key_policy);
 }
+uint64_t wmwl_field_get_WmwlHost_pointer_policy(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->pointer_policy, sizeof p->pointer_policy < 8u ? sizeof p->pointer_policy : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_pointer_policy(WmwlHost *p, uint64_t v) {
+    memcpy(&p->pointer_policy, &v, sizeof p->pointer_policy < 8u ? sizeof p->pointer_policy : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_pointer_policy(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->pointer_policy;
+}
+uint64_t wmwl_field_offset_WmwlHost_pointer_policy(void) {
+    return (uint64_t)offsetof(WmwlHost, pointer_policy);
+}
+uint64_t wmwl_field_get_WmwlHost_pending_pointer_button(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->pending_pointer_button, sizeof p->pending_pointer_button < 8u ? sizeof p->pending_pointer_button : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_pending_pointer_button(WmwlHost *p, uint64_t v) {
+    memcpy(&p->pending_pointer_button, &v, sizeof p->pending_pointer_button < 8u ? sizeof p->pending_pointer_button : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_pending_pointer_button(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->pending_pointer_button;
+}
+uint64_t wmwl_field_offset_WmwlHost_pending_pointer_button(void) {
+    return (uint64_t)offsetof(WmwlHost, pending_pointer_button);
+}
 uint64_t wmwl_field_get_WmwlHost_pending_keys(const WmwlHost *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->pending_keys, sizeof p->pending_keys < 8u ? sizeof p->pending_keys : 8u);

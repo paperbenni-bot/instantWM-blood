@@ -1530,6 +1530,14 @@ struct WmwlHost {
     uint8_t key_state[WM_KEY_STATE_CAP];
     uint32_t key_target[WM_KEY_STATE_CAP];
 
+    /* Deferred pointer-button forwarding policy: when Blood's backend wrapper
+     * enables it, a client press that the WM also sees stays pending until
+     * wmwl_pointer_button_result reports whether the WM consumed it. Consumed
+     * presses are withheld and their release is claimed away; unbound content
+     * presses are forwarded to the focused client. */
+    int pointer_policy;
+    uint32_t pending_pointer_button;
+
     uint32_t next_win;
     uint32_t next_bar;
 
@@ -2259,6 +2267,9 @@ void wmwl_test_key_client_close(uint64_t handle);
 /* Deferred key forwarding policy (backend/wayland/wayland.blood wrapper). */
 int32_t wmwl_set_key_policy(uint64_t handle, int32_t enabled);
 int32_t wmwl_key_result(uint64_t handle, int32_t consumed);
+/* Deferred pointer-button forwarding policy (backend/wayland wrapper). */
+int32_t wmwl_set_pointer_policy(uint64_t handle, int32_t enabled);
+int32_t wmwl_pointer_button_result(uint64_t handle, int32_t consumed);
 /* 0 unknown, 1 X11, 2 Wayland, 3 XWayland. */
 int32_t wmwl_window_protocol(uint64_t handle, uint32_t win);
 
