@@ -1473,6 +1473,7 @@ fn data_primary_send_to(
     WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
     DataHostLibc, DataHostSymbols, std.Unsafe,
 } {
+    let imported = hostfield_get_Xwl_primary_data(hostfield_addr_WmwlHost_xwl(h)) != 0u64
     let dev = data_device_load(dev_raw)
     let target = DataHostCHost.input_keyboard_target(h)
     let client = data_resource_client_raw(dev.resource)
@@ -1485,7 +1486,7 @@ fn data_primary_send_to(
         focused,
         dev.focused != 0i32,
         refresh,
-        hostfield_get_WmwlHost_primary_source(h) != 0u64,
+        hostfield_get_WmwlHost_primary_source(h) != 0u64 || imported,
         false,
     )
     if (step & DATA_DELIVERY_UPDATE_FOCUS) != 0u32 {
@@ -1524,7 +1525,7 @@ fn data_primary_send_to(
         link_prev: 0u64,
         link_next: 0u64,
         source: src_raw,
-        wm_owned: 0i32,
+        wm_owned: if src_raw == 0u64 { 1i32 } else { 0i32 },
         primary: 1i32,
         action: 0u32,
         accepted: 0i32,
@@ -1536,12 +1537,10 @@ fn data_primary_send_to(
     WlServerDirect.list_insert(head, data_lock_from_record(off_raw))
     data_offer_impl_install(off_raw)
     data_device_send_data_offer(dev, offer_res)
-    let src = data_source_load(src_raw)
-    let i: i32 = 0i32
-    while i < src.mime_count {
-        let mime_ptr = data_read_u64(src.mimes, i.to_u64())
-        data_offer_send_mime(off, mime_ptr)
-        i += 1i32
+    if src_raw == 0u64 {
+        data_offer_send_mime(off, hostfield_get_Xwl_primary_mime(hostfield_addr_WmwlHost_xwl(h)))
+    } else {
+        data_offer_events(h, off, src_raw, 0i32)
     }
     if dev.kind.to_u32() == WM_DATA_PRIMARY {
         data_event_object(
@@ -1706,6 +1705,9 @@ fn data_selection_client_set_primary(
     if (flags & WLSEL_ACT_CANCEL_OLD) != 0u32 && old != 0u64 && old != src {
         data_source_cancelled_if_alive(old)
     }
+    let xwl = hostfield_addr_WmwlHost_xwl(h)
+    data_clear_imported_primary(xwl)
+    hostfield_set_Xwl_primary_pending(xwl, 1u64)
     hostfield_set_WmwlHost_primary_source(h, src)
     if (flags & WLSEL_ACT_BROADCAST) != 0u32 {
         let except = if data_selection_set_excludes(src != 0u64, data_control) {
@@ -2064,6 +2066,7 @@ fn data_source_destroyed_impl(res: WireResource) needs {
         DataHostCHost.xwl_selection_notify_wayland(h, 1i32)
     }
     if (flags & DATA_SRC_ACT_CLEAR_PRIMARY) != 0u32 {
+        hostfield_set_Xwl_primary_pending(hostfield_addr_WmwlHost_xwl(h), 1u64)
         hostfield_set_WmwlHost_primary_source(h, 0u64)
     }
     if (flags & DATA_SRC_ACT_BROADCAST_PRIMARY) != 0u32 {
@@ -2206,6 +2209,16 @@ fn data_offer_receive_impl(
         return
     }
     let off = data_offer_load(off_raw)
+    if off.primary != 0i32 && off.wm_owned != 0i32 {
+        let xwl = hostfield_addr_WmwlHost_xwl(data_g_host())
+        let offered = hostfield_get_Xwl_primary_mime(xwl)
+        let requested = data_opt_cstr_ptr(mime)
+        if offered != 0u64 && requested != 0u64 && data_cstr_eq(offered, requested) {
+            let _ = data_write_all(fd, hostfield_get_Xwl_primary_data(xwl), hostfield_get_Xwl_primary_len(xwl))
+        }
+        let _ = DataHostLibc.close(fd)
+        return
+    }
     let h = data_g_host()
     let mime_ptr = data_opt_cstr_ptr(mime)
     let source_alive = 0u32
@@ -2630,6 +2643,16 @@ fn data_primary_offer_receive_impl(
         return
     }
     let off = data_offer_load(off_raw)
+    if off.primary != 0i32 && off.wm_owned != 0i32 {
+        let xwl = hostfield_addr_WmwlHost_xwl(data_g_host())
+        let offered = hostfield_get_Xwl_primary_mime(xwl)
+        let requested = data_opt_cstr_ptr(mime)
+        if offered != 0u64 && requested != 0u64 && data_cstr_eq(offered, requested) {
+            let _ = data_write_all(fd, hostfield_get_Xwl_primary_data(xwl), hostfield_get_Xwl_primary_len(xwl))
+        }
+        let _ = DataHostLibc.close(fd)
+        return
+    }
     let has_resource = if off.source != 0u64 {
         data_source_load(off.source).resource != 0u64
     } else {
@@ -3041,13 +3064,13 @@ fn data_selection_write_impl(
             data_source_cancelled_if_alive(old)
         }
     }
-    if (flags & WLSEL_ACT_PUSH_XWL) != 0u32 {
-        data_set_xwl_push(h)
+    if hostfield_get_Xwl_sel_syncing(hostfield_addr_WmwlHost_xwl(h)) == 0u64 {
+        if (flags & WLSEL_ACT_PUSH_XWL) != 0u32 { data_set_xwl_push(h) }
+        DataHostCHost.xwl_selection_notify_wayland(h, 0i32)
     }
     if (flags & WLSEL_ACT_BROADCAST) != 0u32 {
         data_selection_broadcast_impl(h, false, 0u64)
     }
-    DataHostCHost.xwl_selection_notify_wayland(h, 0i32)
     data_free_raw(mime_buf)
     1i32
 }
@@ -3798,5 +3821,46 @@ pub fn selection_set_hooks_host(
             dnd_drop.raw()
         }
         data_state_store(raw, state)
+    }
+}
+
+fn data_clear_imported_primary(xwl: u64) needs { HostFieldAccessors, DataHostLibc, WlHeap, std.Unsafe } {
+    data_free_raw(hostfield_get_Xwl_primary_mime(xwl))
+    data_free_raw(hostfield_get_Xwl_primary_data(xwl))
+    hostfield_set_Xwl_primary_mime(xwl, 0u64)
+    hostfield_set_Xwl_primary_data(xwl, 0u64)
+    hostfield_set_Xwl_primary_len(xwl, 0u64)
+}
+
+@c_fn("wmwl_import_primary")
+pub fn data_import_primary(h: u64, mime: u64, bytes: u64, len: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+        DataHostLibc, DataHostSymbols, std.Unsafe,
+    } {
+        let xwl = hostfield_addr_WmwlHost_xwl(h)
+        data_clear_imported_primary(xwl)
+        if mime != 0u64 && bytes != 0u64 && len != 0u64 {
+            let copy = data_alloc_zeroed_bytes(len)
+            if copy == 0u64 { return }
+            data_copy_bytes(copy, bytes, len)
+            hostfield_set_Xwl_primary_data(xwl, copy)
+            hostfield_set_Xwl_primary_len(xwl, len)
+            hostfield_set_Xwl_primary_mime(xwl, data_cstr_dup(mime))
+            let old = hostfield_get_WmwlHost_primary_source(h)
+            hostfield_set_WmwlHost_primary_source(h, 0u64)
+            if old != 0u64 { data_source_cancelled_if_alive(old) }
+        }
+        data_selection_broadcast_impl(h, true, 0u64)
+    }
+}
+
+@c_fn("wmwl_stream_source")
+pub fn data_stream_source(src: u64, mime: u64, fd: i32) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
+        DataHostLibc, DataHostSymbols, std.Unsafe,
+    } {
+        data_source_send(src, mime, fd)
     }
 }

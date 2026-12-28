@@ -9815,6 +9815,90 @@ uint64_t wmwl_field_addr_Xwl_sel_mime(Xwl *p) {
 uint64_t wmwl_field_offset_Xwl_sel_mime(void) {
     return (uint64_t)offsetof(Xwl, sel_mime);
 }
+uint64_t wmwl_field_get_Xwl_selection_streams(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->selection_streams, sizeof p->selection_streams < 8u ? sizeof p->selection_streams : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_selection_streams(Xwl *p, uint64_t v) {
+    memcpy(&p->selection_streams, &v, sizeof p->selection_streams < 8u ? sizeof p->selection_streams : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_selection_streams(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->selection_streams;
+}
+uint64_t wmwl_field_offset_Xwl_selection_streams(void) {
+    return (uint64_t)offsetof(Xwl, selection_streams);
+}
+uint64_t wmwl_field_get_Xwl_primary_owner(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->primary_owner, sizeof p->primary_owner < 8u ? sizeof p->primary_owner : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_primary_owner(Xwl *p, uint64_t v) {
+    memcpy(&p->primary_owner, &v, sizeof p->primary_owner < 8u ? sizeof p->primary_owner : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_primary_owner(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->primary_owner;
+}
+uint64_t wmwl_field_offset_Xwl_primary_owner(void) {
+    return (uint64_t)offsetof(Xwl, primary_owner);
+}
+uint64_t wmwl_field_get_Xwl_primary_pending(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->primary_pending, sizeof p->primary_pending < 8u ? sizeof p->primary_pending : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_primary_pending(Xwl *p, uint64_t v) {
+    memcpy(&p->primary_pending, &v, sizeof p->primary_pending < 8u ? sizeof p->primary_pending : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_primary_pending(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->primary_pending;
+}
+uint64_t wmwl_field_offset_Xwl_primary_pending(void) {
+    return (uint64_t)offsetof(Xwl, primary_pending);
+}
+uint64_t wmwl_field_get_Xwl_primary_mime(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->primary_mime, sizeof p->primary_mime < 8u ? sizeof p->primary_mime : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_primary_mime(Xwl *p, uint64_t v) {
+    memcpy(&p->primary_mime, &v, sizeof p->primary_mime < 8u ? sizeof p->primary_mime : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_primary_mime(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->primary_mime;
+}
+uint64_t wmwl_field_offset_Xwl_primary_mime(void) {
+    return (uint64_t)offsetof(Xwl, primary_mime);
+}
+uint64_t wmwl_field_get_Xwl_primary_data(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->primary_data, sizeof p->primary_data < 8u ? sizeof p->primary_data : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_primary_data(Xwl *p, uint64_t v) {
+    memcpy(&p->primary_data, &v, sizeof p->primary_data < 8u ? sizeof p->primary_data : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_primary_data(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->primary_data;
+}
+uint64_t wmwl_field_offset_Xwl_primary_data(void) {
+    return (uint64_t)offsetof(Xwl, primary_data);
+}
+uint64_t wmwl_field_get_Xwl_primary_len(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->primary_len, sizeof p->primary_len < 8u ? sizeof p->primary_len : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_primary_len(Xwl *p, uint64_t v) {
+    memcpy(&p->primary_len, &v, sizeof p->primary_len < 8u ? sizeof p->primary_len : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_primary_len(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->primary_len;
+}
+uint64_t wmwl_field_offset_Xwl_primary_len(void) {
+    return (uint64_t)offsetof(Xwl, primary_len);
+}
 uint64_t wmwl_field_get_Xwl_sel_data(const Xwl *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->sel_data, sizeof p->sel_data < 8u ? sizeof p->sel_data : 8u);

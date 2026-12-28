@@ -1316,6 +1316,12 @@ typedef struct Xwl {
     XwlClipboardState clip;
     int sel_syncing;
     char *sel_mime;
+    void *selection_streams;
+    uint32_t primary_owner;
+    int primary_pending;
+    char *primary_mime;
+    uint8_t *primary_data;
+    size_t primary_len;
     uint8_t *sel_data;
     size_t sel_len;
     int32_t focused_xid;

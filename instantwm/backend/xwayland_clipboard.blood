@@ -1,166 +1,326 @@
 namespace instantwm
 
-// Ownership: clipboard bridge (X11 <-> Wayland text) and xcb connection pump.
+// X11 PRIMARY is a predefined atom.
+const XWH_PRIMARY: u32 = 1u32
 
-// ---------------------------------------------------------------------------
-// Clipboard bridge (X11 <-> Wayland text)
-// ---------------------------------------------------------------------------
+@repr(C) @derive(std.Copy)
+pub struct XwhSelectionStream {
+    pub next: u64,
+    pub host: u64,
+    pub event: u64,
+    pub fd: i32,
+    pub mode: u8,
+    pub request: XwhSelectionRequestEvent,
+}
 
-fn xwh_sel_data_set(h: u64, mime_ptr: u64, data_ptr: u64, len: u64) needs {
+fn xwh_reply(conn: u64, e: XwhSelectionRequestEvent, served: bool) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let ne = XwhSelectionNotifyEvent {
+        response_type: XWH_XCB_SELECTION_NOTIFY, pad0: 0u8, sequence: 0u16,
+        time: e.time, requestor: e.requestor, selection: e.selection,
+        target: e.target, property: if served { e.property } else { XWH_XCB_NONE },
+    }
+    let _ = XcbDirect.send_event_selection_notify(conn, 0u8, e.requestor, 0u32, mut ne)
+    let _ = XcbDirect.flush(conn)
+}
+
+fn xwh_end_stream(raw: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let stream = xwh_load_u64_any<XwhSelectionStream>(raw)
+    let xwl = xwh_xwl_of(stream.host)
+    let slot = hostfield_addr_Xwl_selection_streams(xwl)
+    while xwh_read_u64(slot) != raw {
+        slot = xwh_read_u64(slot)
+        if slot == 0u64 { return }
+    }
+    xwh_write_u64(slot, stream.next)
+    let _ = WlServerDirect.event_source_remove(stream.event)
+    let _ = XwlLibc.close(stream.fd)
+    xwh_free(raw)
+}
+
+fn xwh_stop_streams(h: u64) needs {
     WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
 } {
     let xwl = xwh_xwl_of(h)
-    let old_mime = hostfield_get_Xwl_sel_mime(xwl)
-    if old_mime != 0u64 { xwh_free(old_mime) }
-    let old_data = hostfield_get_Xwl_sel_data(xwl)
-    if old_data != 0u64 { xwh_free(old_data) }
-    let new_mime = if mime_ptr != 0u64 { xwh_cstr_dup(mime_ptr) } else { 0u64 }
-    hostfield_set_Xwl_sel_mime(xwl, new_mime)
-    hostfield_set_Xwl_sel_data(xwl, 0u64)
-    hostfield_set_Xwl_sel_len(xwl, 0u64)
-    if data_ptr != 0u64 && len > 0u64 {
-        let alloc = xwh_alloc_bytes(len)
-        if alloc != 0u64 {
-            xwh_copy_bytes(alloc, data_ptr, len)
-            hostfield_set_Xwl_sel_data(xwl, alloc)
-            hostfield_set_Xwl_sel_len(xwl, len)
+    while hostfield_get_Xwl_selection_streams(xwl) != 0u64 {
+        xwh_end_stream(hostfield_get_Xwl_selection_streams(xwl))
+    }
+    if hostfield_get_Xwl_primary_data(xwl) != 0u64 {
+        XwlCHost.import_primary(h, 0u64, 0u64, 0u64)
+    }
+    hostfield_set_Xwl_primary_owner(xwl, 0u64)
+}
+
+// A pipe read is bounded by the X11 core request limit. Publish the
+// SelectionNotify only after EOF, never after a partial read.
+@c_fn("wmwl_selection_stream_cb")
+pub fn xwh_stream_cb(fd: i32, _mask: u32, raw: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        let ptr = std.ffi.MutPtr.from_raw<XwhSelectionStream>(raw)
+        let stream = ptr.read()
+        let conn = hostfield_get_Xwl_conn(xwh_xwl_of(stream.host))
+        let e = stream.request
+        let buf = raw + std.mem.size_of<XwhSelectionStream>()
+        let n = XwlLibc.read_raw(fd, buf, 65536u64)
+        if n > 0i64 || n == 0i64 && stream.mode == XWH_PROP_MODE_REPLACE {
+            let _ = XcbDirect.change_property_raw8(conn, stream.mode, e.requestor,
+                e.property, e.target, 8u8, n.to_u32(), buf)
+            stream.mode = 2u8
+            ptr.write(stream)
         }
+        if n <= 0i64 {
+            xwh_reply(conn, e, n == 0i64)
+            xwh_end_stream(raw)
+        }
+        0i32
+    }
     }
 }
 
-fn xwh_sel_data_clear(h: u64) needs {
+fn xwh_start_stream(h: u64, e: XwhSelectionRequestEvent, src: u64, mime: u64) -> bool needs {
     WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
 } {
-    xwh_sel_data_set(h, 0u64, 0u64, 0u64)
     let xwl = xwh_xwl_of(h)
-    let clip = xwh_clip_load(xwl)
-    xwh_clip_store(xwl, xwl_clipboard_data_clear_transition(clip))
+    let raw = xwh_alloc_bytes(std.mem.size_of<XwhSelectionStream>() + 65536u64)
+    if raw == 0u64 { return false }
+    if XwlLibc.pipe2(raw, XWH_O_CLOEXEC) != 0i32 {
+        xwh_free(raw)
+        return false
+    }
+    let fd = xwh_read_i32(raw)
+    let writer = xwh_read_i32(raw + 4u64)
+    let event = WlServerDirect.event_loop_add_fd(hostfield_get_WmwlHost_loop(h), fd,
+        1u32, XwlSymbols.stream_cb().raw(), raw)
+    if event == 0u64 {
+        let _ = XwlLibc.close(fd)
+        let _ = XwlLibc.close(writer)
+        xwh_free(raw)
+        return false
+    }
+    std.ffi.MutPtr.from_raw<XwhSelectionStream>(raw).write(XwhSelectionStream {
+        next: hostfield_get_Xwl_selection_streams(xwl), host: h, event: event,
+        fd: fd, mode: XWH_PROP_MODE_REPLACE, request: e,
+    })
+    hostfield_set_Xwl_selection_streams(xwl, raw)
+    XwlCHost.stream_source(src, mime, writer)
+    let _ = XwlLibc.close(writer)
+    true
 }
 
-fn xwh_install_wayland_clip(h: u64, data_ptr: u64, len: u64) needs {
+fn xwh_mime_atom(conn: u64, mime: u64) -> u32 needs {
     WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
 } {
-    if len == 0u64 { return }
-    let xwl = xwh_xwl_of(h)
-    hostfield_set_Xwl_sel_syncing(xwl, 1u64)
-    let mime_ptr = std.ffi.CStr.as_ptr(c"text/plain;charset=utf-8")
-    let _ = XwlCHost.selection_write(
-        XwlCHost.host_handle(), 0i32, mime_ptr, 24u64, data_ptr, len,
-    )
-    hostfield_set_Xwl_sel_syncing(xwl, 0u64)
+    let len = xwh_cstr_len(mime)
+    if len == 0u64 || len > 65535u64 { return 0u32 }
+    let c = XcbDirect.intern_atom(conn, 0u8, len.to_u16(), mime)
+    let r = XcbDirect.intern_atom_reply(conn, c, 0u64)
+    if r == 0u64 { return 0u32 }
+    let rep = xwh_load_u64_any<XcbInternAtomReply>(r)
+    xwh_free(r)
+    rep.atom
 }
 
 fn xwh_handle_selection_request(h: u64, ev_raw: u64) needs {
     WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
 } {
-    let e: XwhSelectionRequestEvent = xwh_load_u64_any<XwhSelectionRequestEvent>(ev_raw)
+    let e = xwh_load_u64_any<XwhSelectionRequestEvent>(ev_raw)
     let xwl = xwh_xwl_of(h)
     let conn = hostfield_get_Xwl_conn(xwl)
     if conn == 0u64 { return }
-    let property = if e.property != XWH_XCB_NONE { e.property } else { e.target }
-    let served = false
-    let clip = xwh_clip_load(xwl)
-    if e.selection == xwh_atom(xwl, XWL_A_CLIPBOARD) && clip.sel_owned != 0u32 {
-        if e.target == xwh_atom(xwl, XWL_A_TARGETS) {
-            let targets: [u32; 5] = [0u32, 0u32, 0u32, 0u32, 0u32]
-            let n: u64 = 0u64
-            targets[n] = xwh_atom(xwl, XWL_A_TIMESTAMP)
-            n += 1u64
-            targets[n] = xwh_atom(xwl, XWL_A_TARGETS)
-            n += 1u64
-            targets[n] = xwh_atom(xwl, XWL_A_UTF8_STRING)
-            n += 1u64
-            targets[n] = xwh_atom(xwl, XWL_A_TEXT)
-            n += 1u64
-            let sel_mime = hostfield_get_Xwl_sel_mime(xwl)
-            if sel_mime != 0u64 {
-                let mime_len = xwh_cstr_len(sel_mime)
-                let c = XcbDirect.intern_atom(
-                    conn, 0u8, mime_len.to_u16(), sel_mime,
-                )
-                let r = XcbDirect.intern_atom_reply(conn, c, 0u64)
-                if r != 0u64 {
-                    let rep: XcbInternAtomReply = xwh_load_u64_any<XcbInternAtomReply>(r)
-                    targets[n] = rep.atom
-                    n += 1u64
-                    xwh_free(r)
-                }
+    if e.property == 0u32 { e.property = e.target }
+    let primary = e.selection == XWH_PRIMARY
+    let src = if primary { hostfield_get_WmwlHost_primary_source(h) }
+        else { hostfield_get_WmwlHost_selection_source(h) }
+    if !primary && (e.selection != xwh_atom(xwl, XWL_A_CLIPBOARD) || xwh_clip_load(xwl).sel_owned == 0u32) {
+        xwh_reply(conn, e, false)
+        return
+    }
+    let targets = [0u32; 259]
+    targets[0] = xwh_atom(xwl, XWL_A_TARGETS)
+    let n = 1u64
+    let matched = 0u64
+    let text = 0u64
+    let count = if src != 0u64 { hostfield_get_WmwlDataSource_mime_count(src) }
+        else if !primary { 1u64 } else { 0u64 }
+    let i = 0u64
+    while i < count && i < 256u64 {
+        let mime = if src != 0u64 {
+            xwh_read_u64(hostfield_get_WmwlDataSource_mimes(src) + i * 8u64)
+        } else { hostfield_get_WmwlHost_wm_clip_mime(h) }
+        if mime != 0u64 {
+            let atom = xwh_mime_atom(conn, mime)
+            if atom != 0u32 {
+                targets[n] = atom
+                n += 1u64
+                if atom == e.target { matched = mime }
             }
-            let _ = XcbDirect.change_property_u32(
-                conn, XWH_PROP_MODE_REPLACE, e.requestor, property,
-                XWH_ATOM_ATOM, 32u8, n.to_u32(), targets,
-            )
-            served = true
-        } else {
-            let sel_data = hostfield_get_Xwl_sel_data(xwl)
-            let target = e.target
-            if sel_data != 0u64 &&
-                (target == xwh_atom(xwl, XWL_A_UTF8_STRING) ||
-                 target == xwh_atom(xwl, XWL_A_TEXT) ||
-                 target == XWH_ATOM_STRING) {
-                let kind = if target == XWH_ATOM_STRING {
-                    XWH_ATOM_STRING
-                } else {
-                    xwh_atom(xwl, XWL_A_UTF8_STRING)
-                }
-                let sel_len = hostfield_get_Xwl_sel_len(xwl)
-                xwh_change_property_u8_many(
-                    conn, e.requestor, property, kind, sel_len.to_u32(), sel_data,
-                )
-                served = true
-            }
+            if xwh_cstr_contains(mime, "text/plain") || xwh_cstr_eq(mime, "UTF8_STRING") ||
+                xwh_cstr_eq(mime, "TEXT") { text = mime }
+        }
+        i += 1u64
+    }
+    if text != 0u64 {
+        targets[n] = xwh_atom(xwl, XWL_A_UTF8_STRING)
+        targets[n + 1u64] = xwh_atom(xwl, XWL_A_TEXT)
+        if e.target == targets[n] || e.target == targets[n + 1u64] || e.target == XWH_ATOM_STRING {
+            if matched == 0u64 { matched = text }
+        }
+        n += 2u64
+    }
+    if e.target == targets[0] {
+        let _ = XcbDirect.change_property_u32(conn, XWH_PROP_MODE_REPLACE, e.requestor,
+            e.property, XWH_ATOM_ATOM, 32u8, n.to_u32(), targets)
+        xwh_reply(conn, e, true)
+    } else if matched != 0u64 && src != 0u64 {
+        if !xwh_start_stream(h, e, src, matched) { xwh_reply(conn, e, false) }
+    } else if matched != 0u64 {
+        let len = hostfield_get_WmwlHost_wm_clip_len(h)
+        let data = hostfield_get_WmwlHost_wm_clip_data(h)
+        let offset = 0u64
+        while offset < len {
+            let size = if len - offset > 65536u64 { 65536u64 } else { len - offset }
+            let mode = if offset == 0u64 { XWH_PROP_MODE_REPLACE } else { 2u8 }
+            let _ = XcbDirect.change_property_raw8(conn, mode, e.requestor, e.property,
+                e.target, 8u8, size.to_u32(), data + offset)
+            offset += size
+        }
+        xwh_reply(conn, e, len != 0u64)
+    } else {
+        xwh_reply(conn, e, false)
+    }
+}
+
+fn xwh_target_mime(xwl: u64, atom: u32) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if atom == xwh_atom(xwl, XWL_A_UTF8_STRING) || atom == xwh_atom(xwl, XWL_A_TEXT) ||
+        atom == XWH_ATOM_STRING {
+        return xwh_cstr_dup(std.ffi.CStr.as_ptr(c"text/plain;charset=utf-8"))
+    }
+    let conn = hostfield_get_Xwl_conn(xwl)
+    let reply = XcbDirect.atom_reply(conn, XcbDirect.atom_name(conn, atom), 0u64)
+    if reply == 0u64 { return 0u64 }
+    let len = XcbDirect.atom_length(reply).to_u64()
+    let mime = xwh_alloc_bytes(len + 1u64)
+    if mime != 0u64 {
+        xwh_copy_bytes(mime, XcbDirect.atom_bytes(reply), len)
+        if !xwh_cstr_contains(mime, "/") {
+            xwh_free(mime)
+            mime = 0u64
         }
     }
-    let ne = XwhSelectionNotifyEvent {
-        response_type: XWH_XCB_SELECTION_NOTIFY,
-        pad0: 0u8,
-        sequence: 0u16,
-        time: e.time,
-        requestor: e.requestor,
-        selection: e.selection,
-        target: e.target,
-        property: if served { property } else { XWH_XCB_NONE },
-    }
-    let _ = XcbDirect.send_event_selection_notify(
-        conn, 0u8, e.requestor, 0u32, mut ne,
-    )
+    xwh_free(reply)
+    mime
+}
+
+fn xwh_convert(xwl: u64, selection: u32, target: u32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let conn = hostfield_get_Xwl_conn(xwl)
+    let prop = if selection == XWH_PRIMARY { XWH_PRIMARY } else { hostfield_get_Xwl_sel_prop(xwl).to_u32() }
+    let _ = XcbDirect.convert_selection(conn, hostfield_get_Xwl_sel_window(xwl).to_u32(),
+        selection, target, prop, XWH_XCB_CURRENT_TIME)
     let _ = XcbDirect.flush(conn)
 }
 
 fn xwh_handle_selection_notify(h: u64, ev_raw: u64) needs {
     WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
 } {
-    let e: XwhSelectionNotifyEvent = xwh_load_u64_any<XwhSelectionNotifyEvent>(ev_raw)
+    let e = xwh_load_u64_any<XwhSelectionNotifyEvent>(ev_raw)
     let xwl = xwh_xwl_of(h)
     let conn = hostfield_get_Xwl_conn(xwl)
-    if conn == 0u64 { return }
-    let sel_window = hostfield_get_Xwl_sel_window(xwl).to_u32()
-    if e.requestor != sel_window { return }
-    if e.property == XWH_XCB_NONE {
-        if e.target == xwh_atom(xwl, XWL_A_UTF8_STRING) {
-            let _ = XcbDirect.convert_selection(
-                conn, sel_window, xwh_atom(xwl, XWL_A_CLIPBOARD),
-                xwh_atom(xwl, XWL_A_TEXT), hostfield_get_Xwl_sel_prop(xwl).to_u32(),
-                XWH_XCB_CURRENT_TIME,
-            )
+    let primary = e.selection == XWH_PRIMARY
+    if conn == 0u64 || e.requestor != hostfield_get_Xwl_sel_window(xwl).to_u32() { return }
+    if !primary && e.selection != xwh_atom(xwl, XWL_A_CLIPBOARD) { return }
+    let targets = xwh_atom(xwl, XWL_A_TARGETS)
+    let utf8 = xwh_atom(xwl, XWL_A_UTF8_STRING)
+    if e.property == 0u32 {
+        if e.target == targets { xwh_convert(xwl, e.selection, utf8) }
+        if e.target == utf8 { xwh_convert(xwl, e.selection, xwh_atom(xwl, XWL_A_TEXT)) }
+        return
+    }
+    let prop = if primary { XWH_PRIMARY } else { hostfield_get_Xwl_sel_prop(xwl).to_u32() }
+    if e.property != prop { return }
+    let cookie = XcbDirect.get_property(conn, 1u8, e.requestor, prop,
+        XWH_GET_PROPERTY_TYPE_ANY, 0u32, 0x1000000u32)
+    let r = XcbDirect.get_property_reply(conn, cookie, 0u64)
+    if r == 0u64 { return }
+    let len = XcbDirect.get_property_value_length(r).to_u64()
+    let bytes = XcbDirect.get_property_value(r)
+    let format = xwh_read_u8(r + 1u64)
+    let remaining = xwh_read_u32(r + 12u64)
+    if e.target == targets && format == 32u8 {
+        let choice = 0u32
+        let i = 0u64
+        while i + 4u64 <= len && i < 1024u64 {
+            let atom = xwh_read_u32(bytes + i)
+            if atom == utf8 { choice = atom
+                break }
+            if choice == 0u32 {
+                let mime = xwh_target_mime(xwl, atom)
+                if mime != 0u64 {
+                    choice = atom
+                    xwh_free(mime)
+                }
+            }
+            i += 4u64
+        }
+        if choice != 0u32 { xwh_convert(xwl, e.selection, choice) }
+    } else if format == 8u8 && len != 0u64 && remaining == 0u32 {
+        let mime = xwh_target_mime(xwl, e.target)
+        if mime != 0u64 {
+            if primary {
+                XwlCHost.import_primary(h, mime, bytes, len)
+            } else {
+                hostfield_set_Xwl_sel_syncing(xwl, 1u64)
+                let _ = XwlCHost.selection_write(XwlCHost.host_handle(), 0i32,
+                    mime, xwh_cstr_len(mime), bytes, len)
+                hostfield_set_Xwl_sel_syncing(xwl, 0u64)
+            }
+            xwh_free(mime)
+        }
+    }
+    xwh_free(r)
+}
+
+fn xwh_sync_primary(h: u64, check: bool) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    let window = hostfield_get_Xwl_sel_window(xwl).to_u32()
+    if conn == 0u64 || window == 0u32 { return }
+    let old = hostfield_get_Xwl_primary_owner(xwl).to_u32()
+    if hostfield_get_Xwl_primary_pending(xwl) != 0u64 {
+        hostfield_set_Xwl_primary_pending(xwl, 0u64)
+        let src = hostfield_get_WmwlHost_primary_source(h)
+        if src != 0u64 || old == window {
+            let owner = if src != 0u64 { window } else { 0u32 }
+            let _ = XcbDirect.set_selection_owner(conn, owner, XWH_PRIMARY, XWH_XCB_CURRENT_TIME)
+            hostfield_set_Xwl_primary_owner(xwl, owner.to_u64())
             let _ = XcbDirect.flush(conn)
         }
         return
     }
-    let c = XcbDirect.get_property(
-        conn, 1u8, sel_window, hostfield_get_Xwl_sel_prop(xwl).to_u32(),
-        XWH_GET_PROPERTY_TYPE_ANY, 0u32, 0x1FFFFFu32,
-    )
-    let r = XcbDirect.get_property_reply(conn, c, 0u64)
+    if !check { return }
+    let cookie = XcbDirect.get_selection_owner(conn, XWH_PRIMARY)
+    let r = XcbDirect.get_selection_owner_reply(conn, cookie, 0u64)
     if r == 0u64 { return }
-    let len = XcbDirect.get_property_value_length(r)
-    if len > 0i32 {
-        xwh_install_wayland_clip(
-            h, XcbDirect.get_property_value(r), len.to_u64(),
-        )
-    }
+    let owner = xwh_load_u64_any<XcbGetSelectionOwnerReply>(r).owner
     xwh_free(r)
-    let _ = XcbDirect.flush(conn)
+    if owner == old { return }
+    hostfield_set_Xwl_primary_owner(xwl, owner.to_u64())
+    if owner == 0u32 {
+        XwlCHost.import_primary(h, 0u64, 0u64, 0u64)
+    } else if owner != window {
+        xwh_convert(xwl, XWH_PRIMARY, xwh_atom(xwl, XWL_A_TARGETS))
+    }
 }
 
 fn xwh_selection_check_x11(h: u64) needs {
@@ -184,12 +344,7 @@ fn xwh_selection_check_x11(h: u64) needs {
     )
     xwh_clip_store(xwl, next)
     if (action & XWL_CLIP_ACT_READ_X11) != 0u32 {
-        let _ = XcbDirect.convert_selection(
-            conn, sel_window, xwh_atom(xwl, XWL_A_CLIPBOARD),
-            xwh_atom(xwl, XWL_A_UTF8_STRING),
-            hostfield_get_Xwl_sel_prop(xwl).to_u32(), XWH_XCB_CURRENT_TIME,
-        )
-        let _ = XcbDirect.flush(conn)
+        xwh_convert(xwl, xwh_atom(xwl, XWL_A_CLIPBOARD), xwh_atom(xwl, XWL_A_TARGETS))
     }
 }
 
@@ -199,56 +354,9 @@ fn xwh_selection_push_wayland(h: u64) needs {
     let xwl = xwh_xwl_of(h)
     let conn = hostfield_get_Xwl_conn(xwl)
     if conn == 0u64 { return }
-    let data: u64 = 0u64
-    let len: u64 = 0u64
-    let mime: u64 = 0u64
     let src = hostfield_get_WmwlHost_selection_source(h)
-    if src != 0u64 && hostfield_get_WmwlDataSource_alive(src) != 0u64 {
-        let mime_count = xwh_u64_to_i32(
-            hostfield_get_WmwlDataSource_mime_count(src),
-        )
-        let mimes_ptr = hostfield_get_WmwlDataSource_mimes(src)
-        let i: i32 = 0i32
-        while i < mime_count && mime == 0u64 {
-            let m = xwh_read_u64(mimes_ptr + i.to_u64() * 8u64)
-            if xwh_cstr_contains(m, "text/plain") ||
-                xwh_cstr_eq(m, "UTF8_STRING") || xwh_cstr_eq(m, "TEXT") {
-                mime = m
-            }
-            i += 1i32
-        }
-        if mime != 0u64 {
-            let buf = xwh_alloc_bytes(65536u64)
-            if buf != 0u64 {
-                let n = XwlCHost.selection_transfer(h, src, mime, buf, 65536u64)
-                if n > 0i32 {
-                    let alloc = xwh_alloc_bytes(n.to_u64())
-                    if alloc != 0u64 {
-                        xwh_copy_bytes(alloc, buf, n.to_u64())
-                        data = alloc
-                        len = n.to_u64()
-                    }
-                }
-                xwh_free(buf)
-            }
-        }
-    } else if hostfield_get_WmwlHost_wm_clip_owned(h) != 0u64 {
-        let wm_data = hostfield_get_WmwlHost_wm_clip_data(h)
-        let wm_mime = hostfield_get_WmwlHost_wm_clip_mime(h)
-        if wm_data != 0u64 && wm_mime != 0u64 {
-            mime = wm_mime
-            let wm_len = hostfield_get_WmwlHost_wm_clip_len(h)
-            let alloc = xwh_alloc_bytes(wm_len)
-            if alloc != 0u64 {
-                if wm_len > 0u64 {
-                    xwh_copy_bytes(alloc, wm_data, wm_len)
-                }
-                data = alloc
-                len = wm_len
-            }
-        }
-    }
-    let has_data = data != 0u64 && len > 0u64
+    let has_data = (src != 0u64 && hostfield_get_WmwlDataSource_alive(src) != 0u64) ||
+        hostfield_get_WmwlHost_wm_clip_owned(h) != 0u64
     let clip = xwh_clip_load(xwl)
     let sel_window = hostfield_get_Xwl_sel_window(xwl).to_u32()
     let (next, acts) = xwl_clipboard_push_transition(clip, has_data, sel_window)
@@ -258,14 +366,10 @@ fn xwh_selection_push_wayland(h: u64) needs {
             conn, XWH_XCB_NONE, xwh_atom(xwl, XWL_A_CLIPBOARD),
             XWH_XCB_CURRENT_TIME,
         )
-        xwh_sel_data_clear(h)
         let _ = XcbDirect.flush(conn)
-        xwh_free(data)
         return
     }
     if (acts & XWL_CLIP_ACT_SET_X11_OWNER_SELF) != 0u32 {
-        xwh_sel_data_set(h, mime, data, len)
-        xwh_free(data)
         let _ = XcbDirect.set_selection_owner(
             conn, sel_window, xwh_atom(xwl, XWL_A_CLIPBOARD),
             XWH_XCB_CURRENT_TIME,
@@ -273,7 +377,6 @@ fn xwh_selection_push_wayland(h: u64) needs {
         let _ = XcbDirect.flush(conn)
         return
     }
-    xwh_free(data)
 }
 
 fn xwh_process_pending_impl(h: u64) needs {
@@ -292,6 +395,7 @@ fn xwh_process_pending_impl(h: u64) needs {
     let clip = xwh_clip_load(xwl)
     let (next, acts) = xwl_clipboard_pending_transition(clip, ready)
     xwh_clip_store(xwl, next)
+    if ready { xwh_sync_primary(h, (acts & XWL_CLIP_ACT_CHECK_X11) != 0u32) }
     if (acts & XWL_CLIP_ACT_CHECK_X11) != 0u32 {
         xwh_selection_check_x11(h)
     }
