@@ -33,7 +33,7 @@ enum InsertionScope {
     AlignedChildRange { parent: u64, first: u64, last: u64, seam: f64, before: Vec<u32> },
 }
 
-struct EdgeCandidate { scope: InsertionScope, scope_depth: u64, cross_span: f64 }
+struct EdgeCandidate { scope: InsertionScope, cross_span: f64 }
 
 /// Memo key for one materialization attempt: all inputs that determine the
 /// resulting candidate tree. Two scopes with the same key materialize to the
@@ -173,6 +173,48 @@ fn replace_key(move n: Node, key: NodeKey, move replacement: Node) -> Node {
     out
 }
 
+/// Path-copy replacement from a borrowed tree: clones each untouched sibling
+/// once and never clones the replaced subtree (unlike clone + replace_key).
+fn replace_key_cloned(root: Node, key: NodeKey, move replacement: Node) -> Node {
+    if node_key(root) == key { return replacement }
+    match root {
+        .Window(_) => root.clone(),
+        .Split { id, axis, children } => {
+            let target_idx: i64 = -1
+            let i: u64 = 0
+            while i < children.len() {
+                if target_idx < 0 && node_contains_key(children[i].node, key) {
+                    target_idx = i.to_i64()
+                }
+                i += 1
+            }
+            if target_idx < 0 {
+                return replace_key(root.clone(), key, move replacement)
+            }
+            let target_i = target_idx.to_u64()
+            let out: Vec<WeightedNode> = Vec.with_capacity<WeightedNode>(children.len())
+            let pending: Option<Node> = .Some(replacement)
+            let k: u64 = 0
+            while k < children.len() {
+                if k == target_i {
+                    let rep = std.mem.take(mut pending) ?? .Window(0)
+                    out.push(WeightedNode {
+                        node: replace_key_cloned(children[k].node, key, move rep),
+                        weight: children[k].weight,
+                    })
+                } else {
+                    out.push(WeightedNode {
+                        node: children[k].node.clone(),
+                        weight: children[k].weight,
+                    })
+                }
+                k += 1
+            }
+            make_split(id, axis, move out) ?? .Window(0)
+        }
+    }
+}
+
 /// Like `replace_key`, but carries the replacement as an Option so it is
 /// cloned/moved at most once (None once the key has been substituted).
 fn replace_key_opt(move n: Node, key: NodeKey, move replacement: Option<Node>) -> (Node, Option<Node>) {
@@ -204,7 +246,7 @@ fn replace_key_opt(move n: Node, key: NodeKey, move replacement: Option<Node>) -
     }
 }
 
-fn swap_windows(move n: Node, first: u32, second: u32) -> Node {
+fn swap_windows(n: Node, first: u32, second: u32) -> Node {
     match n {
         .Window(w) => {
             if w == first { .Window(second) }
@@ -212,8 +254,8 @@ fn swap_windows(move n: Node, first: u32, second: u32) -> Node {
             else { .Window(w) }
         }
         .Split { id, axis, children } => {
-            let out: Vec<WeightedNode> = []
-            for c in move children {
+            let out: Vec<WeightedNode> = Vec.with_capacity<WeightedNode>(children.len())
+            for c in children.view_of() {
                 out.push(WeightedNode { node: swap_windows(c.node, first, second), weight: c.weight })
             }
             make_split(id, axis, move out) ?? .Window(0)
@@ -292,6 +334,34 @@ fn required_size(n: Node, minimums: Map<u32, Size>) -> Size {
     }
 }
 
+/// required_size with the implicit 1x1 minimums (empty hints map), skipping
+/// hash lookups on every leaf.
+fn required_size_default(n: Node) -> Size {
+    match n {
+        .Window(_) => Size { w: 1, h: 1 },
+        .Split { axis, children, .. } => {
+            let total = match axis {
+                .Vertical => Size { w: 0, h: 1 },
+                .Horizontal => Size { w: 1, h: 0 },
+            }
+            for child in children.view_of() {
+                let size = required_size_default(child.node)
+                match axis {
+                    .Vertical => {
+                        total.w = sat_add(total.w, size.w)
+                        if size.h > total.h { total.h = size.h }
+                    }
+                    .Horizontal => {
+                        total.h = sat_add(total.h, size.h)
+                        if size.w > total.w { total.w = size.w }
+                    }
+                }
+            }
+            total
+        }
+    }
+}
+
 /// Always solve every split. A failure anywhere selects the fallback
 /// layout, even when a plan only needs the source window's rectangle.
 fn constrained_node_bounds(
@@ -342,18 +412,121 @@ fn constrained_node_bounds(
     }
 }
 
+/// Source-only constrained solve: same spans and failure semantics as
+/// constrained_node_bounds, but never builds the result map.
+fn constrained_node_slot(
+    n: Node, rect: FRect, minimums: Map<u32, Size>, source: u32,
+    move slot: Option<Rect>, has_mins: bool,
+) -> (bool, Option<Rect>) {
+    match n {
+        .Window(w) => {
+            if w == source { (true, .Some(FRect.to_rect(rect))) } else { (true, slot) }
+        }
+        .Split { axis, children, .. } => {
+            let available = float_rect_axis_size(rect, axis)
+            let weights: Vec<f64> = Vec.with_capacity<f64>(children.len())
+            let required: Vec<f64> = Vec.with_capacity<f64>(children.len())
+            for c in children.view_of() {
+                weights.push(c.weight)
+                let size = if has_mins {
+                    required_size(c.node, minimums)
+                } else {
+                    required_size_default(c.node)
+                }
+                required.push(match axis {
+                    .Vertical => size.w.to_f64(),
+                    .Horizontal => size.h.to_f64(),
+                })
+            }
+            match solve_spans(available, weights, required) {
+                .Some(spans) => {
+                    let offset = 0.0
+                    let index: u64 = 0
+                    let current = slot
+                    for c in children.view_of() {
+                        let span = spans[index]
+                        let child = match axis {
+                            .Vertical => FRect {
+                                x: rect.x + offset, y: rect.y, w: span, h: rect.h,
+                            },
+                            .Horizontal => FRect {
+                                x: rect.x, y: rect.y + offset, w: rect.w, h: span,
+                            },
+                        }
+                        let (ok, next) = constrained_node_slot(
+                            c.node, child, minimums, source, move current, has_mins,
+                        )
+                        if !ok { return (false, next) }
+                        current = next
+                        offset += span
+                        index += 1
+                    }
+                    (true, current)
+                }
+                .None => (false, slot),
+            }
+        }
+    }
+}
+
+fn constrained_slot_bounds_root(
+    root: Node, rect: Rect, minimums: Map<u32, Size>, source: u32,
+) -> Option<Option<Rect>> {
+    let has_mins = !minimums.is_empty()
+    let required = if has_mins {
+        required_size(root, minimums)
+    } else {
+        required_size_default(root)
+    }
+    if required.w > rect.w || required.h > rect.h { return .None }
+    let (ok, slot) = constrained_node_slot(
+        root, to_float_rect(rect), minimums, source, .None, has_mins,
+    )
+    if ok { .Some(slot) } else { .None }
+}
+
+fn constrained_slot_bounds(
+    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, source: u32,
+) -> Option<Option<Rect>> {
+    match t.root {
+        .None => .None,
+        .Some(root) => constrained_slot_bounds_root(root, rect, minimums, source),
+    }
+}
+
+fn constrained_bounds_root(
+    root: Node, rect: Rect, minimums: Map<u32, Size>, only: Option<u32>,
+) -> Option<Map<u32, Rect>> {
+    match only {
+        .Some(source) => match constrained_slot_bounds_root(root, rect, minimums, source) {
+            .Some(slot) => {
+                let out: Map<u32, Rect> = Map.new()
+                match slot {
+                    .Some(r) => { out.insert(source, r) }
+                    .None => {}
+                }
+                .Some(out)
+            }
+            .None => .None,
+        },
+        .None => {
+            let required = required_size(root, minimums)
+            if required.w > rect.w || required.h > rect.h { return .None }
+            let out: Map<u32, Rect> = Map.new()
+            if !constrained_node_bounds(root, to_float_rect(rect), minimums, only, mut out) {
+                return .None
+            }
+            .Some(out)
+        }
+    }
+}
+
 fn constrained_bounds(
     t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, only: Option<u32>,
 ) -> Option<Map<u32, Rect>> {
     match t.root {
         .None => .None,
-        .Some(root) => {
-            let required = required_size(root, minimums)
-            if required.w > rect.w || required.h > rect.h { return .None }
-            let out: Map<u32, Rect> = Map.new()
-            if !constrained_node_bounds(root, to_float_rect(rect), minimums, only, mut out) { return .None }
-            .Some(out)
-        }
+        .Some(root) => constrained_bounds_root(root, rect, minimums, only),
     }
 }
 
@@ -365,21 +538,145 @@ pub fn soft_constrained_bounds(
     soft_bounds_for(t, rect, minimums, .None)
 }
 
-fn soft_bounds_for(
-    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, only: Option<u32>,
-) -> (Map<u32, Rect>, bool) {
-    match constrained_bounds(t, rect, minimums, only) {
-        .Some(bounds) => (bounds, true),
-        .None => match constrained_bounds(t, rect, Map.new(), only) {
-            .Some(bounds) => (bounds, false),
-            .None => {
-                let bounds: Map<u32, Rect> = Map.new()
-                for (w, r) in t.assign(rect).view_of() {
-                    if only.is_none() || only == .Some(w) { bounds.insert(w, r) }
+/// Allocation-free fast path for the empty-minimum (1x1) constrained solve:
+/// walks the weighted partition when no minimum binds. Returns (completed,
+/// slot); false asks the caller to rerun the full clamping solver.
+fn fast_weighted_slot(
+    n: Node, rect: FRect, source: u32, move slot: Option<Rect>,
+) -> (bool, Option<Rect>) {
+    match n {
+        .Window(w) => {
+            if w == source { (true, .Some(FRect.to_rect(rect))) } else { (true, slot) }
+        }
+        .Split { axis, children, .. } => {
+            let available = float_rect_axis_size(rect, axis)
+            if !available.is_finite() || available < 0.0 { return (false, slot) }
+            let weight_sum = 0.0
+            for c in children.view_of() {
+                if !c.weight.is_finite() || c.weight < 0.0 { return (false, slot) }
+                weight_sum += c.weight
+            }
+            if !weight_sum.is_finite() || weight_sum <= 0.0 { return (false, slot) }
+            let offset = 0.0
+            let min_sum = 0.0
+            let current = slot
+            for c in children.view_of() {
+                let size = required_size_default(c.node)
+                let minimum = match axis {
+                    .Vertical => size.w.to_f64(),
+                    .Horizontal => size.h.to_f64(),
                 }
+                min_sum += minimum
+                let span = available * c.weight / weight_sum
+                if !span.is_finite() || span < minimum || min_sum > available {
+                    return (false, current)
+                }
+                let child = match axis {
+                    .Vertical => FRect {
+                        x: rect.x + offset, y: rect.y, w: span, h: rect.h,
+                    },
+                    .Horizontal => FRect {
+                        x: rect.x, y: rect.y + offset, w: rect.w, h: span,
+                    },
+                }
+                let (completed, next) = fast_weighted_slot(c.node, child, source, move current)
+                if !completed { return (false, next) }
+                current = next
+                offset += span
+            }
+            (true, current)
+        }
+    }
+}
+
+/// Source-only view of soft_bounds_for: returns (source slot, constrained fit).
+fn soft_source_slot_root(
+    root: Node, rect: Rect, minimums: Map<u32, Size>, source: u32,
+) -> (Option<Rect>, bool) {
+    match constrained_slot_bounds_root(root, rect, minimums, source) {
+        .Some(slot) => (slot, true),
+        .None => {
+            if !minimums.is_empty() {
+                let required = required_size_default(root)
+                if required.w <= rect.w && required.h <= rect.h {
+                    let (completed, slot) = fast_weighted_slot(
+                        root, to_float_rect(rect), source, .None,
+                    )
+                    if completed { return (slot, false) }
+                }
+                match constrained_slot_bounds_root(root, rect, Map.new(), source) {
+                    .Some(slot) => return (slot, false),
+                    .None => {}
+                }
+            }
+            let found: Option<Rect> = .None
+            for (w, r) in assign_root(root, rect).view_of() {
+                if w == source { found = .Some(r); break }
+            }
+            (found, false)
+        }
+    }
+}
+
+fn soft_source_slot(
+    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, source: u32,
+) -> (Option<Rect>, bool) {
+    match t.root {
+        .Some(root) => soft_source_slot_root(root, rect, minimums, source),
+        .None => (Option<Rect>.None, false),
+    }
+}
+
+fn soft_bounds_for_root(
+    root: Node, rect: Rect, minimums: Map<u32, Size>, only: Option<u32>,
+) -> (Map<u32, Rect>, bool) {
+    match only {
+        .Some(source) => {
+            let (slot, fits) = soft_source_slot_root(root, rect, minimums, source)
+            let bounds: Map<u32, Rect> = Map.new()
+            match slot {
+                .Some(r) => { bounds.insert(source, r) }
+                .None => {}
+            }
+            (bounds, fits)
+        }
+        .None => match constrained_bounds_root(root, rect, minimums, .None) {
+            .Some(bounds) => (bounds, true),
+            .None => {
+                if !minimums.is_empty() {
+                    match constrained_bounds_root(root, rect, Map.new(), .None) {
+                        .Some(bounds) => return (bounds, false),
+                        .None => {}
+                    }
+                }
+                let bounds: Map<u32, Rect> = Map.new()
+                for (w, r) in assign_root(root, rect).view_of() { bounds.insert(w, r) }
                 (bounds, false)
             }
         },
+    }
+}
+
+fn soft_bounds_for(
+    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, only: Option<u32>,
+) -> (Map<u32, Rect>, bool) {
+    match t.root {
+        .None => (Map.new(), false),
+        .Some(root) => soft_bounds_for_root(root, rect, minimums, only),
+    }
+}
+
+fn soft_constrained_bounds_root(
+    root: Node, rect: Rect, minimums: Map<u32, Size>,
+) -> (Map<u32, Rect>, bool) {
+    soft_bounds_for_root(root, rect, minimums, .None)
+}
+
+/// Whether the tree rooted at `root` can satisfy every minimum at once.
+fn constrained_fits_root(root: Node, rect: Rect, minimums: Map<u32, Size>) -> bool {
+    match constrained_bounds_root(root, rect, minimums, .None) {
+        .Some(_) => true,
+        .None => false,
     }
 }
 
@@ -411,17 +708,46 @@ fn path_to_rev(n: Node, target: u32) -> Option<Vec<PathEntry>> {
     }
 }
 
-/// Children of the split with `id` (no subtree clone).
-fn split_children_by_id(n: Node, id: u64) -> Option<Vec<WeightedNode>> {
+/// Children of the split with `id`, borrowed (no subtree clone).
+fn split_children_by_id_view(n: Node, id: u64) -> Option<[WeightedNode]> {
     match n {
         .Window(_) => .None,
         .Split { id: sid, children, .. } => {
-            if sid == id { return .Some(children.clone()) }
-            for c in children.view_of() {
-                match split_children_by_id(c.node, id) {
+            if sid == id { return .Some(children.view_of()) }
+            let i: u64 = 0
+            while i < children.len() {
+                match split_children_by_id_view(children[i].node, id) {
                     .Some(found) => return .Some(found),
                     .None => {}
                 }
+                i += 1
+            }
+            .None
+        }
+    }
+}
+
+/// Children of the split with `id` as an owned vector (for rewrites).
+fn split_children_by_id(n: Node, id: u64) -> Option<Vec<WeightedNode>> {
+    match split_children_by_id_view(n, id) {
+        .Some(children) => .Some(children.to_vec()),
+        .None => .None,
+    }
+}
+
+/// Axis of the split with `id`, without cloning children.
+fn split_axis_by_id(n: Node, id: u64) -> Option<Axis> {
+    match n {
+        .Window(_) => .None,
+        .Split { id: sid, axis, children, .. } => {
+            if sid == id { return .Some(axis) }
+            let i: u64 = 0
+            while i < children.len() {
+                match split_axis_by_id(children[i].node, id) {
+                    .Some(found) => return .Some(found),
+                    .None => {}
+                }
+                i += 1
             }
             .None
         }
@@ -463,67 +789,63 @@ fn bounding_rect(rects: Vec<FRect>) -> Option<FRect> {
     .Some(FRect { x: left, y: top, w: right - left, h: bottom - top })
 }
 
-/// Borrow-friendly leaf collection (same order as Node.leaves).
-fn collect_leaves(n: Node, move out: Vec<u32>) -> Vec<u32> {
+/// Partition leaves of one node by `seam`, preserving leaf order. Returns
+/// (leaves strictly before the seam, whether any leaf starts after it); None
+/// when a leaf straddles the seam or lacks a rectangle.
+fn seam_partition_node(
+    n: Node, seam: f64, axis: Axis, tolerance: f64,
+    rects: Map<NodeKey, FRect>, move before: Vec<u32>,
+) -> Option<(Vec<u32>, bool)> {
     match n {
-        .Window(w) => { out.push(w); out }
-        .Split { children, .. } => {
-            let acc = out
-            for c in children.view_of() { acc = collect_leaves(c.node, move acc) }
-            acc
-        }
-    }
-}
-
-/// Per child of one split: its leaves' extents along `axis` (window, start,
-/// end), plus whether every leaf had a rectangle. Computed once per split so
-/// range scans never re-walk or clone subtrees.
-fn child_leaf_spans(
-    children: Vec<WeightedNode>, axis: Axis, rects: Map<NodeKey, FRect>,
-) -> (Vec<Vec<(u32, f64, f64)>>, Vec<bool>) {
-    let spans: Vec<Vec<(u32, f64, f64)>> = Vec.with_capacity<Vec<(u32, f64, f64)>>(children.len())
-    let valid: Vec<bool> = Vec.with_capacity<bool>(children.len())
-    for c in children.view_of() {
-        let leaves = collect_leaves(c.node, [])
-        let one: Vec<(u32, f64, f64)> = Vec.with_capacity<(u32, f64, f64)>(leaves.len())
-        let ok = true
-        for w in leaves.view_of() {
-            match rects.lookup(.Window(w)) {
-                .Some(r) => {
-                    let start = float_rect_axis_start(r, axis)
-                    one.push((w, start, start + float_rect_axis_size(r, axis)))
+        .Window(w) => match rects.lookup(.Window(w)) {
+            .Some(r) => {
+                let start = float_rect_axis_start(r, axis)
+                let end = start + float_rect_axis_size(r, axis)
+                if end <= seam + tolerance {
+                    before.push(w)
+                    .Some((before, false))
+                } else if start >= seam - tolerance {
+                    .Some((before, true))
+                } else {
+                    .None
                 }
-                .None => ok = false,
             }
+            .None => .None,
+        },
+        .Split { children, .. } => {
+            let acc = before
+            let after = false
+            for c in children.view_of() {
+                match seam_partition_node(c.node, seam, axis, tolerance, rects, move acc) {
+                    .Some((next, has_after)) => {
+                        acc = next
+                        if has_after { after = true }
+                    }
+                    .None => return .None,
+                }
+            }
+            .Some((acc, after))
         }
-        spans.push(move one)
-        valid.push(ok)
     }
-    (spans, valid)
 }
 
 /// Windows strictly before `seam` and whether any window starts after it, for
 /// children `first..=last` of one split. None when a window straddles the seam
 /// (Rust seam_partition).
 fn seam_partition_range(
-    spans: Vec<Vec<(u32, f64, f64)>>, valid: Vec<bool>,
-    first: u64, last: u64, seam: f64, tolerance: f64,
+    children: [WeightedNode], first: u64, last: u64, seam: f64, axis: Axis,
+    tolerance: f64, rects: Map<NodeKey, FRect>,
 ) -> Option<Vec<u32>> {
     let before: Vec<u32> = []
     let after = false
     let i = first
     while i <= last {
-        if !valid[i] { return .None }
-        for s in spans[i].view_of() {
-            let start = s.1
-            let end = s.2
-            if end <= seam + tolerance {
-                before.push(s.0)
-            } else if start >= seam - tolerance {
-                after = true
-            } else {
-                return .None
+        match seam_partition_node(children[i].node, seam, axis, tolerance, rects, move before) {
+            .Some((next, has_after)) => {
+                before = next
+                if has_after { after = true }
             }
+            .None => return .None,
         }
         i += 1
     }
