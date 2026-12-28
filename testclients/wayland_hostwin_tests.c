@@ -45,6 +45,7 @@ typedef struct HwClient {
     int top_shm_active;
     uint32_t pointer_enter_serial;
     struct wl_surface *pointer_enter_surface;
+    uint32_t button_trace;
     int pointer_enter_count, pointer_leave_count, pointer_motion_count, pointer_button_count;
     int key_count, key_release_count;
     uint32_t last_key, last_key_state;
@@ -123,7 +124,9 @@ static void hw_ptr_motion(void *data, struct wl_pointer *p, uint32_t time,
 static void hw_ptr_button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time,
                           uint32_t button, uint32_t state) {
     (void)p; (void)serial; (void)time; (void)button; (void)state;
-    ((HwClient *)data)->pointer_button_count++;
+    HwClient *c = data;
+    c->pointer_button_count++;
+    c->button_trace = (c->button_trace << 4) | ((button - BTN_LEFT) << 1) | state;
 }
 static void hw_ptr_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis,
                         wl_fixed_t value) {
@@ -650,6 +653,25 @@ int32_t wmwl_test_hostwin_pointer_protocol(uint64_t handle) {
     if (pop_event(h, &ev)) ok = 0;
     hw_pump(&c, 4);
     if (c.pointer_button_count < buttons_before + 2) ok = 0;
+
+    /* Batch clicks before the first verdict. Consume only the middle
+     * click and verify the actual wl_pointer stream and final grab. */
+    buttons_before = c.pointer_button_count;
+    c.button_trace = 0;
+    if (!wmwl_set_pointer_policy(handle, 1)) ok = 0;
+    for (int i = 0; i < 3; i++) {
+        host_pointer_button(h, BTN_LEFT + i, 1);
+        host_pointer_button(h, BTN_LEFT + i, 0);
+    }
+    for (int i = 0; i < 3; i++) {
+        if (!pop_event(h, &ev) || ev.kind != WM_EVENT_BUTTON_PRESS) ok = 0;
+        if (!wmwl_pointer_button_result(handle, i == 1)) ok = 0;
+        if (!pop_event(h, &ev) || ev.kind != WM_EVENT_BUTTON_RELEASE) ok = 0;
+    }
+    hw_pump(&c, 4);
+    if (c.pointer_button_count != buttons_before + 4 || c.button_trace != 0x1054u ||
+        h->implicit_grab || h->wm_claimed_button_count) ok = 0;
+    if (!wmwl_set_pointer_policy(handle, 0)) ok = 0;
 
     /* Focused shortcuts-inhibited client receives keys without WM events. */
     if (wmwl_focus(handle, c.win) != 1) ok = 0;
