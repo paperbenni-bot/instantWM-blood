@@ -122,11 +122,11 @@ pub fn portal_backend_shutdown(mut b: PortalBackend) needs { DbusHost } {
     let conn = b.conn
     let request_paths: Vec<str> = []
     for request in b.requests.view_of() { request_paths.push(request.path.clone()) }
-    for path in request_paths.view_of() { portal_backend_cancel_request(mut b, path.clone()) }
+    for path in request_paths.view_of() { portal_backend_cancel_request(mut b, path) }
     portal_backend_suspend(mut b, 0u64)
     let session_paths: Vec<str> = []
     for session in b.sessions.view_of() { session_paths.push(session.path.clone()) }
-    for path in session_paths.view_of() { let _ = DbusHost.unregister_object(conn, path.clone()) }
+    for path in session_paths.view_of() { let _ = DbusHost.unregister_object(conn, path) }
     b.sessions = []
     if b.active { let _ = DbusHost.release_name(conn, PORTAL_BACKEND_SERVICE) }
     b.conn = 0u64
@@ -466,7 +466,7 @@ fn portal_backend_reconcile_active(mut b: PortalBackend, timestamp: u64) needs {
     let stopped: Vec<(str, str)> = []
     for active in b.active_keys.view_of() {
         let current = portal_backend_session_trigger(
-            b.sessions.clone(), active.session.clone(), active.id.clone(),
+            b.sessions, active.session, active.id,
         )
         let active_generation = 0u64
         for session in b.sessions.view_of() {
@@ -478,7 +478,7 @@ fn portal_backend_reconcile_active(mut b: PortalBackend, timestamp: u64) needs {
         if allowed {
             match portal_parse_trigger(current) {
                 .Some((mods, keysym)) => {
-                    if portal_backend_chord_reserved(b.reserved.clone(), mods, keysym) {
+                    if portal_backend_chord_reserved(b.reserved, mods, keysym) {
                         allowed = false
                     }
                 }
@@ -497,7 +497,7 @@ fn portal_backend_reconcile_active(mut b: PortalBackend, timestamp: u64) needs {
     }
     b.active_keys = move kept
     for (session, id) in stopped.view_of() {
-        portal_backend_emit_activation(b.conn, session.clone(), id.clone(), timestamp, false)
+        portal_backend_emit_activation(b.conn, session, id, timestamp, false)
     }
 }
 
@@ -507,7 +507,7 @@ fn portal_backend_commit(
     mut b: PortalBackend, session: str, app: str, shortcuts: Vec<PortalShortcut>,
     save: bool, timestamp: u64,
 ) needs { DbusHost, std.sys.Fs } {
-    let idx = portal_backend_find_session(b, session.clone())
+    let idx = portal_backend_find_session(b, session)
     if idx < 0i64 { return }
     let si = idx.to_u64()
     b.revision += 1u64
@@ -515,7 +515,7 @@ fn portal_backend_commit(
     b.sessions[si].shortcuts = shortcuts.clone()
     b.sessions[si].generation = generation
     portal_backend_reconcile_active(mut b, timestamp)
-    portal_backend_emit_shortcuts_changed(b.conn, session, shortcuts.clone())
+    portal_backend_emit_shortcuts_changed(b.conn, session, shortcuts)
     if save {
         match b.store.save(app, shortcuts, generation) {
             .Ok(_) => {}
@@ -527,7 +527,7 @@ fn portal_backend_commit(
 /// Cancel one pending request: unexport the Request object and answer the
 /// held method call (BindShortcuts response 1, ConfigureShortcuts empty).
 fn portal_backend_cancel_request(mut b: PortalBackend, path: str) needs { DbusHost } {
-    let idx = portal_backend_find_request(b, path.clone())
+    let idx = portal_backend_find_request(b, path)
     if idx < 0i64 { return }
     let request = b.requests[idx.to_u64()].clone()
     portal_backend_drop_request(mut b, path)
@@ -550,7 +550,7 @@ fn portal_backend_remove_session(
         if request.session == session_path { request_paths.push(request.path.clone()) }
     }
     for path in request_paths.view_of() {
-        portal_backend_cancel_request(mut b, path.clone())
+        portal_backend_cancel_request(mut b, path)
     }
     let found = false
     let kept: Vec<PortalBackendSession> = []
@@ -569,7 +569,7 @@ fn portal_backend_frontend_lost(mut b: PortalBackend, old_owner: str) needs { Db
         if session.owner == old_owner { paths.push(session.path.clone()) }
     }
     for path in paths.view_of() {
-        portal_backend_remove_session(mut b, path.clone(), 0u64)
+        portal_backend_remove_session(mut b, path, 0u64)
     }
 }
 
@@ -644,7 +644,7 @@ fn portal_backend_collect_used(b: PortalBackend, session_path: str) -> Vec<(u16,
         if session.path == session_path { continue }
         for shortcut in session.shortcuts.view_of() {
             if shortcut.trigger.is_empty() { continue }
-            match portal_parse_trigger(shortcut.trigger.clone()) {
+            match portal_parse_trigger(shortcut.trigger) {
                 .Some(chord) => if !used.contains(chord) { used.push(chord) },
                 .None => {}
             }
@@ -675,13 +675,13 @@ fn portal_backend_configure(
         )
         return false
     }
-    let used = portal_backend_collect_used(b, session_path.clone())
-    let prompt = portal_prompt_new(app.clone(), shortcuts.clone(), b.reserved.clone(), used)
-    let conflict = portal_prompt_has_conflict(prompt.clone())
+    let used = portal_backend_collect_used(b, session_path)
+    let prompt = portal_prompt_new(app, shortcuts, b.reserved, used)
+    let conflict = portal_prompt_has_conflict(prompt)
     // Remembered approvals with no conflicts skip the prompt (Rust configure).
     if kind == "bind" && remembered && !conflict {
-        let granted = portal_prompt_shortcuts(prompt.clone())
-        portal_backend_commit(mut b, session_path, app, granted.clone(), true, 0u64)
+        let granted = portal_prompt_shortcuts(prompt)
+        portal_backend_commit(mut b, session_path, app, granted, true, 0u64)
         portal_backend_reply_response(b.conn, call_msg, 0u32, true, granted)
         return false
     }
@@ -725,7 +725,7 @@ fn portal_backend_bind_shortcuts(mut b: PortalBackend, msg: u64) -> bool needs {
         }
     }
     // Validation errors must not consume the session's one BindShortcuts call.
-    let validated = match portal_validate_shortcuts(args.shortcuts.clone()) {
+    let validated = match portal_validate_shortcuts(args.shortcuts) {
         .Ok(list) => list,
         .Err(error) => {
             dbus_reply_error(
@@ -734,7 +734,7 @@ fn portal_backend_bind_shortcuts(mut b: PortalBackend, msg: u64) -> bool needs {
             return false
         }
     }
-    let idx = portal_backend_find_session(b, args.session.clone())
+    let idx = portal_backend_find_session(b, args.session)
     if idx < 0i64 {
         dbus_reply_error(
             b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "Unknown session",
@@ -751,7 +751,7 @@ fn portal_backend_bind_shortcuts(mut b: PortalBackend, msg: u64) -> bool needs {
     }
     b.sessions[si].bound = true
     let app = b.sessions[si].app.clone()
-    let saved = portal_store_shortcuts(b.store.clone(), app.clone())
+    let saved = portal_store_shortcuts(b.store, app)
     let shortcuts: Vec<PortalShortcut> = []
     let remembered = !app.is_empty()
     for sc in validated.view_of() {
@@ -767,7 +767,7 @@ fn portal_backend_bind_shortcuts(mut b: PortalBackend, msg: u64) -> bool needs {
         shortcuts.push(next)
     }
     portal_backend_configure(
-        mut b, msg, args.handle.clone(), args.session.clone(), sender, app,
+        mut b, msg, args.handle, args.session, sender, app,
         shortcuts, remembered, "bind",
     )
 }
@@ -798,18 +798,18 @@ fn portal_backend_list_shortcuts(mut b: PortalBackend, msg: u64) needs { DbusHos
         )
         return
     }
-    let idx = portal_backend_find_session(b, session_path.clone())
+    let idx = portal_backend_find_session(b, session_path)
     if idx < 0i64 {
         dbus_reply_error(
             b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "Unknown session",
         )
         return
     }
-    let session = b.sessions[idx.to_u64()].clone()
-    if session.bound {
-        portal_backend_reply_response(b.conn, msg, 0u32, true, session.shortcuts)
+    let si = idx.to_u64()
+    if b.sessions[si].bound {
+        portal_backend_reply_response(b.conn, msg, 0u32, true, b.sessions[si].shortcuts)
     } else {
-        let saved = portal_store_shortcuts(b.store.clone(), session.app)
+        let saved = portal_store_shortcuts(b.store, b.sessions[si].app)
         portal_backend_reply_response(b.conn, msg, 0u32, true, saved)
     }
 }
@@ -834,15 +834,15 @@ fn portal_backend_configure_shortcuts(mut b: PortalBackend, msg: u64) -> bool ne
             return false
         }
     }
-    let idx = portal_backend_find_session(b, session_path.clone())
+    let idx = portal_backend_find_session(b, session_path)
     if idx < 0i64 {
         dbus_reply_error(
             b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "Unknown session",
         )
         return false
     }
-    let session = b.sessions[idx.to_u64()].clone()
-    if !session.bound {
+    let si = idx.to_u64()
+    if !b.sessions[si].bound {
         dbus_reply_error(
             b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs",
             "Session has not bound its shortcuts",
@@ -857,9 +857,11 @@ fn portal_backend_configure_shortcuts(mut b: PortalBackend, msg: u64) -> bool ne
     }
     let suffix = session_path[PORTAL_SESSION_PREFIX.len()..].clone()
     let handle = "${PORTAL_REQUEST_PREFIX}${suffix}/configure"
+    let app = b.sessions[si].app.clone()
+    let shortcuts = b.sessions[si].shortcuts.clone()
     portal_backend_configure(
-        mut b, msg, handle, session_path, sender, session.app,
-        session.shortcuts, false, "configure",
+        mut b, msg, handle, session_path, sender, app,
+        shortcuts, false, "configure",
     )
 }
 
@@ -904,10 +906,10 @@ pub fn portal_backend_prompt_view(
 /// BindShortcuts, empty reply for ConfigureShortcuts), leaving the session
 /// unchanged and closing the Request object.
 pub fn portal_backend_prompt_fail(mut b: PortalBackend, request_path: str) -> bool needs { DbusHost } {
-    let idx = portal_backend_find_request(b, request_path.clone())
+    let idx = portal_backend_find_request(b, request_path)
     if idx < 0i64 { return false }
     let request = b.requests[idx.to_u64()].clone()
-    portal_backend_drop_request(mut b, request_path.clone())
+    portal_backend_drop_request(mut b, request_path)
     let _ = DbusHost.unregister_object(b.conn, request_path)
     if request.call_msg != 0u64 {
         if request.kind == "configure" {
@@ -926,7 +928,7 @@ pub fn portal_backend_prompt_fail(mut b: PortalBackend, request_path: str) -> bo
 pub fn portal_backend_prompt_step(
     mut b: PortalBackend, request_path: str, action: PortalPromptAction, timestamp: u64,
 ) -> bool needs { DbusHost, std.sys.Fs } {
-    let idx = portal_backend_find_request(b, request_path.clone())
+    let idx = portal_backend_find_request(b, request_path)
     if idx < 0i64 { return false }
     let ri = idx.to_u64()
     if action == PortalPromptAction.Cancel {
@@ -939,11 +941,11 @@ pub fn portal_backend_prompt_step(
         b.requests[ri].prompt = prompt
         if !allowed { return false }
         let request = b.requests[ri].clone()
-        let granted = portal_prompt_shortcuts(request.prompt.clone())
-        portal_backend_drop_request(mut b, request_path.clone())
+        let granted = portal_prompt_shortcuts(request.prompt)
+        portal_backend_drop_request(mut b, request_path)
         let _ = DbusHost.unregister_object(b.conn, request_path)
         portal_backend_commit(
-            mut b, request.session.clone(), request.app.clone(), granted.clone(), true, timestamp,
+            mut b, request.session, request.app, granted, true, timestamp,
         )
         if request.kind == "configure" {
             dbus_reply_empty(b.conn, request.call_msg)
@@ -1070,7 +1072,7 @@ fn portal_backend_handle_session_call(
                     return false
                 }
             }
-            if portal_backend_find_session(b, path.clone()) < 0i64 {
+            if portal_backend_find_session(b, path) < 0i64 {
                 dbus_reply_error(
                     b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "Unknown session",
                 )
@@ -1121,7 +1123,7 @@ fn portal_backend_handle_request_call(
                     return false
                 }
             }
-            if portal_backend_find_request(b, path.clone()) < 0i64 {
+            if portal_backend_find_request(b, path) < 0i64 {
                 dbus_reply_error(
                     b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "Unknown request",
                 )
@@ -1182,7 +1184,7 @@ fn portal_backend_handle_message(mut b: PortalBackend, msg: u64) -> bool needs {
             match name_owner_changed(msg) {
                 .Some(event) => {
                     if event.name == PORTAL_SERVICE && !event.old_owner.is_empty() {
-                        portal_backend_frontend_lost(mut b, event.old_owner.clone())
+                        portal_backend_frontend_lost(mut b, event.old_owner)
                     }
                 }
                 .None => {}
@@ -1224,7 +1226,7 @@ pub fn portal_backend_sync(
         for sc in b.sessions[si].shortcuts.view_of() {
             let next = sc.clone()
             if !next.trigger.is_empty() {
-                match portal_parse_trigger(next.trigger.clone()) {
+                match portal_parse_trigger(next.trigger) {
                     .Some(chord) => if b.reserved.contains(chord) {
                         next.trigger = ""
                         changed = true
@@ -1243,17 +1245,18 @@ pub fn portal_backend_sync(
     let ri: u64 = 0
     while ri < b.requests.len() {
         let prompt = b.requests[ri].prompt.clone()
-        portal_prompt_update_reserved(mut prompt, b.reserved.clone())
+        portal_prompt_update_reserved(mut prompt, b.reserved)
         b.requests[ri].prompt = prompt
         ri += 1u64
     }
     if !changed_paths.is_empty() {
         portal_backend_reconcile_active(mut b, timestamp)
         for path in changed_paths.view_of() {
-            let idx = portal_backend_find_session(b, path.clone())
+            let idx = portal_backend_find_session(b, path)
             if idx >= 0i64 {
-                let shortcuts = b.sessions[idx.to_u64()].shortcuts.clone()
-                portal_backend_emit_shortcuts_changed(b.conn, path.clone(), shortcuts)
+                portal_backend_emit_shortcuts_changed(
+                    b.conn, path, b.sessions[idx.to_u64()].shortcuts,
+                )
             }
         }
     }
@@ -1268,10 +1271,10 @@ pub fn portal_backend_triggers(b: PortalBackend) -> Vec<(u16, u32)> {
     for session in b.sessions.view_of() {
         for shortcut in session.shortcuts.view_of() {
             if shortcut.trigger.is_empty() { continue }
-            match portal_parse_trigger(shortcut.trigger.clone()) {
+            match portal_parse_trigger(shortcut.trigger) {
                 .Some(chord) => {
                     if !out.contains(chord)
-                        && !portal_backend_chord_reserved(b.reserved.clone(), chord.0, chord.1) {
+                        && !portal_backend_chord_reserved(b.reserved, chord.0, chord.1) {
                         out.push(chord)
                     }
                 }
@@ -1301,10 +1304,10 @@ pub fn portal_backend_press(
     for entry in b.sessions.view_of() {
         for shortcut in entry.shortcuts.view_of() {
             if found || shortcut.trigger.is_empty() { continue }
-            match portal_parse_trigger(shortcut.trigger.clone()) {
+            match portal_parse_trigger(shortcut.trigger) {
                 .Some((tmods, tkey)) => {
                     if tmods == mods && portal_keysym_raw(keysym_for_binding(tkey)) == want_key
-                        && !portal_backend_chord_reserved(b.reserved.clone(), tmods, tkey) {
+                        && !portal_backend_chord_reserved(b.reserved, tmods, tkey) {
                         found = true
                         session = entry.path.clone()
                         id = shortcut.id.clone()
@@ -1374,7 +1377,7 @@ pub fn portal_backend_suspend(mut b: PortalBackend, timestamp: u64) needs { Dbus
         if !seen {
             emitted.push((entry.session.clone(), entry.id.clone()))
             portal_backend_emit_activation(
-                b.conn, entry.session.clone(), entry.id.clone(), timestamp, false,
+                b.conn, entry.session, entry.id, timestamp, false,
             )
         }
     }
