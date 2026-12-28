@@ -561,9 +561,6 @@ struct WmwlBuffer {
     WmwlSurface *attached_to;
     GLuint tex;
     int tex_valid;
-    /* Surface commit generation the texture was last reconciled against
-     * (scene_textures_refresh in backend/wayland/desktop_host.blood). */
-    int tex_commit_gen;
     struct wl_list link;       /* host->buffers */
 };
 

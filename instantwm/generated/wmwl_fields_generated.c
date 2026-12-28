@@ -7318,20 +7318,6 @@ uint64_t wmwl_field_addr_WmwlBuffer_tex_valid(WmwlBuffer *p) {
 uint64_t wmwl_field_offset_WmwlBuffer_tex_valid(void) {
     return (uint64_t)offsetof(WmwlBuffer, tex_valid);
 }
-uint64_t wmwl_field_get_WmwlBuffer_tex_commit_gen(const WmwlBuffer *p) {
-    uint64_t v = 0u;
-    memcpy(&v, &p->tex_commit_gen, sizeof p->tex_commit_gen < 8u ? sizeof p->tex_commit_gen : 8u);
-    return v;
-}
-void wmwl_field_set_WmwlBuffer_tex_commit_gen(WmwlBuffer *p, uint64_t v) {
-    memcpy(&p->tex_commit_gen, &v, sizeof p->tex_commit_gen < 8u ? sizeof p->tex_commit_gen : 8u);
-}
-uint64_t wmwl_field_addr_WmwlBuffer_tex_commit_gen(WmwlBuffer *p) {
-    return (uint64_t)(uintptr_t)&p->tex_commit_gen;
-}
-uint64_t wmwl_field_offset_WmwlBuffer_tex_commit_gen(void) {
-    return (uint64_t)offsetof(WmwlBuffer, tex_commit_gen);
-}
 uint64_t wmwl_field_get_WmwlBuffer_link(const WmwlBuffer *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->link, sizeof p->link < 8u ? sizeof p->link : 8u);

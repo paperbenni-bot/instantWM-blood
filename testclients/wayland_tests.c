@@ -4837,6 +4837,17 @@ int32_t wmwl_test_commit_trace(uint64_t handle, WmwlCommitSnapshot *out, size_t 
     wmwl_map(handle, ds->id);
     tc_pump(c, 2);
     TRACE_SNAP();
+    /* Simulate a completed upload. Layout alone must keep the texture. */
+    if (ds->buffer == NULL) goto out;
+    ds->buffer->tex_valid = 1;
+    layer_arrange(h);
+    if (!ds->buffer->tex_valid) goto out;
+    /* Reattaching the same storage can change every pixel. */
+    wl_surface_attach(surf, a, 0, 0);
+    wl_surface_damage(surf, 0, 0, 64, 48);
+    wl_surface_commit(surf);
+    tc_pump(c, 3);
+    if (ds->buffer != tokens[1] || ds->buffer->tex_valid) goto out;
     /* A held NULL attach must withdraw exactly when the barrier clears. */
     ds->fifo_barrier = 1;
     wp_fifo_v1_wait_barrier(fifo);
