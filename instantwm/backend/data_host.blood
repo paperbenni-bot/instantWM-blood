@@ -183,34 +183,6 @@ pub fn DataHostState.empty() -> DataHostState {
     }
 }
 
-// Two-word callable fn-pointer views used to invoke C hook overrides stored
-// in DataHostState. The first word holds the C function pointer and the
-// second keeps the Blood fn value well defined.
-@repr(C) @derive(std.Copy)
-pub struct DataMimeHookSlot {
-    pub hook: fn(u64, u64, u64, u64) -> i32,
-}
-
-@repr(C) @derive(std.Copy)
-pub struct DataOwnerHookSlot {
-    pub hook: fn(u32, u32, u32) -> u64,
-}
-
-@repr(C) @derive(std.Copy)
-pub struct DataReceivesHookSlot {
-    pub hook: fn(u32, u32) -> u32,
-}
-
-@repr(C) @derive(std.Copy)
-pub struct DataFocusHookSlot {
-    pub hook: fn(u32, u32) -> u64,
-}
-
-@repr(C) @derive(std.Copy)
-pub struct DataDropHookSlot {
-    pub hook: fn(u32, u32) -> u32,
-}
-
 // Dispatch tables mirror the generated server protocol interface structs.
 @repr(C) @derive(std.Copy)
 pub struct WlDataOfferImpl {
@@ -349,6 +321,23 @@ extern service DataHostLibc {
     fn close(fd: i32) -> i32 = "close"
     fn memcpy_raw(dst: u64, src: u64, count: u64) = "memcpy"
     fn realloc(ptr: u64, size: u64) -> Option<std.ffi.MutPtr<u8>> = "realloc"
+}
+
+// Call C selection/dnd hook overrides stored in DataHostState directly. The
+// hooks are plain C ABI function pointers; @indirect invokes them without
+// fabricating a Blood fn value through raw heap memory.
+extern service DataHookIndirect {
+    @indirect
+    fn call_mime(fp: u64, offered_ptr: u64, offered_len: u64,
+                 requested_ptr: u64, requested_len: u64) -> i32
+    @indirect
+    fn call_owner(fp: u64, owner: u32, ev: u32, primary: u32) -> u64
+    @indirect
+    fn call_receives(fp: u64, primary: u32, kind: u32) -> u32
+    @indirect
+    fn call_focus(fp: u64, current: u32, target: u32) -> u64
+    @indirect
+    fn call_drop(fp: u64, has_target: u32, has_source: u32) -> u32
 }
 
 extern service DataHostSymbols {
@@ -906,133 +895,63 @@ fn data_set_xwl_push(h: u64) needs { HostFieldAccessors, std.Unsafe } {
     }
 }
 
-fn data_load_mime_hook(raw: u64) -> Option<fn(u64, u64, u64, u64) -> i32> needs {
-    WlHeap, std.Unsafe,
-} {
-    let cell = match wl_alloc_zeroed<u64>(16u64) {
-        .None => return Option<fn(u64, u64, u64, u64) -> i32>.None,
-        .Some(p) => p,
-    }
-    cell.write(raw)
-    let slot = std.ffi.MutPtr.from_raw<DataMimeHookSlot>(cell.raw()).read()
-    data_free_raw(cell.raw())
-    Option<fn(u64, u64, u64, u64) -> i32>.Some(slot.hook)
-}
-
-fn data_load_owner_hook(raw: u64) -> Option<fn(u32, u32, u32) -> u64> needs {
-    WlHeap, std.Unsafe,
-} {
-    let cell = match wl_alloc_zeroed<u64>(16u64) {
-        .None => return Option<fn(u32, u32, u32) -> u64>.None,
-        .Some(p) => p,
-    }
-    cell.write(raw)
-    let slot = std.ffi.MutPtr.from_raw<DataOwnerHookSlot>(cell.raw()).read()
-    data_free_raw(cell.raw())
-    Option<fn(u32, u32, u32) -> u64>.Some(slot.hook)
-}
-
-fn data_load_receives_hook(raw: u64) -> Option<fn(u32, u32) -> u32> needs {
-    WlHeap, std.Unsafe,
-} {
-    let cell = match wl_alloc_zeroed<u64>(16u64) {
-        .None => return Option<fn(u32, u32) -> u32>.None,
-        .Some(p) => p,
-    }
-    cell.write(raw)
-    let slot = std.ffi.MutPtr.from_raw<DataReceivesHookSlot>(cell.raw()).read()
-    data_free_raw(cell.raw())
-    Option<fn(u32, u32) -> u32>.Some(slot.hook)
-}
-
-fn data_load_focus_hook(raw: u64) -> Option<fn(u32, u32) -> u64> needs {
-    WlHeap, std.Unsafe,
-} {
-    let cell = match wl_alloc_zeroed<u64>(16u64) {
-        .None => return Option<fn(u32, u32) -> u64>.None,
-        .Some(p) => p,
-    }
-    cell.write(raw)
-    let slot = std.ffi.MutPtr.from_raw<DataFocusHookSlot>(cell.raw()).read()
-    data_free_raw(cell.raw())
-    Option<fn(u32, u32) -> u64>.Some(slot.hook)
-}
-
-fn data_load_drop_hook(raw: u64) -> Option<fn(u32, u32) -> u32> needs {
-    WlHeap, std.Unsafe,
-} {
-    let cell = match wl_alloc_zeroed<u64>(16u64) {
-        .None => return Option<fn(u32, u32) -> u32>.None,
-        .Some(p) => p,
-    }
-    cell.write(raw)
-    let slot = std.ffi.MutPtr.from_raw<DataDropHookSlot>(cell.raw()).read()
-    data_free_raw(cell.raw())
-    Option<fn(u32, u32) -> u32>.Some(slot.hook)
-}
-
 fn data_hook_mime_match(
     offered_ptr: u64, offered_len: u64,
     requested_ptr: u64, requested_len: u64,
-) -> i32 needs { WlHeap, BloodGlobals, std.Unsafe } {
+) -> i32 needs { BloodGlobals, DataHookIndirect, std.Unsafe } {
     let raw = data_state_raw()
     if raw != 0u64 {
         let state = data_state_load(raw)
         if state.hook_mime != 0u64 {
-            match data_load_mime_hook(state.hook_mime) {
-                .Some(f) => return f(
-                    offered_ptr, offered_len, requested_ptr, requested_len,
-                ),
-                .None => {},
-            }
+            return DataHookIndirect.call_mime(
+                state.hook_mime, offered_ptr, offered_len,
+                requested_ptr, requested_len,
+            )
         }
     }
     selection_mime_match_raw(offered_ptr, offered_len, requested_ptr, requested_len)
 }
 
 fn data_hook_owner_step(owner: u32, ev: u32, primary: u32) -> u64 needs {
-    WlHeap, BloodGlobals, std.Unsafe,
+    BloodGlobals, DataHookIndirect, std.Unsafe,
 } {
     let raw = data_state_raw()
     if raw != 0u64 {
         let state = data_state_load(raw)
         if state.hook_owner != 0u64 {
-            match data_load_owner_hook(state.hook_owner) {
-                .Some(f) => return f(owner, ev, primary),
-                .None => {},
-            }
+            return DataHookIndirect.call_owner(
+                state.hook_owner, owner, ev, primary,
+            )
         }
     }
     wayland_selection_owner_step_code(owner, ev, primary)
 }
 
 fn data_hook_device_receives(primary: u32, kind: u32) -> u32 needs {
-    WlHeap, BloodGlobals, std.Unsafe,
+    BloodGlobals, DataHookIndirect, std.Unsafe,
 } {
     let raw = data_state_raw()
     if raw != 0u64 {
         let state = data_state_load(raw)
         if state.hook_receives != 0u64 {
-            match data_load_receives_hook(state.hook_receives) {
-                .Some(f) => return f(primary, kind),
-                .None => {},
-            }
+            return DataHookIndirect.call_receives(
+                state.hook_receives, primary, kind,
+            )
         }
     }
     if selection_device_receives(primary != 0u32, kind) { 1u32 } else { 0u32 }
 }
 
 fn data_hook_dnd_focus(current: u32, target: u32) -> u64 needs {
-    WlHeap, BloodGlobals, std.Unsafe,
+    BloodGlobals, DataHookIndirect, std.Unsafe,
 } {
     let raw = data_state_raw()
     if raw != 0u64 {
         let state = data_state_load(raw)
         if state.hook_dnd_focus != 0u64 {
-            match data_load_focus_hook(state.hook_dnd_focus) {
-                .Some(f) => return f(current, target),
-                .None => {},
-            }
+            return DataHookIndirect.call_focus(
+                state.hook_dnd_focus, current, target,
+            )
         }
     }
     let (next, acts) = dnd_focus_step(current, target)
@@ -1040,16 +959,15 @@ fn data_hook_dnd_focus(current: u32, target: u32) -> u64 needs {
 }
 
 fn data_hook_dnd_drop(has_target: u32, has_source: u32) -> u32 needs {
-    WlHeap, BloodGlobals, std.Unsafe,
+    BloodGlobals, DataHookIndirect, std.Unsafe,
 } {
     let raw = data_state_raw()
     if raw != 0u64 {
         let state = data_state_load(raw)
         if state.hook_dnd_drop != 0u64 {
-            match data_load_drop_hook(state.hook_dnd_drop) {
-                .Some(f) => return f(has_target, has_source),
-                .None => {},
-            }
+            return DataHookIndirect.call_drop(
+                state.hook_dnd_drop, has_target, has_source,
+            )
         }
     }
     dnd_drop_actions(has_target != 0u32, has_source != 0u32)
@@ -1175,7 +1093,7 @@ fn data_event_motion(
 
 fn data_mime_offered(src_raw: u64, mime_ptr: u64) -> bool needs {
     WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
-    DataHostLibc, DataHostSymbols, std.Unsafe,
+    DataHostLibc, DataHostSymbols, DataHookIndirect, std.Unsafe,
 } {
     if src_raw == 0u64 || mime_ptr == 0u64 { return false }
     let src = data_source_load(src_raw)
@@ -2182,7 +2100,7 @@ fn data_device_destroyed_impl(res: WireResource) needs {
 
 fn data_offer_accept_impl(res: WireResource, mime: Option<std.ffi.CStr>) needs {
     WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
-    DataHostLibc, DataHostSymbols, std.Unsafe,
+    DataHostLibc, DataHostSymbols, DataHookIndirect, std.Unsafe,
 } {
     let off_raw = data_resource_user_data_raw(wire_resource_identity(res))
     let has_offer = off_raw != 0u64
@@ -2225,7 +2143,7 @@ fn data_offer_receive_impl(
     res: WireResource, mime: Option<std.ffi.CStr>, fd: i32,
 ) needs {
     WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
-    DataHostLibc, DataHostSymbols, std.Unsafe,
+    DataHostLibc, DataHostSymbols, DataHookIndirect, std.Unsafe,
 } {
     let off_raw = data_resource_user_data_raw(wire_resource_identity(res))
     if off_raw == 0u64 || fd < 0i32 {
@@ -3387,11 +3305,13 @@ pub fn data_offer_accept_host(
     _client: WireClient, res: WireResource, _serial: u32,
     mime: Option<std.ffi.CStr>,
 ) {
-    provide {
-        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
-        DataHostLibc, DataHostSymbols, std.Unsafe,
-    } {
-        data_offer_accept_impl(res, mime)
+    provide { std.Unsafe } {
+        provide {
+            WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+            DataHostCHost, DataHostLibc, DataHostSymbols, DataHookIndirect,
+        } {
+            data_offer_accept_impl(res, mime)
+        }
     }
 }
 
@@ -3400,11 +3320,13 @@ pub fn data_offer_receive_host(
     _client: WireClient, res: WireResource,
     mime: Option<std.ffi.CStr>, fd: i32,
 ) {
-    provide {
-        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
-        DataHostLibc, DataHostSymbols, std.Unsafe,
-    } {
-        data_offer_receive_impl(res, mime, fd)
+    provide { std.Unsafe } {
+        provide {
+            WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+            DataHostCHost, DataHostLibc, DataHostSymbols, DataHookIndirect,
+        } {
+            data_offer_receive_impl(res, mime, fd)
+        }
     }
 }
 
@@ -3596,11 +3518,13 @@ pub fn ext_data_control_offer_receive_host(
     _client: WireClient, res: WireResource,
     mime: Option<std.ffi.CStr>, fd: i32,
 ) {
-    provide {
-        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
-        DataHostLibc, DataHostSymbols, std.Unsafe,
-    } {
-        data_offer_receive_impl(res, mime, fd)
+    provide { std.Unsafe } {
+        provide {
+            WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+            DataHostCHost, DataHostLibc, DataHostSymbols, DataHookIndirect,
+        } {
+            data_offer_receive_impl(res, mime, fd)
+        }
     }
 }
 
@@ -3673,11 +3597,13 @@ pub fn wlr_data_control_offer_receive_host(
     _client: WireClient, res: WireResource,
     mime: Option<std.ffi.CStr>, fd: i32,
 ) {
-    provide {
-        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, DataHostCHost,
-        DataHostLibc, DataHostSymbols, std.Unsafe,
-    } {
-        data_offer_receive_impl(res, mime, fd)
+    provide { std.Unsafe } {
+        provide {
+            WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+            DataHostCHost, DataHostLibc, DataHostSymbols, DataHookIndirect,
+        } {
+            data_offer_receive_impl(res, mime, fd)
+        }
     }
 }
 
