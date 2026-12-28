@@ -189,7 +189,7 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | Model | Transitions and observations | Boundary or remaining gap |
 | --- | --- | --- |
 | `TagViewModel` | Change views, move clients, toggle sticky and scratch visibility | Finite monitor and client fixture |
-| `FocusModel` | Focus, visibility and ordering after view changes | Backend focus delivery needs native tests |
+| `FocusModel` | Focus stack/activation/view changes, directional overflow across empty and boundary tags (tiled and maximized), visibility and ordering | Backend focus delivery needs native tests |
 | `ModeModel` | Placement, fullscreen and maximize restore targets | One client |
 | `ConfigureReplyModel` | ConfigureRequest reply geometry/border across every mode presentation | One client and fixed output; native X11/XWayland tests exercise real requests |
 | `TitleBorderModel` | Hide and restore either tile, checking borders and work area after requested layout passes | Two normal tiles on one tag, settled geometry only |
