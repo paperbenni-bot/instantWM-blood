@@ -1588,7 +1588,10 @@ struct WmwlHost {
     WmwlBar *draw_bar;
     int32_t draw_w, draw_h;
 
-    /* xkb */
+    /* xkb: xkb_keymap/xkb_state/keymap_str and mods_* are the active keyboard
+     * view sent to clients and used for WM translation. They borrow either
+     * the physical keyboard state below or the active virtual-keyboard
+     * device record (active_keyboard_device != 0). */
     struct xkb_context *xkb_ctx;
     struct xkb_keymap *xkb_keymap;
     struct xkb_state *xkb_state;
@@ -1598,6 +1601,18 @@ struct WmwlHost {
      * wl_keyboard.keymap updates must not clobber it. */
     int xkb_layout_configured;
     uint32_t mods_depressed, mods_latched, mods_locked, mods_group;
+    /* Physical keyboard device state, owned independently of virtual
+     * keyboards so temporary zwp_virtual_keyboard_v1 keymaps never destroy
+     * the physical layout. */
+    struct xkb_keymap *physical_xkb_keymap;
+    struct xkb_state *physical_xkb_state;
+    char *physical_keymap_str;
+    size_t physical_keymap_size;
+    uint32_t physical_mods_depressed, physical_mods_latched,
+             physical_mods_locked, physical_mods_group;
+    /* Opaque virtual-keyboard device token currently owning the active view,
+     * or 0 while the physical keyboard is active. */
+    uint64_t active_keyboard_device;
 
     /* parent (host window) side */
     struct wl_display *host_display;
@@ -1890,6 +1905,9 @@ void host_parent_output_membership(WmwlHost *h, struct wl_output *proxy, int ent
 int host_apply_toplevel_configure(WmwlHost *h, int32_t w, int32_t ht);
 int host_request_close(WmwlHost *h);
 void host_key(WmwlHost *h, uint32_t evdev, int pressed);
+/* Route a key through the already-selected keyboard device (virtual
+ * keyboard path; physical host_key selects the physical device first). */
+void wmwl_hostwin_key_active(WmwlHost *h, uint32_t evdev, int pressed);
 void host_pointer_motion(WmwlHost *h, double x, double y);
 void host_pointer_motion_full(WmwlHost *h, double x, double y, double dx, double dy,
                               double dx_unaccel, double dy_unaccel, uint64_t time);
@@ -2022,8 +2040,26 @@ int32_t wmwl_test_positioner_solve(int32_t width, int32_t height, int32_t ax, in
 
 /* --- backend/wayland/input_host.blood and backend/wayland/touch_host.blood: xkb, seat, focus routing and touch/pointer senders --- */
 uint16_t x11_mods_of(struct xkb_state *st);
+/* Replace the physical keyboard device keymap (takes ownership of km). When
+ * the physical device is active the active view and clients are updated. */
 void keymap_set(WmwlHost *h, struct xkb_keymap *km);
 void xkb_init_default(WmwlHost *h);
+/* Per-device keyboard selection: virtual keyboards get independent keymap,
+ * xkb state, serialized text and modifier state; physical input resuming or a
+ * virtual keyboard disappearing restores/selects the physical device view. */
+void wmwl_keyboard_physical_select(WmwlHost *h);
+void wmwl_keyboard_physical_modifiers(WmwlHost *h, uint32_t depressed,
+                                      uint32_t latched, uint32_t locked,
+                                      uint32_t group);
+void wmwl_keyboard_sync_active_mods(WmwlHost *h);
+uint64_t wmwl_keyboard_virtual_create(WmwlHost *h);
+void wmwl_keyboard_virtual_destroy(WmwlHost *h, uint64_t device);
+void wmwl_keyboard_virtual_set_keymap(WmwlHost *h, uint64_t device,
+                                      struct xkb_keymap *km);
+void wmwl_keyboard_virtual_select(WmwlHost *h, uint64_t device);
+void wmwl_keyboard_virtual_modifiers(WmwlHost *h, uint64_t device,
+                                     uint32_t depressed, uint32_t latched,
+                                     uint32_t locked, uint32_t group);
 /* Apply a configured keyboard layout to the host seat keymap (rules/layout/
  * variant/options/model, NUL optional fields), rebuild it through
  * xkb_keymap_new_from_names, re-send wl_keyboard.keymap to every existing
@@ -2041,6 +2077,10 @@ int32_t wmwl_test_keyboard_raw_keysym(uint64_t handle, uint32_t evdev);
  * switch rebuilds the host keymap, re-sends wl_keyboard.keymap to that client
  * and updates WM raw keysym translation (including caps:swapescape). */
 int32_t wmwl_test_keyboard_layout(uint64_t handle);
+/* Focused-client regression hook: virtual keyboard keymap uploads select
+ * their device, destroy/disconnect/physical activity restores the physical
+ * keymap, and simultaneous virtual keyboards keep independent state. */
+int32_t wmwl_test_input_host_virtual_keymap(uint64_t handle);
 /* Level-0 (unshifted) keysym for WM binding chords; see backend/wayland/input_host.blood. */
 struct xkb_state;
 struct xkb_keymap;

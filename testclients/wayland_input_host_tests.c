@@ -14,6 +14,7 @@
 
 #include "../instantwm/protocols/pointer-constraints-unstable-v1-client-protocol.h"
 #include "../instantwm/protocols/pointer-warp-v1-client-protocol.h"
+#include "../instantwm/protocols/virtual-keyboard-unstable-v1-client-protocol.h"
 #include "../instantwm/protocols/wlr-virtual-pointer-unstable-v1-client-protocol.h"
 
 #include <poll.h>
@@ -296,6 +297,11 @@ typedef struct KbTestClient {
     int enter_count;
     int keymap_count;
     char *keymap;
+    int key_count;
+    uint32_t last_key;
+    uint32_t last_key_state;
+    int mod_count;
+    uint32_t mods_depressed, mods_latched, mods_locked, mods_group;
 } KbTestClient;
 
 static int kbt_pump(KbTestClient *c, int rounds) {
@@ -404,11 +410,21 @@ static void kbt_kb_leave(void *data, struct wl_keyboard *kb, uint32_t serial,
 }
 static void kbt_kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t time,
                        uint32_t key, uint32_t state) {
-    (void)data; (void)kb; (void)serial; (void)time; (void)key; (void)state;
+    (void)kb; (void)serial; (void)time;
+    KbTestClient *c = data;
+    c->key_count++;
+    c->last_key = key;
+    c->last_key_state = state;
 }
 static void kbt_kb_modifiers(void *data, struct wl_keyboard *kb, uint32_t serial,
                              uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-    (void)data; (void)kb; (void)serial; (void)a; (void)b; (void)c; (void)d;
+    (void)kb; (void)serial;
+    KbTestClient *k = data;
+    k->mod_count++;
+    k->mods_depressed = a;
+    k->mods_latched = b;
+    k->mods_locked = c;
+    k->mods_group = d;
 }
 static void kbt_kb_repeat(void *data, struct wl_keyboard *kb, int32_t rate, int32_t delay) {
     (void)data; (void)kb; (void)rate; (void)delay;
@@ -549,6 +565,334 @@ int32_t wmwl_test_keyboard_layout(uint64_t handle) {
 fail:
     kbt_close(&c);
     return 0;
+}
+
+/* --- per-device virtual keyboard keymaps -------------------------------- */
+
+typedef struct VkClient {
+    WmwlHost *host;
+    struct wl_display *display;
+    struct wl_registry *registry;
+    struct wl_seat *seat;
+    struct zwp_virtual_keyboard_manager_v1 *manager;
+    struct zwp_virtual_keyboard_v1 *vkbd;
+} VkClient;
+
+static void vkc_registry_global(void *data, struct wl_registry *reg, uint32_t name,
+                                const char *iface, uint32_t version) {
+    VkClient *v = data;
+    if (strcmp(iface, wl_seat_interface.name) == 0) {
+        uint32_t ver = version < 7u ? version : 7u;
+        v->seat = wl_registry_bind(reg, name, &wl_seat_interface, ver);
+    } else if (strcmp(iface, zwp_virtual_keyboard_manager_v1_interface.name) == 0) {
+        v->manager = wl_registry_bind(
+            reg, name, &zwp_virtual_keyboard_manager_v1_interface, 1u);
+    }
+}
+static void vkc_registry_remove(void *data, struct wl_registry *reg, uint32_t name) {
+    (void)data; (void)reg; (void)name;
+}
+static const struct wl_registry_listener vkc_registry_listener = {
+    .global = vkc_registry_global,
+    .global_remove = vkc_registry_remove,
+};
+
+static int vkc_pump(VkClient *v, int rounds) {
+    for (int i = 0; i < rounds; i++) {
+        if (v->display != NULL) wl_display_flush(v->display);
+        host_pump_events(v->host);
+        if (v->display == NULL) continue;
+        if (wl_display_dispatch_pending(v->display) < 0) return 0;
+        if (wl_display_prepare_read(v->display) == 0) {
+            struct pollfd p = { wl_display_get_fd(v->display), POLLIN, 0 };
+            if (poll(&p, 1, 0) > 0) {
+                wl_display_read_events(v->display);
+                if (wl_display_dispatch_pending(v->display) < 0) return 0;
+            } else {
+                wl_display_cancel_read(v->display);
+            }
+        }
+    }
+    return 1;
+}
+
+static int vkc_open(VkClient *v, WmwlHost *h) {
+    memset(v, 0, sizeof *v);
+    v->host = h;
+    v->display = wl_display_connect(h->socket);
+    if (v->display == NULL) return 0;
+    v->registry = wl_display_get_registry(v->display);
+    wl_registry_add_listener(v->registry, &vkc_registry_listener, v);
+    if (!vkc_pump(v, 6)) return 0;
+    return v->seat != NULL && v->manager != NULL;
+}
+
+static int vkc_create(VkClient *v) {
+    if (v->manager == NULL || v->seat == NULL) return 0;
+    v->vkbd = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(
+        v->manager, v->seat);
+    return v->vkbd != NULL;
+}
+
+static int vkc_sync(VkClient *v, KbTestClient *focused) {
+    if (!vkc_pump(v, 2)) return 0;
+    return kbt_pump(focused, 6);
+}
+
+static int vkc_send_layout(VkClient *v, const char *layout) {
+    if (v->vkbd == NULL) return 0;
+    struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (ctx == NULL) return 0;
+    struct xkb_rule_names names = {
+        .rules = "evdev", .model = "pc105", .layout = layout,
+        .variant = "", .options = "",
+    };
+    struct xkb_keymap *km = xkb_keymap_new_from_names(
+        ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    if (km == NULL) { xkb_context_unref(ctx); return 0; }
+    char *text = xkb_keymap_get_as_string(km, XKB_KEYMAP_FORMAT_TEXT_V1);
+    if (text == NULL) {
+        xkb_keymap_unref(km);
+        xkb_context_unref(ctx);
+        return 0;
+    }
+    size_t size = strlen(text) + 1u;
+    int fd = memfd_create("instantwm-vkbd-keymap", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, (off_t)size) != 0) {
+        if (fd >= 0) close(fd);
+        free(text);
+        xkb_keymap_unref(km);
+        xkb_context_unref(ctx);
+        return 0;
+    }
+    uint8_t *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        close(fd);
+        free(text);
+        xkb_keymap_unref(km);
+        xkb_context_unref(ctx);
+        return 0;
+    }
+    memcpy(map, text, size);
+    munmap(map, size);
+    zwp_virtual_keyboard_v1_keymap(
+        v->vkbd, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, (uint32_t)size);
+    close(fd);
+    free(text);
+    xkb_keymap_unref(km);
+    xkb_context_unref(ctx);
+    return 1;
+}
+
+static void vkc_destroy_vkbd(VkClient *v) {
+    if (v->vkbd != NULL) {
+        zwp_virtual_keyboard_v1_destroy(v->vkbd);
+        v->vkbd = NULL;
+    }
+}
+
+static void vkc_disconnect_without_destroy(VkClient *v) {
+    if (v->display != NULL) {
+        wl_display_disconnect(v->display);
+        v->display = NULL;
+    }
+    v->vkbd = NULL;
+    v->manager = NULL;
+    v->seat = NULL;
+    v->registry = NULL;
+}
+
+static void vkc_close(VkClient *v) {
+    if (v->vkbd != NULL) {
+        zwp_virtual_keyboard_v1_destroy(v->vkbd);
+        v->vkbd = NULL;
+    }
+    if (v->manager != NULL) {
+        zwp_virtual_keyboard_manager_v1_destroy(v->manager);
+        v->manager = NULL;
+    }
+    if (v->seat != NULL) {
+        wl_seat_release(v->seat);
+        v->seat = NULL;
+    }
+    if (v->registry != NULL) {
+        wl_registry_destroy(v->registry);
+        v->registry = NULL;
+    }
+    if (v->display != NULL) {
+        wl_display_flush(v->display);
+        wl_display_disconnect(v->display);
+        v->display = NULL;
+    }
+}
+
+static void drain_host_events(WmwlHost *h) {
+    WmwlEvent ev;
+    while (pop_event(h, &ev)) {}
+}
+
+static int kbt_open_focused(KbTestClient *c, WmwlHost *h, uint64_t handle) {
+    memset(c, 0, sizeof *c);
+    c->host = h;
+    c->handle = handle;
+    c->display = wl_display_connect(h->socket);
+    if (c->display == NULL) return 0;
+    c->registry = wl_display_get_registry(c->display);
+    wl_registry_add_listener(c->registry, &kbt_registry_listener, c);
+    if (!kbt_pump(c, 6)) return 0;
+    return kbt_map(c);
+}
+
+int32_t wmwl_test_input_host_virtual_keymap(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    KbTestClient c;
+    memset(&c, 0, sizeof c);
+    KbTestClient c2;
+    memset(&c2, 0, sizeof c2);
+    VkClient va;
+    memset(&va, 0, sizeof va);
+    VkClient vb;
+    memset(&vb, 0, sizeof vb);
+    int32_t rc = 0;
+    int stage = 0;
+
+    if (kbt_apply(handle, "us", "", "", "") != 1) goto out;
+    if (!kbt_open_focused(&c, h, handle)) goto out;
+    if (c.keymap_count < 1 || c.keymap == NULL || c.enter_count < 1) goto out;
+    if ((xkb_keysym_t)wmwl_test_keyboard_raw_keysym(handle, 21u) != XKB_KEY_y) goto out;
+    if (!kbt_keymap_resolves(c.keymap, 29u, XKB_KEY_y)) goto out;
+
+    /* Virtual keyboard keymap selects its own map; explicit destroy restores
+     * the physical keymap, WM lookup and client key delivery. */
+    stage = 1;
+    if (!vkc_open(&va, h) || !vkc_create(&va)) goto out;
+    int before = c.keymap_count;
+    if (!vkc_send_layout(&va, "de")) goto out;
+    if (!vkc_sync(&va, &c)) goto out;
+    if ((xkb_keysym_t)wmwl_test_keyboard_raw_keysym(handle, 21u) != XKB_KEY_z) goto out;
+    if (c.keymap_count <= before || !kbt_keymap_resolves(c.keymap, 29u, XKB_KEY_z)) goto out;
+    if (h->active_keyboard_device == 0u || h->physical_xkb_keymap == NULL) goto out;
+
+    int keys_before = c.key_count;
+    zwp_virtual_keyboard_v1_key(va.vkbd, 0u, 21u, WL_KEYBOARD_KEY_STATE_PRESSED);
+    zwp_virtual_keyboard_v1_key(va.vkbd, 0u, 21u, WL_KEYBOARD_KEY_STATE_RELEASED);
+    if (!vkc_sync(&va, &c)) goto out;
+    if (c.key_count < keys_before + 2 || c.last_key != 21u ||
+        c.last_key_state != WL_KEYBOARD_KEY_STATE_RELEASED) goto out;
+    drain_host_events(h);
+
+    before = c.keymap_count;
+    vkc_destroy_vkbd(&va);
+    if (!vkc_sync(&va, &c)) goto out;
+    if (h->active_keyboard_device != 0u) goto out;
+    if ((xkb_keysym_t)wmwl_test_keyboard_raw_keysym(handle, 21u) != XKB_KEY_y) goto out;
+    if (c.keymap_count <= before || !kbt_keymap_resolves(c.keymap, 29u, XKB_KEY_y)) goto out;
+
+    keys_before = c.key_count;
+    if (wmwl_test_inject_key(handle, 21u, 1) != 1) goto out;
+    if (wmwl_test_inject_key(handle, 21u, 0) != 1) goto out;
+    if (!kbt_pump(&c, 6)) goto out;
+    if (c.key_count < keys_before + 2 || c.last_key != 21u) goto out;
+    drain_host_events(h);
+
+    /* Simultaneous virtual keyboards keep independent maps; physical input
+     * resumes physical modifiers, and destroying the active one restores it. */
+    stage = 2;
+    if (!vkc_create(&va)) goto out;
+    if (!vkc_open(&vb, h) || !vkc_create(&vb)) goto out;
+    wmwl_keyboard_physical_modifiers(h, 1u, 0u, 0u, 0u);
+    if (!kbt_pump(&c, 4)) goto out;
+    if (c.mod_count == 0 || c.mods_depressed != 1u) goto out;
+
+    if (!vkc_send_layout(&va, "de")) goto out;
+    if (!vkc_sync(&va, &c)) goto out;
+    if ((xkb_keysym_t)wmwl_test_keyboard_raw_keysym(handle, 21u) != XKB_KEY_z) goto out;
+    if (!kbt_keymap_resolves(c.keymap, 29u, XKB_KEY_z)) goto out;
+    if (c.mods_depressed != 0u) goto out;
+
+    before = c.keymap_count;
+    if (!vkc_send_layout(&vb, "fr")) goto out;
+    if (!vkc_sync(&vb, &c)) goto out;
+    if ((xkb_keysym_t)wmwl_test_keyboard_raw_keysym(handle, 30u) != XKB_KEY_q) goto out;
+    if (c.keymap_count <= before || !kbt_keymap_resolves(c.keymap, 38u, XKB_KEY_q)) goto out;
+    if (c.mods_depressed != 0u) goto out;
+
+    keys_before = c.key_count;
+    before = c.keymap_count;
+    zwp_virtual_keyboard_v1_key(va.vkbd, 0u, 21u, WL_KEYBOARD_KEY_STATE_PRESSED);
+    zwp_virtual_keyboard_v1_key(va.vkbd, 0u, 21u, WL_KEYBOARD_KEY_STATE_RELEASED);
+    if (!vkc_sync(&va, &c)) goto out;
+    if ((xkb_keysym_t)wmwl_test_keyboard_raw_keysym(handle, 21u) != XKB_KEY_z) goto out;
+    if (c.keymap_count <= before || !kbt_keymap_resolves(c.keymap, 29u, XKB_KEY_z)) goto out;
+    if (c.key_count < keys_before + 2 || c.last_key != 21u) goto out;
+    drain_host_events(h);
+
+    keys_before = c.key_count;
+    before = c.keymap_count;
+    zwp_virtual_keyboard_v1_key(vb.vkbd, 0u, 30u, WL_KEYBOARD_KEY_STATE_PRESSED);
+    zwp_virtual_keyboard_v1_key(vb.vkbd, 0u, 30u, WL_KEYBOARD_KEY_STATE_RELEASED);
+    if (!vkc_sync(&vb, &c)) goto out;
+    if ((xkb_keysym_t)wmwl_test_keyboard_raw_keysym(handle, 30u) != XKB_KEY_q) goto out;
+    if (c.keymap_count <= before || !kbt_keymap_resolves(c.keymap, 38u, XKB_KEY_q)) goto out;
+    if (c.key_count < keys_before + 2 || c.last_key != 30u) goto out;
+    drain_host_events(h);
+
+    int mods_before = c.mod_count;
+    zwp_virtual_keyboard_v1_modifiers(va.vkbd, 4u, 0u, 0u, 0u);
+    if (!vkc_sync(&va, &c)) goto out;
+    if (c.mod_count <= mods_before || c.mods_depressed != 4u) goto out;
+    if ((xkb_keysym_t)wmwl_test_keyboard_raw_keysym(handle, 21u) != XKB_KEY_z) goto out;
+
+    before = c.keymap_count;
+    mods_before = c.mod_count;
+    vkc_destroy_vkbd(&va);
+    if (!vkc_sync(&va, &c)) goto out;
+    if (h->active_keyboard_device != 0u) goto out;
+    if ((xkb_keysym_t)wmwl_test_keyboard_raw_keysym(handle, 21u) != XKB_KEY_y) goto out;
+    if (c.keymap_count <= before || !kbt_keymap_resolves(c.keymap, 29u, XKB_KEY_y)) goto out;
+    if (c.mod_count <= mods_before || c.mods_depressed != 1u) goto out;
+
+    /* Destroying the inactive virtual keyboard leaves physical state alone. */
+    before = c.keymap_count;
+    vkc_destroy_vkbd(&vb);
+    if (!vkc_sync(&vb, &c)) goto out;
+    if (h->active_keyboard_device != 0u) goto out;
+    if (c.keymap_count != before) goto out;
+    if ((xkb_keysym_t)wmwl_test_keyboard_raw_keysym(handle, 21u) != XKB_KEY_y) goto out;
+    wmwl_keyboard_physical_modifiers(h, 0u, 0u, 0u, 0u);
+    if (!kbt_pump(&c, 4)) goto out;
+    drain_host_events(h);
+
+    /* A new focused keyboard gets the active virtual map; focus changes and a
+     * virtual-keyboard client disconnect without destroy still restore physical. */
+    stage = 3;
+    if (!vkc_create(&va)) goto out;
+    if (!vkc_send_layout(&va, "de")) goto out;
+    if (!vkc_sync(&va, &c)) goto out;
+    if (!kbt_open_focused(&c2, h, handle)) goto out;
+    if (c2.keymap_count < 1 || !kbt_keymap_resolves(c2.keymap, 29u, XKB_KEY_z)) goto out;
+    kbt_close(&c2);
+    if (!wmwl_focus(handle, c.win)) goto out;
+    if (!kbt_pump(&c, 6)) goto out;
+    before = c.keymap_count;
+    vkc_disconnect_without_destroy(&va);
+    if (!kbt_pump(&c, 10)) goto out;
+    if (h->active_keyboard_device != 0u) goto out;
+    if ((xkb_keysym_t)wmwl_test_keyboard_raw_keysym(handle, 21u) != XKB_KEY_y) goto out;
+    if (c.keymap_count <= before || !kbt_keymap_resolves(c.keymap, 29u, XKB_KEY_y)) goto out;
+    rc = 1;
+out:
+    if (rc != 1) {
+        fprintf(stderr,
+                "instantwm[input-test]: virtual keymap failed at stage %d\n",
+                stage);
+    }
+    vkc_close(&vb);
+    vkc_close(&va);
+    kbt_close(&c2);
+    kbt_close(&c);
+    return rc;
 }
 
 /* --- claimed border-ring button routing -------------------------------- */

@@ -241,9 +241,6 @@ extern service InputExtLibc {
 extern service InputExtXkb {
     fn keymap_new_from_string(ctx: u64, text: u64, format: i32,
                               flags: i32) -> u64 = "xkb_keymap_new_from_string"
-    fn state_update_mask(state: u64, depressed: u32, latched: u32, locked: u32,
-                         depressed_layout: u32, latched_layout: u32,
-                         locked_layout: u32) -> i32 = "xkb_state_update_mask"
 }
 
 extern service InputExtCHost {
@@ -263,12 +260,19 @@ extern service InputExtCHost {
                                 dx_unaccel: f64, dy_unaccel: f64,
                                 time: u64) = "host_pointer_motion_full"
     fn host_pointer_button(host: u64, button: u32, pressed: i32) = "host_pointer_button"
-    fn host_key(host: u64, evdev: u32, pressed: i32) = "host_key"
     fn pointer_focus_update(host: u64, motion: i32) = "pointer_focus_update"
-    fn modifiers_send(host: u64) = "modifiers_send"
-    fn keymap_set(host: u64, keymap: u64) = "keymap_set"
-    fn send_keymap_to(host: u64, kbd: u64) = "send_keymap_to"
-    fn im_keyboard_grab_keymap(host: u64) = "im_keyboard_grab_keymap"
+    fn keyboard_virtual_create(host: u64) -> u64 = "wmwl_keyboard_virtual_create"
+    fn keyboard_virtual_destroy(host: u64, device: u64) =
+        "wmwl_keyboard_virtual_destroy"
+    fn keyboard_virtual_set_keymap(host: u64, device: u64, keymap: u64) =
+        "wmwl_keyboard_virtual_set_keymap"
+    fn keyboard_virtual_select(host: u64, device: u64) =
+        "wmwl_keyboard_virtual_select"
+    fn keyboard_virtual_modifiers(host: u64, device: u64, depressed: u32,
+                                  latched: u32, locked: u32, group: u32) =
+        "wmwl_keyboard_virtual_modifiers"
+    fn host_key_active(host: u64, evdev: u32, pressed: i32) =
+        "wmwl_hostwin_key_active"
     fn x11_mods_of(state: u64) -> u16 = "x11_mods_of"
     fn push_event_activation(host: u64, move ev: WmwlEvent) = "wmwl_push_event_activation"
 }
@@ -304,6 +308,8 @@ extern service InputExtSymbols {
     fn vkbd_key() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32)>
     @c_symbol("wmwl_ie_vkbd_modifiers")
     fn vkbd_modifiers() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32, u32)>
+    @c_symbol("wmwl_ie_vkbd_destroyed")
+    fn vkbd_destroyed() -> std.ffi.CFn<fn(WireResource)>
     @c_symbol("wmwl_ie_vptr_create")
     fn vptr_create() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u32)>
     @c_symbol("wmwl_ie_vptr_create_output")
@@ -1797,13 +1803,14 @@ fn input_ext_state_empty() -> InputExtState {
 // --- virtual keyboard ------------------------------------------------------
 
 fn vkbd_keymap_impl(
-    _client: WireClient, _resource: WireResource, format: u32, fd: i32, size: u32,
+    _client: WireClient, resource: WireResource, format: u32, fd: i32, size: u32,
 ) needs {
     WlServerDirect, WlPosix, HostFieldAccessors, InputExtLibc, InputExtXkb,
     InputExtCHost, BloodGlobals, std.Unsafe,
 } {
     let h = input_ext_host()
-    if h == 0u64 || !virtual_keyboard_keymap_valid(format, size) {
+    let dev = WlServerDirect.resource_get_user_data(resource)
+    if h == 0u64 || dev == 0u64 || !virtual_keyboard_keymap_valid(format, size) {
         let _ = WlPosix.close(fd)
         return
     }
@@ -1819,20 +1826,7 @@ fn vkbd_keymap_impl(
     )
     let _ = InputExtLibc.munmap(map, size.to_u64())
     if km == 0u64 { return }
-    InputExtCHost.keymap_set(h, km)
-    let head = hostfield_addr_WmwlHost_keyboard_resources(h)
-    let link = input_list_read(head, 1u64)
-    while link != 0u64 && link != head {
-        let next = input_list_read(link, 1u64)
-        let kbd = std.ffi.MutPtr.from_raw<WmwlKbdMirror>(
-            link - hostfield_offset_WmwlKbd_link(),
-        ).read()
-        if kbd.resource != 0u64 {
-            InputExtCHost.send_keymap_to(h, kbd.resource)
-        }
-        link = next
-    }
-    InputExtCHost.im_keyboard_grab_keymap(h)
+    InputExtCHost.keyboard_virtual_set_keymap(h, dev, km)
 }
 
 @c_fn("wmwl_ie_vkbd_keymap")
@@ -1848,45 +1842,42 @@ pub fn vkbd_keymap_host(
 }
 
 fn vkbd_key_impl(
-    _client: WireClient, _resource: WireResource, _time: u32, key: u32,
+    _client: WireClient, resource: WireResource, _time: u32, key: u32,
     state: u32,
 ) needs {
-    InputExtCHost, BloodGlobals, std.Unsafe,
+    WlServerDirect, InputExtCHost, BloodGlobals, std.Unsafe,
 } {
     let h = input_ext_host()
-    if h == 0u64 { return }
+    let dev = WlServerDirect.resource_get_user_data(resource)
+    if h == 0u64 || dev == 0u64 { return }
     let pressed = if input_key_pressed(state) { 1i32 } else { 0i32 }
-    InputExtCHost.host_key(h, key, pressed)
+    InputExtCHost.keyboard_virtual_select(h, dev)
+    InputExtCHost.host_key_active(h, key, pressed)
 }
 
 @c_fn("wmwl_ie_vkbd_key")
 pub fn vkbd_key_host(
     client: WireClient, resource: WireResource, time: u32, key: u32, state: u32,
 ) {
-    provide { InputExtCHost, BloodGlobals, std.Unsafe } {
+    provide {
+        WlServerDirect, InputExtCHost, BloodGlobals, std.Unsafe,
+    } {
         vkbd_key_impl(client, resource, time, key, state)
     }
 }
 
 fn vkbd_modifiers_impl(
-    _client: WireClient, _resource: WireResource, depressed: u32,
+    _client: WireClient, resource: WireResource, depressed: u32,
     latched: u32, locked: u32, group: u32,
 ) needs {
-    HostFieldAccessors, InputExtXkb, InputExtCHost, BloodGlobals, std.Unsafe,
+    WlServerDirect, InputExtCHost, BloodGlobals, std.Unsafe,
 } {
     let h = input_ext_host()
-    if h == 0u64 { return }
-    hostfield_set_WmwlHost_mods_depressed(h, depressed.to_u64())
-    hostfield_set_WmwlHost_mods_latched(h, latched.to_u64())
-    hostfield_set_WmwlHost_mods_locked(h, locked.to_u64())
-    hostfield_set_WmwlHost_mods_group(h, group.to_u64())
-    let state = hostfield_get_WmwlHost_xkb_state(h)
-    if state != 0u64 {
-        let _ = InputExtXkb.state_update_mask(
-            state, depressed, latched, locked, 0u32, 0u32, group,
-        )
-    }
-    InputExtCHost.modifiers_send(h)
+    let dev = WlServerDirect.resource_get_user_data(resource)
+    if h == 0u64 || dev == 0u64 { return }
+    InputExtCHost.keyboard_virtual_modifiers(
+        h, dev, depressed, latched, locked, group,
+    )
 }
 
 @c_fn("wmwl_ie_vkbd_modifiers")
@@ -1895,30 +1886,63 @@ pub fn vkbd_modifiers_host(
     latched: u32, locked: u32, group: u32,
 ) {
     provide {
-        HostFieldAccessors, InputExtXkb, InputExtCHost, BloodGlobals,
-        std.Unsafe,
+        WlServerDirect, InputExtCHost, BloodGlobals, std.Unsafe,
     } {
         vkbd_modifiers_impl(client, resource, depressed, latched, locked, group)
     }
 }
 
+fn vkbd_resource_destroyed(resource: WireResource) needs {
+    WlServerDirect, InputExtCHost, BloodGlobals, std.Unsafe,
+} {
+    let dev = WlServerDirect.resource_get_user_data(resource)
+    if dev == 0u64 { return }
+    let h = input_ext_host()
+    if h != 0u64 {
+        InputExtCHost.keyboard_virtual_destroy(h, dev)
+    }
+}
+
+@c_fn("wmwl_ie_vkbd_destroyed")
+pub fn vkbd_destroyed_host(resource: WireResource) {
+    provide {
+        WlServerDirect, InputExtCHost, BloodGlobals, std.Unsafe,
+    } {
+        vkbd_resource_destroyed(resource)
+    }
+}
+
 fn vkbd_create_impl(
     client: WireClient, _manager: WireResource, _seat_raw: u64, id: u32,
-) needs { WlServerDirect, BloodGlobals, std.Unsafe } {
+) needs {
+    WlServerDirect, InputExtCHost, InputExtSymbols, BloodGlobals, std.Unsafe,
+} {
     let state_raw = input_ext_state_raw()
     if state_raw == 0u64 {
         WlServerDirect.client_post_no_memory(client)
         return
     }
     let state = input_ext_state_at(state_raw)
+    let h = state.host
+    if h == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let dev = InputExtCHost.keyboard_virtual_create(h)
+    if dev == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
     let iface = WlServerDirect.zwp_virtual_keyboard_v1_interface().raw()
     let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
     if r_raw == 0u64 {
+        InputExtCHost.keyboard_virtual_destroy(h, dev)
         WlServerDirect.client_post_no_memory(client)
         return
     }
     WlServerDirect.resource_set_implementation(
-        wire_resource_of(r_raw), state.vkbd_impl, 0u64, 0u64,
+        wire_resource_of(r_raw), state.vkbd_impl, dev,
+        InputExtSymbols.vkbd_destroyed().raw(),
     )
 }
 
@@ -1926,7 +1950,10 @@ fn vkbd_create_impl(
 pub fn vkbd_create_host(
     client: WireClient, manager: WireResource, seat_raw: u64, id: u32,
 ) {
-    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+    provide {
+        WlServerDirect, InputExtCHost, InputExtSymbols, BloodGlobals,
+        std.Unsafe,
+    } {
         vkbd_create_impl(client, manager, seat_raw, id)
     }
 }

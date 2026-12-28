@@ -22,8 +22,9 @@ namespace instantwm
 // State and lifetime rules:
 // - BLOOD_SLOT_INPUT holds one C-heap InputHostState pointer (WlHeap.calloc,
 //   zeroed). It owns the four C-allocated @repr(C) dispatch tables
-//   (keyboard/pointer/touch/seat) and the optional Blood modifier-mask hook
-//   pointer. input_host_teardown frees leftover resource records, the
+//   (keyboard/pointer/touch/seat), the optional Blood modifier-mask hook
+//   pointer and the linked list of virtual-keyboard device records.
+//   input_host_teardown frees leftover resource records, device records, the
 //   dispatch tables and the state, then clears the slot after
 //   wl_display_destroy has run.
 // - Per-resource records are individually C-allocated through WlHeap at their
@@ -143,6 +144,22 @@ pub struct InputHostPendingKeyMirror {
     pub serial: u64,
 }
 
+// Virtual keyboard device record (56 bytes): owns its keymap, xkb state,
+// keymap text and per-device modifier mask independently of the physical
+// keyboard and of other virtual keyboards.
+@repr(C) @derive(std.Copy)
+pub struct InputHostKeyboardDevice {
+    pub next: u64,
+    pub keymap: u64,
+    pub state: u64,
+    pub keymap_str: u64,
+    pub keymap_size: u64,
+    pub mods_depressed: u32,
+    pub mods_latched: u32,
+    pub mods_locked: u32,
+    pub mods_group: u32,
+}
+
 // Static interface implementation tables allocated through WlHeap.
 @repr(C) @derive(std.Copy)
 pub struct InputHostKeyboardImpl {
@@ -177,6 +194,7 @@ pub struct InputHostState {
     pub pointer_impl: u64,
     pub touch_impl: u64,
     pub seat_impl: u64,
+    pub devices: u64,
     pub ready: u32,
     pub pad: u32,
 }
@@ -244,6 +262,11 @@ extern service InputHostXkb {
     fn keymap_unref(keymap: u64) = "xkb_keymap_unref"
     fn state_new(keymap: u64) -> u64 = "xkb_state_new"
     fn state_unref(state: u64) = "xkb_state_unref"
+    fn state_update_mask(state: u64, depressed: u32, latched: u32, locked: u32,
+                         depressed_layout: u32, latched_layout: u32,
+                         locked_layout: u32) -> i32 = "xkb_state_update_mask"
+    fn state_serialize_mods(state: u64, components: i32) -> u32 = "xkb_state_serialize_mods"
+    fn state_serialize_layout(state: u64, components: i32) -> u32 = "xkb_state_serialize_layout"
     fn state_mod_name_is_active(state: u64, name: std.ffi.CStr,
                                 component: i32) -> i32 = "xkb_state_mod_name_is_active"
     fn state_key_get_layout(state: u64, key: u32) -> u32 = "xkb_state_key_get_layout"
@@ -354,6 +377,11 @@ fn input_host_state_ensure() -> u64 needs {
     } else {
         0u64
     }
+    let saved_devices = if existing != 0u64 {
+        input_host_state_load(existing).devices
+    } else {
+        0u64
+    }
     if existing != 0u64 {
         let old = input_host_state_load(existing)
         wl_free_raw(old.keyboard_impl)
@@ -369,6 +397,7 @@ fn input_host_state_ensure() -> u64 needs {
         pointer_impl: pointer_raw,
         touch_impl: touch_raw,
         seat_impl: seat_raw,
+        devices: saved_devices,
         ready: 1u32,
         pad: 0u32,
     })
@@ -533,48 +562,490 @@ pub fn input_host_x11_mods_of(state: u64) -> u16 {
     }
 }
 
-fn input_keymap_refresh_string(h: u64) needs {
-    WlHeap, HostFieldAccessors, InputHostXkb, std.Unsafe,
+fn input_keymap_string_for(km: u64) -> (u64, u64) needs {
+    InputHostXkb, std.Unsafe,
 } {
-    let old = hostfield_get_WmwlHost_keymap_str(h)
-    wl_free_raw(old)
-    hostfield_set_WmwlHost_keymap_str(h, 0u64)
-    hostfield_set_WmwlHost_keymap_size(h, 0u64)
-    let km = hostfield_get_WmwlHost_xkb_keymap(h)
-    if km == 0u64 { return }
+    if km == 0u64 { return (0u64, 0u64) }
     let s = InputHostXkb.keymap_get_as_string(km, IH_XKB_KEYMAP_FORMAT_TEXT_V1)
-    if s == 0u64 { return }
+    if s == 0u64 { return (0u64, 0u64) }
     let n: u64 = 0u64
     let p = std.ffi.MutPtr.from_raw<u8>(s)
     while p.read_at(n) != 0u8 {
         n += 1u64
     }
-    hostfield_set_WmwlHost_keymap_str(h, s)
-    hostfield_set_WmwlHost_keymap_size(h, n + 1u64)
+    (s, n + 1u64)
 }
 
-fn input_keymap_set_impl(h: u64, km: u64) needs {
+fn input_host_devices_head() -> u64 needs { BloodGlobals, std.Unsafe } {
+    let raw = input_host_state_raw()
+    if raw == 0u64 { return 0u64 }
+    input_host_state_load(raw).devices
+}
+
+fn input_host_devices_head_set(head: u64) needs { BloodGlobals, std.Unsafe } {
+    let raw = input_host_state_raw()
+    if raw == 0u64 { return }
+    let state = input_host_state_load(raw)
+    state.devices = head
+    input_host_state_store(raw, state)
+}
+
+fn input_keyboard_device_at(raw: u64) -> InputHostKeyboardDevice needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<InputHostKeyboardDevice>(raw).read()
+}
+
+fn input_keyboard_device_put(raw: u64, dev: InputHostKeyboardDevice) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<InputHostKeyboardDevice>(raw).write(dev)
+}
+
+fn input_keyboard_device_find(dev: u64) -> u64 needs { BloodGlobals, std.Unsafe } {
+    if dev == 0u64 { return 0u64 }
+    let cur = input_host_devices_head()
+    while cur != 0u64 {
+        if cur == dev { return cur }
+        let rec = input_keyboard_device_at(cur)
+        cur = rec.next
+    }
+    0u64
+}
+
+fn input_keyboard_device_unlink(dev: u64) needs { BloodGlobals, std.Unsafe } {
+    let head = input_host_devices_head()
+    let cur = head
+    let prev: u64 = 0u64
+    while cur != 0u64 {
+        let rec = input_keyboard_device_at(cur)
+        let next = rec.next
+        if cur == dev {
+            if prev == 0u64 {
+                input_host_devices_head_set(next)
+            } else {
+                let p = input_keyboard_device_at(prev)
+                p.next = next
+                input_keyboard_device_put(prev, p)
+            }
+            return
+        }
+        prev = cur
+        cur = next
+    }
+}
+
+fn input_keyboard_sync_view_physical(h: u64) needs { HostFieldAccessors } {
+    hostfield_set_WmwlHost_xkb_keymap(
+        h, hostfield_get_WmwlHost_physical_xkb_keymap(h),
+    )
+    hostfield_set_WmwlHost_xkb_state(
+        h, hostfield_get_WmwlHost_physical_xkb_state(h),
+    )
+    hostfield_set_WmwlHost_keymap_str(
+        h, hostfield_get_WmwlHost_physical_keymap_str(h),
+    )
+    hostfield_set_WmwlHost_keymap_size(
+        h, hostfield_get_WmwlHost_physical_keymap_size(h),
+    )
+    hostfield_set_WmwlHost_mods_depressed(
+        h, hostfield_get_WmwlHost_physical_mods_depressed(h),
+    )
+    hostfield_set_WmwlHost_mods_latched(
+        h, hostfield_get_WmwlHost_physical_mods_latched(h),
+    )
+    hostfield_set_WmwlHost_mods_locked(
+        h, hostfield_get_WmwlHost_physical_mods_locked(h),
+    )
+    hostfield_set_WmwlHost_mods_group(
+        h, hostfield_get_WmwlHost_physical_mods_group(h),
+    )
+}
+
+fn input_keyboard_sync_view_device(h: u64, dev: u64) needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    let rec = input_keyboard_device_at(dev)
+    hostfield_set_WmwlHost_xkb_keymap(h, rec.keymap)
+    hostfield_set_WmwlHost_xkb_state(h, rec.state)
+    hostfield_set_WmwlHost_keymap_str(h, rec.keymap_str)
+    hostfield_set_WmwlHost_keymap_size(h, rec.keymap_size)
+    hostfield_set_WmwlHost_mods_depressed(h, rec.mods_depressed.to_u64())
+    hostfield_set_WmwlHost_mods_latched(h, rec.mods_latched.to_u64())
+    hostfield_set_WmwlHost_mods_locked(h, rec.mods_locked.to_u64())
+    hostfield_set_WmwlHost_mods_group(h, rec.mods_group.to_u64())
+}
+
+fn input_keyboard_send_keymap_all(h: u64) needs {
+    WlHeap, HostFieldAccessors, WlServerDirect, InputHostCHost,
+    InputHostLibc, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let head = hostfield_addr_WmwlHost_keyboard_resources(h)
+    let link_off = hostfield_addr_WmwlKbd_link(0u64)
+    let link = ih_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = ih_list_read(link, 1u64)
+        let k = link - link_off
+        let res = hostfield_get_WmwlKbd_resource(k)
+        if res != 0u64 {
+            input_send_keymap_to_impl(h, res)
+        }
+        link = next
+    }
+    InputHostCHost.im_keyboard_grab_keymap(h)
+}
+
+fn input_keyboard_physical_set_keymap_impl(
+    h: u64, km: u64, reset_mods: bool,
+) -> bool needs {
     WlHeap, HostFieldAccessors, InputHostXkb, std.Unsafe,
 } {
-    if km == 0u64 { return }
+    if h == 0u64 {
+        if km != 0u64 { InputHostXkb.keymap_unref(km) }
+        return false
+    }
+    if km == 0u64 { return false }
     let st = InputHostXkb.state_new(km)
     if st == 0u64 {
         InputHostXkb.keymap_unref(km)
+        return false
+    }
+    let (str_ptr, str_size) = input_keymap_string_for(km)
+    let old_state = hostfield_get_WmwlHost_physical_xkb_state(h)
+    let old_keymap = hostfield_get_WmwlHost_physical_xkb_keymap(h)
+    let old_str = hostfield_get_WmwlHost_physical_keymap_str(h)
+    let pd = if reset_mods { 0u32 } else {
+        hostfield_get_WmwlHost_physical_mods_depressed(h).to_u32()
+    }
+    let pl = if reset_mods { 0u32 } else {
+        hostfield_get_WmwlHost_physical_mods_latched(h).to_u32()
+    }
+    let plo = if reset_mods { 0u32 } else {
+        hostfield_get_WmwlHost_physical_mods_locked(h).to_u32()
+    }
+    let pg = if reset_mods { 0u32 } else {
+        hostfield_get_WmwlHost_physical_mods_group(h).to_u32()
+    }
+    if pd != 0u32 || pl != 0u32 || plo != 0u32 || pg != 0u32 {
+        let _ = InputHostXkb.state_update_mask(st, pd, pl, plo, 0u32, 0u32, pg)
+    }
+    hostfield_set_WmwlHost_physical_xkb_keymap(h, km)
+    hostfield_set_WmwlHost_physical_xkb_state(h, st)
+    hostfield_set_WmwlHost_physical_keymap_str(h, str_ptr)
+    hostfield_set_WmwlHost_physical_keymap_size(h, str_size)
+    hostfield_set_WmwlHost_physical_mods_depressed(h, pd.to_u64())
+    hostfield_set_WmwlHost_physical_mods_latched(h, pl.to_u64())
+    hostfield_set_WmwlHost_physical_mods_locked(h, plo.to_u64())
+    hostfield_set_WmwlHost_physical_mods_group(h, pg.to_u64())
+    if hostfield_get_WmwlHost_active_keyboard_device(h) == 0u64 {
+        input_keyboard_sync_view_physical(h)
+    }
+    if old_state != 0u64 { InputHostXkb.state_unref(old_state) }
+    if old_keymap != 0u64 { InputHostXkb.keymap_unref(old_keymap) }
+    wl_free_raw(old_str)
+    true
+}
+
+fn input_keyboard_switch_to_physical(h: u64) -> bool needs {
+    HostFieldAccessors,
+} {
+    if h == 0u64 { return false }
+    let active = hostfield_get_WmwlHost_active_keyboard_device(h)
+    if active == 0u64 { return false }
+    hostfield_set_WmwlHost_active_keyboard_device(h, 0u64)
+    input_keyboard_sync_view_physical(h)
+    true
+}
+
+fn input_keyboard_physical_select_impl(h: u64) needs {
+    WlHeap, HostFieldAccessors, WlServerDirect, InputHostCHost,
+    InputHostLibc, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    if input_keyboard_switch_to_physical(h) {
+        input_keyboard_send_keymap_all(h)
+        input_modifiers_send_impl(h)
+    }
+}
+
+fn input_keyboard_physical_modifiers_impl(
+    h: u64, depressed: u32, latched: u32, locked: u32, group: u32,
+) needs {
+    WlHeap, HostFieldAccessors, WlServerDirect, InputHostXkb,
+    InputHostCHost, InputHostLibc, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    if input_keyboard_switch_to_physical(h) {
+        input_keyboard_send_keymap_all(h)
+    }
+    let st = hostfield_get_WmwlHost_physical_xkb_state(h)
+    if st != 0u64 {
+        let _ = InputHostXkb.state_update_mask(
+            st, depressed, latched, locked, 0u32, 0u32, group,
+        )
+    }
+    hostfield_set_WmwlHost_physical_mods_depressed(h, depressed.to_u64())
+    hostfield_set_WmwlHost_physical_mods_latched(h, latched.to_u64())
+    hostfield_set_WmwlHost_physical_mods_locked(h, locked.to_u64())
+    hostfield_set_WmwlHost_physical_mods_group(h, group.to_u64())
+    hostfield_set_WmwlHost_mods_depressed(h, depressed.to_u64())
+    hostfield_set_WmwlHost_mods_latched(h, latched.to_u64())
+    hostfield_set_WmwlHost_mods_locked(h, locked.to_u64())
+    hostfield_set_WmwlHost_mods_group(h, group.to_u64())
+    input_modifiers_send_impl(h)
+}
+
+@c_fn("wmwl_keyboard_physical_select")
+pub fn input_host_keyboard_physical_select(h: u64) {
+    provide {
+        WlHeap, HostFieldAccessors, WlServerDirect, InputHostCHost,
+        InputHostLibc, std.Unsafe,
+    } {
+        input_keyboard_physical_select_impl(h)
+    }
+}
+
+@c_fn("wmwl_keyboard_physical_modifiers")
+pub fn input_host_keyboard_physical_modifiers(
+    h: u64, depressed: u32, latched: u32, locked: u32, group: u32,
+) {
+    provide {
+        WlHeap, HostFieldAccessors, WlServerDirect, InputHostXkb,
+        InputHostCHost, InputHostLibc, std.Unsafe,
+    } {
+        input_keyboard_physical_modifiers_impl(
+            h, depressed, latched, locked, group,
+        )
+    }
+}
+
+fn input_keyboard_sync_active_mods_impl(h: u64) needs {
+    HostFieldAccessors, BloodGlobals, InputHostXkb, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let active = hostfield_get_WmwlHost_active_keyboard_device(h)
+    if active == 0u64 {
+        let st = hostfield_get_WmwlHost_physical_xkb_state(h)
+        if st == 0u64 { return }
+        let d = InputHostXkb.state_serialize_mods(st, 1i32)
+        let l = InputHostXkb.state_serialize_mods(st, 2i32)
+        let lo = InputHostXkb.state_serialize_mods(st, 4i32)
+        let g = InputHostXkb.state_serialize_layout(st, 128i32)
+        hostfield_set_WmwlHost_physical_mods_depressed(h, d.to_u64())
+        hostfield_set_WmwlHost_physical_mods_latched(h, l.to_u64())
+        hostfield_set_WmwlHost_physical_mods_locked(h, lo.to_u64())
+        hostfield_set_WmwlHost_physical_mods_group(h, g.to_u64())
+        hostfield_set_WmwlHost_mods_depressed(h, d.to_u64())
+        hostfield_set_WmwlHost_mods_latched(h, l.to_u64())
+        hostfield_set_WmwlHost_mods_locked(h, lo.to_u64())
+        hostfield_set_WmwlHost_mods_group(h, g.to_u64())
         return
     }
-    let old_state = hostfield_get_WmwlHost_xkb_state(h)
-    if old_state != 0u64 { InputHostXkb.state_unref(old_state) }
-    let old_keymap = hostfield_get_WmwlHost_xkb_keymap(h)
-    if old_keymap != 0u64 { InputHostXkb.keymap_unref(old_keymap) }
-    hostfield_set_WmwlHost_xkb_keymap(h, km)
-    hostfield_set_WmwlHost_xkb_state(h, st)
-    input_keymap_refresh_string(h)
+    let dev_raw = input_keyboard_device_find(active)
+    if dev_raw == 0u64 { return }
+    let rec = input_keyboard_device_at(dev_raw)
+    if rec.state == 0u64 { return }
+    let d = InputHostXkb.state_serialize_mods(rec.state, 1i32)
+    let l = InputHostXkb.state_serialize_mods(rec.state, 2i32)
+    let lo = InputHostXkb.state_serialize_mods(rec.state, 4i32)
+    let g = InputHostXkb.state_serialize_layout(rec.state, 128i32)
+    rec.mods_depressed = d
+    rec.mods_latched = l
+    rec.mods_locked = lo
+    rec.mods_group = g
+    input_keyboard_device_put(dev_raw, rec)
+    hostfield_set_WmwlHost_mods_depressed(h, d.to_u64())
+    hostfield_set_WmwlHost_mods_latched(h, l.to_u64())
+    hostfield_set_WmwlHost_mods_locked(h, lo.to_u64())
+    hostfield_set_WmwlHost_mods_group(h, g.to_u64())
+}
+
+@c_fn("wmwl_keyboard_sync_active_mods")
+pub fn input_host_keyboard_sync_active_mods(h: u64) {
+    provide {
+        HostFieldAccessors, BloodGlobals, InputHostXkb, std.Unsafe,
+    } {
+        input_keyboard_sync_active_mods_impl(h)
+    }
+}
+
+@c_fn("wmwl_keyboard_virtual_create")
+pub fn input_host_keyboard_virtual_create(h: u64) -> u64 {
+    provide {
+        WlHeap, WlServerDirect, BloodGlobals, HostFieldAccessors,
+        InputHostSymbols, std.Unsafe,
+    } {
+        if h == 0u64 { return 0u64 }
+        if input_host_state_raw() == 0u64 {
+            if input_host_state_ensure() == 0u64 { return 0u64 }
+        }
+        let raw = input_host_alloc(
+            std.mem.size_of<InputHostKeyboardDevice>(),
+        )
+        if raw == 0u64 { return 0u64 }
+        let head = input_host_devices_head()
+        input_keyboard_device_put(raw, InputHostKeyboardDevice {
+            next: head,
+            keymap: 0u64,
+            state: 0u64,
+            keymap_str: 0u64,
+            keymap_size: 0u64,
+            mods_depressed: 0u32,
+            mods_latched: 0u32,
+            mods_locked: 0u32,
+            mods_group: 0u32,
+        })
+        input_host_devices_head_set(raw)
+        raw
+    }
+}
+
+@c_fn("wmwl_keyboard_virtual_destroy")
+pub fn input_host_keyboard_virtual_destroy(h: u64, dev: u64) {
+    provide {
+        WlHeap, WlServerDirect, BloodGlobals, HostFieldAccessors,
+        InputHostXkb, InputHostCHost, InputHostLibc, std.Unsafe,
+    } {
+        if dev == 0u64 { return }
+        let rec_raw = input_keyboard_device_find(dev)
+        if rec_raw == 0u64 { return }
+        let rec = input_keyboard_device_at(rec_raw)
+        if h != 0u64 &&
+            hostfield_get_WmwlHost_active_keyboard_device(h) == dev {
+            hostfield_set_WmwlHost_active_keyboard_device(h, 0u64)
+            input_keyboard_sync_view_physical(h)
+            input_keyboard_send_keymap_all(h)
+            input_modifiers_send_impl(h)
+        }
+        input_keyboard_device_unlink(dev)
+        if rec.state != 0u64 { InputHostXkb.state_unref(rec.state) }
+        if rec.keymap != 0u64 { InputHostXkb.keymap_unref(rec.keymap) }
+        wl_free_raw(rec.keymap_str)
+        wl_free_raw(rec_raw)
+    }
+}
+
+@c_fn("wmwl_keyboard_virtual_set_keymap")
+pub fn input_host_keyboard_virtual_set_keymap(h: u64, dev: u64, km: u64) {
+    provide {
+        WlHeap, WlServerDirect, BloodGlobals, HostFieldAccessors,
+        InputHostXkb, InputHostCHost, InputHostLibc, std.Unsafe,
+    } {
+        if km == 0u64 { return }
+        if h == 0u64 || dev == 0u64 {
+            InputHostXkb.keymap_unref(km)
+            return
+        }
+        let rec_raw = input_keyboard_device_find(dev)
+        if rec_raw == 0u64 {
+            InputHostXkb.keymap_unref(km)
+            return
+        }
+        let st = InputHostXkb.state_new(km)
+        if st == 0u64 {
+            InputHostXkb.keymap_unref(km)
+            return
+        }
+        let (str_ptr, str_size) = input_keymap_string_for(km)
+        let old = input_keyboard_device_at(rec_raw)
+        let next = old.next
+        input_keyboard_device_put(rec_raw, InputHostKeyboardDevice {
+            next: next,
+            keymap: km,
+            state: st,
+            keymap_str: str_ptr,
+            keymap_size: str_size,
+            mods_depressed: 0u32,
+            mods_latched: 0u32,
+            mods_locked: 0u32,
+            mods_group: 0u32,
+        })
+        hostfield_set_WmwlHost_active_keyboard_device(h, dev)
+        input_keyboard_sync_view_device(h, rec_raw)
+        if old.state != 0u64 { InputHostXkb.state_unref(old.state) }
+        if old.keymap != 0u64 { InputHostXkb.keymap_unref(old.keymap) }
+        wl_free_raw(old.keymap_str)
+        input_keyboard_send_keymap_all(h)
+        input_modifiers_send_impl(h)
+    }
+}
+
+@c_fn("wmwl_keyboard_virtual_select")
+pub fn input_host_keyboard_virtual_select(h: u64, dev: u64) {
+    provide {
+        WlHeap, WlServerDirect, BloodGlobals, HostFieldAccessors,
+        InputHostCHost, InputHostLibc, std.Unsafe,
+    } {
+        if h == 0u64 { return }
+        let rec_raw = input_keyboard_device_find(dev)
+        if rec_raw != 0u64 {
+            let rec = input_keyboard_device_at(rec_raw)
+            if rec.keymap != 0u64 && rec.state != 0u64 {
+                if hostfield_get_WmwlHost_active_keyboard_device(h) != dev {
+                    hostfield_set_WmwlHost_active_keyboard_device(h, dev)
+                    input_keyboard_sync_view_device(h, rec_raw)
+                    input_keyboard_send_keymap_all(h)
+                    input_modifiers_send_impl(h)
+                }
+                return
+            }
+        }
+        if input_keyboard_switch_to_physical(h) {
+            input_keyboard_send_keymap_all(h)
+            input_modifiers_send_impl(h)
+        }
+    }
+}
+
+@c_fn("wmwl_keyboard_virtual_modifiers")
+pub fn input_host_keyboard_virtual_modifiers(
+    h: u64, dev: u64, depressed: u32, latched: u32, locked: u32, group: u32,
+) {
+    provide {
+        WlHeap, WlServerDirect, BloodGlobals, HostFieldAccessors,
+        InputHostXkb, InputHostCHost, InputHostLibc, std.Unsafe,
+    } {
+        if h == 0u64 || dev == 0u64 { return }
+        let rec_raw = input_keyboard_device_find(dev)
+        if rec_raw == 0u64 { return }
+        let rec = input_keyboard_device_at(rec_raw)
+        rec.mods_depressed = depressed
+        rec.mods_latched = latched
+        rec.mods_locked = locked
+        rec.mods_group = group
+        input_keyboard_device_put(rec_raw, rec)
+        if rec.state != 0u64 {
+            let _ = InputHostXkb.state_update_mask(
+                rec.state, depressed, latched, locked, 0u32, 0u32, group,
+            )
+        }
+        if rec.keymap == 0u64 || rec.state == 0u64 { return }
+        if hostfield_get_WmwlHost_active_keyboard_device(h) != dev {
+            hostfield_set_WmwlHost_active_keyboard_device(h, dev)
+            input_keyboard_sync_view_device(h, rec_raw)
+            input_keyboard_send_keymap_all(h)
+        } else {
+            hostfield_set_WmwlHost_mods_depressed(h, depressed.to_u64())
+            hostfield_set_WmwlHost_mods_latched(h, latched.to_u64())
+            hostfield_set_WmwlHost_mods_locked(h, locked.to_u64())
+            hostfield_set_WmwlHost_mods_group(h, group.to_u64())
+        }
+        input_modifiers_send_impl(h)
+    }
 }
 
 @c_fn("keymap_set")
 pub fn input_host_keymap_set(h: u64, km: u64) {
-    provide { WlHeap, HostFieldAccessors, InputHostXkb, std.Unsafe } {
-        input_keymap_set_impl(h, km)
+    provide {
+        WlHeap, WlServerDirect, HostFieldAccessors, InputHostXkb,
+        InputHostCHost, InputHostLibc, std.Unsafe,
+    } {
+        if km == 0u64 { return }
+        if h == 0u64 {
+            InputHostXkb.keymap_unref(km)
+            return
+        }
+        let ok = input_keyboard_physical_set_keymap_impl(h, km, false)
+        if ok && hostfield_get_WmwlHost_active_keyboard_device(h) == 0u64 {
+            input_keyboard_send_keymap_all(h)
+        }
     }
 }
 
@@ -597,7 +1068,9 @@ pub fn input_host_xkb_init_default(h: u64) {
         let km = InputHostXkb.keymap_new_from_names(
             ctx, names, IH_XKB_KEYMAP_COMPILE_NO_FLAGS,
         )
-        if km != 0u64 { input_keymap_set_impl(h, km) }
+        if km != 0u64 {
+            let _ = input_keyboard_physical_set_keymap_impl(h, km, true)
+        }
     }
 }
 
@@ -675,25 +1148,18 @@ pub fn input_host_set_keyboard_layout(
         )
         wl_free_raw(base_raw)
         if km == 0u64 { return 0i32 }
-        input_keymap_set_impl(h, km)
+        if !input_keyboard_physical_set_keymap_impl(h, km, true) {
+            return 0i32
+        }
+        if hostfield_get_WmwlHost_active_keyboard_device(h) != 0u64 {
+            hostfield_set_WmwlHost_active_keyboard_device(h, 0u64)
+            input_keyboard_sync_view_physical(h)
+        }
         if hostfield_get_WmwlHost_keymap_str(h) == 0u64 ||
             hostfield_get_WmwlHost_keymap_size(h) == 0u64 {
             return 0i32
         }
-        let head = hostfield_addr_WmwlHost_keyboard_resources(h)
-        let link_off = hostfield_addr_WmwlKbd_link(0u64)
-        let link = ih_list_read(head, 1u64)
-        while link != 0u64 && link != head {
-            let next = ih_list_read(link, 1u64)
-            let k = link - link_off
-            input_send_keymap_to_impl(h, hostfield_get_WmwlKbd_resource(k))
-            link = next
-        }
-        InputHostCHost.im_keyboard_grab_keymap(h)
-        hostfield_set_WmwlHost_mods_depressed(h, 0u64)
-        hostfield_set_WmwlHost_mods_latched(h, 0u64)
-        hostfield_set_WmwlHost_mods_locked(h, 0u64)
-        hostfield_set_WmwlHost_mods_group(h, 0u64)
+        input_keyboard_send_keymap_all(h)
         input_modifiers_send_impl(h)
         hostfield_set_WmwlHost_xkb_layout_configured(h, 1u64)
         1i32
@@ -728,19 +1194,32 @@ pub fn input_host_xkb_raw_keysym(h: u64, kc: u32) -> u32 {
 pub fn input_host_xkb_teardown(h: u64) {
     provide { WlHeap, HostFieldAccessors, InputHostXkb, std.Unsafe } {
         if h == 0u64 { return }
-        let st = hostfield_get_WmwlHost_xkb_state(h)
+        let st = hostfield_get_WmwlHost_physical_xkb_state(h)
         if st != 0u64 { InputHostXkb.state_unref(st) }
-        let km = hostfield_get_WmwlHost_xkb_keymap(h)
+        let km = hostfield_get_WmwlHost_physical_xkb_keymap(h)
         if km != 0u64 { InputHostXkb.keymap_unref(km) }
         let ctx = hostfield_get_WmwlHost_xkb_ctx(h)
         if ctx != 0u64 { InputHostXkb.context_unref(ctx) }
-        let keymap_str = hostfield_get_WmwlHost_keymap_str(h)
+        let keymap_str = hostfield_get_WmwlHost_physical_keymap_str(h)
         wl_free_raw(keymap_str)
         hostfield_set_WmwlHost_xkb_state(h, 0u64)
         hostfield_set_WmwlHost_xkb_keymap(h, 0u64)
         hostfield_set_WmwlHost_xkb_ctx(h, 0u64)
         hostfield_set_WmwlHost_keymap_str(h, 0u64)
         hostfield_set_WmwlHost_keymap_size(h, 0u64)
+        hostfield_set_WmwlHost_physical_xkb_state(h, 0u64)
+        hostfield_set_WmwlHost_physical_xkb_keymap(h, 0u64)
+        hostfield_set_WmwlHost_physical_keymap_str(h, 0u64)
+        hostfield_set_WmwlHost_physical_keymap_size(h, 0u64)
+        hostfield_set_WmwlHost_physical_mods_depressed(h, 0u64)
+        hostfield_set_WmwlHost_physical_mods_latched(h, 0u64)
+        hostfield_set_WmwlHost_physical_mods_locked(h, 0u64)
+        hostfield_set_WmwlHost_physical_mods_group(h, 0u64)
+        hostfield_set_WmwlHost_mods_depressed(h, 0u64)
+        hostfield_set_WmwlHost_mods_latched(h, 0u64)
+        hostfield_set_WmwlHost_mods_locked(h, 0u64)
+        hostfield_set_WmwlHost_mods_group(h, 0u64)
+        hostfield_set_WmwlHost_active_keyboard_device(h, 0u64)
         hostfield_set_WmwlHost_xkb_layout_configured(h, 0u64)
     }
 }
@@ -2639,10 +3118,27 @@ pub fn input_host_register_host(h: u64) {
     }
 }
 
+fn input_keyboard_devices_free() needs {
+    WlHeap, BloodGlobals, InputHostXkb, std.Unsafe,
+} {
+    let cur = input_host_devices_head()
+    while cur != 0u64 {
+        let rec = input_keyboard_device_at(cur)
+        let next = rec.next
+        if rec.state != 0u64 { InputHostXkb.state_unref(rec.state) }
+        if rec.keymap != 0u64 { InputHostXkb.keymap_unref(rec.keymap) }
+        wl_free_raw(rec.keymap_str)
+        wl_free_raw(cur)
+        cur = next
+    }
+    input_host_devices_head_set(0u64)
+}
+
 @c_fn("input_host_teardown")
 pub fn input_host_teardown_host(h: u64) {
     provide {
-        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, std.Unsafe,
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        InputHostXkb, std.Unsafe,
     } {
         if h != 0u64 {
             if hostfield_get_WmwlHost_client_cursor_listener_added(h).to_u32() != 0u32 {
@@ -2662,7 +3158,12 @@ pub fn input_host_teardown_host(h: u64) {
                 hostfield_addr_WmwlHost_seat_resources(h),
                 hostfield_addr_WmwlSeatRes_link(0u64),
             )
+            if hostfield_get_WmwlHost_active_keyboard_device(h) != 0u64 {
+                hostfield_set_WmwlHost_active_keyboard_device(h, 0u64)
+                input_keyboard_sync_view_physical(h)
+            }
         }
+        input_keyboard_devices_free()
         let state_raw = input_host_state_raw()
         if state_raw == 0u64 { return }
         let state = input_host_state_load(state_raw)

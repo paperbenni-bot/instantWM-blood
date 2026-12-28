@@ -1852,6 +1852,132 @@ uint64_t wmwl_field_addr_WmwlHost_mods_group(WmwlHost *p) {
 uint64_t wmwl_field_offset_WmwlHost_mods_group(void) {
     return (uint64_t)offsetof(WmwlHost, mods_group);
 }
+uint64_t wmwl_field_get_WmwlHost_physical_xkb_keymap(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->physical_xkb_keymap, sizeof p->physical_xkb_keymap < 8u ? sizeof p->physical_xkb_keymap : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_physical_xkb_keymap(WmwlHost *p, uint64_t v) {
+    memcpy(&p->physical_xkb_keymap, &v, sizeof p->physical_xkb_keymap < 8u ? sizeof p->physical_xkb_keymap : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_physical_xkb_keymap(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->physical_xkb_keymap;
+}
+uint64_t wmwl_field_offset_WmwlHost_physical_xkb_keymap(void) {
+    return (uint64_t)offsetof(WmwlHost, physical_xkb_keymap);
+}
+uint64_t wmwl_field_get_WmwlHost_physical_xkb_state(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->physical_xkb_state, sizeof p->physical_xkb_state < 8u ? sizeof p->physical_xkb_state : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_physical_xkb_state(WmwlHost *p, uint64_t v) {
+    memcpy(&p->physical_xkb_state, &v, sizeof p->physical_xkb_state < 8u ? sizeof p->physical_xkb_state : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_physical_xkb_state(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->physical_xkb_state;
+}
+uint64_t wmwl_field_offset_WmwlHost_physical_xkb_state(void) {
+    return (uint64_t)offsetof(WmwlHost, physical_xkb_state);
+}
+uint64_t wmwl_field_get_WmwlHost_physical_keymap_str(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->physical_keymap_str, sizeof p->physical_keymap_str < 8u ? sizeof p->physical_keymap_str : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_physical_keymap_str(WmwlHost *p, uint64_t v) {
+    memcpy(&p->physical_keymap_str, &v, sizeof p->physical_keymap_str < 8u ? sizeof p->physical_keymap_str : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_physical_keymap_str(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->physical_keymap_str;
+}
+uint64_t wmwl_field_offset_WmwlHost_physical_keymap_str(void) {
+    return (uint64_t)offsetof(WmwlHost, physical_keymap_str);
+}
+uint64_t wmwl_field_get_WmwlHost_physical_keymap_size(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->physical_keymap_size, sizeof p->physical_keymap_size < 8u ? sizeof p->physical_keymap_size : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_physical_keymap_size(WmwlHost *p, uint64_t v) {
+    memcpy(&p->physical_keymap_size, &v, sizeof p->physical_keymap_size < 8u ? sizeof p->physical_keymap_size : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_physical_keymap_size(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->physical_keymap_size;
+}
+uint64_t wmwl_field_offset_WmwlHost_physical_keymap_size(void) {
+    return (uint64_t)offsetof(WmwlHost, physical_keymap_size);
+}
+uint64_t wmwl_field_get_WmwlHost_physical_mods_depressed(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->physical_mods_depressed, sizeof p->physical_mods_depressed < 8u ? sizeof p->physical_mods_depressed : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_physical_mods_depressed(WmwlHost *p, uint64_t v) {
+    memcpy(&p->physical_mods_depressed, &v, sizeof p->physical_mods_depressed < 8u ? sizeof p->physical_mods_depressed : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_physical_mods_depressed(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->physical_mods_depressed;
+}
+uint64_t wmwl_field_offset_WmwlHost_physical_mods_depressed(void) {
+    return (uint64_t)offsetof(WmwlHost, physical_mods_depressed);
+}
+uint64_t wmwl_field_get_WmwlHost_physical_mods_latched(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->physical_mods_latched, sizeof p->physical_mods_latched < 8u ? sizeof p->physical_mods_latched : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_physical_mods_latched(WmwlHost *p, uint64_t v) {
+    memcpy(&p->physical_mods_latched, &v, sizeof p->physical_mods_latched < 8u ? sizeof p->physical_mods_latched : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_physical_mods_latched(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->physical_mods_latched;
+}
+uint64_t wmwl_field_offset_WmwlHost_physical_mods_latched(void) {
+    return (uint64_t)offsetof(WmwlHost, physical_mods_latched);
+}
+uint64_t wmwl_field_get_WmwlHost_physical_mods_locked(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->physical_mods_locked, sizeof p->physical_mods_locked < 8u ? sizeof p->physical_mods_locked : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_physical_mods_locked(WmwlHost *p, uint64_t v) {
+    memcpy(&p->physical_mods_locked, &v, sizeof p->physical_mods_locked < 8u ? sizeof p->physical_mods_locked : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_physical_mods_locked(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->physical_mods_locked;
+}
+uint64_t wmwl_field_offset_WmwlHost_physical_mods_locked(void) {
+    return (uint64_t)offsetof(WmwlHost, physical_mods_locked);
+}
+uint64_t wmwl_field_get_WmwlHost_physical_mods_group(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->physical_mods_group, sizeof p->physical_mods_group < 8u ? sizeof p->physical_mods_group : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_physical_mods_group(WmwlHost *p, uint64_t v) {
+    memcpy(&p->physical_mods_group, &v, sizeof p->physical_mods_group < 8u ? sizeof p->physical_mods_group : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_physical_mods_group(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->physical_mods_group;
+}
+uint64_t wmwl_field_offset_WmwlHost_physical_mods_group(void) {
+    return (uint64_t)offsetof(WmwlHost, physical_mods_group);
+}
+uint64_t wmwl_field_get_WmwlHost_active_keyboard_device(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->active_keyboard_device, sizeof p->active_keyboard_device < 8u ? sizeof p->active_keyboard_device : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_active_keyboard_device(WmwlHost *p, uint64_t v) {
+    memcpy(&p->active_keyboard_device, &v, sizeof p->active_keyboard_device < 8u ? sizeof p->active_keyboard_device : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_active_keyboard_device(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->active_keyboard_device;
+}
+uint64_t wmwl_field_offset_WmwlHost_active_keyboard_device(void) {
+    return (uint64_t)offsetof(WmwlHost, active_keyboard_device);
+}
 uint64_t wmwl_field_get_WmwlHost_host_display(const WmwlHost *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->host_display, sizeof p->host_display < 8u ? sizeof p->host_display : 8u);
