@@ -1292,6 +1292,62 @@ uint64_t wmwl_field_addr_WmwlHost_last_pointer_serial(WmwlHost *p) {
 uint64_t wmwl_field_offset_WmwlHost_last_pointer_serial(void) {
     return (uint64_t)offsetof(WmwlHost, last_pointer_serial);
 }
+uint64_t wmwl_field_get_WmwlHost_implicit_grab(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->implicit_grab, sizeof p->implicit_grab < 8u ? sizeof p->implicit_grab : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_implicit_grab(WmwlHost *p, uint64_t v) {
+    memcpy(&p->implicit_grab, &v, sizeof p->implicit_grab < 8u ? sizeof p->implicit_grab : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_implicit_grab(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->implicit_grab;
+}
+uint64_t wmwl_field_offset_WmwlHost_implicit_grab(void) {
+    return (uint64_t)offsetof(WmwlHost, implicit_grab);
+}
+uint64_t wmwl_field_get_WmwlHost_grab_buttons(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->grab_buttons, sizeof p->grab_buttons < 8u ? sizeof p->grab_buttons : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_grab_buttons(WmwlHost *p, uint64_t v) {
+    memcpy(&p->grab_buttons, &v, sizeof p->grab_buttons < 8u ? sizeof p->grab_buttons : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_grab_buttons(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->grab_buttons;
+}
+uint64_t wmwl_field_offset_WmwlHost_grab_buttons(void) {
+    return (uint64_t)offsetof(WmwlHost, grab_buttons);
+}
+uint64_t wmwl_field_get_WmwlHost_grab_serials(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->grab_serials, sizeof p->grab_serials < 8u ? sizeof p->grab_serials : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_grab_serials(WmwlHost *p, uint64_t v) {
+    memcpy(&p->grab_serials, &v, sizeof p->grab_serials < 8u ? sizeof p->grab_serials : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_grab_serials(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->grab_serials;
+}
+uint64_t wmwl_field_offset_WmwlHost_grab_serials(void) {
+    return (uint64_t)offsetof(WmwlHost, grab_serials);
+}
+uint64_t wmwl_field_get_WmwlHost_drag_button(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->drag_button, sizeof p->drag_button < 8u ? sizeof p->drag_button : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_drag_button(WmwlHost *p, uint64_t v) {
+    memcpy(&p->drag_button, &v, sizeof p->drag_button < 8u ? sizeof p->drag_button : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_drag_button(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->drag_button;
+}
+uint64_t wmwl_field_offset_WmwlHost_drag_button(void) {
+    return (uint64_t)offsetof(WmwlHost, drag_button);
+}
 uint64_t wmwl_field_get_WmwlHost_last_key_serial(const WmwlHost *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->last_key_serial, sizeof p->last_key_serial < 8u ? sizeof p->last_key_serial : 8u);
@@ -3870,6 +3926,20 @@ uint64_t wmwl_field_addr_WmwlSurface_map_requested(WmwlSurface *p) {
 }
 uint64_t wmwl_field_offset_WmwlSurface_map_requested(void) {
     return (uint64_t)offsetof(WmwlSurface, map_requested);
+}
+uint64_t wmwl_field_get_WmwlSurface_pending_fullscreen(const WmwlSurface *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->pending_fullscreen, sizeof p->pending_fullscreen < 8u ? sizeof p->pending_fullscreen : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSurface_pending_fullscreen(WmwlSurface *p, uint64_t v) {
+    memcpy(&p->pending_fullscreen, &v, sizeof p->pending_fullscreen < 8u ? sizeof p->pending_fullscreen : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSurface_pending_fullscreen(WmwlSurface *p) {
+    return (uint64_t)(uintptr_t)&p->pending_fullscreen;
+}
+uint64_t wmwl_field_offset_WmwlSurface_pending_fullscreen(void) {
+    return (uint64_t)offsetof(WmwlSurface, pending_fullscreen);
 }
 uint64_t wmwl_field_get_WmwlSurface_wm_mapped(const WmwlSurface *p) {
     uint64_t v = 0u;

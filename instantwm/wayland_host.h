@@ -675,6 +675,7 @@ struct WmwlSurface {
     int configured;           /* acked at least one configure */
     int ever_committed;
     int map_requested;
+    int pending_fullscreen;
     int wm_mapped;
     int wm_presentation_hidden; /* off-tag presentation hide, not a protocol unmap */
     int wm_minimized; /* WM hide retains foreign handles for restore. */
@@ -1481,6 +1482,10 @@ struct WmwlHost {
     double pointer_x, pointer_y;
     uint32_t hover_win;
     uint32_t last_pointer_serial;
+    WmwlSurface *implicit_grab;
+    uint32_t grab_buttons[32];
+    uint32_t grab_serials[32];
+    uint32_t drag_button;
     uint32_t last_key_serial;
     /* WM-claimed border-ring buttons: matching releases stay withheld from
      * the focused client even after a drag moves the pointer into content. */
