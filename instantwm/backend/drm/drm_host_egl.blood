@@ -375,6 +375,7 @@ fn drm_find_and_open_card(d: u64) -> i32 needs {
         }
         pass += 1i32
     }
+    drm_log(b"instantwm: DRM: no usable DRM card found\n")
     0i32
 }
 
@@ -479,16 +480,25 @@ fn drm_open_impl(seat_name: [u8]) -> u64 needs {
     BloodGlobals, HostFieldAccessors, std.Unsafe,
 } {
     let mut_root = drm_root_ensure()
-    if mut_root == 0u64 { return 0u64 }
+    if mut_root == 0u64 {
+        drm_log(b"instantwm: DRM: out of memory\n")
+        return 0u64
+    }
     let old_prod = drm_wget(mut_root, ROOT_PROD)
     if old_prod != 0u64 && drm_wget_i32(old_prod, ST_OPEN) != 0i32 {
         drm_teardown_and_free(old_prod)
         mut_root = drm_root_ensure()
-        if mut_root == 0u64 { return 0u64 }
+        if mut_root == 0u64 {
+            drm_log(b"instantwm: DRM: out of memory\n")
+            return 0u64
+        }
     }
     let root = mut_root
     let d = drm_state_new()
-    if d == 0u64 { return 0u64 }
+    if d == 0u64 {
+        drm_log(b"instantwm: DRM: out of memory\n")
+        return 0u64
+    }
     drm_wset(root, ROOT_PROD, d)
     drm_wset_i32(d, ST_OPEN, 1i32)
     drm_wset(d, ST_SUBMIT, DrmCallbacks.render().raw())
@@ -517,6 +527,7 @@ fn drm_open_impl(seat_name: [u8]) -> u64 needs {
         drm_cstr_copy(std.ffi.CStr.as_ptr(c"seat0"), seat_ptr, 64u64)
     }
     if DrmNative.wmwl_open_headless_deferred(0u64, 0u64, 1280i32, 720i32) == 0u64 {
+        drm_log(b"instantwm: DRM: cannot create the compositor state\n")
         drm_teardown_and_free(d)
         return 0u64
     }
@@ -526,23 +537,46 @@ fn drm_open_impl(seat_name: [u8]) -> u64 needs {
     hostfield_set_WmwlHost_egl_surface(host, 0u64)
     let udev = DrmNative.udev_new()
     drm_wset(d, ST_UDEV, udev)
-    if udev == 0u64 { drm_teardown_and_free(d); return 0u64 }
+    if udev == 0u64 {
+        let err = drm_errno()
+        drm_log(b"instantwm: DRM: cannot create udev context")
+        drm_log_errno(err)
+        drm_log(b"\n")
+        drm_teardown_and_free(d); return 0u64
+    }
     let listener = drm_wget(d, ST_SEAT_LISTENER)
     drm_scratch_set_u64_abs(listener, DrmCallbacks.seat_enable().raw())
     drm_scratch_set_u64_abs(listener + 8u64, DrmCallbacks.seat_disable().raw())
     let seat = DrmNative.libseat_open_seat(listener, d)
+    let seat_err = drm_errno()
     drm_wset(d, ST_SEAT, seat)
-    if seat == 0u64 { drm_teardown_and_free(d); return 0u64 }
+    if seat == 0u64 {
+        drm_log(b"instantwm: DRM: cannot open seat '")
+        drm_log_cstr(drm_wget(d, ST_SEAT_NAME))
+        drm_log(b"'")
+        drm_log_errno(seat_err)
+        drm_log(b"\ninstantwm: DRM: no seat backend is available; start seatd or run from an active login session on a VT\n")
+        drm_teardown_and_free(d); return 0u64
+    }
     let seat_fd = DrmNative.libseat_get_fd(seat)
     drm_wset_i32(d, ST_SEAT_FD, seat_fd)
-    if seat_fd < 0i32 { drm_teardown_and_free(d); return 0u64 }
+    if seat_fd < 0i32 {
+        let err = drm_errno()
+        drm_log(b"instantwm: DRM: seat has no event fd")
+        drm_log_errno(err)
+        drm_log(b"\n")
+        drm_teardown_and_free(d); return 0u64
+    }
     let evloop = hostfield_get_WmwlHost_loop(host)
     let seat_src = DrmNative.wl_event_loop_add_fd(
         evloop, seat_fd, WL_EVENT_READABLE,
         DrmCallbacks.seat_dispatch().raw(), d,
     )
     drm_wset(d, ST_SEAT_SOURCE, seat_src)
-    if seat_src == 0u64 { drm_teardown_and_free(d); return 0u64 }
+    if seat_src == 0u64 {
+        drm_log(b"instantwm: DRM: cannot watch the seat fd\n")
+        drm_teardown_and_free(d); return 0u64
+    }
     drm_watch_connectors(d)
     if drm_find_and_open_card(d) == 0i32 { drm_teardown_and_free(d); return 0u64 }
     drm_relayout(d)
@@ -553,7 +587,10 @@ fn drm_open_impl(seat_name: [u8]) -> u64 needs {
         drm_out_get(d, 0u64).egl
     } else { 0u64 }
     hostfield_set_WmwlHost_egl_surface(host, first_egl)
-    if DrmNative.gl_init(host) == 0i32 { drm_teardown_and_free(d); return 0u64 }
+    if DrmNative.gl_init(host) == 0i32 {
+        drm_log(b"instantwm: DRM: EGL/GL initialization failed\n")
+        drm_teardown_and_free(d); return 0u64
+    }
     DrmNative.dmabuf_register_for_card(
         host, drm_wget_i32(d, ST_DRM_FD), drm_wget(d, ST_DRM_PATH),
     )
@@ -568,8 +605,20 @@ fn drm_open_impl(seat_name: [u8]) -> u64 needs {
     drm_scratch_set_u64_abs(iface + 8u64, DrmCallbacks.li_close().raw())
     let li = DrmNative.libinput_udev_create_context(iface, d, udev)
     drm_wset(d, ST_LI, li)
-    if li == 0u64 { drm_teardown_and_free(d); return 0u64 }
+    if li == 0u64 {
+        let err = drm_errno()
+        drm_log(b"instantwm: DRM: cannot create libinput context")
+        drm_log_errno(err)
+        drm_log(b"\n")
+        drm_teardown_and_free(d); return 0u64
+    }
     if DrmNative.libinput_udev_assign_seat(li, drm_wget(d, ST_SEAT_NAME)) != 0i32 {
+        let err = drm_errno()
+        drm_log(b"instantwm: DRM: cannot assign libinput to seat '")
+        drm_log_cstr(drm_wget(d, ST_SEAT_NAME))
+        drm_log(b"'")
+        drm_log_errno(err)
+        drm_log(b"\n")
         drm_teardown_and_free(d)
         return 0u64
     }
