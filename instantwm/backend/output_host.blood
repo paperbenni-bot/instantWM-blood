@@ -81,7 +81,7 @@ pub struct OutputHeadRecord {
     pub mode_resource: u64,
     pub manager_res: u64,
     pub mode_announced: u32,
-    pub pad: u32,
+    pub connector_index: u32,
 }
 
 // The first two fields are the embedded wl_list head of `heads`.
@@ -396,14 +396,14 @@ fn output_host_identity_refresh(host: u64) -> i32 needs { HostFieldAccessors } {
     hostfield_get_WmwlHost_output_refresh(host).to_u32().to_i32()
 }
 
-fn output_name_alloc(host: u64) -> u64 needs {
+fn output_name_alloc(host: u64, index: u64) -> u64 needs {
     HostFieldAccessors, WlHeap, std.Unsafe,
 } {
     let buf = output_alloc(33u64)
     if buf == 0u64 { return 0u64 }
     let dst = std.ffi.MutPtr.from_raw<u8>(buf)
     let src = std.ffi.Ptr.from_raw<u8>(
-        hostfield_addr_WmwlHost_drm_output_name(host),
+        connector_name(host, index),
     )
     let i: u64 = 0u64
     while i < 32u64 {
@@ -416,14 +416,15 @@ fn output_name_alloc(host: u64) -> u64 needs {
 }
 
 fn output_head_send_mode(host: u64, head: OutputHeadRecord) needs {
-    WlServerDirect, HostFieldAccessors,
+    WlServerDirect, HostFieldAccessors, std.Unsafe,
 } {
     if head.mode_resource == 0u64 { return }
+    let out = connector_output(host, head.connector_index.to_u64())
     output_post_pair_int(
-        head.mode_resource, OUTPUT_MODE_EV_SIZE, output_host_width(host),
-        output_host_height(host),
+        head.mode_resource, OUTPUT_MODE_EV_SIZE, out.width,
+        out.height,
     )
-    let refresh = output_host_identity_refresh(host)
+    let refresh = out.refresh_mhz.to_i32()
     output_post_int(
         head.mode_resource, OUTPUT_MODE_EV_REFRESH,
         output_config_effective_refresh(refresh),
@@ -437,8 +438,9 @@ fn output_head_send_all(host: u64, head_raw: u64) needs {
     if host == 0u64 || head_raw == 0u64 { return }
     let head = output_head_load(head_raw)
     if head.resource == 0u64 { return }
+    let out = connector_output(host, head.connector_index.to_u64())
     let drm_active = hostfield_get_WmwlHost_drm_output_active(host).to_u32() != 0u32
-    let name_buf = if drm_active { output_name_alloc(host) } else { 0u64 }
+    let name_buf = if drm_active { output_name_alloc(host, head.connector_index.to_u64()) } else { 0u64 }
     if name_buf != 0u64 {
         output_post_string(head.resource, OUTPUT_HEAD_EV_NAME, name_buf)
         output_post_string(head.resource, OUTPUT_HEAD_EV_DESCRIPTION, name_buf)
@@ -458,19 +460,19 @@ fn output_head_send_all(host: u64, head_raw: u64) needs {
         output_head_store(head_raw, next)
     }
     output_head_send_mode(host, head)
-    let enabled = if hostfield_get_WmwlHost_output_enabled(host).to_u32() != 0u32 {
+    let enabled = if out.enabled != 0u32 {
         1i32
     } else {
         0i32
     }
     output_post_int(head.resource, OUTPUT_HEAD_EV_ENABLED, enabled)
     output_post_object(head.resource, OUTPUT_HEAD_EV_CURRENT_MODE, head.mode_resource)
-    let x = hostfield_get_WmwlHost_output_x(host).to_u32().to_i32()
-    let y = hostfield_get_WmwlHost_output_y(host).to_u32().to_i32()
+    let x = out.x
+    let y = out.y
     output_post_pair_int(head.resource, OUTPUT_HEAD_EV_POSITION, x, y)
-    let transform = hostfield_get_WmwlHost_output_transform(host).to_u32().to_i32()
+    let transform = out.transform.to_i32()
     output_post_int(head.resource, OUTPUT_HEAD_EV_TRANSFORM, transform)
-    let scale_milli = hostfield_get_WmwlHost_scale_milli(host).to_u32().to_i32()
+    let scale_milli = out.scale_milli.to_i32()
     let scale_int = hostfield_get_WmwlHost_scale(host).to_u32().to_i32()
     let effective = output_config_effective_scale_milli(scale_milli, scale_int)
     output_post_fixed(
@@ -483,10 +485,6 @@ fn output_head_send_all(host: u64, head_raw: u64) needs {
         output_post_static_string(head.resource, OUTPUT_HEAD_EV_MODEL, c"nested")
     }
     output_post_static_string(head.resource, OUTPUT_HEAD_EV_SERIAL_NUMBER, c"1")
-    if head.manager_res != 0u64 {
-        let serial = output_host_next_serial(host)
-        output_post_uint(head.manager_res, OUTPUT_MANAGER_EV_DONE, serial)
-    }
     if name_buf != 0u64 { wl_free_raw(name_buf) }
 }
 
@@ -501,6 +499,9 @@ fn output_heads_broadcast_impl(host: u64) needs {
         let head = output_head_load(head_raw)
         let next = head.link_next
         output_head_send_all(host, head_raw)
+        if head.manager_res != 0u64 && head.connector_index == 0u32 {
+            output_post_uint(head.manager_res, OUTPUT_MANAGER_EV_DONE, output_host_next_serial(host))
+        }
         head_raw = next
     }
 }
@@ -997,50 +998,54 @@ pub fn output_manager_bind_host(client: WireClient, data: u64, version: u32, id:
         )
         let host = state.host
         if host == 0u64 { return }
-        let head_raw = output_alloc(std.mem.size_of<OutputHeadRecord>())
-        let head_iface = WlServerDirect.zwlr_output_head_v1_interface().raw()
-        let head_res_raw = WlServerDirect.resource_create(
-            client, head_iface, version.to_i32(), 0u32,
-        )
-        let mode_iface = WlServerDirect.zwlr_output_mode_v1_interface().raw()
-        let mode_res_raw = if head_res_raw != 0u64 {
-            WlServerDirect.resource_create(client, mode_iface, version.to_i32(), 0u32)
-        } else {
-            0u64
-        }
-        if head_raw == 0u64 || head_res_raw == 0u64 {
-            if head_raw != 0u64 { wl_free_raw(head_raw) }
-            if head_res_raw != 0u64 {
-                WlServerDirect.resource_destroy(wire_resource_of(head_res_raw))
-            }
-            if mode_res_raw != 0u64 {
-                WlServerDirect.resource_destroy(wire_resource_of(mode_res_raw))
-            }
-            return
-        }
-        output_head_store(head_raw, OutputHeadRecord {
-            link_prev: 0u64,
-            link_next: 0u64,
-            resource: head_res_raw,
-            mode_resource: mode_res_raw,
-            manager_res: r_raw,
-            mode_announced: 0u32,
-            pad: 0u32,
-        })
-        if mode_res_raw != 0u64 {
-            WlServerDirect.resource_set_implementation(
-                wire_resource_of(mode_res_raw), 0u64, 0u64,
-                OutputHostSymbols.mode_destroyed().raw(),
+        let index = 0u64
+        while index < connector_count(host) {
+            let head_raw = output_alloc(std.mem.size_of<OutputHeadRecord>())
+            let head_iface = WlServerDirect.zwlr_output_head_v1_interface().raw()
+            let head_res_raw = WlServerDirect.resource_create(
+                client, head_iface, version.to_i32(), 0u32,
             )
+            let mode_iface = WlServerDirect.zwlr_output_mode_v1_interface().raw()
+            let mode_res_raw = if head_res_raw != 0u64 {
+                WlServerDirect.resource_create(client, mode_iface, version.to_i32(), 0u32)
+            } else {
+                0u64
+            }
+            if head_raw == 0u64 || head_res_raw == 0u64 {
+                if head_raw != 0u64 { wl_free_raw(head_raw) }
+                if head_res_raw != 0u64 {
+                    WlServerDirect.resource_destroy(wire_resource_of(head_res_raw))
+                }
+                if mode_res_raw != 0u64 {
+                    WlServerDirect.resource_destroy(wire_resource_of(mode_res_raw))
+                }
+                return
+            }
+            output_head_store(head_raw, OutputHeadRecord {
+                link_prev: 0u64,
+                link_next: 0u64,
+                resource: head_res_raw,
+                mode_resource: mode_res_raw,
+                manager_res: r_raw,
+                mode_announced: 0u32,
+                connector_index: index.to_u32(),
+            })
+            if mode_res_raw != 0u64 {
+                WlServerDirect.resource_set_implementation(
+                    wire_resource_of(mode_res_raw), 0u64, 0u64,
+                    OutputHostSymbols.mode_destroyed().raw(),
+                )
+            }
+            let list_head = output_hosts_heads_link(host)
+            output_list_insert(list_head, head_raw)
+            WlServerDirect.resource_set_implementation(
+                wire_resource_of(head_res_raw), 0u64, head_raw,
+                OutputHostSymbols.head_destroyed().raw(),
+            )
+            output_post_object(r_raw, OUTPUT_MANAGER_EV_HEAD, head_res_raw)
+            output_head_send_all(host, head_raw)
+            index += 1u64
         }
-        let list_head = output_hosts_heads_link(host)
-        output_list_insert(list_head, head_raw)
-        WlServerDirect.resource_set_implementation(
-            wire_resource_of(head_res_raw), 0u64, head_raw,
-            OutputHostSymbols.head_destroyed().raw(),
-        )
-        output_post_object(r_raw, OUTPUT_MANAGER_EV_HEAD, head_res_raw)
-        output_head_send_all(host, head_raw)
         let serial = output_host_next_serial(host)
         output_post_uint(r_raw, OUTPUT_MANAGER_EV_DONE, serial)
     }

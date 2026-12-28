@@ -1050,6 +1050,7 @@ _Static_assert(offsetof(TouchDeliveryState, pending) == 1552, "TouchDeliveryStat
 #define WM_XDG_DRAG_CANCEL_CODE 254u
 
 typedef struct WmwlOutputRes {
+    uint32_t connector_index;
     struct wl_resource *resource;
     struct wl_list link;
 } WmwlOutputRes;
@@ -1376,6 +1377,8 @@ struct WmwlHost {
     struct wl_global *shm_global;
     struct wl_global *seat_global;
     struct wl_global *output_global;
+    void *connector_slots; /* backend/core_host.blood ConnectorSlot array */
+    uint32_t connector_count;
     struct wl_global *xdg_wm_base_global;
     struct wl_global *layer_shell_global;
     struct wl_global *data_device_manager_global;

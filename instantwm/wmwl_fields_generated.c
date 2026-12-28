@@ -144,6 +144,34 @@ uint64_t wmwl_field_addr_WmwlHost_output_global(WmwlHost *p) {
 uint64_t wmwl_field_offset_WmwlHost_output_global(void) {
     return (uint64_t)offsetof(WmwlHost, output_global);
 }
+uint64_t wmwl_field_get_WmwlHost_connector_slots(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->connector_slots, sizeof p->connector_slots < 8u ? sizeof p->connector_slots : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_connector_slots(WmwlHost *p, uint64_t v) {
+    memcpy(&p->connector_slots, &v, sizeof p->connector_slots < 8u ? sizeof p->connector_slots : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_connector_slots(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->connector_slots;
+}
+uint64_t wmwl_field_offset_WmwlHost_connector_slots(void) {
+    return (uint64_t)offsetof(WmwlHost, connector_slots);
+}
+uint64_t wmwl_field_get_WmwlHost_connector_count(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->connector_count, sizeof p->connector_count < 8u ? sizeof p->connector_count : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_connector_count(WmwlHost *p, uint64_t v) {
+    memcpy(&p->connector_count, &v, sizeof p->connector_count < 8u ? sizeof p->connector_count : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_connector_count(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->connector_count;
+}
+uint64_t wmwl_field_offset_WmwlHost_connector_count(void) {
+    return (uint64_t)offsetof(WmwlHost, connector_count);
+}
 uint64_t wmwl_field_get_WmwlHost_xdg_wm_base_global(const WmwlHost *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->xdg_wm_base_global, sizeof p->xdg_wm_base_global < 8u ? sizeof p->xdg_wm_base_global : 8u);
@@ -7248,6 +7276,20 @@ uint64_t wmwl_field_offset_WmwlBar_tex_valid(void) {
 }
 uint64_t wmwl_field_size_WmwlBar(void) {
     return (uint64_t)sizeof(WmwlBar);
+}
+uint64_t wmwl_field_get_WmwlOutputRes_connector_index(const WmwlOutputRes *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->connector_index, sizeof p->connector_index < 8u ? sizeof p->connector_index : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlOutputRes_connector_index(WmwlOutputRes *p, uint64_t v) {
+    memcpy(&p->connector_index, &v, sizeof p->connector_index < 8u ? sizeof p->connector_index : 8u);
+}
+uint64_t wmwl_field_addr_WmwlOutputRes_connector_index(WmwlOutputRes *p) {
+    return (uint64_t)(uintptr_t)&p->connector_index;
+}
+uint64_t wmwl_field_offset_WmwlOutputRes_connector_index(void) {
+    return (uint64_t)offsetof(WmwlOutputRes, connector_index);
 }
 uint64_t wmwl_field_get_WmwlOutputRes_resource(const WmwlOutputRes *p) {
     uint64_t v = 0u;

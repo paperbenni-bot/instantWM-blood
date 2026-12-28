@@ -1468,21 +1468,91 @@ fn core_output_copy_name(dst: u64, src: u64, max_len: u64) needs { std.Unsafe } 
     }
 }
 
-fn core_output_name_alloc(h: u64) -> u64 needs {
+@repr(C) @derive(std.Copy)
+pub struct ConnectorSlot {
+    pub output: WmDrmOutput,
+    pub host: u64,
+    pub global: u64,
+    pub index: u64,
+}
+
+pub fn connector_slot(h: u64, index: u64) -> u64 needs { HostFieldAccessors } {
+    let base = hostfield_get_WmwlHost_connector_slots(h)
+    if base == 0u64 || index >= DRM_MAX_OUTPUTS { return 0u64 }
+    base + index * std.mem.size_of<ConnectorSlot>()
+}
+
+pub fn connector_count(h: u64) -> u64 needs { HostFieldAccessors } {
+    let count = hostfield_get_WmwlHost_connector_count(h)
+    if count == 0u64 { 1u64 } else { count }
+}
+
+pub fn connector_output(h: u64, index: u64) -> WmDrmOutput needs { HostFieldAccessors, std.Unsafe } {
+    let slot = connector_slot(h, index)
+    if slot != 0u64 && index < hostfield_get_WmwlHost_connector_count(h) {
+        return std.ffi.MutPtr.from_raw<ConnectorSlot>(slot).read().output
+    }
+    let out = WmDrmOutput.zero()
+    out.width = core_i32(hostfield_get_WmwlHost_width(h))
+    out.height = core_i32(hostfield_get_WmwlHost_height(h))
+    out.x = core_i32(hostfield_get_WmwlHost_output_x(h))
+    out.y = core_i32(hostfield_get_WmwlHost_output_y(h))
+    out.transform = core_u32(hostfield_get_WmwlHost_output_transform(h))
+    out.refresh_mhz = core_u32(hostfield_get_WmwlHost_output_refresh(h))
+    out.enabled = core_u32(hostfield_get_WmwlHost_output_enabled(h))
+    out.scale_milli = core_u32(hostfield_get_WmwlHost_scale_milli(h))
+    out
+}
+
+pub fn connector_name(h: u64, index: u64) -> u64 needs { HostFieldAccessors } {
+    // The fixed name array is the first field of WmDrmOutput and ConnectorSlot.
+    if index < hostfield_get_WmwlHost_connector_count(h) { return connector_slot(h, index) }
+    hostfield_addr_WmwlHost_drm_output_name(h)
+}
+
+@c_fn("wmwl_publish_connectors")
+pub fn core_publish_connectors(h: u64, count: u64) {
+    provide { HostFieldAccessors, CoreHostSymbols, WlServerDirect, std.Unsafe } {
+        if h == 0u64 || connector_slot(h, 0u64) == 0u64 || count > DRM_MAX_OUTPUTS { return }
+        let display = hostfield_get_WmwlHost_display(h)
+        if display == 0u64 { return }
+        hostfield_set_WmwlHost_connector_count(h, count)
+        let i = 1u64
+        while i < DRM_MAX_OUTPUTS {
+            let raw = connector_slot(h, i)
+            let ptr = std.ffi.MutPtr.from_raw<ConnectorSlot>(raw)
+            let slot = ptr.read()
+            if i < count && slot.global == 0u64 {
+                slot.host = h
+                slot.index = i
+                slot.global = WlServerDirect.global_create(display,
+                    WlServerDirect.wl_output_interface().raw(), 4i32, raw,
+                    CoreHostSymbols.output_bind().raw())
+            } else if i >= count && slot.global != 0u64 {
+                WlServerDirect.global_destroy(slot.global)
+                slot.global = 0u64
+            }
+            ptr.write(slot)
+            i += 1u64
+        }
+    }
+}
+
+fn core_output_name_alloc(h: u64, index: u64) -> u64 needs {
     HostFieldAccessors, WlHeap, std.Unsafe,
 } {
     match wl_alloc_zeroed<u8>(33u64) {
         .None => 0u64,
         .Some(p) => {
             let raw = p.raw()
-            core_output_copy_name(raw, hostfield_addr_WmwlHost_drm_output_name(h), 32u64)
+            core_output_copy_name(raw, connector_name(h, index), 32u64)
             raw
         },
     }
 }
 
 fn core_output_send_geometry(
-    res: u64, h: u64, x: i32, y: i32, transform: i32,
+    res: u64, h: u64, index: u64, x: i32, y: i32, transform: i32,
 ) needs { HostFieldAccessors, WlServerDirect, WlHeap, std.Unsafe } {
     let make = std.ffi.CStr.as_ptr(c"instantWM")
     let model = std.ffi.CStr.as_ptr(c"nested")
@@ -1492,7 +1562,7 @@ fn core_output_send_geometry(
     if hostfield_get_WmwlHost_drm_output_active(h).to_u32() != 0u32 {
         phys_w = 0i32
         phys_h = 0i32
-        model_alloc = core_output_name_alloc(h)
+        model_alloc = core_output_name_alloc(h, index)
         if model_alloc != 0u64 { model = model_alloc }
     }
     let args: [WlArgumentWord; 8] = [
@@ -1554,27 +1624,18 @@ fn core_output_send_description(res: u64, ptr: u64) needs { WlServerDirect, std.
 }
 
 fn core_output_send_all_events(
-    res: u64, h: u64, version: u32,
+    res: u64, h: u64, version: u32, index: u64,
 ) needs { HostFieldAccessors, WlServerDirect, WlHeap, std.Unsafe } {
     let flags = output_bind_flags(version)
-    core_output_send_geometry(
-        res, h,
-        core_i32(hostfield_get_WmwlHost_output_x(h)),
-        core_i32(hostfield_get_WmwlHost_output_y(h)),
-        core_i32(hostfield_get_WmwlHost_output_transform(h)),
-    )
-    core_output_send_mode(
-        res,
-        core_i32(hostfield_get_WmwlHost_width(h)),
-        core_i32(hostfield_get_WmwlHost_height(h)),
-        core_u32(hostfield_get_WmwlHost_output_refresh(h)).to_i32(),
-    )
+    let out = connector_output(h, index)
+    core_output_send_geometry(res, h, index, out.x, out.y, out.transform.to_i32())
+    core_output_send_mode(res, out.width, out.height, out.refresh_mhz.to_i32())
     if (flags & CORE_OUTPUT_BIND_SCALE) != 0u32 {
-        core_output_send_scale(res, core_output_scale_wl_int(h))
+        core_output_send_scale(res, output_scale_wl_int(out.scale_milli.to_i32(), core_output_scale_wl_int(h)))
     }
     if (flags & CORE_OUTPUT_BIND_NAME) != 0u32 {
         if hostfield_get_WmwlHost_drm_output_active(h).to_u32() != 0u32 {
-            let name_buf = core_output_name_alloc(h)
+            let name_buf = core_output_name_alloc(h, index)
             if name_buf != 0u64 {
                 core_output_send_name(res, name_buf)
                 core_output_send_description(res, name_buf)
@@ -1622,12 +1683,8 @@ fn core_output_send_mode_impl(h: u64) needs {
         let o = mut_link - link_off
         let res = hostfield_get_WmwlOutputRes_resource(o)
         if res != 0u64 {
-            core_output_send_mode(
-                res,
-                core_i32(hostfield_get_WmwlHost_width(h)),
-                core_i32(hostfield_get_WmwlHost_height(h)),
-                core_u32(hostfield_get_WmwlHost_output_refresh(h)).to_i32(),
-            )
+            let out = connector_output(h, hostfield_get_WmwlOutputRes_connector_index(o))
+            core_output_send_mode(res, out.width, out.height, out.refresh_mhz.to_i32())
             let version = WlServerDirect.resource_get_version(
                 wire_resource_of(res),
             ).to_u32()
@@ -1690,7 +1747,7 @@ fn core_output_send_state_impl(h: u64) needs {
             let version = WlServerDirect.resource_get_version(
                 wire_resource_of(res),
             ).to_u32()
-            core_output_send_all_events(res, h, version)
+            core_output_send_all_events(res, h, version, hostfield_get_WmwlOutputRes_connector_index(o))
         }
         mut_link = core_list_next(mut_link)
     }
@@ -1705,7 +1762,8 @@ fn core_output_bind_impl(
     WlServerDirect, CoreHostSymbols, CoreHostBridge, HostFieldAccessors,
     WlHeap, CoreHostLibc, std.Unsafe,
 } {
-    let h = data
+    let slot = std.ffi.MutPtr.from_raw<ConnectorSlot>(data).read()
+    let h = slot.host
     let iface = WlServerDirect.wl_output_interface().raw()
     let res = WlServerDirect.resource_create(
         client, iface, version.to_i32(), id,
@@ -1722,6 +1780,7 @@ fn core_output_bind_impl(
         },
         .Some(p) => p.raw(),
     }
+    hostfield_set_WmwlOutputRes_connector_index(o, slot.index)
     hostfield_set_WmwlOutputRes_resource(o, res)
     let head = hostfield_addr_WmwlHost_output_resources(h)
     let link = hostfield_addr_WmwlOutputRes_link(o)
@@ -1731,7 +1790,7 @@ fn core_output_bind_impl(
         CoreHostSymbols.output_destroy().raw(),
     )
     CoreHostBridge.wmwl_output_registry_register(res)
-    core_output_send_all_events(res, h, version)
+    core_output_send_all_events(res, h, version, hostfield_get_WmwlOutputRes_connector_index(o))
     CoreHostBridge.workspace_output_bound(h, wire_client_identity(client), res)
 }
 
@@ -1991,7 +2050,7 @@ fn core_proxy_destroy_request(proxy: u64, opcode: u32) needs {
     )
 }
 
-fn core_display_setup_impl(h: u64, sock_name: u64) -> i32 needs {
+fn core_display_setup_impl(h: u64, sock_name: u64) -> i32 needs { WlHeap,
     WlServerDirect, CoreHostSymbols, CoreHostModules, HostFieldAccessors,
     std.Unsafe,
 } {
@@ -2020,9 +2079,17 @@ fn core_display_setup_impl(h: u64, sock_name: u64) -> i32 needs {
         h, CoreHostSymbols.seat_bind().raw(),
     )
     hostfield_set_WmwlHost_seat_global(h, seat_global)
+    let slots = match wl_alloc_zeroed<u8>(DRM_MAX_OUTPUTS * std.mem.size_of<ConnectorSlot>()) {
+        .None => return 0i32,
+        .Some(ptr) => ptr.raw(),
+    }
+    hostfield_set_WmwlHost_connector_slots(h, slots)
+    std.ffi.MutPtr.from_raw<ConnectorSlot>(slots).write(ConnectorSlot {
+        output: WmDrmOutput.zero(), host: h, global: 0u64, index: 0u64,
+    })
     let output_global = WlServerDirect.global_create(
         display, WlServerDirect.wl_output_interface().raw(), 4i32,
-        h, CoreHostSymbols.output_bind().raw(),
+        slots, CoreHostSymbols.output_bind().raw(),
     )
     hostfield_set_WmwlHost_output_global(h, output_global)
     let xdg_wm_base_global = WlServerDirect.global_create(
@@ -2122,7 +2189,7 @@ fn core_display_setup_impl(h: u64, sock_name: u64) -> i32 needs {
     1i32
 }
 
-fn core_display_teardown_impl(h: u64) needs {
+fn core_display_teardown_impl(h: u64) needs { WlHeap,
     WlServerDirect, CoreHostModules, CoreHostBridge, HostFieldAccessors,
     std.Unsafe,
 } {
@@ -2135,6 +2202,9 @@ fn core_display_teardown_impl(h: u64) needs {
     CoreHostModules.drm_lease_teardown(h)
     CoreHostModules.wmwl_gamma_teardown(h)
     WlServerDirect.display_destroy(display)
+    let slots = hostfield_get_WmwlHost_connector_slots(h)
+    if slots != 0u64 { wl_free_raw(slots) }
+    hostfield_set_WmwlHost_connector_slots(h, 0u64)
     CoreHostBridge.render_host_teardown(h)
     hostfield_set_WmwlHost_display(h, 0u64)
     hostfield_set_WmwlHost_loop(h, 0u64)
