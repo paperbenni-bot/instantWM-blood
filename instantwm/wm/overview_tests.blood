@@ -13,6 +13,71 @@ fn ov_rects_overlap(a: Rect, b: Rect) -> bool {
     !(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y)
 }
 
+/// Card area inside `work` that is not covered by any later (higher) card.
+fn ov_visible_area(rects: Vec<Rect>, index: u64, work: Rect) -> i64 {
+    let card = rects[index]
+    let left = max_i32(card.x, work.x)
+    let top = max_i32(card.y, work.y)
+    let right = min_i32(Rect.right(card), Rect.right(work))
+    let bottom = min_i32(Rect.bottom(card), Rect.bottom(work))
+    if right <= left || bottom <= top { return 0i64 }
+    let xs: Vec<i32> = [left, right]
+    let ys: Vec<i32> = [top, bottom]
+    let i = index + 1u64
+    while i < rects.len() {
+        let r = rects[i]
+        for x in [max_i32(r.x, left), min_i32(Rect.right(r), right)] {
+            if x > left && x < right && !xs.contains(x) { xs.push(x) }
+        }
+        for y in [max_i32(r.y, top), min_i32(Rect.bottom(r), bottom)] {
+            if y > top && y < bottom && !ys.contains(y) { ys.push(y) }
+        }
+        i += 1
+    }
+    xs.sort()
+    ys.sort()
+    let area = 0i64
+    let xi: u64 = 0
+    while xi + 1 < xs.len() {
+        let xa = xs[xi]
+        let xb = xs[xi + 1]
+        let yi: u64 = 0
+        while yi + 1 < ys.len() {
+            let ya = ys[yi]
+            let yb = ys[yi + 1]
+            if xb > xa && yb > ya {
+                let covered = false
+                let j = index + 1u64
+                while j < rects.len() {
+                    let r = rects[j]
+                    if xa >= r.x && xa < Rect.right(r) && ya >= r.y && ya < Rect.bottom(r) {
+                        covered = true
+                    }
+                    j += 1
+                }
+                if !covered { area += (xb - xa).to_i64() * (yb - ya).to_i64() }
+            }
+            yi += 1
+        }
+        xi += 1
+    }
+    area
+}
+
+const OV_FULL_WORK: Rect = Rect { x: 0i32, y: 33i32, w: 1280i32, h: 767i32 }
+
+/// Three full-work-area single tiled windows on tags 1/2/3, with tag 3
+/// (blue card, window 12) focused before overview opens.
+fn ov_full_work_state() -> CoreState {
+    let s = fixture_state_bar(3u32, Rect { x: 0i32, y: 0i32, w: 1280i32, h: 800i32 }, 33i32)
+    let _ = ov_add(mut s.model, 10u32, tag_single(1), OV_FULL_WORK)
+    let _ = ov_add(mut s.model, 11u32, tag_single(2), OV_FULL_WORK)
+    let _ = ov_add(mut s.model, 12u32, tag_single(3), OV_FULL_WORK)
+    let _ = view_tags(mut s.model, 1u64, tag_single(3), 3u32)
+    fixture_select(mut s, 12u32)
+    s
+}
+
 test "card grid covers n=1..12 inside the work rect without overlaps" {
     let work = Rect { x: 10, y: 20, w: 1200, h: 700 }
     let n: u64 = 12
@@ -44,7 +109,7 @@ test "card grid covers n=1..12 inside the work rect without overlaps" {
     }
 }
 
-test "large overview cards clamp inside the work area and keep overlapping" {
+test "large overview cards keep unscaled sizes overlap and expose corners" {
     let work = Rect { x: 0, y: 33, w: 1600, h: 867 }
     let sizes: Vec<Size> = [
         Size { w: 794, h: 650 }, Size { w: 794, h: 650 },
@@ -57,23 +122,55 @@ test "large overview cards clamp inside the work area and keep overlapping" {
         let r = rects[i]
         // Unscaled sizes are preserved; only the origin moves.
         assert r.w == 794 && r.h == 650
+        // Origins stay anchored inside the field even when the card extends
+        // past the output edge.
         assert r.x >= work.x && r.y >= work.y
-        assert r.x + r.w <= Rect.right(work)
-        assert r.y + r.h <= Rect.bottom(work)
+        assert r.x < Rect.right(work) && r.y < Rect.bottom(work)
+        // Each card keeps an exposed top-left activation corner/title patch.
+        let patch = Rect {
+            x: r.x, y: r.y,
+            w: if r.w < 32i32 { r.w } else { 32i32 },
+            h: if r.h < 24i32 { r.h } else { 24i32 },
+        }
+        let j: u64 = i + 1u64
+        while j < rects.len() {
+            assert !ov_rects_overlap(patch, rects[j])
+            j += 1u64
+        }
         i += 1u64
     }
-    // The hand still overlaps intentionally.
-    let overlaps = false
     let a: u64 = 0
     while a < rects.len() {
         let b: u64 = a + 1u64
         while b < rects.len() {
-            if ov_rects_overlap(rects[a], rects[b]) { overlaps = true }
+            assert !(rects[a].x == rects[b].x && rects[a].y == rects[b].y)
             b += 1u64
         }
         a += 1u64
     }
+    // The hand still overlaps intentionally.
+    let overlaps = false
+    let a2: u64 = 0
+    while a2 < rects.len() {
+        let b: u64 = a2 + 1u64
+        while b < rects.len() {
+            if ov_rects_overlap(rects[a2], rects[b]) { overlaps = true }
+            b += 1u64
+        }
+        a2 += 1u64
+    }
     assert overlaps
+    // Unscaled cards may extend past the output edge instead of clamping.
+    let extends = false
+    let k: u64 = 0
+    while k < rects.len() {
+        let r = rects[k]
+        if Rect.right(r) > Rect.right(work) || Rect.bottom(r) > Rect.bottom(work) {
+            extends = true
+        }
+        k += 1u64
+    }
+    assert extends
 }
 
 test "oversized overview cards anchor their visible top-left inside the work area" {
@@ -84,6 +181,178 @@ test "oversized overview cards anchor their visible top-left inside the work are
     let r = rects[0]
     assert r.w == 1200 && r.h == 900
     assert r.x == work.x && r.y == work.y
+}
+
+test "three full-work-area cards on different tags stay staggered with exposed corners" {
+    let work = OV_FULL_WORK
+    let size = Size { w: work.w, h: work.h }
+    let sizes: Vec<Size> = [size, size, size]
+    let active: u64 = 0
+    while active < 3u64 {
+        let rects = card_field_rects(work, sizes.clone(), active)
+        assert rects.len() == 3u64
+        let i: u64 = 0
+        while i < rects.len() {
+            let r = rects[i]
+            assert r.w == size.w && r.h == size.h
+            assert r.x >= work.x && r.y >= work.y
+            assert r.x < Rect.right(work) && r.y < Rect.bottom(work)
+            let patch = Rect {
+                x: r.x, y: r.y,
+                w: if r.w < 32i32 { r.w } else { 32i32 },
+                h: if r.h < 24i32 { r.h } else { 24i32 },
+            }
+            let j: u64 = i + 1u64
+            while j < rects.len() {
+                assert !ov_rects_overlap(patch, rects[j])
+                j += 1u64
+            }
+            i += 1u64
+        }
+        let a: u64 = 0
+        while a < rects.len() {
+            let b: u64 = a + 1u64
+            while b < rects.len() {
+                assert !(rects[a].x == rects[b].x && rects[a].y == rects[b].y)
+                b += 1u64
+            }
+            a += 1u64
+        }
+        // Full-work-area cards extend past the output edge rather than
+        // collapsing onto a single clamped origin.
+        assert Rect.right(rects[1]) > Rect.right(work) || Rect.bottom(rects[1]) > Rect.bottom(work)
+        assert Rect.right(rects[2]) > Rect.right(work) || Rect.bottom(rects[2]) > Rect.bottom(work)
+        active += 1u64
+    }
+}
+
+test "overview arrange separates full-work cards and hit-tests exposed corners" {
+    let work = OV_FULL_WORK
+    let s = ov_full_work_state()
+    let _ = CoreState.enter_overview(mut s)
+    assert overview_active_window(s.clone()) == Option<u32>.Some(12u32)
+    let _ = arrange_monitor(mut s.model, 1u64, GapConfig.default(), 3i32, true)
+    // Tag order [10, 11, 12]; the active tag-3 card (12) projects its row
+    // lower, leaving red and green corners exposed above it.
+    assert s.model.monitors[0].clients[0].geo == Rect { x: 0, y: 33, w: 1280, h: 767 }
+    assert s.model.monitors[0].clients[1].geo == Rect { x: 800, y: 33, w: 1280, h: 767 }
+    assert s.model.monitors[0].clients[2].geo == Rect { x: 160, y: 321, w: 1280, h: 767 }
+    let rects: Vec<Rect> = [
+        s.model.monitors[0].clients[0].geo,
+        s.model.monitors[0].clients[1].geo,
+        s.model.monitors[0].clients[2].geo,
+    ]
+    let i: u64 = 0
+    while i < rects.len() {
+        assert rects[i].w == work.w && rects[i].h == work.h
+        let patch = Rect {
+            x: rects[i].x, y: rects[i].y,
+            w: if rects[i].w < 32i32 { rects[i].w } else { 32i32 },
+            h: if rects[i].h < 24i32 { rects[i].h } else { 24i32 },
+        }
+        let j: u64 = i + 1u64
+        while j < rects.len() {
+            assert !ov_rects_overlap(patch, rects[j])
+            j += 1u64
+        }
+        i += 1u64
+    }
+    // Exposed points hit the topmost card under them (the reported green
+    // hover coordinate now selects tag 2 instead of the blue cover).
+    assert overview_card_at_point(s.clone(), Point { x: 10, y: 50 }) == Option<u32>.Some(10u32)
+    assert overview_card_at_point(s.clone(), Point { x: 1100, y: 130 }) == Option<u32>.Some(11u32)
+    assert overview_card_at_point(s.clone(), Point { x: 300, y: 400 }) == Option<u32>.Some(12u32)
+    // The projection is local: real selection and selected tag stay put.
+    assert s.model.monitors[0].selected == Option<u32>.Some(12u32)
+    assert Monitor.selected_tags(s.model.monitors[0].clone()) == tag_single(3)
+    assert Monitor.visible_tags(s.model.monitors[0].clone()) == overview_all_tags(s.model.monitors[0].clone())
+}
+
+test "overview selection changes layout emphasis without touching real focus" {
+    let work = OV_FULL_WORK
+    let s = ov_full_work_state()
+    let _ = CoreState.enter_overview(mut s)
+    let _ = arrange_monitor(mut s.model, 1u64, GapConfig.default(), 3i32, true)
+    let before: Vec<Rect> = [
+        s.model.monitors[0].clients[0].geo,
+        s.model.monitors[0].clients[1].geo,
+        s.model.monitors[0].clients[2].geo,
+    ]
+    // The active blue card has the largest exposed area in the deck.
+    assert ov_visible_area(before.clone(), 2u64, work) > ov_visible_area(before.clone(), 0u64, work)
+    assert ov_visible_area(before.clone(), 2u64, work) > ov_visible_area(before.clone(), 1u64, work)
+    // Keyboard selection moves to tag-1 card 10 without changing real focus;
+    // the next layout updates card positions and hit-testing accordingly.
+    let effects = overview_focus_cycle(mut s, true)
+    assert effects.is_empty()
+    assert overview_active_window(s.clone()) == Option<u32>.Some(10u32)
+    assert s.model.monitors[0].selected == Option<u32>.Some(12u32)
+    let _ = arrange_monitor(mut s.model, 1u64, GapConfig.default(), 3i32, true)
+    let after: Vec<Rect> = [
+        s.model.monitors[0].clients[0].geo,
+        s.model.monitors[0].clients[1].geo,
+        s.model.monitors[0].clients[2].geo,
+    ]
+    assert before[2] != after[2]
+    assert ov_visible_area(after.clone(), 0u64, work) > ov_visible_area(after.clone(), 1u64, work)
+    assert ov_visible_area(after.clone(), 0u64, work) > ov_visible_area(after.clone(), 2u64, work)
+    // Blue moved down, exposing red at the old blue point; blue still owns
+    // its new lower band.
+    assert overview_card_at_point(s.clone(), Point { x: 300, y: 400 }) == Option<u32>.Some(10u32)
+    assert overview_card_at_point(s.clone(), Point { x: 300, y: 600 }) == Option<u32>.Some(12u32)
+    // Pointer hover over the exposed green corner selects 11 with no focus.
+    let _ = overview_hover_at(mut s, 1100, 130)
+    assert overview_active_window(s.clone()) == Option<u32>.Some(11u32)
+    assert s.model.monitors[0].selected == Option<u32>.Some(12u32)
+    let _ = arrange_monitor(mut s.model, 1u64, GapConfig.default(), 3i32, true)
+    let hovered: Vec<Rect> = [
+        s.model.monitors[0].clients[0].geo,
+        s.model.monitors[0].clients[1].geo,
+        s.model.monitors[0].clients[2].geo,
+    ]
+    assert before[1] != hovered[1] || before[2] != hovered[2]
+    assert ov_visible_area(hovered.clone(), 1u64, work) > ov_visible_area(hovered.clone(), 0u64, work)
+    assert ov_visible_area(hovered.clone(), 1u64, work) > ov_visible_area(hovered, 2u64, work)
+}
+
+test "overview confirm and cancel restore full-work geometry tag and focus" {
+    let work = OV_FULL_WORK
+    let s = ov_full_work_state()
+    let _ = CoreState.enter_overview(mut s)
+    let _ = arrange_monitor(mut s.model, 1u64, GapConfig.default(), 3i32, true)
+    // The bottom red card anchors at the work origin; green and blue stagger
+    // away instead of collapsing onto the same rectangle.
+    assert s.model.monitors[0].clients[0].geo == work
+    assert s.model.monitors[0].clients[1].geo != work
+    assert s.model.monitors[0].clients[2].geo != work
+    // Hover the exposed green card (tag 2) and confirm.
+    let _ = overview_hover_at(mut s, 1100, 130)
+    assert overview_active_window(s.clone()) == Option<u32>.Some(11u32)
+    let effects = overview_confirm(mut s)
+    assert s.mode == .Default
+    assert Monitor.selected_tags(s.model.monitors[0].clone()) == tag_single(2)
+    assert s.model.monitors[0].selected == Option<u32>.Some(11u32)
+    assert fixture_has_focus(effects, 11u32)
+    assert s.model.monitors[0].clients[0].geo == work
+    assert s.model.monitors[0].clients[1].geo == work
+    assert s.model.monitors[0].clients[2].geo == work
+
+    // Re-enter from tag 2, select tag 1, then cancel: original tag, focus and
+    // full-work geometry all come back (not the projected card layout).
+    let _ = CoreState.enter_overview(mut s)
+    let _ = arrange_monitor(mut s.model, 1u64, GapConfig.default(), 3i32, true)
+    assert s.model.monitors[0].clients[2].geo != work
+    let _ = overview_hover_at(mut s, 10, 50)
+    assert overview_active_window(s.clone()) == Option<u32>.Some(10u32)
+    let cancel_fx = overview_cancel(mut s)
+    assert s.mode == .Default
+    assert Monitor.selected_tags(s.model.monitors[0].clone()) == tag_single(2)
+    assert s.model.monitors[0].selected == Option<u32>.Some(11u32)
+    assert fixture_has_focus(cancel_fx, 11u32)
+    assert !fixture_has_focus(cancel_fx, 10u32)
+    assert s.model.monitors[0].clients[0].geo == work
+    assert s.model.monitors[0].clients[1].geo == work
+    assert s.model.monitors[0].clients[2].geo == work
 }
 
 test "card grid columns track the work aspect ratio" {
