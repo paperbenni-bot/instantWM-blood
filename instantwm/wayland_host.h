@@ -516,8 +516,8 @@ _Static_assert(sizeof(WmwlParentOutput) == 48u, "WmwlParentOutput layout");
 typedef struct WmwlShmPool {
     int refs;      /* 1 for the resource + 1 per live buffer */
     void *data;
-    size_t size;
-    int fd;        /* dup of the client fd, kept for resize */
+    size_t size;   /* current server mapping size (not the backing file size) */
+    int fd;        /* dup of the client fd; never truncated on resize */
 } WmwlShmPool;
 
 /* Buffer kinds: a shm pool mapping, an imported linux-dmabuf plane set, or
@@ -2531,6 +2531,7 @@ int32_t wmwl_test_adv_layer(uint64_t handle);
 int32_t wmwl_test_adv_scale(uint64_t handle);
 int32_t wmwl_test_adv_input_region(uint64_t handle);
 int32_t wmwl_test_adv_buffer_lifecycle(uint64_t handle);
+int32_t wmwl_test_adv_shm_pool_resize(uint64_t handle);
 int32_t wmwl_test_adv_fifo_timing(uint64_t handle);
 int32_t wmwl_test_adv_dmabuf(uint64_t handle);
 int32_t wmwl_test_adv_pointer_constraints(uint64_t handle);

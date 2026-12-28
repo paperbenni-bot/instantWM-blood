@@ -412,6 +412,35 @@ static void adv_buf_unmap(AdvBuf *b) {
     }
 }
 
+/* Pre-sized memfd sealed against size changes, matching SCTK/Hex shm pools. */
+static int adv_sealed_memfd(const char *name, size_t size) {
+    int fd = memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0) return -1;
+    if (ftruncate(fd, (off_t)size) != 0) { close(fd); return -1; }
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int adv_sealed_file_intact(int fd, off_t want_size) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return 0;
+    int seals = fcntl(fd, F_GET_SEALS);
+    return st.st_size == want_size
+        && seals == (F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL);
+}
+
+static WmwlBuffer *adv_find_buffer(WmwlHost *h, int32_t w, int32_t ht,
+                                   int32_t offset) {
+    WmwlBuffer *b;
+    wl_list_for_each(b, &h->buffers, link) {
+        if (b->w == w && b->h == ht && b->offset == offset) return b;
+    }
+    return NULL;
+}
+
 /* --- xdg toplevels ------------------------------------------------------- */
 
 static void adv_xs_configure(void *data, struct xdg_surface *xs, uint32_t serial) {
@@ -1937,6 +1966,100 @@ int32_t wmwl_test_adv_buffer_lifecycle(uint64_t handle) {
         adv_kill(c);
         close(fd);
         if (!ok) return 0;
+    }
+    return 1;
+}
+
+int32_t wmwl_test_adv_shm_pool_resize(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+
+    /* a) Hex native Wayland startup pattern: a 1-byte initial pool over a
+     * pre-sized, sealed memfd, followed by several queued resize/create-buffer
+     * pairs. Resize must remap only the server view, never ftruncate the
+     * client-owned file. */
+    {
+        AdvClient *c = adv_open(h, handle);
+        if (c == NULL || c->shm == NULL) { adv_close(c); return 0; }
+        const off_t file_size = 1 << 20;
+        int fd = adv_sealed_memfd("adv-shm-sealed", (size_t)file_size);
+        if (fd < 0) { adv_close(c); return 0; }
+        struct wl_shm_pool *pool = wl_shm_create_pool(c->shm, fd, 1);
+        if (pool == NULL) { close(fd); adv_close(c); return 0; }
+
+        wl_shm_pool_resize(pool, 187968);
+        struct wl_buffer *b1 = wl_shm_pool_create_buffer(
+            pool, 0, 1068, 44, 4272, WL_SHM_FORMAT_ARGB8888);
+        wl_shm_pool_resize(pool, 375936);
+        struct wl_buffer *b2 = wl_shm_pool_create_buffer(
+            pool, 187968, 44, 771, 176, WL_SHM_FORMAT_ARGB8888);
+        adv_pump(c, 6);
+        WmwlBuffer *sb1 = adv_find_buffer(h, 1068, 44, 0);
+        WmwlBuffer *sb2 = adv_find_buffer(h, 44, 771, 187968);
+        int ok = c->alive && wl_display_get_error(c->display) == 0
+              && b1 != NULL && b2 != NULL
+              && sb1 != NULL && sb2 != NULL
+              && sb1->pool != NULL && sb1->pool == sb2->pool
+              && sb1->pool->size == 375936u
+              && adv_sealed_file_intact(fd, file_size);
+        if (!ok) {
+            fprintf(stderr, "instantwm[adv]: sealed shm grow failed alive=%d err=%d "
+                    "b1=%p b2=%p sb1=%p sb2=%p\n",
+                    c->alive, wl_display_get_error(c->display),
+                    (void *)b1, (void *)b2, (void *)sb1, (void *)sb2);
+        }
+        if (ok) {
+            /* Shrink and regrow the server mapping; the backing file and its
+             * seals must stay untouched, and validation uses the new size. */
+            wl_shm_pool_resize(pool, 1024);
+            struct wl_buffer *b3 = wl_shm_pool_create_buffer(
+                pool, 0, 16, 16, 64, WL_SHM_FORMAT_XRGB8888);
+            adv_pump(c, 6);
+            WmwlBuffer *sb3 = adv_find_buffer(h, 16, 16, 0);
+            ok = c->alive && wl_display_get_error(c->display) == 0
+              && b3 != NULL && sb3 != NULL && sb3->pool != NULL
+              && sb3->pool->size == 1024u
+              && adv_sealed_file_intact(fd, file_size);
+            wl_shm_pool_resize(pool, 187968);
+            struct wl_buffer *b4 = wl_shm_pool_create_buffer(
+                pool, 187964, 1, 1, 4, WL_SHM_FORMAT_ARGB8888);
+            adv_pump(c, 6);
+            WmwlBuffer *sb4 = adv_find_buffer(h, 1, 1, 187964);
+            ok = ok && c->alive && wl_display_get_error(c->display) == 0
+              && b4 != NULL && sb4 != NULL && sb4->pool != NULL
+              && sb4->pool->size == 187968u
+              && adv_sealed_file_intact(fd, file_size);
+            if (!ok) {
+                fprintf(stderr, "instantwm[adv]: sealed shm shrink/regrow failed "
+                        "alive=%d err=%d b3=%p b4=%p\n", c->alive,
+                        wl_display_get_error(c->display),
+                        (void *)b3, (void *)b4);
+            }
+        }
+        adv_kill(c);
+        close(fd);
+        if (!ok) return 0;
+    }
+
+    /* b) After a shrink, buffers exceeding the new mapping size must be
+     * rejected even though the sealed backing file itself is larger. */
+    {
+        AdvClient *c = adv_open(h, handle);
+        if (c == NULL || c->shm == NULL) { adv_close(c); return 0; }
+        int fd = adv_sealed_memfd("adv-shm-shrink-sealed", 65536u);
+        if (fd < 0) { adv_close(c); return 0; }
+        struct wl_shm_pool *pool = wl_shm_create_pool(c->shm, fd, 65536);
+        wl_shm_pool_resize(pool, 1024);
+        wl_shm_pool_create_buffer(pool, 0, 64, 64, 256, WL_SHM_FORMAT_ARGB8888);
+        int ok = adv_expect_error(c, &wl_shm_pool_interface,
+                                  WL_SHM_ERROR_INVALID_FD, "shm resized shrink");
+        ok = ok && adv_sealed_file_intact(fd, 65536u);
+        adv_kill(c);
+        close(fd);
+        if (!ok) {
+            fprintf(stderr, "instantwm[adv]: sealed shm shrink bounds failed\n");
+            return 0;
+        }
     }
     return 1;
 }
