@@ -424,15 +424,24 @@ fn hw_xcursor_add_inherits(
     let _ = hw_slice_append_text(mut path, 0u64, 512u64, mutpos, "/index.theme")
     let fd = HostwinLibc.open_buf(path, HW_O_RDONLY | HOST_O_CLOEXEC)
     if fd < 0i32 { return count }
+    // Theme indexes can be much larger than the cursor itself. Read in
+    // blocks, retaining partial lines across short reads and block edges.
+    let block: [u8; 4096] = [0u8; 4096]
+    let next = 0u64
+    let used = 0u64
     let running = true
     while running {
         let line: [u8; 512] = [0u8; 512]
         let line_len: u64 = 0u64
         while line_len < 511u64 {
-            let one: [u8; 1] = [0u8; 1]
-            let n = HostwinLibc.read_buf(fd, one, 1u64)
-            if n <= 0i64 { break }
-            let b = one[0]
+            if next == used {
+                let n = HostwinLibc.read_buf(fd, block, block.len())
+                if n <= 0i64 { break }
+                next = 0u64
+                used = n.to_u64()
+            }
+            let b = block[next]
+            next += 1u64
             line[line_len] = b
             line_len += 1u64
             if b == 10u8 { break }
@@ -485,35 +494,6 @@ fn hw_xcursor_add_inherits(
     count
 }
 
-fn hw_xcursor_build_themes(
-    mut themes: [u8], max: i32, wanted: [u8],
-) -> i32 needs { HostwinLibc, std.Unsafe } {
-    let wanted_len = hw_slice_cstr_len(wanted)
-    let count = hw_xcursor_add_theme(mut themes, 0i32, max, wanted, 0u64, wanted_len)
-    let pass: i32 = 0i32
-    while pass < 2i32 {
-        let roots: [u8; 4096] = [0u8; 4096]
-        let nr = hw_xcursor_root_list(mut roots, HW_XCUR_ROOT_MAX)
-        let existing = count
-        let t: i32 = 0i32
-        while t < existing && count < max {
-            let r: i32 = 0i32
-            while r < nr {
-                count = hw_xcursor_add_inherits(
-                    mut themes, count, max, roots, r, t,
-                )
-                r += 1i32
-            }
-            t += 1i32
-        }
-        if pass == 0i32 {
-            count = hw_xcursor_add_theme_text(mut themes, count, max, "default")
-        }
-        pass += 1i32
-    }
-    count
-}
-
 fn hw_xcursor_lookup(
     wanted: [u8], size: i32, alias: [u8],
 ) -> HostwinXcursorResult needs { HostwinLibc, WlHeap, std.Unsafe } {
@@ -521,10 +501,33 @@ fn hw_xcursor_lookup(
     let roots: [u8; 4096] = [0u8; 4096]
     let nr = hw_xcursor_root_list(mut roots, HW_XCUR_ROOT_MAX)
     let themes: [u8; 512] = [0u8; 512]
-    let nt = hw_xcursor_build_themes(mut themes, HW_XCUR_THEME_MAX, wanted)
+    let nt = hw_xcursor_add_theme(mut themes, 0, HW_XCUR_THEME_MAX, wanted, 0, hw_slice_cstr_len(wanted))
     let alias_len = hw_slice_cstr_len(alias)
-    let t: i32 = 0i32
-    while t < nt {
+    let t = 0i32
+    let expanded = 0i32
+    let pass = 0i32
+    loop {
+        // Try the selected theme before opening any index.theme files.
+        // On a miss, expand only the new themes in each of the two
+        // inheritance levels, preserving the original default fallback.
+        if t == nt {
+            if pass == 2 || nt == HW_XCUR_THEME_MAX { break }
+            while expanded < t && nt < HW_XCUR_THEME_MAX {
+                let root = 0i32
+                while root < nr && nt < HW_XCUR_THEME_MAX {
+                    nt = hw_xcursor_add_inherits(
+                        mut themes, nt, HW_XCUR_THEME_MAX, roots, root, expanded,
+                    )
+                    root += 1
+                }
+                expanded += 1
+            }
+            if pass == 0 {
+                nt = hw_xcursor_add_theme_text(mut themes, nt, HW_XCUR_THEME_MAX, "default")
+            }
+            pass += 1
+            if t == nt { break }
+        }
         let r: i32 = 0i32
         while r < nr {
             let path: [u8; 768] = [0u8; 768]

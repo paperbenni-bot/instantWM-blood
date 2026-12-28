@@ -1040,14 +1040,27 @@ static int mt_setup_fake_cursor(char *base, size_t base_cap, MtEnvSave *env) {
     if (mkdir(dir, 0755) != 0) { mt_env_restore(env); return 0; }
     snprintf(path, sizeof path, "%s/FakeTheme/cursors/left_ptr", base);
     if (!mt_write_test_xcursor(path)) { mt_env_restore(env); return 0; }
+    /* Split Inherits across the 4 KiB read boundary, without a final newline. */
+    snprintf(dir, sizeof dir, "%s/Child", base);
+    if (mkdir(dir, 0755) != 0) { mt_env_restore(env); return 0; }
+    snprintf(path, sizeof path, "%s/Child/index.theme", base);
+    FILE *index = fopen(path, "w");
+    if (!index) { mt_env_restore(env); return 0; }
+    for (int i = 0; i < 31; ++i) fprintf(index, "#%126s\n", "");
+    fprintf(index, "#%122s\nInherits=Missing, FakeTheme", "");
+    if (fclose(index) != 0) { mt_env_restore(env); return 0; }
     setenv("XCURSOR_PATH", base, 1);
-    setenv("XCURSOR_THEME", "FakeTheme", 1);
+    setenv("XCURSOR_THEME", "Child", 1);
     setenv("XCURSOR_SIZE", "8", 1);
     return 1;
 }
 
 static void mt_cleanup_fake_cursor(const char *base) {
     char path[600];
+    snprintf(path, sizeof path, "%s/Child/index.theme", base);
+    unlink(path);
+    snprintf(path, sizeof path, "%s/Child", base);
+    rmdir(path);
     snprintf(path, sizeof path, "%s/FakeTheme/cursors/left_ptr", base);
     unlink(path);
     snprintf(path, sizeof path, "%s/FakeTheme/cursors", base);
@@ -1055,6 +1068,20 @@ static void mt_cleanup_fake_cursor(const char *base) {
     snprintf(path, sizeof path, "%s/FakeTheme", base);
     rmdir(path);
     rmdir(base);
+}
+
+/* Count reads on the calling thread only. No timing threshold or dependency
+ * on procfs for the functional cursor checks. */
+static long mt_read_count(void) {
+    FILE *io = fopen("/proc/thread-self/io", "r");
+    if (!io) return -1;
+    char line[128];
+    long reads = -1;
+    while (fgets(line, sizeof line, io)) {
+        if (sscanf(line, "syscr: %ld", &reads) == 1) break;
+    }
+    fclose(io);
+    return reads;
 }
 
 int32_t wmwl_test_image_capture_cursor(uint64_t handle) {
@@ -1087,7 +1114,16 @@ int32_t wmwl_test_image_capture_cursor(uint64_t handle) {
     int32_t rc = 0;
     int32_t out_w = h->width, out_h = h->height;
 
+    long before = mt_read_count();
     wmwl_set_cursor(handle, 0u);
+    int32_t w, height, hx, hy;
+    if (!host_cursor_rgba(h, NULL, 0, &w, &height, &hx, &hy) ||
+        w != 8 || height != 8 || hx != 2 || hy != 3) goto out;
+    long after = mt_read_count();
+    if (before >= 0 && after - before > 32) {
+        fprintf(stderr, "instantwm[test]: cursor lookup made %ld reads\n", after - before);
+        goto out;
+    }
     host_pointer_motion(h, 100.0, 80.0);
     if (!mt_open(h, handle, &c)) goto out;
     mgr = mt_bind(&c, "ext_image_copy_capture_manager_v1",
