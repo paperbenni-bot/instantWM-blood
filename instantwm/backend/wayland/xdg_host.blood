@@ -2002,7 +2002,7 @@ fn xdh_resize_edge_direction(edges: u32) -> u32 {
     }
 }
 
-fn xdh_toplevel_seat_valid(
+fn xdh_seat_resource_valid(
     h: u64, client_raw: u64, seat_raw: u64,
 ) -> bool needs { WlServerDirect, HostFieldAccessors, std.Unsafe } {
     if h == 0u64 || client_raw == 0u64 || seat_raw == 0u64 { return false }
@@ -2037,8 +2037,10 @@ fn xdh_toplevel_take_serial(
     if h == 0u64 || client_raw == 0u64 || s == 0u64 || serial == 0u32 {
         return false
     }
-    let last_ptr = hostfield_get_WmwlHost_last_pointer_serial(h).to_u32()
-    if last_ptr != 0u32 && serial == last_ptr {
+    let kind = input_serial_history_lookup_host(h, serial, client_raw)
+    if kind == INPUT_SERIAL_KIND_NONE { return false }
+    let accepted = false
+    if kind == INPUT_SERIAL_KIND_POINTER {
         let head = hostfield_addr_WmwlHost_pointer_resources(h)
         let link_off = hostfield_addr_WmwlPtr_link(0u64)
         let cur = xdh_list_first(head)
@@ -2051,14 +2053,12 @@ fn xdh_toplevel_take_serial(
                     wire_resource_of(res),
                 ) == client_raw
                 && XdgCHost.surface_root(focused) == s {
-                hostfield_set_WmwlHost_last_pointer_serial(h, 0u64)
-                return true
+                accepted = true
+                break
             }
             cur = xdh_list_next(cur)
         }
-    }
-    let last_key = hostfield_get_WmwlHost_last_key_serial(h).to_u32()
-    if last_key != 0u32 && serial == last_key {
+    } else if kind == INPUT_SERIAL_KIND_KEY {
         let head = hostfield_addr_WmwlHost_keyboard_resources(h)
         let link_off = hostfield_addr_WmwlKbd_link(0u64)
         let cur = xdh_list_first(head)
@@ -2071,13 +2071,21 @@ fn xdh_toplevel_take_serial(
                     wire_resource_of(res),
                 ) == client_raw
                 && XdgCHost.surface_root(focused) == s {
-                hostfield_set_WmwlHost_last_key_serial(h, 0u64)
-                return true
+                accepted = true
+                break
             }
             cur = xdh_list_next(cur)
         }
     }
-    false
+    if !accepted { return false }
+    let _ = input_serial_history_consume_host(h, serial, client_raw)
+    if hostfield_get_WmwlHost_last_pointer_serial(h).to_u32() == serial {
+        hostfield_set_WmwlHost_last_pointer_serial(h, 0u64)
+    }
+    if hostfield_get_WmwlHost_last_key_serial(h).to_u32() == serial {
+        hostfield_set_WmwlHost_last_key_serial(h, 0u64)
+    }
+    true
 }
 
 fn xdh_toplevel_start_interaction(s: u64, direction: u32) needs {
@@ -2223,7 +2231,7 @@ pub fn xdh_toplevel_move(
             return
         }
         let client_raw = wire_client_identity(client)
-        if !xdh_toplevel_seat_valid(host, client_raw, seat_raw) { return }
+        if !xdh_seat_resource_valid(host, client_raw, seat_raw) { return }
         if !xdh_toplevel_take_serial(host, client_raw, s, serial) { return }
         xdh_toplevel_start_interaction(s, 0u32)
     }
@@ -2253,7 +2261,7 @@ pub fn xdh_toplevel_resize(
             return
         }
         let client_raw = wire_client_identity(client)
-        if !xdh_toplevel_seat_valid(host, client_raw, seat_raw) { return }
+        if !xdh_seat_resource_valid(host, client_raw, seat_raw) { return }
         let direction = xdh_resize_edge_direction(edges)
         if direction == 0u32 { return }
         if !xdh_toplevel_take_serial(host, client_raw, s, serial) { return }
@@ -2477,7 +2485,7 @@ pub fn xdh_popup_destroy_req(_client: WireClient, res: WireResource) {
 
 @c_fn("wmwl_xdg_host_popup_grab")
 pub fn xdh_popup_grab(
-    _client: WireClient, res: WireResource, seat_raw: u64, serial: u32,
+    client: WireClient, res: WireResource, seat_raw: u64, serial: u32,
 ) {
     provide {
         WlServerDirect, HostFieldAccessors, XdgCHost, std.Unsafe,
@@ -2488,14 +2496,18 @@ pub fn xdh_popup_grab(
         if host == 0u64 { return }
         let parent = hostfield_get_WmwlSurface_popup_parent(s)
         let grab = hostfield_get_WmwlHost_popup_grab(host)
-        let last_ptr = hostfield_get_WmwlHost_last_pointer_serial(host).to_u32()
-        let last_key = hostfield_get_WmwlHost_last_key_serial(host).to_u32()
+        let client_raw = wire_client_identity(client)
+        let res_owner = WlServerDirect.resource_get_client(res)
         let parent_role = if parent != 0u64 {
             hostfield_get_WmwlSurface_role(parent).to_u32()
         } else {
             WM_ROLE_NONE
         }
-        let serial_valid = xdg_popup_grab_serial_valid(last_ptr, last_key, serial)
+        let serial_valid = client_raw != 0u64 && res_owner == client_raw
+            && serial != 0u32
+            && xdh_seat_resource_valid(host, client_raw, seat_raw)
+            && input_serial_history_lookup_host(host, serial, client_raw)
+                != INPUT_SERIAL_KIND_NONE
         let act = xdg_popup_grab_transition(
             grab != 0u64,
             parent != 0u64,

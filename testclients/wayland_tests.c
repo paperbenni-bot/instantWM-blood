@@ -620,9 +620,9 @@ static void tc_pointer_motion(void *data, struct wl_pointer *p, uint32_t time, w
 }
 static void tc_pointer_button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time,
                               uint32_t button, uint32_t state) {
-    (void)p; (void)time; (void)button; (void)state;
+    (void)p; (void)time; (void)button;
     TClient *tc = data;
-    tc->last_button_serial = serial;
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) tc->last_button_serial = serial;
     tc->ptr_button_count++;
 }
 static void tc_pointer_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis, wl_fixed_t v) {

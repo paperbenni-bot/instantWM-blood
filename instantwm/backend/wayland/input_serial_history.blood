@@ -1,0 +1,190 @@
+namespace instantwm
+
+// Bounded history of recent user-interaction input serials delivered to a
+// client. Only pointer-button presses, key presses and touch-down serials are
+// recorded; serials in this history are eligible for xdg_popup.grab and are
+// consumed once by xdg_toplevel.move/resize. The C host keeps the fixed-size
+// storage in WmwlHost.input_serial_history (mirrored in wayland_host.h) so
+// input_host, touch_host and xdg_host share it without extra heap state.
+
+pub const INPUT_SERIAL_HISTORY_CAP: u32 = 16u32
+pub const INPUT_SERIAL_KIND_NONE: u32 = 0u32
+pub const INPUT_SERIAL_KIND_POINTER: u32 = 1u32
+pub const INPUT_SERIAL_KIND_KEY: u32 = 2u32
+pub const INPUT_SERIAL_KIND_TOUCH: u32 = 3u32
+
+// Mirrors WmwlInputSerial in wayland_host.h. `client` is a wl_client pointer
+// identity so a serial issued to one client cannot be replayed by another.
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct WmwlInputSerial {
+    pub serial: u32,
+    pub kind: u32,
+    pub client: u64,
+}
+
+pub fn WmwlInputSerial.zero() -> WmwlInputSerial {
+    WmwlInputSerial { serial: 0u32, kind: 0u32, client: 0u64 }
+}
+
+// Mirrors WmwlInputSerialHistory in wayland_host.h. Entries are kept in
+// chronological order (oldest at index 0) so eviction drops the oldest entry.
+@repr(C) @derive(std.Copy)
+pub struct WmwlInputSerialHistory {
+    pub entries: [WmwlInputSerial; 16],
+    pub count: u32,
+    pub pad: u32,
+}
+
+pub fn WmwlInputSerialHistory.empty() -> WmwlInputSerialHistory {
+    WmwlInputSerialHistory {
+        entries: [WmwlInputSerial.zero(); 16],
+        count: 0u32,
+        pad: 0u32,
+    }
+}
+
+pub fn input_serial_kind_valid(kind: u32) -> bool {
+    kind == INPUT_SERIAL_KIND_POINTER
+        || kind == INPUT_SERIAL_KIND_KEY
+        || kind == INPUT_SERIAL_KIND_TOUCH
+}
+
+fn input_serial_history_clamped_count(history: WmwlInputSerialHistory) -> u32 {
+    let cap = history.entries.len().to_u32()
+    if history.count > cap { cap } else { history.count }
+}
+
+pub fn input_serial_history_push(
+    history: WmwlInputSerialHistory, serial: u32, kind: u32, client: u64,
+) -> WmwlInputSerialHistory {
+    let next = history
+    if serial == 0u32 || client == 0u64 || !input_serial_kind_valid(kind) {
+        return next
+    }
+    let cap = next.entries.len().to_u32()
+    if cap == 0u32 { return next }
+    let count = input_serial_history_clamped_count(next)
+    let i = 0u32
+    while i < count {
+        let entry = next.entries[i.to_u64()]
+        if entry.serial == serial && entry.client == client {
+            next.entries[i.to_u64()].kind = kind
+            next.count = count
+            return next
+        }
+        i += 1u32
+    }
+    let entry = WmwlInputSerial { serial: serial, kind: kind, client: client }
+    if count < cap {
+        next.entries[count.to_u64()] = entry
+        next.count = count + 1u32
+        return next
+    }
+    let j = 0u32
+    while j + 1u32 < cap {
+        next.entries[j.to_u64()] = next.entries[(j + 1u32).to_u64()]
+        j += 1u32
+    }
+    next.entries[(cap - 1u32).to_u64()] = entry
+    next.count = cap
+    next
+}
+
+pub fn input_serial_history_lookup(
+    history: WmwlInputSerialHistory, serial: u32, client: u64,
+) -> u32 {
+    if serial == 0u32 || client == 0u64 { return INPUT_SERIAL_KIND_NONE }
+    let count = input_serial_history_clamped_count(history)
+    let i = 0u32
+    while i < count {
+        let entry = history.entries[i.to_u64()]
+        if entry.serial == serial && entry.client == client
+            && input_serial_kind_valid(entry.kind) {
+            return entry.kind
+        }
+        i += 1u32
+    }
+    INPUT_SERIAL_KIND_NONE
+}
+
+pub fn input_serial_history_take(
+    history: WmwlInputSerialHistory, serial: u32, client: u64,
+) -> (WmwlInputSerialHistory, u32) {
+    let next = history
+    if serial == 0u32 || client == 0u64 {
+        return (next, INPUT_SERIAL_KIND_NONE)
+    }
+    let count = input_serial_history_clamped_count(next)
+    let i = 0u32
+    while i < count {
+        let entry = next.entries[i.to_u64()]
+        if entry.serial == serial && entry.client == client
+            && input_serial_kind_valid(entry.kind) {
+            let kind = entry.kind
+            let j = i
+            while j + 1u32 < count {
+                next.entries[j.to_u64()] = next.entries[(j + 1u32).to_u64()]
+                j += 1u32
+            }
+            next.entries[(count - 1u32).to_u64()] = WmwlInputSerial.zero()
+            next.count = count - 1u32
+            return (next, kind)
+        }
+        i += 1u32
+    }
+    next.count = count
+    (next, INPUT_SERIAL_KIND_NONE)
+}
+
+fn input_serial_history_load(
+    h: u64,
+) -> WmwlInputSerialHistory needs { HostFieldAccessors, std.Unsafe } {
+    if h == 0u64 { return WmwlInputSerialHistory.empty() }
+    let addr = hostfield_addr_WmwlHost_input_serial_history(h)
+    if addr == 0u64 { return WmwlInputSerialHistory.empty() }
+    std.ffi.MutPtr.from_raw<WmwlInputSerialHistory>(addr).read()
+}
+
+fn input_serial_history_store(
+    h: u64, history: WmwlInputSerialHistory,
+) needs { HostFieldAccessors, std.Unsafe } {
+    if h == 0u64 { return }
+    let addr = hostfield_addr_WmwlHost_input_serial_history(h)
+    if addr == 0u64 { return }
+    std.ffi.MutPtr.from_raw<WmwlInputSerialHistory>(addr).write(history)
+}
+
+pub fn input_serial_history_record(
+    h: u64, serial: u32, kind: u32, client: u64,
+) needs { HostFieldAccessors, std.Unsafe } {
+    if h == 0u64 || serial == 0u32 || client == 0u64
+        || !input_serial_kind_valid(kind) {
+        return
+    }
+    let next = input_serial_history_push(
+        input_serial_history_load(h), serial, kind, client,
+    )
+    input_serial_history_store(h, next)
+}
+
+pub fn input_serial_history_lookup_host(
+    h: u64, serial: u32, client: u64,
+) -> u32 needs { HostFieldAccessors, std.Unsafe } {
+    if h == 0u64 { return INPUT_SERIAL_KIND_NONE }
+    input_serial_history_lookup(
+        input_serial_history_load(h), serial, client,
+    )
+}
+
+pub fn input_serial_history_consume_host(
+    h: u64, serial: u32, client: u64,
+) -> u32 needs { HostFieldAccessors, std.Unsafe } {
+    if h == 0u64 { return INPUT_SERIAL_KIND_NONE }
+    let (next, kind) = input_serial_history_take(
+        input_serial_history_load(h), serial, client,
+    )
+    if kind != INPUT_SERIAL_KIND_NONE {
+        input_serial_history_store(h, next)
+    }
+    kind
+}

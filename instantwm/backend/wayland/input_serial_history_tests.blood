@@ -1,0 +1,109 @@
+namespace instantwm
+
+// Direct tests for the bounded input-interaction serial history shared by
+// input_host, touch_host and xdg_host. The host stores this fixed-size record
+// in WmwlHost.input_serial_history; live press/release flow is covered by the
+// native xdg-shell and input-host protocol tests.
+
+test "input serial history layout matches the C host record" {
+    assert std.mem.size_of<WmwlInputSerial>() == 16u64
+    assert std.mem.size_of<WmwlInputSerialHistory>() == 264u64
+    assert INPUT_SERIAL_HISTORY_CAP == 16u32
+}
+
+test "input serial history rejects zero invalid and wrong-client serials" {
+    let h = WmwlInputSerialHistory.empty()
+    assert input_serial_history_lookup(h, 0u32, 1u64) == INPUT_SERIAL_KIND_NONE
+    assert input_serial_history_lookup(h, 7u32, 1u64) == INPUT_SERIAL_KIND_NONE
+
+    // Zero serials/clients and unknown kinds never enter the history.
+    h = input_serial_history_push(h, 0u32, INPUT_SERIAL_KIND_POINTER, 1u64)
+    h = input_serial_history_push(h, 7u32, 0u32, 1u64)
+    h = input_serial_history_push(h, 7u32, 99u32, 1u64)
+    h = input_serial_history_push(h, 7u32, INPUT_SERIAL_KIND_POINTER, 0u64)
+    assert h.count == 0u32
+
+    h = input_serial_history_push(h, 7u32, INPUT_SERIAL_KIND_POINTER, 1u64)
+    h = input_serial_history_push(h, 9u32, INPUT_SERIAL_KIND_KEY, 2u64)
+    assert h.count == 2u32
+    assert input_serial_history_lookup(
+        h, 7u32, 1u64,
+    ) == INPUT_SERIAL_KIND_POINTER
+    assert input_serial_history_lookup(
+        h, 9u32, 2u64,
+    ) == INPUT_SERIAL_KIND_KEY
+    assert input_serial_history_lookup(h, 7u32, 2u64) == INPUT_SERIAL_KIND_NONE
+    assert input_serial_history_lookup(h, 9u32, 1u64) == INPUT_SERIAL_KIND_NONE
+    assert input_serial_history_lookup(h, 8u32, 1u64) == INPUT_SERIAL_KIND_NONE
+    assert input_serial_history_lookup(h, 0u32, 1u64) == INPUT_SERIAL_KIND_NONE
+}
+
+test "input serial history is bounded and evicts the oldest serial" {
+    let h = WmwlInputSerialHistory.empty()
+    let i = 0u32
+    while i < INPUT_SERIAL_HISTORY_CAP + 3u32 {
+        let serial = i + 100u32
+        h = input_serial_history_push(
+            h, serial, INPUT_SERIAL_KIND_POINTER, 1u64,
+        )
+        i += 1u32
+    }
+    assert h.count == INPUT_SERIAL_HISTORY_CAP
+    // The three oldest entries (100..102) were evicted; the rest remain.
+    assert input_serial_history_lookup(
+        h, 100u32, 1u64,
+    ) == INPUT_SERIAL_KIND_NONE
+    assert input_serial_history_lookup(
+        h, 102u32, 1u64,
+    ) == INPUT_SERIAL_KIND_NONE
+    assert input_serial_history_lookup(
+        h, 103u32, 1u64,
+    ) == INPUT_SERIAL_KIND_POINTER
+    let newest = 100u32 + INPUT_SERIAL_HISTORY_CAP + 2u32
+    assert input_serial_history_lookup(
+        h, newest, 1u64,
+    ) == INPUT_SERIAL_KIND_POINTER
+    assert h.entries[0u64].serial == 103u32
+    assert h.entries[15u64].serial == newest
+
+    // A repeated serial/client refreshes the existing entry without growing
+    // or evicting a distinct event.
+    let before = h.entries[0u64].serial
+    h = input_serial_history_push(h, newest, INPUT_SERIAL_KIND_KEY, 1u64)
+    assert h.count == INPUT_SERIAL_HISTORY_CAP
+    assert h.entries[0u64].serial == before
+    assert input_serial_history_lookup(
+        h, newest, 1u64,
+    ) == INPUT_SERIAL_KIND_KEY
+}
+
+test "input serial history take consumes exactly one entry" {
+    let h = WmwlInputSerialHistory.empty()
+    h = input_serial_history_push(h, 10u32, INPUT_SERIAL_KIND_POINTER, 1u64)
+    h = input_serial_history_push(h, 20u32, INPUT_SERIAL_KIND_KEY, 1u64)
+    h = input_serial_history_push(h, 30u32, INPUT_SERIAL_KIND_TOUCH, 1u64)
+
+    let (next, none_kind) = input_serial_history_take(h, 20u32, 2u64)
+    assert none_kind == INPUT_SERIAL_KIND_NONE
+    assert next.count == 3u32
+
+    let (after, kind) = input_serial_history_take(h, 20u32, 1u64)
+    assert kind == INPUT_SERIAL_KIND_KEY
+    assert after.count == 2u32
+    assert input_serial_history_lookup(
+        after, 20u32, 1u64,
+    ) == INPUT_SERIAL_KIND_NONE
+    assert input_serial_history_lookup(
+        after, 10u32, 1u64,
+    ) == INPUT_SERIAL_KIND_POINTER
+    assert input_serial_history_lookup(
+        after, 30u32, 1u64,
+    ) == INPUT_SERIAL_KIND_TOUCH
+    // It stays consumed on a second take, and the zeroed tail slot is inert.
+    let (again, second) = input_serial_history_take(after, 20u32, 1u64)
+    assert second == INPUT_SERIAL_KIND_NONE
+    assert again.count == 2u32
+    assert input_serial_history_lookup(
+        again, 0u32, 1u64,
+    ) == INPUT_SERIAL_KIND_NONE
+}

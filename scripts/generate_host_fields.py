@@ -28,6 +28,7 @@ STRUCTS = [
     "WmwlHost", "WmwlSurface", "WmwlBuffer", "WmwlShmPool", "WmwlPtr", "WmwlKbd", "WmwlBar",
     "WmwlOutputRes", "WmwlParentOutput", "WmwlLockSurface", "WmwlSessionLock",
     "WmwlTouch", "WmwlSeatRes", "WmwlPositioner", "WmwlEvent",
+    "WmwlInputSerial", "WmwlInputSerialHistory",
     "WmwlActivationToken", "WmwlSceneItem", "WmwlOutput", "WmwlScreen",
     "WmwlDataSource", "WmwlPendingKey", "WmwlFallbackFace",
     "WmwlRegionRect", "WmwlRegion", "WmwlSyncState",

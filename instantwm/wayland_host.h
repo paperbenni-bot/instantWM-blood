@@ -1391,6 +1391,33 @@ typedef struct WmwlPendingKey {
 _Static_assert(sizeof(WmwlPendingKey) == 24u, "WmwlPendingKey layout");
 _Static_assert(sizeof(WmwlFallbackFace) == 16u, "WmwlFallbackFace array element stride");
 
+/* Bounded history of recent user-interaction input serials delivered to a
+ * client (pointer button press, key press, touch down). Mirrored by
+ * WmwlInputSerial/WmwlInputSerialHistory in
+ * backend/wayland/input_serial_history.blood; xdg_popup.grab validates against
+ * it and xdg_toplevel.move/resize consumes an entry. */
+#define WM_INPUT_SERIAL_HISTORY_CAP 16
+enum {
+    WM_INPUT_SERIAL_KIND_NONE = 0,
+    WM_INPUT_SERIAL_KIND_POINTER = 1,
+    WM_INPUT_SERIAL_KIND_KEY = 2,
+    WM_INPUT_SERIAL_KIND_TOUCH = 3,
+};
+typedef struct WmwlInputSerial {
+    uint32_t serial;
+    uint32_t kind;
+    uint64_t client; /* wl_client pointer identity */
+} WmwlInputSerial;
+_Static_assert(sizeof(WmwlInputSerial) == 16u, "WmwlInputSerial layout");
+typedef struct WmwlInputSerialHistory {
+    WmwlInputSerial entries[WM_INPUT_SERIAL_HISTORY_CAP];
+    uint32_t count;
+    uint32_t pad;
+} WmwlInputSerialHistory;
+_Static_assert(sizeof(WmwlInputSerialHistory) ==
+               WM_INPUT_SERIAL_HISTORY_CAP * sizeof(WmwlInputSerial) + 8u,
+               "WmwlInputSerialHistory layout");
+
 struct WmwlHost {
     int open;
     int nested;
@@ -1524,6 +1551,7 @@ struct WmwlHost {
     uint32_t grab_serials[32];
     uint32_t drag_button;
     uint32_t last_key_serial;
+    WmwlInputSerialHistory input_serial_history;
     /* WM-claimed border-ring buttons: matching releases stay withheld from
      * the focused client even after a drag moves the pointer into content. */
     uint32_t wm_claimed_buttons[8];

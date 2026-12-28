@@ -1390,6 +1390,20 @@ uint64_t wmwl_field_addr_WmwlHost_last_key_serial(WmwlHost *p) {
 uint64_t wmwl_field_offset_WmwlHost_last_key_serial(void) {
     return (uint64_t)offsetof(WmwlHost, last_key_serial);
 }
+uint64_t wmwl_field_get_WmwlHost_input_serial_history(const WmwlHost *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->input_serial_history, sizeof p->input_serial_history < 8u ? sizeof p->input_serial_history : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_input_serial_history(WmwlHost *p, uint64_t v) {
+    memcpy(&p->input_serial_history, &v, sizeof p->input_serial_history < 8u ? sizeof p->input_serial_history : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_input_serial_history(WmwlHost *p) {
+    return (uint64_t)(uintptr_t)&p->input_serial_history;
+}
+uint64_t wmwl_field_offset_WmwlHost_input_serial_history(void) {
+    return (uint64_t)offsetof(WmwlHost, input_serial_history);
+}
 uint64_t wmwl_field_get_WmwlHost_wm_claimed_buttons(const WmwlHost *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->wm_claimed_buttons, sizeof p->wm_claimed_buttons < 8u ? sizeof p->wm_claimed_buttons : 8u);
@@ -8182,6 +8196,96 @@ uint64_t wmwl_field_offset_WmwlEvent_data(void) {
 }
 uint64_t wmwl_field_size_WmwlEvent(void) {
     return (uint64_t)sizeof(WmwlEvent);
+}
+uint64_t wmwl_field_get_WmwlInputSerial_serial(const WmwlInputSerial *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->serial, sizeof p->serial < 8u ? sizeof p->serial : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlInputSerial_serial(WmwlInputSerial *p, uint64_t v) {
+    memcpy(&p->serial, &v, sizeof p->serial < 8u ? sizeof p->serial : 8u);
+}
+uint64_t wmwl_field_addr_WmwlInputSerial_serial(WmwlInputSerial *p) {
+    return (uint64_t)(uintptr_t)&p->serial;
+}
+uint64_t wmwl_field_offset_WmwlInputSerial_serial(void) {
+    return (uint64_t)offsetof(WmwlInputSerial, serial);
+}
+uint64_t wmwl_field_get_WmwlInputSerial_kind(const WmwlInputSerial *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->kind, sizeof p->kind < 8u ? sizeof p->kind : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlInputSerial_kind(WmwlInputSerial *p, uint64_t v) {
+    memcpy(&p->kind, &v, sizeof p->kind < 8u ? sizeof p->kind : 8u);
+}
+uint64_t wmwl_field_addr_WmwlInputSerial_kind(WmwlInputSerial *p) {
+    return (uint64_t)(uintptr_t)&p->kind;
+}
+uint64_t wmwl_field_offset_WmwlInputSerial_kind(void) {
+    return (uint64_t)offsetof(WmwlInputSerial, kind);
+}
+uint64_t wmwl_field_get_WmwlInputSerial_client(const WmwlInputSerial *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->client, sizeof p->client < 8u ? sizeof p->client : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlInputSerial_client(WmwlInputSerial *p, uint64_t v) {
+    memcpy(&p->client, &v, sizeof p->client < 8u ? sizeof p->client : 8u);
+}
+uint64_t wmwl_field_addr_WmwlInputSerial_client(WmwlInputSerial *p) {
+    return (uint64_t)(uintptr_t)&p->client;
+}
+uint64_t wmwl_field_offset_WmwlInputSerial_client(void) {
+    return (uint64_t)offsetof(WmwlInputSerial, client);
+}
+uint64_t wmwl_field_size_WmwlInputSerial(void) {
+    return (uint64_t)sizeof(WmwlInputSerial);
+}
+uint64_t wmwl_field_get_WmwlInputSerialHistory_entries(const WmwlInputSerialHistory *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->entries, sizeof p->entries < 8u ? sizeof p->entries : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlInputSerialHistory_entries(WmwlInputSerialHistory *p, uint64_t v) {
+    memcpy(&p->entries, &v, sizeof p->entries < 8u ? sizeof p->entries : 8u);
+}
+uint64_t wmwl_field_addr_WmwlInputSerialHistory_entries(WmwlInputSerialHistory *p) {
+    return (uint64_t)(uintptr_t)&p->entries;
+}
+uint64_t wmwl_field_offset_WmwlInputSerialHistory_entries(void) {
+    return (uint64_t)offsetof(WmwlInputSerialHistory, entries);
+}
+uint64_t wmwl_field_get_WmwlInputSerialHistory_count(const WmwlInputSerialHistory *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->count, sizeof p->count < 8u ? sizeof p->count : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlInputSerialHistory_count(WmwlInputSerialHistory *p, uint64_t v) {
+    memcpy(&p->count, &v, sizeof p->count < 8u ? sizeof p->count : 8u);
+}
+uint64_t wmwl_field_addr_WmwlInputSerialHistory_count(WmwlInputSerialHistory *p) {
+    return (uint64_t)(uintptr_t)&p->count;
+}
+uint64_t wmwl_field_offset_WmwlInputSerialHistory_count(void) {
+    return (uint64_t)offsetof(WmwlInputSerialHistory, count);
+}
+uint64_t wmwl_field_get_WmwlInputSerialHistory_pad(const WmwlInputSerialHistory *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->pad, sizeof p->pad < 8u ? sizeof p->pad : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlInputSerialHistory_pad(WmwlInputSerialHistory *p, uint64_t v) {
+    memcpy(&p->pad, &v, sizeof p->pad < 8u ? sizeof p->pad : 8u);
+}
+uint64_t wmwl_field_addr_WmwlInputSerialHistory_pad(WmwlInputSerialHistory *p) {
+    return (uint64_t)(uintptr_t)&p->pad;
+}
+uint64_t wmwl_field_offset_WmwlInputSerialHistory_pad(void) {
+    return (uint64_t)offsetof(WmwlInputSerialHistory, pad);
+}
+uint64_t wmwl_field_size_WmwlInputSerialHistory(void) {
+    return (uint64_t)sizeof(WmwlInputSerialHistory);
 }
 uint64_t wmwl_field_get_WmwlActivationToken_token(const WmwlActivationToken *p) {
     uint64_t v = 0u;

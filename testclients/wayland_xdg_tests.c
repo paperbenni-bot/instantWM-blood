@@ -5,6 +5,7 @@
 
 #define _GNU_SOURCE
 #include "../instantwm/wayland_host.h"
+#include "../instantwm/protocols/ext-transient-seat-v1-client-protocol.h"
 
 /* ------------------------------------------------------------------------- */
 /* Native xdg-shell protocol regression hooks (Blood integration tests)       */
@@ -19,6 +20,7 @@ typedef struct XdgTestClient {
     struct wl_shm *shm;
     struct wl_seat *seat;
     struct xdg_wm_base *xdg;
+    struct ext_transient_seat_manager_v1 *transient_seat_manager;
     int alive;
 } XdgTestClient;
 
@@ -52,9 +54,14 @@ static void xt_registry_global(void *data, struct wl_registry *reg, uint32_t nam
                                          version < 4 ? version : 4);
     else if (strcmp(iface, wl_shm_interface.name) == 0)
         c->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
-    else if (strcmp(iface, wl_seat_interface.name) == 0)
-        c->seat = wl_registry_bind(reg, name, &wl_seat_interface,
-                                   version < 9 ? version : 9);
+    else if (strcmp(iface, wl_seat_interface.name) == 0) {
+        if (c->seat == NULL)
+            c->seat = wl_registry_bind(reg, name, &wl_seat_interface,
+                                       version < 9 ? version : 9);
+    }
+    else if (strcmp(iface, ext_transient_seat_manager_v1_interface.name) == 0)
+        c->transient_seat_manager = wl_registry_bind(
+            reg, name, &ext_transient_seat_manager_v1_interface, 1);
     else if (strcmp(iface, xdg_wm_base_interface.name) == 0)
         c->xdg = wl_registry_bind(reg, name, &xdg_wm_base_interface,
                                   version < 5 ? version : 5);
@@ -1073,6 +1080,461 @@ int32_t wmwl_test_xdg_shell_popup(uint64_t handle) {
         }
         xt_close(&c);
     }
+    return ok ? 1 : 0;
+}
+
+typedef struct XdgInputProbe {
+    uint32_t press_serial, release_serial;
+    uint32_t key_press_serial, key_release_serial;
+    uint32_t press_serials[64];
+    int press_count, release_count;
+    int key_press_count, key_release_count;
+} XdgInputProbe;
+
+static void xt_probe_ptr_enter(void *data, struct wl_pointer *p, uint32_t serial,
+                               struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y) {
+    (void)data; (void)p; (void)serial; (void)surface; (void)x; (void)y;
+}
+static void xt_probe_ptr_leave(void *data, struct wl_pointer *p, uint32_t serial,
+                               struct wl_surface *surface) {
+    (void)data; (void)p; (void)serial; (void)surface;
+}
+static void xt_probe_ptr_motion(void *data, struct wl_pointer *p, uint32_t time,
+                                wl_fixed_t x, wl_fixed_t y) {
+    (void)data; (void)p; (void)time; (void)x; (void)y;
+}
+static void xt_probe_ptr_button(void *data, struct wl_pointer *p, uint32_t serial,
+                                uint32_t time, uint32_t button, uint32_t state) {
+    (void)p; (void)time; (void)button;
+    XdgInputProbe *probe = data;
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        probe->press_serial = serial;
+        if (probe->press_count < 64)
+            probe->press_serials[probe->press_count] = serial;
+        probe->press_count++;
+    } else {
+        probe->release_serial = serial;
+        probe->release_count++;
+    }
+}
+static void xt_probe_ptr_axis(void *data, struct wl_pointer *p, uint32_t time,
+                              uint32_t axis, wl_fixed_t value) {
+    (void)data; (void)p; (void)time; (void)axis; (void)value;
+}
+static void xt_probe_ptr_frame(void *data, struct wl_pointer *p) {
+    (void)data; (void)p;
+}
+static void xt_probe_ptr_axis_source(void *data, struct wl_pointer *p, uint32_t source) {
+    (void)data; (void)p; (void)source;
+}
+static void xt_probe_ptr_axis_stop(void *data, struct wl_pointer *p, uint32_t time,
+                                   uint32_t axis) {
+    (void)data; (void)p; (void)time; (void)axis;
+}
+static void xt_probe_ptr_axis_discrete(void *data, struct wl_pointer *p, uint32_t axis,
+                                       int32_t discrete) {
+    (void)data; (void)p; (void)axis; (void)discrete;
+}
+static void xt_probe_ptr_axis_value120(void *data, struct wl_pointer *p, uint32_t axis,
+                                       int32_t value120) {
+    (void)data; (void)p; (void)axis; (void)value120;
+}
+static void xt_probe_ptr_axis_relative(void *data, struct wl_pointer *p, uint32_t axis,
+                                       uint32_t direction) {
+    (void)data; (void)p; (void)axis; (void)direction;
+}
+static const struct wl_pointer_listener xt_probe_ptr_listener = {
+    .enter = xt_probe_ptr_enter,
+    .leave = xt_probe_ptr_leave,
+    .motion = xt_probe_ptr_motion,
+    .button = xt_probe_ptr_button,
+    .axis = xt_probe_ptr_axis,
+    .frame = xt_probe_ptr_frame,
+    .axis_source = xt_probe_ptr_axis_source,
+    .axis_stop = xt_probe_ptr_axis_stop,
+    .axis_discrete = xt_probe_ptr_axis_discrete,
+    .axis_value120 = xt_probe_ptr_axis_value120,
+    .axis_relative_direction = xt_probe_ptr_axis_relative,
+};
+
+static void xt_probe_kb_keymap(void *data, struct wl_keyboard *kb, uint32_t format,
+                               int32_t fd, uint32_t size) {
+    (void)data; (void)kb; (void)format; (void)size;
+    if (fd >= 0) close(fd);
+}
+static void xt_probe_kb_enter(void *data, struct wl_keyboard *kb, uint32_t serial,
+                              struct wl_surface *surface, struct wl_array *keys) {
+    (void)data; (void)kb; (void)serial; (void)surface; (void)keys;
+}
+static void xt_probe_kb_leave(void *data, struct wl_keyboard *kb, uint32_t serial,
+                              struct wl_surface *surface) {
+    (void)data; (void)kb; (void)serial; (void)surface;
+}
+static void xt_probe_kb_key(void *data, struct wl_keyboard *kb, uint32_t serial,
+                            uint32_t time, uint32_t key, uint32_t state) {
+    (void)kb; (void)time; (void)key;
+    XdgInputProbe *probe = data;
+    if (state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+        probe->key_press_serial = serial;
+        probe->key_press_count++;
+    } else {
+        probe->key_release_serial = serial;
+        probe->key_release_count++;
+    }
+}
+static void xt_probe_kb_modifiers(void *data, struct wl_keyboard *kb, uint32_t serial,
+                                  uint32_t dep, uint32_t lat, uint32_t lock, uint32_t group) {
+    (void)data; (void)kb; (void)serial; (void)dep; (void)lat; (void)lock; (void)group;
+}
+static void xt_probe_kb_repeat_info(void *data, struct wl_keyboard *kb,
+                                    int32_t rate, int32_t delay) {
+    (void)data; (void)kb; (void)rate; (void)delay;
+}
+static const struct wl_keyboard_listener xt_probe_kb_listener = {
+    .keymap = xt_probe_kb_keymap,
+    .enter = xt_probe_kb_enter,
+    .leave = xt_probe_kb_leave,
+    .key = xt_probe_kb_key,
+    .modifiers = xt_probe_kb_modifiers,
+    .repeat_info = xt_probe_kb_repeat_info,
+};
+
+static int xt_probe_top(XdgTestClient *c, XdgTestTop *t, const char *title) {
+    if (!xt_top_create(c, t, title)) return 0;
+    if (!xt_top_map(c, t, 10, 10, 200, 150)) return 0;
+    if (!xt_top_attach(c, t, 200, 150, 0xFF224466u)) return 0;
+    (void)wmwl_focus(c->handle, t->win);
+    xt_pump(c, 4);
+    return 1;
+}
+
+static struct wl_pointer *xt_probe_pointer(XdgTestClient *c, XdgInputProbe *probe) {
+    if (c->seat == NULL) return NULL;
+    struct wl_pointer *pointer = wl_seat_get_pointer(c->seat);
+    if (pointer != NULL)
+        wl_pointer_add_listener(pointer, &xt_probe_ptr_listener, probe);
+    xt_pump(c, 4);
+    return pointer;
+}
+
+static struct wl_keyboard *xt_probe_keyboard(XdgTestClient *c, XdgInputProbe *probe) {
+    if (c->seat == NULL) return NULL;
+    struct wl_keyboard *keyboard = wl_seat_get_keyboard(c->seat);
+    if (keyboard != NULL)
+        wl_keyboard_add_listener(keyboard, &xt_probe_kb_listener, probe);
+    xt_pump(c, 4);
+    return keyboard;
+}
+
+static int xt_probe_click(XdgTestClient *c, XdgInputProbe *probe) {
+    (void)wmwl_test_inject_pointer(c->handle, 50, 50, 0u, 0);
+    xt_pump(c, 2);
+    (void)wmwl_test_inject_pointer(c->handle, 50, 50, 0x110u, 1);
+    (void)wmwl_test_inject_pointer(c->handle, 50, 50, 0x110u, 0);
+    xt_pump(c, 6);
+    return probe->press_count >= 1 && probe->release_count >= 1
+        && probe->press_serial != 0u && probe->release_serial != 0u
+        && probe->press_serial != probe->release_serial;
+}
+
+static int xt_probe_grab_popup(XdgTestClient *c, XdgTestTop *t, XdgTestPopup *p,
+                               const char *title) {
+    (void)title;
+    if (!xt_popup_create(c, p, t->xs, 60, 40, 5, 5, 10, 10,
+                         XDG_POSITIONER_ANCHOR_TOP_LEFT,
+                         XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT, 0, 0, 0, 1, 1))
+        return 0;
+    return 1;
+}
+
+static void xt_probe_tseat_ready(void *data, struct ext_transient_seat_v1 *seat,
+                                 uint32_t global_name) {
+    (void)seat;
+    *(uint32_t *)data = global_name;
+}
+static void xt_probe_tseat_denied(void *data, struct ext_transient_seat_v1 *seat) {
+    (void)data; (void)seat;
+}
+static const struct ext_transient_seat_v1_listener xt_probe_tseat_listener = {
+    .ready = xt_probe_tseat_ready,
+    .denied = xt_probe_tseat_denied,
+};
+
+/* Regression for issue #25: the release event reaches the compositor before
+ * the client submits xdg_popup.grab with the press serial. Also covers key
+ * presses, serial ownership, seat validation and bounded history eviction. */
+int32_t wmwl_test_xdg_shell_grab_serial_history(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    int ok = 1;
+
+    /* 1. Pointer press+release complete before the client creates its popup
+     * and requests the grab with the press serial. */
+    if (ok) {
+        XdgTestClient c;
+        if (!xt_open(h, handle, &c)) return 0;
+        xt_drain_events(h);
+        XdgTestTop t;
+        if (!xt_probe_top(&c, &t, "grab-release-race")) { xt_close(&c); return 0; }
+        XdgInputProbe probe = { 0 };
+        struct wl_pointer *pointer = xt_probe_pointer(&c, &probe);
+        if (pointer == NULL || !xt_probe_click(&c, &probe)) {
+            fprintf(stderr, "instantwm[xdg-test]: probe press/release missing p=%u r=%u\n",
+                    (unsigned)probe.press_serial, (unsigned)probe.release_serial);
+            ok = 0;
+        }
+        if (ok && h->last_pointer_serial != probe.press_serial) {
+            fprintf(stderr, "instantwm[xdg-test]: last pointer serial overwritten (%u vs %u)\n",
+                    (unsigned)h->last_pointer_serial, (unsigned)probe.press_serial);
+            ok = 0;
+        }
+        XdgTestPopup p;
+        memset(&p, 0, sizeof p);
+        if (ok && !xt_probe_grab_popup(&c, &t, &p, "grab-release-race")) ok = 0;
+        if (ok) {
+            xdg_popup_grab(p.pop, c.seat, probe.press_serial);
+            xt_pump(&c, 5);
+            WmwlSurface *grabbed = h->popup_grab;
+            if (!c.alive || wl_display_get_error(c.display) != 0
+                || grabbed == NULL || grabbed->popup_grabbed != 1
+                || h->popup_grab_seat == NULL) {
+                fprintf(stderr, "instantwm[xdg-test]: press serial grab after release failed alive=%d err=%d grab=%p\n",
+                        c.alive, wl_display_get_error(c.display), (void *)grabbed);
+                ok = 0;
+            }
+        }
+        if (ok) {
+            xdg_popup_destroy(p.pop);
+            p.pop = NULL;
+            xt_pump(&c, 4);
+            if (h->popup_grab != NULL) {
+                fprintf(stderr, "instantwm[xdg-test]: grab not cleared after destroy\n");
+                ok = 0;
+            }
+        }
+        if (pointer != NULL) wl_pointer_destroy(pointer);
+        if (ok) xt_popup_destroy(&p);
+        xt_top_destroy(&t);
+        xt_close(&c);
+    }
+
+    /* 2. A key press remains valid after its release. */
+    if (ok) {
+        XdgTestClient c;
+        if (!xt_open(h, handle, &c)) return 0;
+        xt_drain_events(h);
+        XdgTestTop t;
+        if (!xt_probe_top(&c, &t, "grab-key-release")) { xt_close(&c); return 0; }
+        XdgInputProbe probe = { 0 };
+        struct wl_keyboard *keyboard = xt_probe_keyboard(&c, &probe);
+        (void)wmwl_test_inject_key(handle, 30u, 1);
+        (void)wmwl_test_inject_key(handle, 30u, 0);
+        xt_pump(&c, 6);
+        if (keyboard == NULL || probe.key_press_count < 1
+            || probe.key_release_count < 1 || probe.key_press_serial == 0u
+            || probe.key_press_serial == probe.key_release_serial) {
+            fprintf(stderr, "instantwm[xdg-test]: key probe missing p=%u r=%u\n",
+                    (unsigned)probe.key_press_serial,
+                    (unsigned)probe.key_release_serial);
+            ok = 0;
+        }
+        XdgTestPopup p;
+        memset(&p, 0, sizeof p);
+        if (ok && !xt_probe_grab_popup(&c, &t, &p, "grab-key-release")) ok = 0;
+        if (ok) {
+            xdg_popup_grab(p.pop, c.seat, probe.key_press_serial);
+            xt_pump(&c, 5);
+            if (!c.alive || wl_display_get_error(c.display) != 0
+                || h->popup_grab == NULL || h->popup_grab->popup_grabbed != 1) {
+                fprintf(stderr, "instantwm[xdg-test]: key press grab after release failed alive=%d err=%d\n",
+                        c.alive, wl_display_get_error(c.display));
+                ok = 0;
+            }
+        }
+        if (keyboard != NULL) wl_keyboard_destroy(keyboard);
+        if (ok) xt_popup_destroy(&p);
+        xt_top_destroy(&t);
+        xt_close(&c);
+    }
+
+    /* 3. The release serial itself is not a valid popup-grab serial. */
+    if (ok) {
+        XdgTestClient c;
+        if (!xt_open(h, handle, &c)) return 0;
+        xt_drain_events(h);
+        XdgTestTop t;
+        if (!xt_probe_top(&c, &t, "grab-release-serial")) { xt_close(&c); return 0; }
+        XdgInputProbe probe = { 0 };
+        struct wl_pointer *pointer = xt_probe_pointer(&c, &probe);
+        if (pointer == NULL || !xt_probe_click(&c, &probe)) ok = 0;
+        XdgTestPopup p;
+        memset(&p, 0, sizeof p);
+        if (ok && !xt_probe_grab_popup(&c, &t, &p, "grab-release-serial")) ok = 0;
+        if (ok) {
+            xdg_popup_grab(p.pop, c.seat, probe.release_serial);
+            if (!xt_expect_error(&c, &xdg_popup_interface,
+                                 XDG_POPUP_ERROR_INVALID_GRAB,
+                                 "grab with release serial")) ok = 0;
+        }
+        if (pointer != NULL) wl_pointer_destroy(pointer);
+        xt_close(&c);
+    }
+
+    /* 4. Unknown serial is rejected. */
+    if (ok) {
+        XdgTestClient c;
+        if (!xt_open(h, handle, &c)) return 0;
+        xt_drain_events(h);
+        XdgTestTop t;
+        if (!xt_probe_top(&c, &t, "grab-unknown-serial")) { xt_close(&c); return 0; }
+        XdgInputProbe probe = { 0 };
+        struct wl_pointer *pointer = xt_probe_pointer(&c, &probe);
+        if (pointer == NULL || !xt_probe_click(&c, &probe)) ok = 0;
+        XdgTestPopup p;
+        memset(&p, 0, sizeof p);
+        if (ok && !xt_probe_grab_popup(&c, &t, &p, "grab-unknown-serial")) ok = 0;
+        if (ok) {
+            uint32_t bad = probe.press_serial ^ 0x5A5A5A5Au;
+            if (bad == 0u || bad == probe.press_serial) bad = probe.press_serial + 7777u;
+            xdg_popup_grab(p.pop, c.seat, bad);
+            if (!xt_expect_error(&c, &xdg_popup_interface,
+                                 XDG_POPUP_ERROR_INVALID_GRAB,
+                                 "grab with unknown serial")) ok = 0;
+        }
+        if (pointer != NULL) wl_pointer_destroy(pointer);
+        xt_close(&c);
+    }
+
+    /* 5. A serial delivered to another client cannot be used by this client. */
+    if (ok) {
+        XdgTestClient a;
+        if (!xt_open(h, handle, &a)) return 0;
+        xt_drain_events(h);
+        XdgTestTop ta;
+        if (!xt_probe_top(&a, &ta, "grab-owner-a")) { xt_close(&a); return 0; }
+        XdgInputProbe probe = { 0 };
+        struct wl_pointer *pointer_a = xt_probe_pointer(&a, &probe);
+        if (pointer_a == NULL || !xt_probe_click(&a, &probe)) ok = 0;
+        XdgTestClient b;
+        if (ok && !xt_open(h, handle, &b)) ok = 0;
+        XdgTestTop tb;
+        XdgTestPopup p;
+        memset(&tb, 0, sizeof tb);
+        memset(&p, 0, sizeof p);
+        if (ok) {
+            xt_drain_events(h);
+            if (!xt_top_create(&b, &tb, "grab-owner-b")
+                || !xt_probe_grab_popup(&b, &tb, &p, "grab-owner-b")) ok = 0;
+        }
+        if (ok) {
+            xdg_popup_grab(p.pop, b.seat, probe.press_serial);
+            if (!xt_expect_error(&b, &xdg_popup_interface,
+                                 XDG_POPUP_ERROR_INVALID_GRAB,
+                                 "grab with other client's serial")) ok = 0;
+        }
+        if (pointer_a != NULL) wl_pointer_destroy(pointer_a);
+        if (ok) xt_close(&b);
+        xt_top_destroy(&ta);
+        xt_close(&a);
+    }
+
+    /* 6. A transient seat is not the seat that issued the pointer serial. */
+    if (ok) {
+        XdgTestClient c;
+        if (!xt_open(h, handle, &c)) return 0;
+        xt_drain_events(h);
+        XdgTestTop t;
+        if (!xt_probe_top(&c, &t, "grab-transient-seat")) { xt_close(&c); return 0; }
+        XdgInputProbe probe = { 0 };
+        struct wl_pointer *pointer = xt_probe_pointer(&c, &probe);
+        if (pointer == NULL || !xt_probe_click(&c, &probe)) ok = 0;
+        struct ext_transient_seat_v1 *tseat_handle = NULL;
+        struct wl_seat *tseat = NULL;
+        if (ok && c.transient_seat_manager == NULL) ok = 0;
+        if (ok) {
+            tseat_handle = ext_transient_seat_manager_v1_create(
+                c.transient_seat_manager);
+            if (tseat_handle == NULL) ok = 0;
+        }
+        uint32_t tseat_global = 0u;
+        if (ok) {
+            ext_transient_seat_v1_add_listener(
+                tseat_handle, &xt_probe_tseat_listener, &tseat_global);
+            for (int i = 0; ok && i < 8 && tseat_global == 0u; i++)
+                xt_pump(&c, 2);
+            if (tseat_global == 0u) ok = 0;
+        }
+        if (ok) {
+            tseat = wl_registry_bind(c.registry, tseat_global,
+                                     &wl_seat_interface, 5);
+            if (tseat == NULL) ok = 0;
+            else xt_pump(&c, 2);
+        }
+        XdgTestPopup p;
+        memset(&p, 0, sizeof p);
+        if (ok && !xt_probe_grab_popup(&c, &t, &p, "grab-transient-seat")) ok = 0;
+        if (ok) {
+            xdg_popup_grab(p.pop, tseat, probe.press_serial);
+            if (!xt_expect_error(&c, &xdg_popup_interface,
+                                 XDG_POPUP_ERROR_INVALID_GRAB,
+                                 "grab with transient seat")) ok = 0;
+        }
+        if (pointer != NULL) wl_pointer_destroy(pointer);
+        if (tseat != NULL) wl_seat_destroy(tseat);
+        if (tseat_handle != NULL) ext_transient_seat_v1_destroy(tseat_handle);
+        xt_close(&c);
+    }
+
+    /* 7. Bounded history eviction: after CAP+1 presses, the oldest serial is
+     * rejected while the history stays bounded. */
+    if (ok) {
+        XdgTestClient c;
+        if (!xt_open(h, handle, &c)) return 0;
+        xt_drain_events(h);
+        XdgTestTop t;
+        if (!xt_probe_top(&c, &t, "grab-evicted-serial")) { xt_close(&c); return 0; }
+        XdgInputProbe probe = { 0 };
+        struct wl_pointer *pointer = xt_probe_pointer(&c, &probe);
+        if (pointer == NULL || !xt_probe_click(&c, &probe)) ok = 0;
+        if (ok) {
+            for (uint32_t i = 0; i < WM_INPUT_SERIAL_HISTORY_CAP; i++) {
+                (void)wmwl_test_inject_pointer(handle, 50, 50, 0x110u, 1);
+                (void)wmwl_test_inject_pointer(handle, 50, 50, 0x110u, 0);
+                xt_pump(&c, 2);
+            }
+            if (probe.press_count != (int)(WM_INPUT_SERIAL_HISTORY_CAP + 1)) {
+                fprintf(stderr, "instantwm[xdg-test]: eviction probe count=%d\n",
+                        probe.press_count);
+                ok = 0;
+            }
+            if (ok && h->input_serial_history.count
+                != (uint32_t)WM_INPUT_SERIAL_HISTORY_CAP) {
+                fprintf(stderr, "instantwm[xdg-test]: history count=%u\n",
+                        (unsigned)h->input_serial_history.count);
+                ok = 0;
+            }
+            if (ok && (h->input_serial_history.entries[0].serial
+                       != probe.press_serials[1]
+                       || h->input_serial_history.entries[
+                           WM_INPUT_SERIAL_HISTORY_CAP - 1].serial
+                       != probe.press_serials[WM_INPUT_SERIAL_HISTORY_CAP])) {
+                fprintf(stderr, "instantwm[xdg-test]: history eviction order mismatch\n");
+                ok = 0;
+            }
+        }
+        XdgTestPopup p;
+        memset(&p, 0, sizeof p);
+        if (ok && !xt_probe_grab_popup(&c, &t, &p, "grab-evicted-serial")) ok = 0;
+        if (ok) {
+            xdg_popup_grab(p.pop, c.seat, probe.press_serials[0]);
+            if (!xt_expect_error(&c, &xdg_popup_interface,
+                                 XDG_POPUP_ERROR_INVALID_GRAB,
+                                 "grab with evicted serial")) ok = 0;
+        }
+        if (pointer != NULL) wl_pointer_destroy(pointer);
+        xt_close(&c);
+    }
+
     return ok ? 1 : 0;
 }
 

@@ -157,9 +157,12 @@ static void ih_ptr_button(void *data, struct wl_pointer *p, uint32_t serial, uin
                           uint32_t button, uint32_t state) {
     (void)p; (void)time; (void)button;
     IhClient *c = data;
-    c->button_serial = serial;
-    if (state == WL_POINTER_BUTTON_STATE_PRESSED) c->ptr_press++;
-    else c->ptr_release++;
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        c->button_serial = serial;
+        c->ptr_press++;
+    } else {
+        c->ptr_release++;
+    }
 }
 static void ih_ptr_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis,
                         wl_fixed_t value) {
