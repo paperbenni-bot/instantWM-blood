@@ -469,32 +469,36 @@ fn constrained_node_slot(
     }
 }
 
+fn constrained_slot_bounds_root(
+    root: Node, rect: Rect, minimums: Map<u32, Size>, source: u32,
+) -> Option<Option<Rect>> {
+    let has_mins = !minimums.is_empty()
+    let required = if has_mins {
+        required_size(root, minimums)
+    } else {
+        required_size_default(root)
+    }
+    if required.w > rect.w || required.h > rect.h { return .None }
+    let (ok, slot) = constrained_node_slot(
+        root, to_float_rect(rect), minimums, source, .None, has_mins,
+    )
+    if ok { .Some(slot) } else { .None }
+}
+
 fn constrained_slot_bounds(
     t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, source: u32,
 ) -> Option<Option<Rect>> {
     match t.root {
         .None => .None,
-        .Some(root) => {
-            let has_mins = !minimums.is_empty()
-            let required = if has_mins {
-                required_size(root, minimums)
-            } else {
-                required_size_default(root)
-            }
-            if required.w > rect.w || required.h > rect.h { return .None }
-            let (ok, slot) = constrained_node_slot(
-                root, to_float_rect(rect), minimums, source, .None, has_mins,
-            )
-            if ok { .Some(slot) } else { .None }
-        }
+        .Some(root) => constrained_slot_bounds_root(root, rect, minimums, source),
     }
 }
 
-fn constrained_bounds(
-    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, only: Option<u32>,
+fn constrained_bounds_root(
+    root: Node, rect: Rect, minimums: Map<u32, Size>, only: Option<u32>,
 ) -> Option<Map<u32, Rect>> {
     match only {
-        .Some(source) => match constrained_slot_bounds(t, rect, minimums, source) {
+        .Some(source) => match constrained_slot_bounds_root(root, rect, minimums, source) {
             .Some(slot) => {
                 let out: Map<u32, Rect> = Map.new()
                 match slot {
@@ -505,18 +509,24 @@ fn constrained_bounds(
             }
             .None => .None,
         },
-        .None => match t.root {
-            .None => .None,
-            .Some(root) => {
-                let required = required_size(root, minimums)
-                if required.w > rect.w || required.h > rect.h { return .None }
-                let out: Map<u32, Rect> = Map.new()
-                if !constrained_node_bounds(root, to_float_rect(rect), minimums, only, mut out) {
-                    return .None
-                }
-                .Some(out)
+        .None => {
+            let required = required_size(root, minimums)
+            if required.w > rect.w || required.h > rect.h { return .None }
+            let out: Map<u32, Rect> = Map.new()
+            if !constrained_node_bounds(root, to_float_rect(rect), minimums, only, mut out) {
+                return .None
             }
-        },
+            .Some(out)
+        }
+    }
+}
+
+fn constrained_bounds(
+    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, only: Option<u32>,
+) -> Option<Map<u32, Rect>> {
+    match t.root {
+        .None => .None,
+        .Some(root) => constrained_bounds_root(root, rect, minimums, only),
     }
 }
 
@@ -528,21 +538,75 @@ pub fn soft_constrained_bounds(
     soft_bounds_for(t, rect, minimums, .None)
 }
 
+/// Allocation-free fast path for the empty-minimum (1x1) constrained solve:
+/// walks the weighted partition when no minimum binds. Returns (completed,
+/// slot); false asks the caller to rerun the full clamping solver.
+fn fast_weighted_slot(
+    n: Node, rect: FRect, source: u32, move slot: Option<Rect>,
+) -> (bool, Option<Rect>) {
+    match n {
+        .Window(w) => {
+            if w == source { (true, .Some(FRect.to_rect(rect))) } else { (true, slot) }
+        }
+        .Split { axis, children, .. } => {
+            let available = float_rect_axis_size(rect, axis)
+            if !available.is_finite() || available < 0.0 { return (false, slot) }
+            let weight_sum = 0.0
+            for c in children.view_of() {
+                if !c.weight.is_finite() || c.weight < 0.0 { return (false, slot) }
+                weight_sum += c.weight
+            }
+            if !weight_sum.is_finite() || weight_sum <= 0.0 { return (false, slot) }
+            let offset = 0.0
+            let current = slot
+            for c in children.view_of() {
+                let size = required_size_default(c.node)
+                let minimum = match axis {
+                    .Vertical => size.w.to_f64(),
+                    .Horizontal => size.h.to_f64(),
+                }
+                let span = available * c.weight / weight_sum
+                if !span.is_finite() || span < minimum { return (false, current) }
+                let child = match axis {
+                    .Vertical => FRect {
+                        x: rect.x + offset, y: rect.y, w: span, h: rect.h,
+                    },
+                    .Horizontal => FRect {
+                        x: rect.x, y: rect.y + offset, w: rect.w, h: span,
+                    },
+                }
+                let (completed, next) = fast_weighted_slot(c.node, child, source, move current)
+                if !completed { return (false, next) }
+                current = next
+                offset += span
+            }
+            (true, current)
+        }
+    }
+}
+
 /// Source-only view of soft_bounds_for: returns (source slot, constrained fit).
-fn soft_source_slot(
-    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, source: u32,
+fn soft_source_slot_root(
+    root: Node, rect: Rect, minimums: Map<u32, Size>, source: u32,
 ) -> (Option<Rect>, bool) {
-    match constrained_slot_bounds(t, rect, minimums, source) {
+    match constrained_slot_bounds_root(root, rect, minimums, source) {
         .Some(slot) => (slot, true),
         .None => {
             if !minimums.is_empty() {
-                match constrained_slot_bounds(t, rect, Map.new(), source) {
+                let required = required_size_default(root)
+                if required.w <= rect.w && required.h <= rect.h {
+                    let (completed, slot) = fast_weighted_slot(
+                        root, to_float_rect(rect), source, .None,
+                    )
+                    if completed { return (slot, false) }
+                }
+                match constrained_slot_bounds_root(root, rect, Map.new(), source) {
                     .Some(slot) => return (slot, false),
                     .None => {}
                 }
             }
             let found: Option<Rect> = .None
-            for (w, r) in t.assign(rect).view_of() {
+            for (w, r) in assign_root(root, rect).view_of() {
                 if w == source { found = .Some(r); break }
             }
             (found, false)
@@ -550,12 +614,21 @@ fn soft_source_slot(
     }
 }
 
-fn soft_bounds_for(
-    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, only: Option<u32>,
+fn soft_source_slot(
+    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, source: u32,
+) -> (Option<Rect>, bool) {
+    match t.root {
+        .Some(root) => soft_source_slot_root(root, rect, minimums, source),
+        .None => (Option<Rect>.None, false),
+    }
+}
+
+fn soft_bounds_for_root(
+    root: Node, rect: Rect, minimums: Map<u32, Size>, only: Option<u32>,
 ) -> (Map<u32, Rect>, bool) {
     match only {
         .Some(source) => {
-            let (slot, fits) = soft_source_slot(t, rect, minimums, source)
+            let (slot, fits) = soft_source_slot_root(root, rect, minimums, source)
             let bounds: Map<u32, Rect> = Map.new()
             match slot {
                 .Some(r) => { bounds.insert(source, r) }
@@ -563,20 +636,43 @@ fn soft_bounds_for(
             }
             (bounds, fits)
         }
-        .None => match constrained_bounds(t, rect, minimums, .None) {
+        .None => match constrained_bounds_root(root, rect, minimums, .None) {
             .Some(bounds) => (bounds, true),
             .None => {
                 if !minimums.is_empty() {
-                    match constrained_bounds(t, rect, Map.new(), .None) {
+                    match constrained_bounds_root(root, rect, Map.new(), .None) {
                         .Some(bounds) => return (bounds, false),
                         .None => {}
                     }
                 }
                 let bounds: Map<u32, Rect> = Map.new()
-                for (w, r) in t.assign(rect).view_of() { bounds.insert(w, r) }
+                for (w, r) in assign_root(root, rect).view_of() { bounds.insert(w, r) }
                 (bounds, false)
             }
         },
+    }
+}
+
+fn soft_bounds_for(
+    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, only: Option<u32>,
+) -> (Map<u32, Rect>, bool) {
+    match t.root {
+        .None => (Map.new(), false),
+        .Some(root) => soft_bounds_for_root(root, rect, minimums, only),
+    }
+}
+
+fn soft_constrained_bounds_root(
+    root: Node, rect: Rect, minimums: Map<u32, Size>,
+) -> (Map<u32, Rect>, bool) {
+    soft_bounds_for_root(root, rect, minimums, .None)
+}
+
+/// Whether the tree rooted at `root` can satisfy every minimum at once.
+fn constrained_fits_root(root: Node, rect: Rect, minimums: Map<u32, Size>) -> bool {
+    match constrained_bounds_root(root, rect, minimums, .None) {
+        .Some(_) => true,
+        .None => false,
     }
 }
 
