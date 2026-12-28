@@ -847,6 +847,20 @@ static int dd_offer_receive_wlr(DDClient *target, DDClient *source,
     return dd_collect_pipe(target, source, fds[0], out, cap);
 }
 
+/* Observe actual protocol order across objects, as a GTK seat does. */
+static void dd_focus_trace(void *data, enum wl_protocol_logger_type direction,
+                           const struct wl_protocol_logger_message *msg) {
+    if (direction != WL_PROTOCOL_LOGGER_EVENT) return;
+    int *step = data;
+    const char *iface = wl_resource_get_class(msg->resource);
+    const char *event = msg->message->name;
+    if (!strcmp(iface, "wl_keyboard") && !strcmp(event, "enter"))
+        *step = 1;
+    if (!strcmp(iface, "zwp_primary_selection_device_v1") &&
+        !strcmp(event, "selection") && msg->arguments[0].o)
+        *step = *step == 1 ? 2 : -1;
+}
+
 int32_t wmwl_test_data_device_selection(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return 0;
@@ -976,6 +990,19 @@ int32_t wmwl_test_data_device_selection(uint64_t handle) {
     DD_CHECK(dd_offer_receive_wl(&b, NULL, tb.offer, DD_TEST_MIME,
                                  buf, sizeof buf) == 7);
     DD_CHECK(strcmp(buf, "wm-clip") == 0);
+
+    /* Refocusing with an existing PRIMARY must send enter before selection. */
+    DD_CHECK(wmwl_focus(handle, 0) == 1);
+    struct wl_keyboard *kbd = wl_seat_get_keyboard(b.seat);
+    DD_CHECK(kbd && dd_pump(&b, 4));
+    int order = 0;
+    struct wl_protocol_logger *logger =
+        wl_display_add_protocol_logger(h->display, dd_focus_trace, &order);
+    DD_CHECK(logger);
+    int focused = wmwl_focus(handle, bt.win);
+    wl_protocol_logger_destroy(logger);
+    wl_keyboard_destroy(kbd);
+    DD_CHECK(focused && order == 2 && dd_pump(&b, 4));
 
     /* Clearing primary cancels its source but leaves clipboard WM-owned. */
     int primary_nulls = tb.primary_selection_nulls;
