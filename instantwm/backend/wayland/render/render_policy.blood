@@ -783,6 +783,273 @@ pub fn render_surface_uv_at_host(
     out.y = v
 }
 
+// ---------------------------------------------------------------------------
+// Surface damage geometry
+// ---------------------------------------------------------------------------
+
+// Intersect a rectangle with the nonnegative box [0, cw) x [0, ch).
+pub fn render_rect_clip(
+    x: i32, y: i32, w: i32, h: i32, cw: i32, ch: i32,
+) -> Option<WmwlRect> {
+    if w <= 0i32 || h <= 0i32 || cw <= 0i32 || ch <= 0i32 {
+        return Option<WmwlRect>.None
+    }
+    let x0 = x.to_i64()
+    let y0 = y.to_i64()
+    let x1 = x0 + w.to_i64()
+    let y1 = y0 + h.to_i64()
+    let cx0 = if x0 > 0i64 { x0 } else { 0i64 }
+    let cy0 = if y0 > 0i64 { y0 } else { 0i64 }
+    let cx1 = if x1 < cw.to_i64() { x1 } else { cw.to_i64() }
+    let cy1 = if y1 < ch.to_i64() { y1 } else { ch.to_i64() }
+    if cx1 <= cx0 || cy1 <= cy0 { return Option<WmwlRect>.None }
+    Option<WmwlRect>.Some(WmwlRect {
+        x: cx0.to_i32(), y: cy0.to_i32(),
+        w: (cx1 - cx0).to_i32(), h: (cy1 - cy0).to_i32(),
+    })
+}
+
+@c_fn("wmwl_render_rect_clip")
+pub fn render_rect_clip_host(
+    x: i32, y: i32, w: i32, h: i32, cw: i32, ch: i32, mut out: WmwlRect,
+) -> i32 {
+    match render_rect_clip(x, y, w, h, cw, ch) {
+        .Some(r) => {
+            out.x = r.x
+            out.y = r.y
+            out.w = r.w
+            out.h = r.h
+            1i32
+        },
+        .None => 0i32,
+    }
+}
+
+pub fn render_rect_intersect(a: WmwlRect, b: WmwlRect) -> Option<WmwlRect> {
+    if a.w <= 0i32 || a.h <= 0i32 || b.w <= 0i32 || b.h <= 0i32 {
+        return Option<WmwlRect>.None
+    }
+    let x0 = if a.x > b.x { a.x } else { b.x }
+    let y0 = if a.y > b.y { a.y } else { b.y }
+    let ax1 = a.x.to_i64() + a.w.to_i64()
+    let ay1 = a.y.to_i64() + a.h.to_i64()
+    let bx1 = b.x.to_i64() + b.w.to_i64()
+    let by1 = b.y.to_i64() + b.h.to_i64()
+    let x1 = if ax1 < bx1 { ax1 } else { bx1 }
+    let y1 = if ay1 < by1 { ay1 } else { by1 }
+    if x1 <= x0.to_i64() || y1 <= y0.to_i64() {
+        return Option<WmwlRect>.None
+    }
+    Option<WmwlRect>.Some(WmwlRect {
+        x: x0, y: y0,
+        w: (x1 - x0.to_i64()).to_i32(),
+        h: (y1 - y0.to_i64()).to_i32(),
+    })
+}
+
+// Bounding union of two rectangles that overlap or touch. Disjoint regions
+// stay separate so small distant updates do not balloon into one huge redraw.
+pub fn render_damage_rect_merge(a: WmwlRect, b: WmwlRect) -> Option<WmwlRect> {
+    if a.w <= 0i32 || a.h <= 0i32 { return Option<WmwlRect>.Some(b) }
+    if b.w <= 0i32 || b.h <= 0i32 { return Option<WmwlRect>.Some(a) }
+    let ax1 = a.x.to_i64() + a.w.to_i64()
+    let ay1 = a.y.to_i64() + a.h.to_i64()
+    let bx1 = b.x.to_i64() + b.w.to_i64()
+    let by1 = b.y.to_i64() + b.h.to_i64()
+    if ax1 < b.x.to_i64() || bx1 < a.x.to_i64() ||
+        ay1 < b.y.to_i64() || by1 < a.y.to_i64() {
+        return Option<WmwlRect>.None
+    }
+    let x0 = if a.x < b.x { a.x } else { b.x }
+    let y0 = if a.y < b.y { a.y } else { b.y }
+    let x1 = if ax1 > bx1 { ax1 } else { bx1 }
+    let y1 = if ay1 > by1 { ay1 } else { by1 }
+    Option<WmwlRect>.Some(WmwlRect {
+        x: x0, y: y0,
+        w: (x1 - x0.to_i64()).to_i32(),
+        h: (y1 - y0.to_i64()).to_i32(),
+    })
+}
+
+// Whether a raw output rectangle covers the whole output viewport.
+pub fn render_damage_covers_output(r: WmwlRect, width: i32, height: i32) -> bool {
+    if r.w <= 0i32 || r.h <= 0i32 || width <= 0i32 || height <= 0i32 {
+        return false
+    }
+    r.x <= 0i32 && r.y <= 0i32 &&
+        r.x.to_i64() + r.w.to_i64() >= width.to_i64() &&
+        r.y.to_i64() + r.h.to_i64() >= height.to_i64()
+}
+
+// wl_surface.damage rectangle (surface-local) -> rendered surface-local rect.
+pub fn render_surface_damage_rect(
+    x: i32, y: i32, w: i32, h: i32, surface_w: i32, surface_h: i32,
+) -> Option<WmwlRect> {
+    render_rect_clip(x, y, w, h, surface_w, surface_h)
+}
+
+// wl_surface.damage_buffer rectangle (buffer pixels) -> rendered
+// surface-local rect. Accounts for buffer transform, buffer scale, and
+// wp_viewport source crop/destination size.
+pub fn render_buffer_damage_rect(
+    bx: i32, by: i32, bw_dmg: i32, bh_dmg: i32,
+    bw: i32, bh: i32, transform: i32, scale: i32,
+    vp_src_set: bool, vx: f64, vy: f64, vw: f64, vh: f64,
+    surface_w: i32, surface_h: i32,
+) -> Option<WmwlRect> {
+    if bw <= 0i32 || bh <= 0i32 || surface_w <= 0i32 || surface_h <= 0i32 {
+        return Option<WmwlRect>.None
+    }
+    if vp_src_set && (vw <= 0.0f64 || vh <= 0.0f64) {
+        return Option<WmwlRect>.None
+    }
+    let clipped = match render_rect_clip(bx, by, bw_dmg, bh_dmg, bw, bh) {
+        .None => return Option<WmwlRect>.None,
+        .Some(r) => r,
+    }
+    let sc = if scale > 0i32 { scale.to_f64() } else { 1.0f64 }
+    let tb = if transform >= 0i32 && transform <= 7i32 { transform } else { 0i32 }
+    let swaps = render_transform_swaps(tb)
+    let tw = if swaps { bh } else { bw }.to_f64()
+    let th = if swaps { bw } else { bh }.to_f64()
+    let px0 = clipped.x.to_f64()
+    let py0 = clipped.y.to_f64()
+    let px1 = (clipped.x.to_i64() + clipped.w.to_i64()).to_f64()
+    let py1 = (clipped.y.to_i64() + clipped.h.to_i64()).to_f64()
+    let xs: [f64; 4] = [px0, px1, px1, px0]
+    let ys: [f64; 4] = [py0, py0, py1, py1]
+    let mut_minx = 0.0f64
+    let mut_miny = 0.0f64
+    let mut_maxx = 0.0f64
+    let mut_maxy = 0.0f64
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let (tx, ty) = render_transform_point(
+            tb, bw.to_f64(), bh.to_f64(), xs[i], ys[i],
+        )
+        let mut_nx = 0.0f64
+        let mut_ny = 0.0f64
+        if vp_src_set {
+            mut_nx = (tx / sc - vx) / vw
+            mut_ny = (ty / sc - vy) / vh
+        } else {
+            mut_nx = tx / tw
+            mut_ny = ty / th
+        }
+        if mut_nx < 0.0f64 { mut_nx = 0.0f64 }
+        if mut_nx > 1.0f64 { mut_nx = 1.0f64 }
+        if mut_ny < 0.0f64 { mut_ny = 0.0f64 }
+        if mut_ny > 1.0f64 { mut_ny = 1.0f64 }
+        let sx = mut_nx * surface_w.to_f64()
+        let sy = mut_ny * surface_h.to_f64()
+        if i == 0u64 || sx < mut_minx { mut_minx = sx }
+        if i == 0u64 || sy < mut_miny { mut_miny = sy }
+        if i == 0u64 || sx > mut_maxx { mut_maxx = sx }
+        if i == 0u64 || sy > mut_maxy { mut_maxy = sy }
+        i += 1u64
+    }
+    let ix0 = render_raw_floor(mut_minx)
+    let iy0 = render_raw_floor(mut_miny)
+    let ix1 = render_raw_ceil(mut_maxx)
+    let iy1 = render_raw_ceil(mut_maxy)
+    render_rect_clip(
+        ix0, iy0, ix1 - ix0, iy1 - iy0, surface_w, surface_h,
+    )
+}
+
+@c_fn("wmwl_render_buffer_damage_rect")
+pub fn render_buffer_damage_rect_host(
+    bx: i32, by: i32, bw_dmg: i32, bh_dmg: i32,
+    bw: i32, bh: i32, transform: i32, scale: i32,
+    vp_src_set: u32, vx: f64, vy: f64, vw: f64, vh: f64,
+    surface_w: i32, surface_h: i32, mut out: WmwlRect,
+) -> i32 {
+    match render_buffer_damage_rect(
+        bx, by, bw_dmg, bh_dmg, bw, bh, transform, scale,
+        vp_src_set != 0u32, vx, vy, vw, vh, surface_w, surface_h,
+    ) {
+        .Some(r) => {
+            out.x = r.x
+            out.y = r.y
+            out.w = r.w
+            out.h = r.h
+            1i32
+        },
+        .None => 0i32,
+    }
+}
+
+// Surface-local damage rectangle -> buffer pixel rect, used for partial shm
+// texture uploads. Inverse of render_surface_uv_at across all four corners.
+pub fn render_surface_to_buffer_damage_rect(
+    sx: i32, sy: i32, sw: i32, sh: i32,
+    surface_w: i32, surface_h: i32,
+    bw: i32, bh: i32, transform: i32, scale: i32,
+    vp_src_set: bool, vx: f64, vy: f64, vw: f64, vh: f64,
+) -> Option<WmwlRect> {
+    if bw <= 0i32 || bh <= 0i32 || surface_w <= 0i32 || surface_h <= 0i32 {
+        return Option<WmwlRect>.None
+    }
+    let local = match render_rect_clip(sx, sy, sw, sh, surface_w, surface_h) {
+        .None => return Option<WmwlRect>.None,
+        .Some(r) => r,
+    }
+    let nx0 = local.x.to_f64() / surface_w.to_f64()
+    let ny0 = local.y.to_f64() / surface_h.to_f64()
+    let nx1 = (local.x.to_i64() + local.w.to_i64()).to_f64() /
+        surface_w.to_f64()
+    let ny1 = (local.y.to_i64() + local.h.to_i64()).to_f64() /
+        surface_h.to_f64()
+    let nxs: [f64; 4] = [nx0, nx1, nx1, nx0]
+    let nys: [f64; 4] = [ny0, ny0, ny1, ny1]
+    let mut_minx = 0.0f64
+    let mut_miny = 0.0f64
+    let mut_maxx = 0.0f64
+    let mut_maxy = 0.0f64
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let (u, v) = render_surface_uv_at(
+            nxs[i], nys[i], bw, bh, transform, scale,
+            vp_src_set, vx, vy, vw, vh,
+        )
+        let px = u * bw.to_f64()
+        let py = v * bh.to_f64()
+        if i == 0u64 || px < mut_minx { mut_minx = px }
+        if i == 0u64 || py < mut_miny { mut_miny = py }
+        if i == 0u64 || px > mut_maxx { mut_maxx = px }
+        if i == 0u64 || py > mut_maxy { mut_maxy = py }
+        i += 1u64
+    }
+    let ix0 = render_raw_floor(mut_minx)
+    let iy0 = render_raw_floor(mut_miny)
+    let ix1 = render_raw_ceil(mut_maxx)
+    let iy1 = render_raw_ceil(mut_maxy)
+    render_rect_clip(ix0, iy0, ix1 - ix0, iy1 - iy0, bw, bh)
+}
+
+@c_fn("wmwl_render_surface_to_buffer_damage_rect")
+pub fn render_surface_to_buffer_damage_rect_host(
+    sx: i32, sy: i32, sw: i32, sh: i32,
+    surface_w: i32, surface_h: i32,
+    bw: i32, bh: i32, transform: i32, scale: i32,
+    vp_src_set: u32, vx: f64, vy: f64, vw: f64, vh: f64,
+    mut out: WmwlRect,
+) -> i32 {
+    match render_surface_to_buffer_damage_rect(
+        sx, sy, sw, sh, surface_w, surface_h,
+        bw, bh, transform, scale, vp_src_set != 0u32, vx, vy, vw, vh,
+    ) {
+        .Some(r) => {
+            out.x = r.x
+            out.y = r.y
+            out.w = r.w
+            out.h = r.h
+            1i32
+        },
+        .None => 0i32,
+    }
+}
+
 // wp_alpha_modifier surface multiplier (wl_fixed 0x10000 = opaque).
 pub fn render_alpha_modifier(alpha: u32) -> f64 {
     alpha.to_f64() / 65536.0f64
@@ -919,6 +1186,50 @@ pub fn render_shm_sample_plan_host(
     render_shm_sample_plan(
         w, h, offset, stride, pool_size,
         pool_has_data != 0u32, tex_valid != 0u32,
+    )
+}
+
+pub const RENDER_SHM_UPDATE_INVALID: u32 = 0u32
+pub const RENDER_SHM_UPDATE_CACHED: u32 = 1u32
+pub const RENDER_SHM_UPDATE_PARTIAL: u32 = 2u32
+pub const RENDER_SHM_UPDATE_FULL_DIRECT: u32 = 3u32
+pub const RENDER_SHM_UPDATE_FULL_PACKED: u32 = 4u32
+
+// Decide how a wl_shm buffer texture reaches the current committed contents:
+// cached with no damage, a glTexSubImage2D of damaged rects, or a full upload.
+// Partial uploads require a densely packed (stride == width*4) buffer so each
+// damage row maps directly onto the sub-image rectangle.
+pub fn render_shm_update_plan(
+    w: i32, h: i32, offset: i32, stride: i32, pool_size: i64,
+    pool_has_data: bool, tex_valid: bool, damage_full: bool, damage_count: u32,
+) -> u32 {
+    if !pool_has_data { return RENDER_SHM_UPDATE_INVALID }
+    if tex_valid && !damage_full && damage_count == 0u32 {
+        return RENDER_SHM_UPDATE_CACHED
+    }
+    let base = render_shm_sample_plan(
+        w, h, offset, stride, pool_size, pool_has_data, false,
+    )
+    if base == RENDER_SAMPLE_INVALID { return RENDER_SHM_UPDATE_INVALID }
+    if tex_valid && !damage_full && damage_count > 0u32 &&
+        stride == w * 4i32 {
+        return RENDER_SHM_UPDATE_PARTIAL
+    }
+    if base == RENDER_SAMPLE_DIRECT {
+        return RENDER_SHM_UPDATE_FULL_DIRECT
+    }
+    RENDER_SHM_UPDATE_FULL_PACKED
+}
+
+@c_fn("wmwl_render_shm_update_plan")
+pub fn render_shm_update_plan_host(
+    w: i32, h: i32, offset: i32, stride: i32, pool_size: i64,
+    pool_has_data: u32, tex_valid: u32, damage_full: u32, damage_count: u32,
+) -> u32 {
+    render_shm_update_plan(
+        w, h, offset, stride, pool_size,
+        pool_has_data != 0u32, tex_valid != 0u32,
+        damage_full != 0u32, damage_count,
     )
 }
 

@@ -339,6 +339,42 @@ pub fn drm_render_step_host(
                     host_dirty != 0u32, out_dirty != 0u32, flip_pending != 0u32)
 }
 
+/// A render slower than this is expensive enough that letting it run inside
+/// the input path distorts short key taps. Fast hardware renders keep the
+/// normal immediate presentation behavior.
+pub const DRM_RENDER_SLOW_MS: u64 = 32u64
+pub const DRM_RENDER_INPUT_GRACE_MIN_MS: u64 = 150u64
+pub const DRM_RENDER_INPUT_GRACE_MAX_MS: u64 = 1000u64
+
+/// Decide whether a dirty DRM frame should yield to keyboard input instead of
+/// blocking the event loop for a slow synchronous scene render. `last_render_ms`
+/// is 0 before the first measured submit, in which case input is protected
+/// conservatively. Once renders are known to be fast, frames submit normally.
+pub fn drm_render_defer_input(
+    keys_held: u32, last_key_ms: u64, last_render_ms: u64, now_ms: u64,
+) -> bool {
+    let slow = last_render_ms == 0u64 || last_render_ms >= DRM_RENDER_SLOW_MS
+    if !slow { return false }
+    let grace = if last_render_ms == 0u64 {
+        DRM_RENDER_INPUT_GRACE_MIN_MS
+    } else if last_render_ms < DRM_RENDER_INPUT_GRACE_MIN_MS {
+        DRM_RENDER_INPUT_GRACE_MIN_MS
+    } else if last_render_ms > DRM_RENDER_INPUT_GRACE_MAX_MS {
+        DRM_RENDER_INPUT_GRACE_MAX_MS
+    } else {
+        last_render_ms
+    }
+    if keys_held != 0u32 {
+        if last_key_ms == 0u64 || now_ms <= last_key_ms { return true }
+        // Bound the hold deferral too, so a missed release edge cannot starve
+        // presentation forever.
+        return (now_ms - last_key_ms) < DRM_RENDER_INPUT_GRACE_MAX_MS
+    }
+    if last_key_ms == 0u64 { return false }
+    if now_ms <= last_key_ms { return true }
+    (now_ms - last_key_ms) < grace
+}
+
 /// Blocking KMS commits are required for non-local routes (PRIME/COPY), the
 /// first frame (no front buffer) and mode changes; otherwise page-flip async.
 pub fn drm_submit_blocking(route: u32, has_front: bool, needs_modeset: bool) -> bool {

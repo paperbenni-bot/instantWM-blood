@@ -217,6 +217,7 @@ out:
 
 #define TC_MAX_MIMES 8
 #define TC_KB_EVENT_MAX 128
+#define TC_INPUT_TRACE_MAX 64
 
 typedef struct TKbEvent {
     uint32_t kind; /* 1 = key, 2 = modifiers */
@@ -294,6 +295,11 @@ typedef struct TClient {
     uint32_t axis_relative_last_dir;
     uint32_t axis_order[64];
     int axis_order_count;
+    /* Ordered trace of pointer/relative-pointer events for frame tests. */
+    int input_trace[TC_INPUT_TRACE_MAX];
+    int input_trace_count;
+    int ptr_frame_count;
+    int ptr_motion_count;
 } TClient;
 
 enum {
@@ -306,8 +312,26 @@ enum {
     TC_AXIS_EVENT_RELATIVE = 7,
 };
 
+enum {
+    TC_INPUT_EVENT_REL_MOTION = 1,
+    TC_INPUT_EVENT_PTR_MOTION = 2,
+    TC_INPUT_EVENT_PTR_FRAME = 3,
+};
+
 static void tc_record_axis(TClient *tc, uint32_t code) {
     if (tc->axis_order_count < 64) tc->axis_order[tc->axis_order_count++] = code;
+}
+
+static void tc_record_input(TClient *tc, uint32_t code) {
+    if (tc->input_trace_count < TC_INPUT_TRACE_MAX) {
+        tc->input_trace[tc->input_trace_count++] = (int)code;
+    }
+}
+
+static void tc_reset_input_trace(TClient *tc) {
+    tc->input_trace_count = 0;
+    tc->ptr_frame_count = 0;
+    tc->ptr_motion_count = 0;
 }
 
 static void tc_reset_axis(TClient *tc) {
@@ -389,6 +413,12 @@ static const struct wl_registry_listener tc_registry_listener = {
 extern uint64_t wmwl_test_drm_touch_host_open(void);
 extern void wmwl_test_drm_touch_host_close(void);
 extern int32_t wmwl_drm_poll_event(uint64_t handle, WmwlEvent *ev);
+extern int32_t wmwl_drm_flush(uint64_t handle);
+extern int32_t wmwl_test_drm_render_delay(uint64_t handle, uint32_t delay_ms);
+extern int32_t wmwl_test_drm_frame(uint64_t handle, int32_t active, int32_t dirty,
+                                   int32_t accepted, int32_t blocked, int32_t *out);
+extern uint64_t wmwl_test_drm_sync_frame(uint64_t handle, int32_t dirty,
+                                         int32_t accepted);
 
 static int tc_pump(TClient *tc, int rounds) {
     WmwlHost *h = tc->host;
@@ -628,7 +658,10 @@ static void tc_pointer_leave(void *data, struct wl_pointer *p, uint32_t serial, 
     if (s == NULL) tc->ptr_leave_null++;
 }
 static void tc_pointer_motion(void *data, struct wl_pointer *p, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
-    (void)data; (void)p; (void)time; (void)x; (void)y;
+    (void)p; (void)time; (void)x; (void)y;
+    TClient *tc = data;
+    tc->ptr_motion_count++;
+    tc_record_input(tc, TC_INPUT_EVENT_PTR_MOTION);
 }
 static void tc_pointer_button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time,
                               uint32_t button, uint32_t state) {
@@ -651,6 +684,8 @@ static void tc_pointer_frame(void *data, struct wl_pointer *p) {
     TClient *tc = data;
     tc->axis_frame_count++;
     tc_record_axis(tc, TC_AXIS_EVENT_FRAME);
+    tc->ptr_frame_count++;
+    tc_record_input(tc, TC_INPUT_EVENT_PTR_FRAME);
 }
 static void tc_pointer_axis_source(void *data, struct wl_pointer *p, uint32_t src) {
     (void)p;
@@ -1543,6 +1578,148 @@ static const struct wl_callback_listener tc_lifecycle_frame_listener = { tc_life
  * come back as exactly one wl_buffer.release, including a re-attach of the
  * buffer that is already current (busy was cleared by the last present and
  * must be re-armed, or single-buffered clients stall forever). */
+/* Partial-damage pipeline regression: real shm layer commits exercise the
+ * retained scene FBO, wl_surface.damage/damage_buffer, partial shm texture
+ * uploads, and full-damage invalidation on detach. Pixels are read from an
+ * output-sized presentation pbuffer, not from a fresh capture path. */
+static int damage_px_near(const uint8_t *px, int32_t w, int32_t x, int32_t y,
+                          int r, int g, int b) {
+    const uint8_t *p = px + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+    return abs((int)p[0] - r) < 12 && abs((int)p[1] - g) < 12
+        && abs((int)p[2] - b) < 12;
+}
+
+int32_t wmwl_test_damage_partial(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    uint8_t *data = NULL;
+    uint8_t *px = NULL;
+    struct wl_buffer *buf = NULL;
+    TLayer menu = { 0, 0, 0, 0, 0, NULL, NULL };
+    if (!tc_layer_map(c, 1u | 4u, -1, 48, 3u, 0u, &menu)) goto out;
+    buf = tc_shm_buffer(c, 64, 48, &data);
+    if (buf == NULL || data == NULL) goto out;
+    size_t len = (size_t)h->width * 4u * (size_t)h->height;
+    px = calloc(1, len);
+    if (px == NULL) goto out;
+
+    uint32_t red = 0xFFFF0000u;
+    for (int i = 0; i < 64 * 48; i++) memcpy(data + (size_t)i * 4u, &red, 4u);
+    wl_surface_attach(menu.surface, buf, 0, 0);
+    wl_surface_damage(menu.surface, 0, 0, 64, 48);
+    wl_surface_commit(menu.surface);
+    tc_pump(c, 6);
+    if (wmwl_test_present_read(handle, px, len) != 1) goto out;
+    tc_pump(c, 2);
+    if (!damage_px_near(px, h->width, 5, 5, 255, 0, 0)) goto out;
+
+    /* Small surface-local damage: retained FBO rebuilds once, then updates. */
+    uint32_t green = 0xFF00FF00u;
+    for (int y = 10; y < 20; y++) {
+        for (int x = 10; x < 20; x++) {
+            memcpy(data + ((size_t)y * 64u + (size_t)x) * 4u, &green, 4u);
+        }
+    }
+    wl_surface_attach(menu.surface, buf, 0, 0);
+    wl_surface_damage(menu.surface, 10, 10, 10, 10);
+    wl_surface_commit(menu.surface);
+    tc_pump(c, 6);
+    int32_t dmg = wmwl_test_frame_damage(handle);
+    if ((dmg & 0x10000) != 0 || (dmg & 0xffff) <= 0) goto out;
+    if (wmwl_test_present_read(handle, px, len) != 1) goto out;
+    tc_pump(c, 2);
+    if (!damage_px_near(px, h->width, 15, 15, 0, 255, 0)) goto out;
+    if (!damage_px_near(px, h->width, 40, 10, 255, 0, 0)) goto out;
+
+    /* Second partial frame: slot is valid, only the damage rect is redrawn. */
+    uint32_t blue = 0xFF0000FFu;
+    for (int y = 30; y < 40; y++) {
+        for (int x = 30; x < 40; x++) {
+            memcpy(data + ((size_t)y * 64u + (size_t)x) * 4u, &blue, 4u);
+        }
+    }
+    wl_surface_attach(menu.surface, buf, 0, 0);
+    wl_surface_damage(menu.surface, 30, 30, 10, 10);
+    wl_surface_commit(menu.surface);
+    tc_pump(c, 6);
+    dmg = wmwl_test_frame_damage(handle);
+    if ((dmg & 0x10000) != 0 || (dmg & 0xffff) <= 0) goto out;
+    if (wmwl_test_present_read(handle, px, len) != 1) goto out;
+    tc_pump(c, 2);
+    if (!damage_px_near(px, h->width, 35, 35, 0, 0, 255)) goto out;
+    if (!damage_px_near(px, h->width, 15, 15, 0, 255, 0)) goto out;
+    if (!damage_px_near(px, h->width, 5, 30, 255, 0, 0)) goto out;
+
+    /* wl_surface.damage_buffer: buffer coordinates upload/redraw the rect. */
+    uint32_t yellow = 0xFFFFFF00u;
+    for (int y = 5; y < 10; y++) {
+        for (int x = 5; x < 10; x++) {
+            memcpy(data + ((size_t)y * 64u + (size_t)x) * 4u, &yellow, 4u);
+        }
+    }
+    wl_surface_attach(menu.surface, buf, 0, 0);
+    wl_surface_damage_buffer(menu.surface, 5, 5, 5, 5);
+    wl_surface_commit(menu.surface);
+    tc_pump(c, 6);
+    dmg = wmwl_test_frame_damage(handle);
+    if ((dmg & 0x10000) != 0 || (dmg & 0xffff) <= 0) goto out;
+    if (wmwl_test_present_read(handle, px, len) != 1) goto out;
+    tc_pump(c, 2);
+    if (!damage_px_near(px, h->width, 7, 7, 255, 255, 0)) goto out;
+    if (!damage_px_near(px, h->width, 15, 15, 0, 255, 0)) goto out;
+    if (!damage_px_near(px, h->width, 35, 35, 0, 0, 255)) goto out;
+
+    /* Alternating shm buffers: switching buffers must not reuse stale pixels
+     * from the new buffer's previous texture contents outside the damage. */
+    uint8_t *data2 = NULL;
+    struct wl_buffer *buf2 = tc_shm_buffer(c, 64, 48, &data2);
+    if (buf2 == NULL || data2 == NULL) goto out;
+    for (int i = 0; i < 64 * 48; i++) memcpy(data2 + (size_t)i * 4u, &red, 4u);
+    wl_surface_attach(menu.surface, buf2, 0, 0);
+    wl_surface_damage(menu.surface, 0, 0, 64, 48);
+    wl_surface_commit(menu.surface);
+    tc_pump(c, 6);
+    if (wmwl_test_present_read(handle, px, len) != 1) goto out;
+    tc_pump(c, 2);
+    if (!damage_px_near(px, h->width, 15, 15, 255, 0, 0)) goto out;
+    for (int i = 0; i < 64 * 48; i++) memcpy(data + (size_t)i * 4u, &red, 4u);
+    for (int y = 10; y < 20; y++) {
+        for (int x = 10; x < 20; x++) {
+            memcpy(data + ((size_t)y * 64u + (size_t)x) * 4u, &green, 4u);
+        }
+    }
+    wl_surface_attach(menu.surface, buf, 0, 0);
+    wl_surface_damage(menu.surface, 10, 10, 10, 10);
+    wl_surface_commit(menu.surface);
+    tc_pump(c, 6);
+    dmg = wmwl_test_frame_damage(handle);
+    if ((dmg & 0x10000) != 0 || (dmg & 0xffff) <= 0) goto out;
+    if (wmwl_test_present_read(handle, px, len) != 1) goto out;
+    tc_pump(c, 2);
+    if (!damage_px_near(px, h->width, 15, 15, 0, 255, 0)) goto out;
+    if (!damage_px_near(px, h->width, 35, 35, 255, 0, 0)) goto out;
+    if (!damage_px_near(px, h->width, 7, 7, 255, 0, 0)) goto out;
+
+    /* Detach is structural: the old surface pixels must disappear. */
+    wl_surface_attach(menu.surface, NULL, 0, 0);
+    wl_surface_commit(menu.surface);
+    tc_pump(c, 6);
+    dmg = wmwl_test_frame_damage(handle);
+    if ((dmg & 0x10000) == 0) goto out;
+    if (wmwl_test_present_read(handle, px, len) != 1) goto out;
+    tc_pump(c, 2);
+    if (!damage_px_near(px, h->width, 15, 15, 23, 26, 33)) goto out;
+    rc = 1;
+out:
+    if (rc != 1) fprintf(stderr, "instantwm[test]: partial damage check failed\n");
+    free(px);
+    tc_close(c);
+    return rc;
+}
+
 int32_t wmwl_test_reattach_redraw(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;
@@ -3096,6 +3273,149 @@ out:
     return rc;
 }
 
+/* Regression for explicit-sync stalls (issue #34). While a visible surface's
+ * acquire point is unsignalled, repeated DRM flushes must not run the scene
+ * submit at all (a rejected/cleared submit exposes background pixels and, with
+ * a software renderer, queues work that delays the eventual frame for seconds).
+ * Once the retry timer sees the point ready, the next flush must submit one
+ * frame promptly, complete its wl_callback, release the buffer and consume
+ * both sync points. The blocked point is synthetic so this runs without a
+ * real render node: a non-DRM fd makes the timeline wait fail, then an invalid
+ * handle models the fallback-ready point exactly as dmabuf_sync_point_ready. */
+int32_t wmwl_test_explicit_sync_stall(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    int stage = 0;
+    TMapWin mw;
+    memset(&mw, 0, sizeof mw);
+    struct wl_buffer *buf = NULL;
+    struct wl_callback *fcb = NULL;
+    int frames = 0, releases = 0;
+    int drm_opened = 0, fake_fd = -1;
+    int saved_drm_fd = h->drm_fd;
+    WmwlSurface *sync_s = NULL;
+    WmwlSurface *it = NULL;
+    const uint32_t render_delay_ms = 40u;
+    const uint32_t prompt_ms = 250u;
+    uint64_t obs = 0;
+    if (!tc_map_toplevel(c, 0, 0, 100, 100, &mw)) { stage = 1; goto out; }
+    if (!wmwl_focus(handle, mw.win)) { stage = 2; goto out; }
+    buf = tc_shm_buffer(c, 100, 100, NULL);
+    if (buf == NULL) { stage = 3; goto out; }
+    wl_buffer_add_listener(buf, &tc_buffer_listener, &releases);
+    wl_surface_attach(mw.surf, buf, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 100, 100);
+    fcb = wl_surface_frame(mw.surf);
+    if (fcb != NULL) {
+        wl_callback_add_listener(fcb, &tc_lifecycle_frame_listener, &frames);
+    }
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 8);
+    wl_list_for_each(it, &h->surfaces, link) {
+        if (it->wm_mapped && it->buffer != NULL) { sync_s = it; break; }
+    }
+    if (sync_s == NULL) { stage = 4; goto out; }
+    fake_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (fake_fd < 0) { stage = 5; goto out; }
+    h->drm_fd = fake_fd;
+    sync_s->sync.acquire_set = 1u;
+    sync_s->sync.acquire_blocked = 1u;
+    sync_s->sync.acquire_handle = 1;
+    sync_s->sync.acquire_point = 1u;
+    sync_s->sync.release_set = 1u;
+    sync_s->sync.release_handle = -1;
+    sync_s->sync.release_point = 2u;
+    if (wmwl_test_drm_touch_host_open() == 0) { stage = 6; goto out; }
+    drm_opened = 1;
+    if (wmwl_test_drm_render_delay(handle, render_delay_ms) != 1) {
+        stage = 7; goto out;
+    }
+    /* While blocked, repeated dirty flushes must not invoke the submit (the
+     * injected submit would sleep render_delay_ms and present a cleared
+     * frame). They stay cheap, preserve the prior scanout seq and dirty bit. */
+    uint64_t blocked_start = (uint64_t)now_ms();
+    for (int i = 0; i < 12; i++) {
+        obs = wmwl_test_drm_sync_frame(handle, 1, 1);
+        if ((obs & (1ull << 32)) != 0u) { stage = 8; goto out; }
+        uint64_t calls = obs & 0xFFFFu;
+        uint64_t delta = (obs >> 16u) & 0xFFFFu;
+        uint64_t dirty_after = (obs >> 33u) & 1u;
+        if (calls != 0u || delta != 0u || dirty_after != 1u) {
+            stage = 9; goto out;
+        }
+    }
+    uint64_t blocked_ms = (uint64_t)now_ms() - blocked_start;
+    if (blocked_ms >= 240u) { stage = 10; goto out; }
+    tc_pump(c, 4);
+    if (frames != 0 || releases != 0) { stage = 11; goto out; }
+
+    /* Mark the acquire point ready; the 1ms retry timer must notice and clear
+     * the block promptly instead of waiting for a slow idle/poll cycle. */
+    sync_s->sync.acquire_handle = -1;
+    uint64_t ready_start = (uint64_t)now_ms();
+    uint64_t deadline = ready_start + prompt_ms;
+    while ((sync_s->sync.acquire_blocked != 0u ||
+            sync_s->sync.acquire_source != NULL) &&
+           (uint64_t)now_ms() < deadline) {
+        tc_pump_wait(c, 5);
+    }
+    uint64_t ready_ms = (uint64_t)now_ms() - ready_start;
+    if (sync_s->sync.acquire_blocked != 0u ||
+        sync_s->sync.acquire_source != NULL || ready_ms > prompt_ms) {
+        stage = 12; goto out;
+    }
+
+    /* Once ready, one flush submits exactly one frame (bounded by the modeled
+     * render, not a long unpaced stall), and presentation completes the sync
+     * points, callback and buffer release. */
+    uint64_t present_start = (uint64_t)now_ms();
+    obs = wmwl_test_drm_sync_frame(handle, 1, 1);
+    uint64_t present_ms = (uint64_t)now_ms() - present_start;
+    if ((obs & (1ull << 32)) != 0u) { stage = 13; goto out; }
+    if ((obs & 0xFFFFu) != 1u || ((obs >> 16u) & 0xFFFFu) != 1u ||
+        ((obs >> 33u) & 1u) != 0u) {
+        stage = 14; goto out;
+    }
+    if (present_ms < render_delay_ms / 2u ||
+        present_ms > render_delay_ms + prompt_ms) {
+        stage = 15; goto out;
+    }
+    if (sync_s->sync.acquire_set != 0u || sync_s->sync.release_set != 0u) {
+        stage = 16; goto out;
+    }
+    tc_pump(c, 8);
+    if (frames != 1 || releases != 1) { stage = 17; goto out; }
+    rc = 1;
+out:
+    if (rc != 1) {
+        fprintf(stderr, "instantwm[test]: explicit sync stall failed at stage %d\n",
+                stage);
+    }
+    if (sync_s != NULL) {
+        if (sync_s->sync.acquire_source != NULL) {
+            wl_event_source_remove(sync_s->sync.acquire_source);
+            sync_s->sync.acquire_source = NULL;
+        }
+        sync_s->sync.acquire_set = 0u;
+        sync_s->sync.acquire_blocked = 0u;
+        sync_s->sync.release_set = 0u;
+        sync_s->sync.acquire_handle = -1;
+        sync_s->sync.release_handle = -1;
+    }
+    if (fake_fd >= 0) {
+        h->drm_fd = saved_drm_fd;
+        close(fake_fd);
+    }
+    if (drm_opened) wmwl_test_drm_touch_host_close();
+    if (buf != NULL) wl_buffer_destroy(buf);
+    tc_map_win_destroy(&mw);
+    tc_close(c);
+    return rc;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Input protocols: relative pointer, constraints, shortcuts inhibit,        */
 /* virtual keyboard/pointer                                                  */
@@ -3123,6 +3443,7 @@ static void tin_rel_motion(void *data, struct zwp_relative_pointer_v1 *r,
     (void)r;
     TInput *t = data;
     t->rel_count++;
+    tc_record_input(t->tc, TC_INPUT_EVENT_REL_MOTION);
     t->rel_dx = wl_fixed_to_double(dx);
     t->rel_dy = wl_fixed_to_double(dy);
     t->rel_dx_unaccel = wl_fixed_to_double(dx_unaccel);
@@ -3234,17 +3555,73 @@ int32_t wmwl_test_input_protocols(uint64_t handle) {
     t.rel_count = 0;
     t.rel_dx = t.rel_dy = t.rel_dx_unaccel = t.rel_dy_unaccel = 0.0;
     t.rel_time = 0;
+    tc_reset_input_trace(c);
     host_pointer_motion_full(h, 99.0, 99.0, 12.0, -3.0, 7.5, -1.5, UINT64_C(0x12345678abcdef01));
-    tc_pump(c, 4);
-    if (t.rel_count < 1 || t.rel_dx < 11.9 || t.rel_dx > 12.1 ||
+    tc_pump(c, 1);
+    /* Pure locked relative motion: no absolute motion or focus change, but
+     * relative_motion must still be followed by exactly one pointer frame. */
+    if (t.rel_count != 1 || t.rel_dx < 11.9 || t.rel_dx > 12.1 ||
         t.rel_dy > -2.9 || t.rel_dy < -3.1 ||
         t.rel_dx_unaccel < 7.4 || t.rel_dx_unaccel > 7.6 ||
         t.rel_dy_unaccel > -1.4 || t.rel_dy_unaccel < -1.6 ||
-        t.rel_time != UINT64_C(0x12345678abcdef01)) goto out;
+        t.rel_time != UINT64_C(0x12345678abcdef01) ||
+        c->ptr_motion_count != 0 || c->ptr_frame_count != 1 ||
+        c->input_trace_count != 2 ||
+        c->input_trace[0] != TC_INPUT_EVENT_REL_MOTION ||
+        c->input_trace[1] != TC_INPUT_EVENT_PTR_FRAME) goto out;
+    /* Each subsequent locked report flushes its own relative motion + frame
+     * immediately, without waiting for a later button or focus event. */
+    for (int i = 0; i < 3; i++) {
+        uint64_t ts = UINT64_C(0x12345678abcdef02) + (uint64_t)i;
+        t.rel_count = 0;
+        t.rel_dx = t.rel_dy = t.rel_dx_unaccel = t.rel_dy_unaccel = 0.0;
+        t.rel_time = 0;
+        tc_reset_input_trace(c);
+        host_pointer_motion_full(h, 99.0, 99.0,
+                                 12.0 + (double)i, -3.0 - (double)i,
+                                 7.5 + (double)i, -1.5 - (double)i, ts);
+        tc_pump(c, 1);
+        if (t.rel_count != 1 ||
+            t.rel_dx < 11.9 + (double)i || t.rel_dx > 12.1 + (double)i ||
+            t.rel_dy > -2.9 - (double)i || t.rel_dy < -3.1 - (double)i ||
+            t.rel_dx_unaccel < 7.4 + (double)i ||
+            t.rel_dx_unaccel > 7.6 + (double)i ||
+            t.rel_dy_unaccel > -1.4 - (double)i ||
+            t.rel_dy_unaccel < -1.6 - (double)i ||
+            t.rel_time != ts ||
+            c->ptr_motion_count != 0 || c->ptr_frame_count != 1 ||
+            c->input_trace_count != 2 ||
+            c->input_trace[0] != TC_INPUT_EVENT_REL_MOTION ||
+            c->input_trace[1] != TC_INPUT_EVENT_PTR_FRAME) goto out;
+    }
     stage = 6;
     if (t.locked_ev != 1 || t.confined_ev != 1) goto out;
     zwp_locked_pointer_v1_destroy(t.lock);
     t.lock = NULL;
+    tc_pump(c, 4);
+
+    /* Unlocked motion reports relative motion and pointer motion in one frame;
+     * no frame may precede relative_motion and none is duplicated. */
+    t.rel_count = 0;
+    t.rel_dx = t.rel_dy = t.rel_dx_unaccel = t.rel_dy_unaccel = 0.0;
+    t.rel_time = 0;
+    tc_reset_input_trace(c);
+    wmwl_test_inject_pointer(handle, 120, 110, 0, 0);
+    tc_pump(c, 1);
+    if (t.rel_count != 1 || c->ptr_motion_count < 1 ||
+        c->ptr_frame_count != 1 || c->input_trace_count < 2) goto out;
+    {
+        int rel_idx = -1, frame_idx = -1, frames = 0;
+        for (int i = 0; i < c->input_trace_count; i++) {
+            if (c->input_trace[i] == TC_INPUT_EVENT_REL_MOTION) rel_idx = i;
+            if (c->input_trace[i] == TC_INPUT_EVENT_PTR_FRAME) {
+                frame_idx = i;
+                frames++;
+            }
+        }
+        if (rel_idx < 0 || frame_idx < 0 || rel_idx >= frame_idx ||
+            frames != 1) goto out;
+    }
 
     /* shortcuts inhibit: the WM stops seeing keys, the client still gets them */
     inh = tc_bind(c, "zwp_keyboard_shortcuts_inhibit_manager_v1",
@@ -4079,7 +4456,6 @@ int32_t wmwl_test_fifo(uint64_t handle) {
  * pixels while the WM border stayed). The compositor must keep composing the
  * cached pixels until a replacement buffer is attached, and free the orphan
  * afterwards without touching freed memory. */
-extern int32_t wmwl_drm_flush(uint64_t handle);
 int32_t wmwl_test_drm_protocol_frame(uint64_t handle, int32_t fifo) {
     return fifo ? test_fifo_with_flush(handle, wmwl_drm_flush)
                 : test_presentation_with_flush(handle, wmwl_drm_flush);
@@ -4880,7 +5256,9 @@ int32_t wmwl_test_commit_trace(uint64_t handle, WmwlCommitSnapshot *out, size_t 
     wl_surface_damage(surf, 0, 0, 64, 48);
     wl_surface_commit(surf);
     tc_pump(c, 3);
-    if (ds->buffer != tokens[1] || ds->buffer->tex_valid) goto out;
+    if (ds->buffer != tokens[1]) goto out;
+    if (ds->buffer->tex_valid && !ds->buffer->shm_damage_full
+        && ds->buffer->shm_damage_count <= 0) goto out;
     /* A held NULL attach must withdraw exactly when the barrier clears. */
     ds->fifo_barrier = 1;
     wp_fifo_v1_wait_barrier(fifo);
@@ -6080,6 +6458,108 @@ int32_t wmwl_test_key_source_timestamps(uint64_t handle) {
     if (!tc_pump(c, 4)) return 0;
     if (wmwl_set_key_policy(handle, 0) != 1) return 0;
     return 1;
+}
+
+static int key_delivery_count(const TClient *c) {
+    int n = 0;
+    for (int i = 0; i < c->kb_event_count; i++) {
+        if (c->kb_events[i].kind == 1u) n++;
+    }
+    return n;
+}
+
+/* A short physical tap must reach the focused client while an expensive
+ * synchronous software render is pending. Dirtying the scene (the terminal
+ * redrawing after a key) used to start a slow render ahead of the key release
+ * and before clients were flushed, stretching the tap past the repeat delay.
+ * The injected submit sleeps to model a constrained software DRM render:
+ * input must keep flowing, and the deferred frame must still present once the
+ * keyboard has been quiet for the render grace period. */
+int32_t wmwl_test_key_delivery(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    TClient *c = g_key_client;
+    int stage = 0;
+    if (h == NULL || c == NULL) { stage = 1; goto fail; }
+    const uint32_t render_delay_ms = 160u;
+    const uint32_t prompt_limit_ms = render_delay_ms * 3u / 4u;
+    if (wmwl_test_drm_render_delay(handle, render_delay_ms) != 1) { stage = 2; goto fail; }
+    if (wmwl_set_key_policy(handle, 1) != 1) { stage = 3; goto fail; }
+    if (!key_mod_reset_log(c)) { stage = 4; goto fail; }
+    h->dirty = 0;
+    h->sync_blocked = 0;
+
+    /* Measure one expensive render with no keyboard activity. The baseline
+     * also activates the DRM test seat so presentation attempts are live. */
+    int32_t probe[3] = { 0, 0, 0 };
+    uint64_t started = (uint64_t)now_ms();
+    if (wmwl_test_drm_frame(handle, 1, 1, 1, 0, probe) != 1) { stage = 5; goto fail; }
+    uint64_t baseline_ms = (uint64_t)now_ms() - started;
+    if (probe[0] != 1 || probe[2] != 0 || h->dirty) { stage = 6; goto fail; }
+    if (baseline_ms < render_delay_ms / 2u) { stage = 7; goto fail; }
+
+    int mode = 0;
+    const uint32_t t0 = now_ms() + 2000000u;
+    if (!key_source_feed(h, handle, 30u, 1, t0, &mode)) { stage = 8; goto fail; }
+    if (!key_source_pop_verdict(h, handle, 30u, 1, 0)) { stage = 9; goto fail; }
+    if (!tc_pump(c, 4)) { stage = 10; goto fail; }
+    if (key_delivery_count(c) != 1) { stage = 11; goto fail; }
+    uint64_t press_arrival = (uint64_t)now_ms();
+
+    /* The client redraw after the press marks the scene dirty while the
+     * physical key is still held. Flushing must not start the slow render. */
+    h->dirty = 1;
+    started = (uint64_t)now_ms();
+    if (wmwl_drm_flush(handle) != 1) { stage = 12; goto fail; }
+    uint64_t blocked_ms = (uint64_t)now_ms() - started;
+    if (blocked_ms >= prompt_limit_ms) { stage = 13; goto fail; }
+    if (!h->dirty) { stage = 14; goto fail; }
+
+    /* Release the key ~8 ms later, matching the short kernel hold. */
+    usleep(8000u);
+    if (!key_source_feed(h, handle, 30u, 0, t0 + 8u, &mode)) { stage = 15; goto fail; }
+    if (!key_source_pop_verdict(h, handle, 30u, 0, 0)) { stage = 16; goto fail; }
+    uint64_t deadline = (uint64_t)now_ms() + 100u;
+    while (key_delivery_count(c) < 2 && (uint64_t)now_ms() < deadline) {
+        if (!tc_pump(c, 1)) { stage = 17; goto fail; }
+        if (key_delivery_count(c) < 2) usleep(1000u);
+    }
+    uint64_t release_arrival = (uint64_t)now_ms();
+    if (key_delivery_count(c) != 2 || c->kb_key_count != 2) { stage = 18; goto fail; }
+    if (release_arrival - press_arrival >= prompt_limit_ms) { stage = 19; goto fail; }
+
+    const TKbEvent *first = NULL;
+    const TKbEvent *second = NULL;
+    for (int i = 0; i < c->kb_event_count; i++) {
+        if (c->kb_events[i].kind != 1u) continue;
+        if (first == NULL) first = &c->kb_events[i];
+        else if (second == NULL) second = &c->kb_events[i];
+    }
+    if (first == NULL || second == NULL) { stage = 20; goto fail; }
+    if (first->key != 30u || first->state != 1u || first->time != t0) { stage = 21; goto fail; }
+    if (second->key != 30u || second->state != 0u ||
+        second->time != t0 + 8u) { stage = 22; goto fail; }
+    if (second->time - first->time != 8u) { stage = 23; goto fail; }
+
+    /* A release that just arrived still defers the expensive render. */
+    started = (uint64_t)now_ms();
+    if (wmwl_drm_flush(handle) != 1) { stage = 24; goto fail; }
+    blocked_ms = (uint64_t)now_ms() - started;
+    if (blocked_ms >= prompt_limit_ms) { stage = 25; goto fail; }
+    if (!h->dirty) { stage = 26; goto fail; }
+
+    /* After the keyboard goes quiet the deferred frame presents normally. */
+    usleep(220000u);
+    started = (uint64_t)now_ms();
+    if (wmwl_drm_flush(handle) != 1) { stage = 27; goto fail; }
+    uint64_t render_ms = (uint64_t)now_ms() - started;
+    if (h->dirty) { stage = 28; goto fail; }
+    if (render_ms < render_delay_ms / 2u) { stage = 29; goto fail; }
+
+    if (wmwl_set_key_policy(handle, 0) != 1) { stage = 30; goto fail; }
+    return 1;
+fail:
+    fprintf(stderr, "instantwm[test]: key delivery failed at stage %d\n", stage);
+    return 0;
 }
 
 int32_t wmwl_test_key_modifier_order(uint64_t handle) {

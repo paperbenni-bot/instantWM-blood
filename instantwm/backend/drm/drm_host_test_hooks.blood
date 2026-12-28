@@ -245,9 +245,27 @@ pub fn drm_test_submit_cb(h: u64) -> i32 {
         if root == 0u64 { return 0i32 }
         let calls = drm_wget(root, ROOT_TEST_CALLS) + 1u64
         drm_wset(root, ROOT_TEST_CALLS, calls)
+        let delay_ms = drm_wget(root, ROOT_TEST_DELAY_MS)
+        if delay_ms > 0u64 {
+            let capped = if delay_ms > 10000u64 { 10000u64 } else { delay_ms }
+            let _ = DrmNative.usleep((capped * 1000u64).to_u32())
+        }
         let blocked = drm_wget(root, ROOT_TEST_BLOCKED) != 0u64
         hostfield_set_WmwlHost_sync_blocked(h, if blocked { 1u64 } else { 0u64 })
         if drm_wget(root, ROOT_TEST_OK) != 0u64 { 1i32 } else { 0i32 }
+    }
+}
+
+@c_fn("wmwl_test_drm_render_delay")
+pub fn drm_test_render_delay_host(handle: u64, delay_ms: u32) -> i32 {
+    provide { DrmNative, BloodGlobals, std.Unsafe } {
+        let d = drm_state_for_handle(handle)
+        let root = drm_root_ptr()
+        if d == 0u64 || root == 0u64 || drm_wget(root, ROOT_TEST) != d {
+            return 0i32
+        }
+        drm_wset(root, ROOT_TEST_DELAY_MS, delay_ms.to_u64())
+        1i32
     }
 }
 
@@ -287,6 +305,42 @@ pub fn drm_test_frame_host(
     }
 
     }}
+
+// Packed result of one synthetic DRM flush for the explicit-sync stall
+// regression: bits 0..15 submit calls, 16..31 presentation sequence delta,
+// bit 32 flush failure, bit 33 host dirty after the flush.
+@c_fn("wmwl_test_drm_sync_frame")
+pub fn drm_test_sync_frame_host(handle: u64, dirty: i32, accepted: i32) -> u64 {
+    provide {
+        DrmNative, DrmHost, HostFieldAccessors, BloodGlobals, std.Unsafe,
+    } {
+        let h = DrmNative.host_of(handle)
+        let root = drm_root_ptr()
+        if h == 0u64 || root == 0u64 ||
+            drm_wget(root, ROOT_TEST_ACTIVE) == 0u64 {
+            return 1u64 << 32u64
+        }
+        let d = drm_wget(root, ROOT_TEST)
+        if d == 0u64 { return 1u64 << 32u64 }
+        DrmNative.drm_state_set_active(drm_runtime_ptr(d), 1u32)
+        drm_wset(root, ROOT_TEST_OK, if accepted != 0i32 { 1u64 } else { 0u64 })
+        drm_wset(root, ROOT_TEST_BLOCKED, 0u64)
+        drm_wset(root, ROOT_TEST_CALLS, 0u64)
+        hostfield_set_WmwlHost_dirty(h, host_i32_bits(dirty))
+        hostfield_set_WmwlHost_sync_blocked(h, 0u64)
+        let before = hostfield_get_WmwlHost_present_seq(h).to_u32()
+        let ok = drm_flush_impl(handle)
+        let calls = drm_wget(root, ROOT_TEST_CALLS) & 0xFFFFu64
+        let seq = hostfield_get_WmwlHost_present_seq(h).to_u32()
+        let delta = if seq >= before { seq - before } else { 0u32 }
+        let mut_packed = calls | (delta.to_u64() << 16u64)
+        if ok == 0i32 { mut_packed |= 1u64 << 32u64 }
+        if hostfield_get_WmwlHost_dirty(h).to_u32() != 0u32 {
+            mut_packed |= 1u64 << 33u64
+        }
+        mut_packed
+    }
+}
 
 @c_fn("wmwl_test_drm_vt_keys")
 pub fn drm_test_vt_keys_host(handle: u64) -> i32 {
@@ -634,6 +688,7 @@ pub fn drm_test_touch_host_open_host() -> u64 {
         drm_wset(root, ROOT_TEST_OK, 1u64)
         drm_wset(root, ROOT_TEST_BLOCKED, 0u64)
         drm_wset(root, ROOT_TEST_CALLS, 0u64)
+        drm_wset(root, ROOT_TEST_DELAY_MS, 0u64)
         let mut_tdev = drm_wget(root, ROOT_TOUCH_DEV)
         if mut_tdev == 0u64 {
             mut_tdev = drm_calloc(std.mem.size_of<DrmTouchDevCfg>())

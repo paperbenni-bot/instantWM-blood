@@ -21,3 +21,94 @@ pub fn rl_test_buffer_mode_export(
 ) -> i32 {
     wl_buffer_draw_mode(kind.to_u32(), format, solid_argb).to_i32()
 }
+
+// Packed frame damage state: bit 16 set for full damage, low bits count.
+@c_fn("wmwl_test_frame_damage")
+pub fn rl_test_frame_damage_export(h: u64) -> i32 {
+    provide { HostFieldAccessors } {
+        if h == 0u64 { return 0i32 }
+        let full = hostfield_get_WmwlHost_frame_damage_full(h).to_u32()
+        let count = hostfield_get_WmwlHost_frame_damage_count(h)
+            .to_u32().to_i32()
+        let packed = if full != 0u32 { 0x10000i32 } else { 0i32 }
+        packed | (if count > 65535i32 { 65535i32 } else { count })
+    }
+}
+
+// Headless presentation test seam: render one real output frame through the
+// retained-scene damage path into an output-sized pbuffer, copy the presented
+// pixels top-down to `out`, then run the normal frame_presented completion so
+// damage clears and buffers release.
+@c_fn("wmwl_test_present_read")
+pub fn rl_test_present_read_export(h: u64, out: u64, len: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc,
+        RenderEgl, RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect,
+        WlHeap, BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        if h == 0u64 || out == 0u64 { return 0i32 }
+        if hostfield_get_WmwlHost_gl_ready(h).to_u32() == 0u32 {
+            if rl_gl_init_headless_impl(h) == 0i32 { return 0i32 }
+        }
+        let dpy = hostfield_get_WmwlHost_egl_display(h)
+        let cfg = hostfield_get_WmwlHost_egl_config(h)
+        let ctx = hostfield_get_WmwlHost_egl_context(h)
+        let w = hostfield_get_WmwlHost_width(h).to_u32().to_i32()
+        let ht = hostfield_get_WmwlHost_height(h).to_u32().to_i32()
+        if dpy == 0u64 || cfg == 0u64 || ctx == 0u64 ||
+            w <= 0i32 || ht <= 0i32 {
+            return 0i32
+        }
+        let stride = w * 4i32
+        let need = stride.to_u64() * ht.to_u64()
+        if len < need { return 0i32 }
+        let old_surf = hostfield_get_WmwlHost_egl_surface(h)
+        let pb_attrs = RenderEglPbufferAttribs {
+            a0: RL_EGL_WIDTH, a1: w,
+            a2: RL_EGL_HEIGHT, a3: ht,
+            a4: RL_EGL_NONE,
+        }
+        let pb = RenderEgl.create_pbuffer_surface(dpy, cfg, mut pb_attrs)
+        if pb == 0u64 { return 0i32 }
+        if RenderEgl.make_current(dpy, pb, pb, ctx) == 0u32 {
+            let _ = RenderEgl.destroy_surface(dpy, pb)
+            return 0i32
+        }
+        hostfield_set_WmwlHost_egl_surface(h, pb)
+        rl_render_scene_impl(h, RL_CURSOR_PASS_CLIENT)
+        let blocked =
+            hostfield_get_WmwlHost_sync_blocked(h).to_u32() != 0u32
+        if blocked {
+            hostfield_set_WmwlHost_egl_surface(h, old_surf)
+            let _ = RenderEgl.make_current(dpy, old_surf, old_surf, ctx)
+            let _ = RenderEgl.destroy_surface(dpy, pb)
+            return 0i32
+        }
+        RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, 0u32)
+        let tmp = rl_malloc_bytes(need)
+        if tmp == 0u64 {
+            hostfield_set_WmwlHost_egl_surface(h, old_surf)
+            let _ = RenderEgl.make_current(dpy, old_surf, old_surf, ctx)
+            let _ = RenderEgl.destroy_surface(dpy, pb)
+            return 0i32
+        }
+        RenderGl.read_pixels(
+            0i32, 0i32, w, ht, RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, tmp,
+        )
+        let row: i32 = 0i32
+        while row < ht {
+            let off = capture_row_offset(row, ht, stride, false)
+            let dst = out + row.to_u64() * stride.to_u64()
+            RenderLibc.memcpy_raw(dst, tmp + off, stride.to_u64())
+            row += 1i32
+        }
+        WlHeap.free(tmp)
+        rl_frame_presented_export(h)
+        hostfield_set_WmwlHost_egl_surface(h, old_surf)
+        let _ = RenderEgl.make_current(dpy, old_surf, old_surf, ctx)
+        let _ = RenderEgl.destroy_surface(dpy, pb)
+        1i32
+    }
+    }
+}

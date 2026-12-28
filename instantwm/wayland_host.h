@@ -561,6 +561,13 @@ struct WmwlBuffer {
     WmwlSurface *attached_to;
     GLuint tex;
     int tex_valid;
+    /* wl_shm damage waiting to be uploaded into the cached texture, in
+     * buffer pixels. Texture cache updates are tracked separately from
+     * tex_valid so shm clients can upload only changed regions. */
+    struct WmwlRegionRect *shm_damage_rects;
+    int shm_damage_count;
+    int shm_damage_cap;
+    int shm_damage_full;
     struct wl_list link;       /* host->buffers */
 };
 
@@ -668,6 +675,25 @@ struct WmwlSurface {
     int opaque_pending_set;
     int opaque_pending_count;
     WmwlRegionRect *opaque_pending_rects;
+    /* wl_surface.damage / damage_buffer pending rectangles. Damage is
+     * double-buffered: requests accumulate into these lists until commit,
+     * and synchronized subsurface commits carry copies in sub_cached_*. */
+    WmwlRegionRect *damage_surface_pending;
+    int damage_surface_pending_count;
+    int damage_surface_pending_cap;
+    int damage_surface_pending_full;
+    WmwlRegionRect *damage_buffer_pending;
+    int damage_buffer_pending_count;
+    int damage_buffer_pending_cap;
+    int damage_buffer_pending_full;
+    WmwlRegionRect *sub_cached_damage_surface;
+    int sub_cached_damage_surface_count;
+    int sub_cached_damage_surface_cap;
+    int sub_cached_damage_surface_full;
+    WmwlRegionRect *sub_cached_damage_buffer;
+    int sub_cached_damage_buffer_count;
+    int sub_cached_damage_buffer_cap;
+    int sub_cached_damage_buffer_full;
 
     int32_t sx, sy, sw, sh;    /* WM geometry (logical pixels) */
     int layout_assigned; /* WM has supplied a toplevel size this mapping */
@@ -1719,6 +1745,13 @@ struct WmwlHost {
     int tearing_async;
 
     int dirty;
+    /* Scene damage for the next presented frame, in root logical coordinates.
+     * frame_damage_full forces a full redraw; otherwise frame_damage_rects
+     * lists the changed regions. Empty with full==0 means frame scheduling
+     * only (no scene pixels changed). */
+    int frame_damage_full;
+    int frame_damage_count;
+    WmwlRect frame_damage_rects[32];
     /* Set while a surface with an unsignalled explicit-sync acquire point was
      * skipped: the frame is re-queued instead of cleared. */
     int sync_blocked;
@@ -2381,6 +2414,8 @@ void wmwl_test_key_client_close(uint64_t handle);
 int32_t wmwl_test_drm_key_input(uint64_t handle, uint32_t code, int32_t pressed);
 int32_t wmwl_test_drm_key_input_at(uint64_t handle, uint32_t code, int32_t pressed,
                                    uint32_t time);
+int32_t wmwl_test_drm_render_delay(uint64_t handle, uint32_t delay_ms);
+int32_t wmwl_test_key_delivery(uint64_t handle);
 int32_t wmwl_test_drm_led_observer(uint64_t ctx, uint32_t op, uint64_t dev, int32_t value);
 int32_t wmwl_test_drm_led_locks(uint64_t handle);
 int32_t wmwl_test_drm_led_session(uint64_t handle);
@@ -2618,6 +2653,7 @@ int32_t wmwl_test_dmabuf_select_priority(void);
 int32_t wmwl_test_wl_drm_enable(uint64_t handle);
 int32_t wmwl_test_wl_drm(uint64_t handle);
 int32_t wmwl_test_explicit_sync(uint64_t handle);
+int32_t wmwl_test_explicit_sync_stall(uint64_t handle);
 int32_t wmwl_test_input_protocols(uint64_t handle);
 int32_t wmwl_test_presentation(uint64_t handle);
 int32_t wmwl_test_viewport(uint64_t handle);
@@ -2695,6 +2731,8 @@ int32_t host_flush(WmwlHost *h, int (*submit)(WmwlHost *));
 int32_t wmwl_capture_rgba(uint64_t handle, int32_t x, int32_t y, int32_t w, int32_t ht, uint8_t *out, size_t len);
 int32_t wmwl_test_shm_buffer_bounds(int32_t offset, int32_t stride, int32_t height, int32_t pool_size);
 int32_t wmwl_test_buffer_mode(int32_t kind, uint32_t format, uint32_t solid_argb);
+int32_t wmwl_test_frame_damage(uint64_t handle);
+int32_t wmwl_test_present_read(uint64_t handle, uint8_t *out, size_t len);
 int capture_scene_with_cursor(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht,
                               uint8_t *out, CursorPass cursors);
 int capture_scene_rgba(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht, uint8_t *out);
@@ -2765,6 +2803,10 @@ int32_t wmwl_xwl_set_modal_atom(uint64_t handle, uint32_t win, int32_t modal);
 int32_t wmwl_x11_start(uint64_t handle);
 int32_t wmwl_x11_stop(uint64_t handle);
 int32_t wmwl_test_xwayland_clipboard(uint64_t handle);
+int32_t wmwl_test_xwayland_clipboard_stream(uint64_t handle);
+int32_t wmwl_test_xwayland_clipboard_primary(uint64_t handle);
+int32_t wmwl_test_xwayland_clipboard_mime(uint64_t handle);
+int32_t wmwl_test_xwayland_dnd(uint64_t handle);
 int32_t wmwl_test_xwayland_input(uint64_t handle);
 int32_t wmwl_test_xwayland_overlay(uint64_t handle);
 int32_t wmwl_test_xwayland_restart(uint64_t handle);
@@ -2839,6 +2881,7 @@ int32_t wmwl_test_layer_menu_capture(uint64_t handle);
 /* A client re-attaching the buffer it already drew into must be re-uploaded
  * (stale-texture regression). */
 int32_t wmwl_test_reattach_redraw(uint64_t handle);
+int32_t wmwl_test_damage_partial(uint64_t handle);
 int32_t wmwl_test_idle_cycle(uint64_t handle);
 int32_t wmwl_test_session_lock(uint64_t handle);
 int32_t wmwl_test_spawn_client(uint64_t handle);

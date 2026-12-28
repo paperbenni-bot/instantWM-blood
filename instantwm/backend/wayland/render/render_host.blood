@@ -22,8 +22,9 @@ namespace instantwm
 //   hostfield_addr_* through documented std.Unsafe helpers. Arrays/lists use
 //   hostfield_addr_* for their head or first element.
 // - All EGL/GL object names (program, attributes, uniforms, VBO, gamma LUT
-//   texture, cursor texture, bar/buffer textures, capture FBOs) stay in their
-//   WmwlHost/WmwlBuffer/WmwlBar fields; temporary FBO/texture/tmp buffers are
+//   texture, cursor texture, bar/buffer textures, retained-scene FBOs,
+//   capture FBOs) stay in their WmwlHost/WmwlBuffer/WmwlBar fields or
+//   RenderHostState retained slots; temporary FBO/texture/tmp buffers are
 //   released by each capture path and textures/programs/buffers are released
 //   on teardown by their existing C callers plus render_gamma_release and
 //   buffer_free.
@@ -247,6 +248,19 @@ pub struct RlCallbackListener {
     pub done: std.ffi.CFn<fn(u64, u64, u32)>,
 }
 
+// Retained scene cache slot: one offscreen FBO/texture per distinct output
+// projection (multi-monitor DRM can keep several outputs on partial updates).
+@repr(C) @derive(std.Copy)
+pub struct RenderRetainedSlot {
+    pub fbo: u32,
+    pub tex: u32,
+    pub valid: u32,
+    pub cursors: i32,
+    pub proj: RenderProjection,
+}
+
+pub const RL_RETAINED_SLOTS: u64 = 4u64
+
 @repr(C) @derive(std.Copy)
 pub struct RenderHostState {
     pub shm_impl: u64,
@@ -258,6 +272,7 @@ pub struct RenderHostState {
     pub mirror: WmwlMirror,
     pub ready: u32,
     pub pad: u32,
+    pub retained: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -388,6 +403,10 @@ extern service RenderGl {
         target: u32, level: i32, internal_format: i32, width: i32, height: i32,
         border: i32, format: u32, kind: u32, pixels: u64,
     ) = "glTexImage2D"
+    fn tex_sub_image_2d(
+        target: u32, level: i32, xoffset: i32, yoffset: i32,
+        width: i32, height: i32, format: u32, kind: u32, pixels: u64,
+    ) = "glTexSubImage2D"
     fn gen_textures(n: i32, mut out: HostU32Box) = "glGenTextures"
     fn delete_textures(n: i32, mut textures: HostU32Box) = "glDeleteTextures"
     fn scissor(x: i32, y: i32, width: i32, height: i32) = "glScissor"
@@ -540,13 +559,17 @@ fn rl_state_ensure() -> u64 needs {
     let buffer_impl = rl_alloc(std.mem.size_of<RlWlBufferImpl>())
     let frame_listener = rl_alloc(std.mem.size_of<RlCallbackListener>())
     let pixel_scratch = rl_alloc(RL_WMWL_BAR_PIXEL_SCRATCH)
+    let retained = rl_alloc(
+        RL_RETAINED_SLOTS * std.mem.size_of<RenderRetainedSlot>(),
+    )
     if shm_impl == 0u64 || shm_pool_impl == 0u64 || buffer_impl == 0u64 ||
-        frame_listener == 0u64 || pixel_scratch == 0u64 {
+        frame_listener == 0u64 || pixel_scratch == 0u64 || retained == 0u64 {
         rl_free(shm_impl)
         rl_free(shm_pool_impl)
         rl_free(buffer_impl)
         rl_free(frame_listener)
         rl_free(pixel_scratch)
+        rl_free(retained)
         rl_free(state_raw)
         return 0u64
     }
@@ -574,6 +597,7 @@ fn rl_state_ensure() -> u64 needs {
         mirror: WmwlMirror.zero(),
         ready: 1u32,
         pad: 0u32,
+        retained: retained,
     })
     blood_slot_write(BLOOD_SLOT_RENDER, state_raw)
     state_raw
@@ -625,6 +649,30 @@ fn rl_set_mirror(mirror: WmwlMirror) needs {
     rl_state_store(raw, st)
 }
 
+fn rl_retained_reset_names() needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let raw = rl_state_raw()
+    if raw == 0u64 { return }
+    let st = rl_state_load(raw)
+    if st.retained == 0u64 { return }
+    let slot_size = std.mem.size_of<RenderRetainedSlot>()
+    let idx: u64 = 0u64
+    while idx < RL_RETAINED_SLOTS {
+        let addr = st.retained + idx * slot_size
+        let slot = std.ffi.Ptr.from_raw<RenderRetainedSlot>(addr).read_at(0u64)
+        if slot.fbo != 0u32 || slot.tex != 0u32 || slot.valid != 0u32 {
+            slot.fbo = 0u32
+            slot.tex = 0u32
+            slot.valid = 0u32
+            std.ffi.MutPtr.from_raw<RenderRetainedSlot>(addr).write_at(0u64, slot)
+        }
+        idx += 1u64
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Renderer teardown
 
@@ -652,6 +700,27 @@ pub fn rl_render_host_teardown_export(h: u64) {
         let raw = rl_state_raw()
         if raw == 0u64 { return }
         let st = rl_state_load(raw)
+        if st.retained != 0u64 {
+            let gl_ready = host != 0u64 &&
+                hostfield_get_WmwlHost_gl_ready(host).to_u32() != 0u32
+            let slot_size = std.mem.size_of<RenderRetainedSlot>()
+            let idx: u64 = 0u64
+            while idx < RL_RETAINED_SLOTS {
+                let addr = st.retained + idx * slot_size
+                let slot = std.ffi.Ptr.from_raw<RenderRetainedSlot>(addr)
+                    .read_at(0u64)
+                if slot.fbo != 0u32 && gl_ready {
+                    let box = HostU32Box { value: slot.fbo }
+                    RenderGl.delete_framebuffers(1i32, mut box)
+                }
+                if slot.tex != 0u32 && gl_ready {
+                    let box = HostU32Box { value: slot.tex }
+                    RenderGl.delete_textures(1i32, mut box)
+                }
+                idx += 1u64
+            }
+            rl_free(st.retained)
+        }
         rl_free(st.shm_impl)
         rl_free(st.shm_pool_impl)
         rl_free(st.buffer_impl)
