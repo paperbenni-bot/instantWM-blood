@@ -3024,13 +3024,35 @@ int32_t wmwl_test_explicit_sync(uint64_t handle) {
     wl_surface_commit(mw.surf);
     tc_pump(c, 8);
     wmwl_flush(handle);
+    WmwlSurface *sync_s = NULL;
+    WmwlSurface *it = NULL;
+    wl_list_for_each(it, &h->surfaces, link) {
+        if (it->sync.syncobj_res != NULL && it->sync.acquire_set) {
+            sync_s = it;
+            break;
+        }
+    }
     /* acquire point 1 not signalled yet: release point 2 must not be either */
     uint64_t p2 = 2;
     uint32_t hd = obj;
     if (drmSyncobjTimelineWait(h->drm_fd, &hd, &p2, 1, 0, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL) != 0) {
         stage = 4;
+        /* A blocked acquire point arms the event-loop retry timer so the
+         * compositor can present on time without falling back to the idle
+         * poll timeout. */
+        if (sync_s == NULL || sync_s->sync.acquire_source == NULL) {
+            stage = 8;
+            goto out;
+        }
         uint64_t p1 = 1;
         drmSyncobjTimelineSignal(h->drm_fd, &hd, &p1, 1);
+        usleep(10000);
+        tc_pump_wait(c, 50);
+        if (sync_s->sync.acquire_blocked != 0u ||
+            sync_s->sync.acquire_source != NULL) {
+            stage = 9;
+            goto out;
+        }
         tc_pump(c, 8);
         wmwl_flush(handle);
         rc = drmSyncobjTimelineWait(h->drm_fd, &hd, &p2, 1, 0, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL) == 0 ? 1 : 0;

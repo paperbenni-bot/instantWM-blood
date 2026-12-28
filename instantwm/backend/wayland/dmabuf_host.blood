@@ -105,6 +105,7 @@ const WL_DRM_CAPABILITY_PRIME: u32 = 1u32
 const SYNC_ERROR_SURFACE_EXISTS: u32 = 0u32
 const SYNC_ERROR_NO_BUFFER: u32 = 3u32
 const SYNC_ERROR_NO_ACQUIRE_POINT: u32 = 4u32
+const SYNC_RETRY_MS: i32 = 1i32
 
 @repr(C) @derive(std.Copy)
 pub struct DmabufI64Box {
@@ -289,6 +290,8 @@ extern service DmabufHostSymbols {
     fn syncobj_set_release() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u32, u32)>
     @c_symbol("wmwl_dmabuf_host_syncobj_get_surface")
     fn syncobj_get_surface() -> std.ffi.CFn<fn(WireClient, WireResource, u32, WireResource)>
+    @c_symbol("wmwl_sync_acquire_cb")
+    fn sync_acquire_cb() -> std.ffi.CFn<fn(u64) -> i32>
 }
 
 extern service DmabufBridge {
@@ -1980,10 +1983,33 @@ pub fn sync_surface_ready_bridge(s: u64) -> i32 {
     }
 }
 
+fn dmabuf_sync_arm_retry(s: u64, host: u64) needs {
+    WlServerDirect, HostFieldAccessors, DmabufHostSymbols, std.Unsafe,
+} {
+    if s == 0u64 || host == 0u64 { return }
+    let st = dmabuf_sync_read(s)
+    let mut_source = st.acquire_source
+    if mut_source == 0u64 {
+        let event_loop = hostfield_get_WmwlHost_loop(host)
+        if event_loop == 0u64 { return }
+        mut_source = WlServerDirect.event_loop_add_timer(
+            event_loop, DmabufHostSymbols.sync_acquire_cb().raw(), s,
+        )
+        if mut_source == 0u64 { return }
+        let next = st
+        next.acquire_source = mut_source
+        dmabuf_sync_write(s, next)
+    }
+    let _ = WlServerDirect.event_source_timer_update(
+        mut_source, SYNC_RETRY_MS,
+    )
+}
+
 @c_fn("sync_pump")
 pub fn sync_pump_host(h: u64) {
     provide {
-        HostFieldAccessors, DmabufBridge, DmabufDrm, std.Unsafe,
+        HostFieldAccessors, DmabufBridge, DmabufDrm, DmabufHostSymbols,
+        WlServerDirect, std.Unsafe,
     } {
         if h == 0u64 { return }
         let head = hostfield_addr_WmwlHost_surfaces(h)
@@ -2001,11 +2027,57 @@ pub fn sync_pump_host(h: u64) {
                 )
                 dmabuf_sync_write(s, dmabuf_sync_from_policy(st, next))
                 if (action & SYNC_ACT_MARK_DIRTY) != 0u32 {
+                    dmabuf_sync_remove_source(s)
                     DmabufBridge.mark_dirty(h)
+                } else {
+                    dmabuf_sync_arm_retry(s, h)
                 }
+            } else if st.acquire_source != 0u64 {
+                dmabuf_sync_remove_source(s)
             }
             cur = dmabuf_list_read(cur, 1u64)
         }
+    }
+}
+
+@c_fn("wmwl_sync_acquire_cb")
+pub fn sync_acquire_cb_export(data: u64) -> i32 {
+    provide {
+        WlServerDirect, HostFieldAccessors, DmabufBridge, DmabufDrm,
+        DmabufHostSymbols, std.Unsafe,
+    } {
+        let s = data
+        if s == 0u64 { return 0i32 }
+        let host = hostfield_get_WmwlSurface_host(s)
+        if host == 0u64 { return 0i32 }
+        let st = dmabuf_sync_read(s)
+        if st.acquire_source == 0u64 { return 0i32 }
+        if st.acquire_set == 0u32 {
+            dmabuf_sync_remove_source(s)
+            return 0i32
+        }
+        let ready = dmabuf_sync_point_ready(
+            host, st.acquire_handle, st.acquire_point,
+        )
+        let (next, action) = sync_pump_sample(
+            dmabuf_sync_to_policy(st), ready,
+        )
+        let mut_next = dmabuf_sync_from_policy(st, next)
+        let source = st.acquire_source
+        if ready {
+            mut_next.acquire_source = 0u64
+            dmabuf_sync_write(s, mut_next)
+            let _ = WlServerDirect.event_source_remove(source)
+        } else {
+            dmabuf_sync_write(s, mut_next)
+            let _ = WlServerDirect.event_source_timer_update(
+                source, SYNC_RETRY_MS,
+            )
+        }
+        if (action & SYNC_ACT_MARK_DIRTY) != 0u32 {
+            DmabufBridge.mark_dirty(host)
+        }
+        0i32
     }
 }
 
