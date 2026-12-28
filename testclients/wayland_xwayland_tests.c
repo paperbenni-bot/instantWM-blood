@@ -6,7 +6,9 @@
 #define _GNU_SOURCE
 #include "../instantwm/wayland_host.h"
 #include <xcb/xcb.h>
+#include <errno.h>
 #include <poll.h>
+#include <stdlib.h>
 #include <sys/wait.h>
 
 /* --- Pure policy cross-check hooks moved from the production host --- */
@@ -1102,4 +1104,765 @@ out:
         xcb_disconnect(cc);
     }
     return rc;
+}
+
+/* --- streamed Wayland <-> XWayland clipboard regression helpers --- */
+
+static int xwtest_write_all_fd(int fd, const void *buf, size_t len) {
+    const char *p = buf;
+    while (len > 0) {
+        ssize_t n = write(fd, p, len);
+        if (n <= 0) return 0;
+        p += n;
+        len -= (size_t)n;
+    }
+    return 1;
+}
+
+static void xwtest_pump_clipboard(WmwlHost *h) {
+    wl_event_loop_dispatch(h->loop, 10);
+    wl_display_flush_clients(h->display);
+    h->xwl.clip.check_x11 = 1;
+    xwl_process_pending(h);
+    wl_display_flush_clients(h->display);
+}
+
+static int xwtest_setup_input(const void *input, size_t input_len) {
+    if (input == NULL) return -1;
+    int fd = memfd_create("xwclip", MFD_CLOEXEC);
+    if (fd < 0) return -1;
+    if (!xwtest_write_all_fd(fd, input, input_len) ||
+        lseek(fd, 0, SEEK_SET) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static pid_t xwtest_spawn_wl(WmwlHost *h, char *const argv[],
+                             const void *input, size_t input_len) {
+    int in_fd = xwtest_setup_input(input, input_len);
+    if (input != NULL && in_fd < 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (in_fd >= 0) close(in_fd);
+        return -1;
+    }
+    if (pid == 0) {
+        if (in_fd >= 0) {
+            dup2(in_fd, 0);
+            close(in_fd);
+        }
+        setenv("WAYLAND_DISPLAY", h->socket, 1);
+        unsetenv("DISPLAY");
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    if (in_fd >= 0) close(in_fd);
+    return pid;
+}
+
+static pid_t xwtest_spawn_x11_owner(WmwlHost *h, char *const argv[],
+                                    const void *input, size_t input_len) {
+    int in_fd = xwtest_setup_input(input, input_len);
+    if (input != NULL && in_fd < 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (in_fd >= 0) close(in_fd);
+        return -1;
+    }
+    if (pid == 0) {
+        if (in_fd >= 0) {
+            dup2(in_fd, 0);
+            close(in_fd);
+        }
+        int null_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
+        if (null_fd >= 0) {
+            dup2(null_fd, 2);
+            close(null_fd);
+        }
+        char disp[32];
+        snprintf(disp, sizeof disp, ":%d", h->xwl.display_number);
+        setenv("DISPLAY", disp, 1);
+        unsetenv("WAYLAND_DISPLAY");
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    if (in_fd >= 0) close(in_fd);
+    return pid;
+}
+
+static void xwtest_kill_pid(pid_t pid) {
+    if (pid <= 0) return;
+    int status = 0;
+    if (waitpid(pid, &status, WNOHANG) == pid) return;
+    kill(pid, SIGTERM);
+    for (int i = 0; i < 100; i++) {
+        if (waitpid(pid, &status, WNOHANG) == pid) return;
+        usleep(5000);
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, &status, 0);
+}
+
+static int xwtest_capture_child(WmwlHost *h, pid_t pid, int rfd,
+                                uint8_t *out, size_t cap, size_t *got_out,
+                                int timeout_ms) {
+    size_t got = 0;
+    int exited = 0;
+    uint64_t deadline = (uint64_t)now_ms() + (uint64_t)timeout_ms;
+    while ((uint64_t)now_ms() < deadline) {
+        xwtest_pump_clipboard(h);
+        struct pollfd pfd;
+        pfd.fd = rfd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, 0);
+        if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP)) && got < cap) {
+            ssize_t n = read(rfd, out + got, cap - got);
+            if (n > 0) got += (size_t)n;
+        }
+        if (!exited) {
+            int status = 0;
+            pid_t r = waitpid(pid, &status, WNOHANG);
+            if (r == pid || (r < 0 && errno == ECHILD)) {
+                exited = 1;
+                pid = -1;
+            }
+        }
+        if (exited) {
+            for (;;) {
+                struct pollfd pp;
+                pp.fd = rfd;
+                pp.events = POLLIN;
+                pp.revents = 0;
+                if (poll(&pp, 1, 0) <= 0 ||
+                    !(pp.revents & (POLLIN | POLLHUP)) || got == cap) break;
+                ssize_t n = read(rfd, out + got, cap - got);
+                if (n <= 0) break;
+                got += (size_t)n;
+            }
+            break;
+        }
+    }
+    close(rfd);
+    if (pid > 0) xwtest_kill_pid(pid);
+    *got_out = got;
+    return exited;
+}
+
+static int xwtest_run_capture(WmwlHost *h, int wayland, char *const argv[],
+                              const void *input, size_t input_len,
+                              uint8_t *out, size_t cap, size_t *got_out,
+                              int timeout_ms) {
+    int op[2];
+    if (pipe2(op, O_CLOEXEC) != 0) return 0;
+    int in_fd = xwtest_setup_input(input, input_len);
+    if (input != NULL && in_fd < 0) {
+        close(op[0]);
+        close(op[1]);
+        return 0;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (in_fd >= 0) close(in_fd);
+        close(op[0]);
+        close(op[1]);
+        return 0;
+    }
+    if (pid == 0) {
+        dup2(op[1], 1);
+        close(op[0]);
+        close(op[1]);
+        if (in_fd >= 0) {
+            dup2(in_fd, 0);
+            close(in_fd);
+        }
+        if (wayland) {
+            setenv("WAYLAND_DISPLAY", h->socket, 1);
+            unsetenv("DISPLAY");
+        } else {
+            char disp[32];
+            snprintf(disp, sizeof disp, ":%d", h->xwl.display_number);
+            setenv("DISPLAY", disp, 1);
+            unsetenv("WAYLAND_DISPLAY");
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    if (in_fd >= 0) close(in_fd);
+    close(op[1]);
+    return xwtest_capture_child(
+        h, pid, op[0], out, cap, got_out, timeout_ms
+    );
+}
+
+static int xwtest_wait_native_x11_owner(WmwlHost *h, int primary,
+                                        int timeout_ms) {
+    uint64_t deadline = (uint64_t)now_ms() + (uint64_t)timeout_ms;
+    while ((uint64_t)now_ms() < deadline) {
+        xwtest_pump_clipboard(h);
+        if (primary) {
+            if (h->primary_source != NULL &&
+                h->xwl.primary_pending == 0 &&
+                h->xwl.primary_owner == h->xwl.sel_window) return 1;
+        } else {
+            if (h->selection_source != NULL &&
+                h->xwl.clip.sel_owned != 0u &&
+                h->xwl.clip.last_owner == h->xwl.sel_window) return 1;
+        }
+    }
+    return 0;
+}
+
+static int xwtest_wait_clipboard_cleared(WmwlHost *h, int timeout_ms) {
+    uint64_t deadline = (uint64_t)now_ms() + (uint64_t)timeout_ms;
+    while ((uint64_t)now_ms() < deadline) {
+        xwtest_pump_clipboard(h);
+        if (h->selection_source == NULL &&
+            h->xwl.clip.sel_owned == 0u &&
+            !h->wm_clip_owned) return 1;
+    }
+    return 0;
+}
+
+static int xwtest_wait_primary_cleared(WmwlHost *h, int timeout_ms) {
+    uint64_t deadline = (uint64_t)now_ms() + (uint64_t)timeout_ms;
+    while ((uint64_t)now_ms() < deadline) {
+        xwtest_pump_clipboard(h);
+        if (h->primary_source == NULL &&
+            h->xwl.primary_data == NULL &&
+            h->xwl.primary_pending == 0 &&
+            h->xwl.primary_owner == 0u) return 1;
+    }
+    return 0;
+}
+
+static int xwtest_wait_wm_clip(WmwlHost *h, const char *mime,
+                               const void *want, size_t len, int timeout_ms) {
+    uint64_t deadline = (uint64_t)now_ms() + (uint64_t)timeout_ms;
+    while ((uint64_t)now_ms() < deadline) {
+        xwtest_pump_clipboard(h);
+        if (h->wm_clip_owned && h->wm_clip_data != NULL &&
+            h->wm_clip_len == len && h->wm_clip_mime != NULL &&
+            strcmp(h->wm_clip_mime, mime) == 0 &&
+            memcmp(h->wm_clip_data, want, len) == 0) return 1;
+    }
+    return 0;
+}
+
+static int xwtest_wait_primary_data(WmwlHost *h, const char *mime,
+                                    const void *want, size_t len,
+                                    int timeout_ms) {
+    uint64_t deadline = (uint64_t)now_ms() + (uint64_t)timeout_ms;
+    while ((uint64_t)now_ms() < deadline) {
+        xwtest_pump_clipboard(h);
+        if (h->xwl.primary_data != NULL &&
+            h->xwl.primary_len == len && h->xwl.primary_mime != NULL &&
+            strcmp(h->xwl.primary_mime, mime) == 0 &&
+            memcmp(h->xwl.primary_data, want, len) == 0) return 1;
+    }
+    return 0;
+}
+
+/* Raw X11 selection transfer client: requires the target to be advertised in
+ * TARGETS, then requests it and writes "1" + payload bytes to stdout. */
+static xcb_atom_t xwtest_xcb_intern(xcb_connection_t *c, const char *name) {
+    xcb_intern_atom_cookie_t ck =
+        xcb_intern_atom(c, 0, (uint16_t)strlen(name), name);
+    xcb_intern_atom_reply_t *r = xcb_intern_atom_reply(c, ck, NULL);
+    if (r == NULL) return XCB_NONE;
+    xcb_atom_t atom = r->atom;
+    free(r);
+    return atom;
+}
+
+static int xwtest_xcb_convert(xcb_connection_t *c, xcb_window_t win,
+                              xcb_atom_t selection, xcb_atom_t target,
+                              xcb_atom_t prop,
+                              xcb_atom_t *got_target, xcb_atom_t *got_prop) {
+    xcb_convert_selection(c, win, selection, target, prop, XCB_CURRENT_TIME);
+    xcb_flush(c);
+    for (;;) {
+        xcb_generic_event_t *ev = xcb_wait_for_event(c);
+        if (ev == NULL) return 0;
+        int type = ev->response_type & ~0x80;
+        if (type == XCB_SELECTION_NOTIFY) {
+            xcb_selection_notify_event_t *sn = (void *)ev;
+            if (sn->requestor == win && sn->selection == selection &&
+                sn->target == target) {
+                *got_target = sn->target;
+                *got_prop = sn->property;
+                free(ev);
+                return 1;
+            }
+        }
+        free(ev);
+    }
+}
+
+static int xwtest_xcb_read_prop(xcb_connection_t *c, xcb_window_t win,
+                                xcb_atom_t prop, uint8_t **out,
+                                size_t *out_len, uint8_t *out_format,
+                                xcb_atom_t *out_type) {
+    uint8_t *buf = NULL;
+    size_t total = 0;
+    uint8_t fmt = 0;
+    xcb_atom_t ptype = XCB_NONE;
+    int ok = 0;
+    for (;;) {
+        uint32_t offset = (uint32_t)((total + 3u) / 4u);
+        xcb_get_property_cookie_t ck = xcb_get_property(
+            c, 0, win, prop, XCB_GET_PROPERTY_TYPE_ANY, offset, 0x40000u
+        );
+        xcb_get_property_reply_t *r = xcb_get_property_reply(c, ck, NULL);
+        if (r == NULL) break;
+        if (r->type == XCB_NONE) {
+            free(r);
+            break;
+        }
+        ptype = r->type;
+        fmt = r->format;
+        int n = xcb_get_property_value_length(r);
+        const uint8_t *val = xcb_get_property_value(r);
+        if (n > 0) {
+            uint8_t *nb = realloc(buf, total + (size_t)n);
+            if (nb == NULL) {
+                free(r);
+                break;
+            }
+            buf = nb;
+            memcpy(buf + total, val, (size_t)n);
+            total += (size_t)n;
+        }
+        uint32_t after = r->bytes_after;
+        free(r);
+        if (after == 0u) {
+            ok = 1;
+            break;
+        }
+        if (n <= 0) break;
+    }
+    if (ok) {
+        *out = buf;
+        *out_len = total;
+        *out_format = fmt;
+        *out_type = ptype;
+    } else {
+        free(buf);
+    }
+    return ok;
+}
+
+static int xwtest_xcb_child(const char *disp, const char *selection_name,
+                            const char *target_name) {
+    xcb_connection_t *c = xcb_connect(disp, NULL);
+    xcb_window_t win = 0;
+    int ok = 0;
+    if (c == NULL || xcb_connection_has_error(c)) goto out;
+    xcb_screen_t *scr = xcb_setup_roots_iterator(xcb_get_setup(c)).data;
+    if (scr == NULL) goto out;
+    win = xcb_generate_id(c);
+    xcb_create_window(c, XCB_COPY_FROM_PARENT, win, scr->root, 0, 0, 1, 1,
+                      0, XCB_WINDOW_CLASS_INPUT_ONLY, XCB_COPY_FROM_PARENT,
+                      0, NULL);
+    xcb_flush(c);
+    xcb_atom_t selection = xwtest_xcb_intern(c, selection_name);
+    xcb_atom_t target = xwtest_xcb_intern(c, target_name);
+    xcb_atom_t targets = xwtest_xcb_intern(c, "TARGETS");
+    xcb_atom_t prop = xwtest_xcb_intern(c, "_INSTANTWM_TEST_SEL");
+    xcb_atom_t atom_atom = xwtest_xcb_intern(c, "ATOM");
+    if (selection == XCB_NONE || target == XCB_NONE ||
+        targets == XCB_NONE || prop == XCB_NONE) goto out;
+
+    xcb_atom_t got_target = XCB_NONE;
+    xcb_atom_t got_prop = XCB_NONE;
+    if (!xwtest_xcb_convert(c, win, selection, targets, prop,
+                            &got_target, &got_prop) ||
+        got_prop == XCB_NONE) goto out;
+    uint8_t *tdata = NULL;
+    size_t tlen = 0;
+    uint8_t tfmt = 0;
+    xcb_atom_t ttype = XCB_NONE;
+    if (!xwtest_xcb_read_prop(c, win, got_prop, &tdata, &tlen, &tfmt, &ttype))
+        goto out;
+    int advertised = 0;
+    if (tfmt == 32u && ttype == atom_atom && tlen >= 4u) {
+        size_t count = tlen / 4u;
+        for (size_t i = 0; i < count; i++) {
+            xcb_atom_t a = 0;
+            memcpy(&a, tdata + i * 4u, sizeof a);
+            if (a == target) advertised = 1;
+        }
+    }
+    free(tdata);
+    if (!advertised) goto out;
+
+    if (!xwtest_xcb_convert(c, win, selection, target, prop,
+                            &got_target, &got_prop) ||
+        got_prop == XCB_NONE) goto out;
+    uint8_t *data = NULL;
+    size_t len = 0;
+    uint8_t fmt = 0;
+    xcb_atom_t type = XCB_NONE;
+    if (!xwtest_xcb_read_prop(c, win, got_prop, &data, &len, &fmt, &type))
+        goto out;
+    if (fmt == 8u) {
+        uint8_t marker = 1u;
+        if (xwtest_write_all_fd(1, &marker, 1u) &&
+            (len == 0u || xwtest_write_all_fd(1, data, len))) ok = 1;
+    }
+    free(data);
+out:
+    if (!ok) {
+        uint8_t marker = 0u;
+        (void)xwtest_write_all_fd(1, &marker, 1u);
+    }
+    if (win != 0) {
+        xcb_destroy_window(c, win);
+        xcb_flush(c);
+    }
+    if (c != NULL) xcb_disconnect(c);
+    return ok;
+}
+
+static int xwtest_run_x11_target(WmwlHost *h, const char *selection,
+                                 const char *target, uint8_t *out,
+                                 size_t out_cap, size_t *got_out,
+                                 int timeout_ms) {
+    int op[2];
+    if (pipe2(op, O_CLOEXEC) != 0) return 0;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(op[0]);
+        close(op[1]);
+        return 0;
+    }
+    if (pid == 0) {
+        dup2(op[1], 1);
+        close(op[0]);
+        close(op[1]);
+        char disp[32];
+        snprintf(disp, sizeof disp, ":%d", h->xwl.display_number);
+        xwtest_xcb_child(disp, selection, target);
+        _exit(0);
+    }
+    close(op[1]);
+    uint8_t *tmp = malloc(out_cap + 1u);
+    if (tmp == NULL) {
+        close(op[0]);
+        xwtest_kill_pid(pid);
+        return 0;
+    }
+    size_t got = 0;
+    int exited = xwtest_capture_child(
+        h, pid, op[0], tmp, out_cap + 1u, &got, timeout_ms
+    );
+    int ok = 0;
+    if (exited && got >= 1u && tmp[0] == 1u && got - 1u <= out_cap) {
+        memcpy(out, tmp + 1u, got - 1u);
+        *got_out = got - 1u;
+        ok = 1;
+    }
+    free(tmp);
+    return ok;
+}
+
+static void xwtest_fill_text(uint8_t *buf, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        buf[i] = (uint8_t)('a' + (i % 26u));
+        if (i % 61u == 60u) buf[i] = (uint8_t)'\n';
+    }
+}
+
+static void xwtest_fill_png(uint8_t *buf, size_t len, uint8_t seed) {
+    static const uint8_t sig[8] = {
+        0x89u, 0x50u, 0x4eu, 0x47u, 0x0du, 0x0au, 0x1au, 0x0au,
+    };
+    for (size_t i = 0; i < len; i++) {
+        buf[i] = i < sizeof sig ? sig[i]
+            : (uint8_t)((i * 7u + seed * 13u + 3u) & 0xffu);
+    }
+}
+
+int32_t wmwl_test_xwayland_clipboard_stream(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || !h->xwl.available) return -1;
+    if (!xwtest_ensure_ready(h, 5000)) return -1;
+    int ok = 1;
+
+    const char *short_text = "QA native clipboard short test.\n";
+    size_t short_len = strlen(short_text);
+    char *copy_argv[] = {
+        (char *)"wl-copy", (char *)"-f", (char *)"-t",
+        (char *)"text/plain;charset=utf-8", (char *)NULL,
+    };
+    pid_t copy_pid = xwtest_spawn_wl(
+        h, copy_argv, short_text, short_len
+    );
+    if (copy_pid < 0) return -1;
+    if (!xwtest_wait_native_x11_owner(h, 0, 5000)) ok = 0;
+    uint8_t short_out[256];
+    size_t got = 0;
+    if (!xwtest_run_x11_target(h, "CLIPBOARD", "UTF8_STRING",
+                               short_out, sizeof short_out, &got, 6000) ||
+        got != short_len || memcmp(short_out, short_text, short_len) != 0)
+        ok = 0;
+    char *xclip_get[] = {
+        (char *)"xclip", (char *)"-selection", (char *)"clipboard",
+        (char *)"-o", (char *)NULL,
+    };
+    uint8_t xclip_out[256];
+    size_t xclip_got = 0;
+    if (!xwtest_run_capture(h, 0, xclip_get, NULL, 0,
+                            xclip_out, sizeof xclip_out, &xclip_got, 6000) ||
+        xclip_got != short_len ||
+        memcmp(xclip_out, short_text, short_len) != 0)
+        ok = 0;
+    xwtest_kill_pid(copy_pid);
+    xwtest_wait_clipboard_cleared(h, 5000);
+
+    const size_t big_len = 196731u; /* 3 * 64 KiB + trailing partial chunk */
+    uint8_t *big = malloc(big_len);
+    uint8_t *big_out = malloc(big_len + 32u);
+    if (big == NULL || big_out == NULL) {
+        free(big);
+        free(big_out);
+        return 0;
+    }
+    xwtest_fill_text(big, big_len);
+    copy_pid = xwtest_spawn_wl(h, copy_argv, big, big_len);
+    if (copy_pid < 0) {
+        free(big);
+        free(big_out);
+        return 0;
+    }
+    if (!xwtest_wait_native_x11_owner(h, 0, 5000)) ok = 0;
+    got = 0;
+    if (!xwtest_run_x11_target(h, "CLIPBOARD", "UTF8_STRING",
+                               big_out, big_len + 32u, &got, 10000) ||
+        got != big_len || memcmp(big_out, big, big_len) != 0)
+        ok = 0;
+    size_t cli_got = 0;
+    if (!xwtest_run_capture(h, 0, xclip_get, NULL, 0,
+                            big_out, big_len + 32u, &cli_got, 10000) ||
+        cli_got != big_len || memcmp(big_out, big, big_len) != 0)
+        ok = 0;
+    xwtest_kill_pid(copy_pid);
+    xwtest_wait_clipboard_cleared(h, 5000);
+
+    /* Reverse large transfer: an X11 owner is pulled into the Wayland copy
+     * and served byte-for-byte through wl-paste. */
+    char *xclip_set[] = {
+        (char *)"xclip", (char *)"-selection", (char *)"clipboard",
+        (char *)"-loops", (char *)"3", (char *)"-quiet", (char *)"-i",
+        (char *)NULL,
+    };
+    pid_t owner_pid = xwtest_spawn_x11_owner(h, xclip_set, big, big_len);
+    if (owner_pid < 0) ok = 0;
+    if (!xwtest_wait_wm_clip(h, "text/plain;charset=utf-8",
+                             big, big_len, 8000))
+        ok = 0;
+    char *paste_argv[] = {
+        (char *)"wl-paste", (char *)"--no-newline", (char *)"-t",
+        (char *)"text/plain;charset=utf-8", (char *)NULL,
+    };
+    cli_got = 0;
+    if (!xwtest_run_capture(h, 1, paste_argv, NULL, 0,
+                            big_out, big_len + 32u, &cli_got, 8000) ||
+        cli_got != big_len || memcmp(big_out, big, big_len) != 0)
+        ok = 0;
+    xwtest_kill_pid(owner_pid);
+    free(big);
+    free(big_out);
+    return ok;
+}
+
+int32_t wmwl_test_xwayland_clipboard_primary(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || !h->xwl.available) return -1;
+    if (!xwtest_ensure_ready(h, 5000)) return -1;
+    int ok = 1;
+
+    const char *native_text = "native primary\nsecond line\n";
+    size_t native_len = strlen(native_text);
+    char *copy_primary[] = {
+        (char *)"wl-copy", (char *)"-f", (char *)"-p", (char *)"-t",
+        (char *)"text/plain;charset=utf-8", (char *)NULL,
+    };
+    pid_t copy_pid = xwtest_spawn_wl(
+        h, copy_primary, native_text, native_len
+    );
+    if (copy_pid < 0) return -1;
+    if (!xwtest_wait_native_x11_owner(h, 1, 5000)) ok = 0;
+    uint8_t out[512];
+    size_t got = 0;
+    if (!xwtest_run_x11_target(h, "PRIMARY", "UTF8_STRING",
+                               out, sizeof out, &got, 6000) ||
+        got != native_len || memcmp(out, native_text, native_len) != 0)
+        ok = 0;
+    char *xclip_primary_get[] = {
+        (char *)"xclip", (char *)"-selection", (char *)"primary",
+        (char *)"-o", (char *)NULL,
+    };
+    size_t clip_got = 0;
+    if (!xwtest_run_capture(h, 0, xclip_primary_get, NULL, 0,
+                            out, sizeof out, &clip_got, 6000) ||
+        clip_got != native_len || memcmp(out, native_text, native_len) != 0)
+        ok = 0;
+
+    /* X11 primary replaces the native source with distinct data. */
+    const char *x11_text = "X11 primary replacement\n";
+    size_t x11_len = strlen(x11_text);
+    char *xclip_primary_set[] = {
+        (char *)"xclip", (char *)"-selection", (char *)"primary",
+        (char *)"-loops", (char *)"3", (char *)"-quiet", (char *)"-i",
+        (char *)NULL,
+    };
+    pid_t owner_pid = xwtest_spawn_x11_owner(
+        h, xclip_primary_set, x11_text, x11_len
+    );
+    if (owner_pid < 0 ||
+        !xwtest_wait_primary_data(h, "text/plain;charset=utf-8",
+                                  x11_text, x11_len, 6000))
+        ok = 0;
+    char *paste_primary[] = {
+        (char *)"wl-paste", (char *)"--primary", (char *)"--no-newline",
+        (char *)"-t", (char *)"text/plain;charset=utf-8", (char *)NULL,
+    };
+    clip_got = 0;
+    if (!xwtest_run_capture(h, 1, paste_primary, NULL, 0,
+                            out, sizeof out, &clip_got, 6000) ||
+        clip_got != x11_len || memcmp(out, x11_text, x11_len) != 0)
+        ok = 0;
+    xwtest_kill_pid(owner_pid);
+    xwtest_kill_pid(copy_pid);
+
+    /* Arbitrary MIME on PRIMARY also advertises and transfers exactly. */
+    uint8_t png[573];
+    xwtest_fill_png(png, sizeof png, 7u);
+    char *copy_primary_png[] = {
+        (char *)"wl-copy", (char *)"-f", (char *)"-p", (char *)"-t",
+        (char *)"image/png", (char *)NULL,
+    };
+    copy_pid = xwtest_spawn_wl(h, copy_primary_png, png, sizeof png);
+    if (copy_pid < 0) {
+        ok = 0;
+    } else {
+        if (!xwtest_wait_native_x11_owner(h, 1, 5000)) ok = 0;
+        uint8_t *png_out = malloc(sizeof png + 16u);
+        size_t png_got = 0;
+        if (png_out == NULL ||
+            !xwtest_run_x11_target(h, "PRIMARY", "image/png",
+                                   png_out, sizeof png + 16u, &png_got, 6000) ||
+            png_got != sizeof png ||
+            memcmp(png_out, png, sizeof png) != 0)
+            ok = 0;
+        free(png_out);
+        xwtest_kill_pid(copy_pid);
+        xwtest_wait_primary_cleared(h, 5000);
+    }
+
+    /* Reverse arbitrary MIME on PRIMARY from X11 to Wayland. */
+    uint8_t png2[512];
+    xwtest_fill_png(png2, sizeof png2, 11u);
+    char *xclip_primary_png_set[] = {
+        (char *)"xclip", (char *)"-selection", (char *)"primary",
+        (char *)"-t", (char *)"image/png", (char *)"-loops", (char *)"3",
+        (char *)"-quiet", (char *)"-i", (char *)NULL,
+    };
+    owner_pid = xwtest_spawn_x11_owner(
+        h, xclip_primary_png_set, png2, sizeof png2
+    );
+    if (owner_pid < 0 ||
+        !xwtest_wait_primary_data(h, "image/png", png2, sizeof png2, 6000))
+        ok = 0;
+    char *paste_primary_png[] = {
+        (char *)"wl-paste", (char *)"--primary", (char *)"--no-newline",
+        (char *)"-t", (char *)"image/png", (char *)NULL,
+    };
+    uint8_t pout[512 + 16];
+    size_t pgot = 0;
+    if (!xwtest_run_capture(h, 1, paste_primary_png, NULL, 0,
+                            pout, sizeof pout, &pgot, 6000) ||
+        pgot != sizeof png2 || memcmp(pout, png2, sizeof png2) != 0)
+        ok = 0;
+    xwtest_kill_pid(owner_pid);
+    return ok;
+}
+
+int32_t wmwl_test_xwayland_clipboard_mime(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || !h->xwl.available) return -1;
+    if (!xwtest_ensure_ready(h, 5000)) return -1;
+    int ok = 1;
+
+    uint8_t png[573];
+    xwtest_fill_png(png, sizeof png, 3u);
+    char *copy_png[] = {
+        (char *)"wl-copy", (char *)"-f", (char *)"-t",
+        (char *)"image/png", (char *)NULL,
+    };
+    pid_t copy_pid = xwtest_spawn_wl(h, copy_png, png, sizeof png);
+    if (copy_pid < 0) return -1;
+    if (!xwtest_wait_native_x11_owner(h, 0, 5000)) ok = 0;
+    uint8_t *out = malloc(sizeof png + 32u);
+    if (out == NULL) {
+        xwtest_kill_pid(copy_pid);
+        return 0;
+    }
+    size_t got = 0;
+    if (!xwtest_run_x11_target(h, "CLIPBOARD", "image/png",
+                               out, sizeof png + 32u, &got, 6000) ||
+        got != sizeof png || memcmp(out, png, sizeof png) != 0)
+        ok = 0;
+    char *xclip_png_get[] = {
+        (char *)"xclip", (char *)"-selection", (char *)"clipboard",
+        (char *)"-t", (char *)"image/png", (char *)"-o", (char *)NULL,
+    };
+    size_t cli_got = 0;
+    if (!xwtest_run_capture(h, 0, xclip_png_get, NULL, 0,
+                            out, sizeof png + 32u, &cli_got, 6000) ||
+        cli_got != sizeof png || memcmp(out, png, sizeof png) != 0)
+        ok = 0;
+
+    /* Reverse: a different PNG from an X11 owner becomes a MIME offer on the
+     * Wayland clipboard and transfers exact binary bytes. */
+    uint8_t png2[512];
+    xwtest_fill_png(png2, sizeof png2, 9u);
+    char *xclip_png_set[] = {
+        (char *)"xclip", (char *)"-selection", (char *)"clipboard",
+        (char *)"-t", (char *)"image/png", (char *)"-loops", (char *)"3",
+        (char *)"-quiet", (char *)"-i", (char *)NULL,
+    };
+    pid_t owner_pid = xwtest_spawn_x11_owner(
+        h, xclip_png_set, png2, sizeof png2
+    );
+    if (owner_pid < 0 ||
+        !xwtest_wait_wm_clip(h, "image/png", png2, sizeof png2, 6000))
+        ok = 0;
+    char *list_types[] = {
+        (char *)"wl-paste", (char *)"--list-types", (char *)NULL,
+    };
+    uint8_t types[256];
+    memset(types, 0, sizeof types);
+    size_t types_got = 0;
+    if (!xwtest_run_capture(h, 1, list_types, NULL, 0,
+                            types, sizeof types - 1u, &types_got, 6000) ||
+        types_got == 0 || strstr((char *)types, "image/png") == NULL)
+        ok = 0;
+    char *paste_png[] = {
+        (char *)"wl-paste", (char *)"--no-newline", (char *)"-t",
+        (char *)"image/png", (char *)NULL,
+    };
+    cli_got = 0;
+    if (!xwtest_run_capture(h, 1, paste_png, NULL, 0,
+                            out, sizeof png2 + 32u, &cli_got, 6000) ||
+        cli_got != sizeof png2 ||
+        memcmp(out, png2, sizeof png2) != 0)
+        ok = 0;
+    xwtest_kill_pid(owner_pid);
+    xwtest_kill_pid(copy_pid);
+    free(out);
+    return ok;
 }
