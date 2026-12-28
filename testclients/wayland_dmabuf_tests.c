@@ -9,11 +9,11 @@
 
 #include <drm_fourcc.h>
 
-#include "../instantwm/linux-dmabuf-v1-client-protocol.h"
-#include "../instantwm/linux-dmabuf-v1-server-protocol.h"
-#include "../instantwm/linux-drm-syncobj-v1-client-protocol.h"
-#include "../instantwm/linux-drm-syncobj-v1-server-protocol.h"
-#include "../instantwm/wayland-drm-client-protocol.h"
+#include "../instantwm/protocols/linux-dmabuf-v1-client-protocol.h"
+#include "../instantwm/protocols/linux-dmabuf-v1-server-protocol.h"
+#include "../instantwm/protocols/linux-drm-syncobj-v1-client-protocol.h"
+#include "../instantwm/protocols/linux-drm-syncobj-v1-server-protocol.h"
+#include "../instantwm/protocols/wayland-drm-client-protocol.h"
 
 extern uint32_t wmwl_dmabuf_rgb_bpp(uint32_t format);
 extern uint32_t wmwl_dmabuf_extension_has(const uint8_t *list, size_t list_len,
@@ -310,7 +310,7 @@ static void dm_shm_cleanup(DmShm *s) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Strict native regression hooks for dmabuf_policy_protocol_tests.blood      */
+/* Strict native regression hooks for backend/wayland/dmabuf_policy_protocol_tests.blood      */
 /* ------------------------------------------------------------------------- */
 
 typedef struct DmParamsEvents {

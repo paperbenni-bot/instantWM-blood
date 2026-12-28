@@ -2,7 +2,7 @@
  * wayland_render_tests.c - native pixel/geometry tests for output scale,
  * output transforms, mirror contain/cover projection and surface buffer
  * transforms. Exercised through the WlHost test hooks declared in
- * backend/wayland.blood and the Blood tests in backend/wayland_tests.blood.
+ * backend/wayland/wayland.blood and the Blood tests in backend/wayland/wayland_tests.blood.
  */
 
 #define _GNU_SOURCE
@@ -17,7 +17,7 @@ int32_t wmwl_set_output_mirror(uint64_t handle, int32_t enabled,
                                int32_t content_w, int32_t content_h, int32_t fit);
 
 /* Blood render policy ABI entries exercised by the strict native regression
- * hooks below (backend/render_policy.blood). */
+ * hooks below (backend/wayland/render_policy.blood). */
 extern void wmwl_render_projection_build(int32_t width, int32_t height, int32_t x, int32_t y,
                                          int32_t transform, double scale,
                                          uint32_t mirror_enabled, int32_t content_w,

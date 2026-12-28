@@ -1,6 +1,6 @@
 /*
  * wayland_extension_host_tests.c - native protocol regression clients for the
- * extension host policy shared with backend/extension_host_policy.blood.
+ * extension host policy shared with backend/wayland/extension_host_policy.blood.
  *
  * Covers binding every extension global and checking its v1 events (libwayland
  * rejects registry binds above the advertised global version before the host
@@ -23,13 +23,13 @@
 #include <sys/un.h>
 #include <sys/mman.h>
 
-#include "../instantwm/ext-workspace-v1-client-protocol.h"
-#include "../instantwm/xdg-toplevel-icon-v1-client-protocol.h"
-#include "../instantwm/ext-image-copy-capture-v1-client-protocol.h"
-#include "../instantwm/ext-image-capture-source-v1-client-protocol.h"
-#include "../instantwm/wlr-gamma-control-unstable-v1-client-protocol.h"
-#include "../instantwm/drm-lease-v1-client-protocol.h"
-#include "../instantwm/security-context-v1-client-protocol.h"
+#include "../instantwm/protocols/ext-workspace-v1-client-protocol.h"
+#include "../instantwm/protocols/xdg-toplevel-icon-v1-client-protocol.h"
+#include "../instantwm/protocols/ext-image-copy-capture-v1-client-protocol.h"
+#include "../instantwm/protocols/ext-image-capture-source-v1-client-protocol.h"
+#include "../instantwm/protocols/wlr-gamma-control-unstable-v1-client-protocol.h"
+#include "../instantwm/protocols/drm-lease-v1-client-protocol.h"
+#include "../instantwm/protocols/security-context-v1-client-protocol.h"
 
 #define EH_MAX_GLOBALS 128
 #define EH_GLOBAL_NAME 80

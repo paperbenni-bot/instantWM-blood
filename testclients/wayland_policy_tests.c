@@ -6,10 +6,10 @@
 #define _GNU_SOURCE
 #include "../instantwm/wayland_host.h"
 #include "../instantwm/wayland_protocols_extra.h"
-#include "../instantwm/ext-workspace-v1-server-protocol.h"
-#include "../instantwm/ext-workspace-v1-client-protocol.h"
-#include "../instantwm/xdg-toplevel-icon-v1-server-protocol.h"
-#include "../instantwm/xdg-toplevel-icon-v1-client-protocol.h"
+#include "../instantwm/protocols/ext-workspace-v1-server-protocol.h"
+#include "../instantwm/protocols/ext-workspace-v1-client-protocol.h"
+#include "../instantwm/protocols/xdg-toplevel-icon-v1-server-protocol.h"
+#include "../instantwm/protocols/xdg-toplevel-icon-v1-client-protocol.h"
 #include <math.h>
 
 #define WORKSPACE_ACTION_MAX 32
@@ -17,7 +17,7 @@
 #define ICON_MAX_BUFS 8
 
 /* ------------------------------------------------------------------------- */
-/* Native regression hooks for desktop_layers.blood                           */
+/* Native regression hooks for backend/wayland/desktop_layers.blood                           */
 /* ------------------------------------------------------------------------- */
 /*
  * These test hooks open real in-process Wayland clients against this host's

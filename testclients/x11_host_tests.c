@@ -3,7 +3,7 @@
  *
  * Test-only translation unit (listed in package.blood c_sources next to the
  * other *_tests.c clients). Each hook returns 1 on success and 0 on failure;
- * backend/x11_host_policy_tests.blood asserts the return value strictly.
+ * backend/x11/x11_host_policy_tests.blood asserts the return value strictly.
  */
 
 #define _POSIX_C_SOURCE 200809L

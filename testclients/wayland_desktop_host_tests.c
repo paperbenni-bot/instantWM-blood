@@ -1,7 +1,7 @@
 /*
  * wayland_desktop_host_tests.c - native protocol regressions and moved
  * test-only references for the remaining desktop host policy
- * (backend/desktop_host_policy.blood).
+ * (backend/wayland/desktop_host_policy.blood).
  *
  * Hooks open real in-process libwayland clients against the headless host.
  * They return 1 on success, 0 on failure, -1 without a host socket; the Blood
@@ -11,9 +11,9 @@
 #define _GNU_SOURCE
 #include "../instantwm/wayland_host.h"
 #include "../instantwm/wayland_protocols_extra.h"
-#include "../instantwm/ext-foreign-toplevel-list-v1-client-protocol.h"
-#include "../instantwm/wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
-#include "../instantwm/ext-transient-seat-v1-client-protocol.h"
+#include "../instantwm/protocols/ext-foreign-toplevel-list-v1-client-protocol.h"
+#include "../instantwm/protocols/wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
+#include "../instantwm/protocols/ext-transient-seat-v1-client-protocol.h"
 
 /* --- moved test-only references ------------------------------------------ */
 

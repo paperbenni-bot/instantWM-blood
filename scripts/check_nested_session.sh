@@ -10,8 +10,8 @@ scripts/check_backend_conformance.py
 scripts/check_wayland_protocols.py
 root=$(mktemp -d)
 cc=${BLOOD_CC:-clang-19}
-"$cc" -std=c11 -Wall -Wextra -Iinstantwm scripts/nested_capture.c \
-    instantwm/wayland_protocols.c -lwayland-client -o "$root/capture"
+"$cc" -std=c11 -Wall -Wextra -Iinstantwm/protocols scripts/nested_capture.c \
+    instantwm/protocols/wayland_protocols.c -lwayland-client -o "$root/capture"
 export HOME=$root XDG_RUNTIME_DIR=$root XDG_CONFIG_HOME=$root/config INSTANTWM_AUTOSTART=0
 export INSTANTWM_SOCKET=$root/wm.sock INSTANTWM_SOCKET_BIND=$root/wm.sock
 unset DISPLAY WAYLAND_DISPLAY

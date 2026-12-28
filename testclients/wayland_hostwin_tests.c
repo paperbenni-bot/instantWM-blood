@@ -1,6 +1,6 @@
 /*
  * wayland_hostwin_tests.c - native regression hooks for
- * backend/hostwin_policy.blood and wayland_hostwin.c policy dispatch.
+ * backend/wayland/hostwin_policy.blood and wayland_hostwin.c policy dispatch.
  *
  * Hooks run against the headless host (wmwl_open_headless) and real in-process
  * libwayland clients. They return 1 on success and 0 on failure; the Blood

@@ -5,10 +5,10 @@
 
 #define _GNU_SOURCE
 #include "../instantwm/wayland_host.h"
-#include "../instantwm/ext-data-control-v1-server-protocol.h"
-#include "../instantwm/wlr-data-control-unstable-v1-server-protocol.h"
-#include "../instantwm/ext-data-control-v1-client-protocol.h"
-#include "../instantwm/wlr-data-control-unstable-v1-client-protocol.h"
+#include "../instantwm/protocols/ext-data-control-v1-server-protocol.h"
+#include "../instantwm/protocols/wlr-data-control-unstable-v1-server-protocol.h"
+#include "../instantwm/protocols/ext-data-control-v1-client-protocol.h"
+#include "../instantwm/protocols/wlr-data-control-unstable-v1-client-protocol.h"
 
 /* ------------------------------------------------------------------------- */
 /* Native protocol regression hooks (in-process libwayland clients)           */

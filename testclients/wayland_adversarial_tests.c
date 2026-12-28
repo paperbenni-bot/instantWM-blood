@@ -22,19 +22,19 @@
 
 #include <drm_fourcc.h>
 
-#include "../instantwm/viewporter-client-protocol.h"
-#include "../instantwm/single-pixel-buffer-v1-client-protocol.h"
-#include "../instantwm/alpha-modifier-v1-client-protocol.h"
-#include "../instantwm/fifo-v1-client-protocol.h"
-#include "../instantwm/commit-timing-v1-client-protocol.h"
-#include "../instantwm/pointer-constraints-unstable-v1-client-protocol.h"
-#include "../instantwm/relative-pointer-unstable-v1-client-protocol.h"
-#include "../instantwm/keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h"
-#include "../instantwm/linux-dmabuf-v1-client-protocol.h"
-#include "../instantwm/xdg-toplevel-icon-v1-client-protocol.h"
-#include "../instantwm/ext-transient-seat-v1-client-protocol.h"
-#include "../instantwm/wlr-output-management-unstable-v1-client-protocol.h"
-#include "../instantwm/wlr-output-power-management-unstable-v1-client-protocol.h"
+#include "../instantwm/protocols/viewporter-client-protocol.h"
+#include "../instantwm/protocols/single-pixel-buffer-v1-client-protocol.h"
+#include "../instantwm/protocols/alpha-modifier-v1-client-protocol.h"
+#include "../instantwm/protocols/fifo-v1-client-protocol.h"
+#include "../instantwm/protocols/commit-timing-v1-client-protocol.h"
+#include "../instantwm/protocols/pointer-constraints-unstable-v1-client-protocol.h"
+#include "../instantwm/protocols/relative-pointer-unstable-v1-client-protocol.h"
+#include "../instantwm/protocols/keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h"
+#include "../instantwm/protocols/linux-dmabuf-v1-client-protocol.h"
+#include "../instantwm/protocols/xdg-toplevel-icon-v1-client-protocol.h"
+#include "../instantwm/protocols/ext-transient-seat-v1-client-protocol.h"
+#include "../instantwm/protocols/wlr-output-management-unstable-v1-client-protocol.h"
+#include "../instantwm/protocols/wlr-output-power-management-unstable-v1-client-protocol.h"
 
 /* ------------------------------------------------------------------------- */
 /* Small client harness                                                       */

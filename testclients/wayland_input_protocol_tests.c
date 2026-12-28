@@ -10,10 +10,10 @@
 #define _GNU_SOURCE
 #include "../instantwm/wayland_host.h"
 
-#include "../instantwm/pointer-gestures-unstable-v1-client-protocol.h"
-#include "../instantwm/tablet-v2-client-protocol.h"
-#include "../instantwm/text-input-unstable-v3-client-protocol.h"
-#include "../instantwm/input-method-unstable-v2-client-protocol.h"
+#include "../instantwm/protocols/pointer-gestures-unstable-v1-client-protocol.h"
+#include "../instantwm/protocols/tablet-v2-client-protocol.h"
+#include "../instantwm/protocols/text-input-unstable-v3-client-protocol.h"
+#include "../instantwm/protocols/input-method-unstable-v2-client-protocol.h"
 
 #define IP_MAX_GLOBALS 128
 #define IP_NAME 80

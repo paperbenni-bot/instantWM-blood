@@ -5,9 +5,9 @@
 
 #define _GNU_SOURCE
 #include "../instantwm/wayland_host.h"
-#include "../instantwm/input-method-unstable-v2-server-protocol.h"
-#include "../instantwm/text-input-unstable-v3-client-protocol.h"
-#include "../instantwm/input-method-unstable-v2-client-protocol.h"
+#include "../instantwm/protocols/input-method-unstable-v2-server-protocol.h"
+#include "../instantwm/protocols/text-input-unstable-v3-client-protocol.h"
+#include "../instantwm/protocols/input-method-unstable-v2-client-protocol.h"
 
 /* --- native protocol regression hooks ------------------------------------ */
 

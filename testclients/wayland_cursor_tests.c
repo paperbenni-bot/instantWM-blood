@@ -12,12 +12,12 @@
 #define _GNU_SOURCE
 #include "../instantwm/wayland_host.h"
 
-#include "../instantwm/xdg-shell-client-protocol.h"
-#include "../instantwm/ext-image-copy-capture-v1-client-protocol.h"
-#include "../instantwm/ext-image-capture-source-v1-client-protocol.h"
-#include "../instantwm/linux-dmabuf-v1-client-protocol.h"
-#include "../instantwm/single-pixel-buffer-v1-client-protocol.h"
-#include "../instantwm/viewporter-client-protocol.h"
+#include "../instantwm/protocols/xdg-shell-client-protocol.h"
+#include "../instantwm/protocols/ext-image-copy-capture-v1-client-protocol.h"
+#include "../instantwm/protocols/ext-image-capture-source-v1-client-protocol.h"
+#include "../instantwm/protocols/linux-dmabuf-v1-client-protocol.h"
+#include "../instantwm/protocols/single-pixel-buffer-v1-client-protocol.h"
+#include "../instantwm/protocols/viewporter-client-protocol.h"
 #include <drm_fourcc.h>
 #include <sys/ioctl.h>
 #include <linux/udmabuf.h>

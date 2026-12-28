@@ -10,6 +10,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 HOST = HERE.parent / "instantwm"
+PROTOCOLS = HOST / "protocols"
 PROBE = r"""
 #include <stdio.h>
 #include <string.h>
@@ -38,7 +39,7 @@ static void dump(const struct wl_interface *iface) {
 
 
 def compiled():
-    sources = sorted(HOST.glob("*-protocol.c")) + [HOST / "wayland_protocols.c"]
+    sources = sorted(PROTOCOLS.glob("*-protocol.c")) + [PROTOCOLS / "wayland_protocols.c"]
     names = [name for source in sources for name in re.findall(
         r"const struct wl_interface\s+(\w+)_interface\s*=\s*\{", source.read_text())]
     if not names:
@@ -88,7 +89,7 @@ def schema(interface, version):
 
 def check_globals(actual, versions):
     pattern = r"wl_global_create\([^,]+,\s*&(\w+)_interface,\s*([^,]+),"
-    for source in HOST.glob("wayland*.c"):
+    for source in PROTOCOLS.glob("wayland*.c"):
         code = source.read_text()
         registrations = re.findall(pattern, code)
         if len(registrations) != code.count("wl_global_create("):
@@ -229,7 +230,7 @@ def check_blood_globals(versions):
 
 def main():
     actual = compiled()
-    roots = [HOST, Path("/usr/share/wayland-protocols"), *map(Path, sys.argv[1:])]
+    roots = [PROTOCOLS, Path("/usr/share/wayland-protocols"), *map(Path, sys.argv[1:])]
     versions = {}
     for interface in ET.parse("/usr/share/wayland/wayland.xml").findall("interface"):
         versions[interface.get("name")] = int(interface.get("version"))

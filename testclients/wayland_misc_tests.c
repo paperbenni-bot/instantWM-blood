@@ -10,8 +10,8 @@
 #define _GNU_SOURCE
 #include "../instantwm/wayland_host.h"
 
-#include "../instantwm/wlr-output-management-unstable-v1-client-protocol.h"
-#include "../instantwm/wlr-output-power-management-unstable-v1-client-protocol.h"
+#include "../instantwm/protocols/wlr-output-management-unstable-v1-client-protocol.h"
+#include "../instantwm/protocols/wlr-output-power-management-unstable-v1-client-protocol.h"
 
 #include <poll.h>
 

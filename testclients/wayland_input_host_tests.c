@@ -1,6 +1,6 @@
 /*
  * wayland_input_host_tests.c - test-only native protocol regression clients
- * for input_host_policy.blood and the keyboard layout apply path.
+ * for backend/wayland/input_host_policy.blood and the keyboard layout apply path.
  *
  * These clients compile only into the test source list (package.blood
  * c_sources); production wayland_input.c/wayland_input_ext.c hold no client
@@ -12,9 +12,9 @@
 #define _GNU_SOURCE
 #include "../instantwm/wayland_host.h"
 
-#include "../instantwm/pointer-constraints-unstable-v1-client-protocol.h"
-#include "../instantwm/pointer-warp-v1-client-protocol.h"
-#include "../instantwm/wlr-virtual-pointer-unstable-v1-client-protocol.h"
+#include "../instantwm/protocols/pointer-constraints-unstable-v1-client-protocol.h"
+#include "../instantwm/protocols/pointer-warp-v1-client-protocol.h"
+#include "../instantwm/protocols/wlr-virtual-pointer-unstable-v1-client-protocol.h"
 
 #include <poll.h>
 

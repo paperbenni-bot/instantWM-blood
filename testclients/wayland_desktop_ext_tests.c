@@ -1,7 +1,7 @@
 /*
  * wayland_desktop_ext_tests.c - native protocol regression clients for the
  * desktop extension transitions in wayland_desktop_ext.c and
- * backend/desktop_ext_lifecycle.blood. Test-only; not linked into the WM.
+ * backend/wayland/desktop_ext_lifecycle.blood. Test-only; not linked into the WM.
  */
 
 #define _GNU_SOURCE
@@ -17,13 +17,13 @@
 #include <unistd.h>
 
 #include "wayland-client.h"
-#include "../instantwm/xdg-shell-client-protocol.h"
-#include "../instantwm/xdg-toplevel-drag-v1-client-protocol.h"
-#include "../instantwm/xdg-foreign-unstable-v1-client-protocol.h"
-#include "../instantwm/xdg-foreign-unstable-v2-client-protocol.h"
-#include "../instantwm/tearing-control-v1-client-protocol.h"
-#include "../instantwm/fifo-v1-client-protocol.h"
-#include "../instantwm/commit-timing-v1-client-protocol.h"
+#include "../instantwm/protocols/xdg-shell-client-protocol.h"
+#include "../instantwm/protocols/xdg-toplevel-drag-v1-client-protocol.h"
+#include "../instantwm/protocols/xdg-foreign-unstable-v1-client-protocol.h"
+#include "../instantwm/protocols/xdg-foreign-unstable-v2-client-protocol.h"
+#include "../instantwm/protocols/tearing-control-v1-client-protocol.h"
+#include "../instantwm/protocols/fifo-v1-client-protocol.h"
+#include "../instantwm/protocols/commit-timing-v1-client-protocol.h"
 
 #define DE_MAX_GLOBALS 128
 #define DE_NAME_MAX 80

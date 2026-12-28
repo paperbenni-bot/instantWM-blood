@@ -1,6 +1,6 @@
 /*
  * wayland_surface_tests.c - native libwayland regression clients and test
- * hooks for surface_lifecycle.blood, moved out of the production host.
+ * hooks for backend/wayland/surface_lifecycle.blood, moved out of the production host.
  */
 
 #define _GNU_SOURCE
@@ -11,7 +11,7 @@ extern int32_t wmwl_surface_logical_size(uint32_t has_geometry, int32_t geo,
                                          int32_t fallback);
 
 /* ------------------------------------------------------------------------- */
-/* Native protocol regression hooks for surface_lifecycle.blood              */
+/* Native protocol regression hooks for backend/wayland/surface_lifecycle.blood              */
 /* ------------------------------------------------------------------------- */
 
 typedef struct SlTestClient {

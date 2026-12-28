@@ -1,6 +1,6 @@
 /*
  * wayland_touch_tests.c - native protocol regression clients for
- * backend/touch_delivery.blood.
+ * backend/wayland/touch_delivery.blood.
  *
  * These test-only clients open real in-process libwayland connections against
  * the headless host socket and exercise focus locking, native vs pointer

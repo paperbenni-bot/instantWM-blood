@@ -4,7 +4,7 @@
  *
  * The live hooks call the installed Blood policy entries. The fallback
  * symbols are test-only independent references used to cross-check the Blood
- * results in wayland_drm_tests.blood; production never compiles them.
+ * results in backend/drm/wayland_drm_tests.blood; production never compiles them.
  */
 
 #define _GNU_SOURCE

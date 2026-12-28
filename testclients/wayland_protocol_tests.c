@@ -10,9 +10,9 @@
 #define _GNU_SOURCE
 #include "../instantwm/wayland_protocols_extra.h"
 
-#include "../instantwm/ext-workspace-v1-client-protocol.h"
-#include "../instantwm/ext-transient-seat-v1-client-protocol.h"
-#include "../instantwm/xdg-toplevel-icon-v1-client-protocol.h"
+#include "../instantwm/protocols/ext-workspace-v1-client-protocol.h"
+#include "../instantwm/protocols/ext-transient-seat-v1-client-protocol.h"
+#include "../instantwm/protocols/xdg-toplevel-icon-v1-client-protocol.h"
 
 #define PT_MAX_GLOBALS 128
 #define PT_MAX_REMOVED 32

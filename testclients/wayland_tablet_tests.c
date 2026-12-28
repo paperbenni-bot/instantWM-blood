@@ -1,7 +1,7 @@
 /*
  * wayland_tablet_tests.c - native protocol regression clients for the
  * tablet-v2 state transitions in wayland_tablet.c and
- * backend/tablet_state.blood. Test-only; not linked into the WM.
+ * backend/wayland/tablet_state.blood. Test-only; not linked into the WM.
  */
 
 #define _GNU_SOURCE
@@ -16,8 +16,8 @@
 #include <unistd.h>
 
 #include "wayland-client.h"
-#include "../instantwm/xdg-shell-client-protocol.h"
-#include "../instantwm/tablet-v2-client-protocol.h"
+#include "../instantwm/protocols/xdg-shell-client-protocol.h"
+#include "../instantwm/protocols/tablet-v2-client-protocol.h"
 
 #define TT_MAX_GLOBALS 128
 #define TT_NAME_MAX 80

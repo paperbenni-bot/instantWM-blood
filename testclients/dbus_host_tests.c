@@ -1,6 +1,6 @@
 /*
  * dbus_host_tests.c - native regression hook for the D-Bus host policy in
- * backend/dbus_policy.blood. Kept out of the production dbus_host.c source.
+ * backend/common/dbus_policy.blood. Kept out of the production dbus_host.c source.
  */
 
 #define _GNU_SOURCE
