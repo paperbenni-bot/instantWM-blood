@@ -431,6 +431,7 @@ enum {
     WM_EVENT_TOUCH_END = 22,
     WM_EVENT_TABLET_PAD_PRESS = 23,
     WM_EVENT_HOST_CLOSED = 24,
+    WM_EVENT_OUTPUTS_APPLIED = 25,
 };
 
 /* Client-message sub-kinds carried in WmwlEvent.data[0] (mirror backend/wayland/wayland.blood). */

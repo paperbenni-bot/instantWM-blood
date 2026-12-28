@@ -4340,7 +4340,9 @@ int32_t wmwl_test_output_management(uint64_t handle) {
         stage = 40;
         cfg = zwlr_output_manager_v1_create_configuration(mgr, t.serial);
         zwlr_output_configuration_v1_add_listener(cfg, &tom_config_listener, &t);
-        zwlr_output_configuration_v1_enable_head(cfg, t.first);
+        struct zwlr_output_configuration_head_v1 *first =
+            zwlr_output_configuration_v1_enable_head(cfg, t.first);
+        zwlr_output_configuration_head_v1_set_scale(first, wl_fixed_from_int(2));
         zwlr_output_configuration_v1_disable_head(cfg, t.second);
         zwlr_output_configuration_v1_apply(cfg);
         tc_pump(c, 8);
