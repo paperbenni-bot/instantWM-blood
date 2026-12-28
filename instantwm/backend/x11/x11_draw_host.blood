@@ -37,6 +37,8 @@ namespace instantwm
 
 const X11_DRAW_MAX_FONTS: i32 = 32i32
 const X11_DRAW_NOMATCH: i32 = 64i32
+const X11_DRAW_FONT_CACHE: u64 = 64u64
+const X11_DRAW_COLOR_CACHE: u64 = 16u64
 const X11_DRAW_ZPIXMAP: i32 = 2i32
 const X11_DRAW_ALL_PLANES: u64 = 0xFFFFFFFFFFFFFFFFu64
 
@@ -119,6 +121,38 @@ pub struct XImageMirror {
     pub add_pixel: u64,
 }
 
+@repr(C) @derive(std.Copy)
+pub struct X11FontCacheEntry {
+    pub key: u64,
+    pub idx: i32,
+    pub pad: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct X11ColorCacheEntry {
+    pub argb: u32,
+    pub valid: u32,
+    pub color: XftColorMirror,
+}
+
+fn x11_font_cache_zero() -> [X11FontCacheEntry; 64] {
+    let e = X11FontCacheEntry { key: 0u64, idx: 0i32, pad: 0u32 }
+    [
+        e, e, e, e, e, e, e, e, e, e, e, e, e, e, e, e,
+        e, e, e, e, e, e, e, e, e, e, e, e, e, e, e, e,
+        e, e, e, e, e, e, e, e, e, e, e, e, e, e, e, e,
+        e, e, e, e, e, e, e, e, e, e, e, e, e, e, e, e,
+    ]
+}
+
+fn x11_color_cache_zero() -> [X11ColorCacheEntry; 16] {
+    let e = X11ColorCacheEntry { argb: 0u32, valid: 0u32, color: XftColorMirror.empty() }
+    [
+        e, e, e, e, e, e, e, e,
+        e, e, e, e, e, e, e, e,
+    ]
+}
+
 // XftResult is an FcResult enum (int); XftFontMatch writes through a pointer.
 // C-heap Blood-owned draw/font state stored in BLOOD_SLOT_X11_DRAW.
 @repr(C) @derive(std.Copy)
@@ -133,6 +167,10 @@ pub struct X11DrawState {
     pub draw_w: i32,
     pub draw_h: i32,
     pub draw_target: u64,
+    pub font_cache: [X11FontCacheEntry; 64],
+    pub color_cache: [X11ColorCacheEntry; 16],
+    pub color_count: i32,
+    pub color_next: u32,
 }
 
 fn wm_font_zero() -> X11WmFont {
@@ -167,6 +205,10 @@ pub fn X11DrawState.empty() -> X11DrawState {
         draw_w: 0i32,
         draw_h: 0i32,
         draw_target: 0u64,
+        font_cache: x11_font_cache_zero(),
+        color_cache: x11_color_cache_zero(),
+        color_count: 0i32,
+        color_next: 0u32,
     }
 }
 
@@ -316,10 +358,106 @@ fn x11_draw_commit(host: X11WmHost, state: X11DrawState, raw: u64) needs {
     x11_host_save(x11_sync_host_draw(host, state))
     if state.font_count == 0i32 && state.nomatch_count == 0i32 &&
        state.drawable == 0u64 && state.gc == 0u64 && state.xft_draw == 0u64 &&
-       state.draw_w == 0i32 && state.draw_h == 0i32 {
+       state.draw_w == 0i32 && state.draw_h == 0i32 &&
+       state.color_count == 0i32 {
         X11DrawLibc.free(raw)
         blood_slot_write(BLOOD_SLOT_X11_DRAW, 0u64)
     }
+}
+
+fn x11_font_cache_clear(mut state: X11DrawState) {
+    let empty = X11FontCacheEntry { key: 0u64, idx: 0i32, pad: 0u32 }
+    let i: u64 = 0u64
+    while i < X11_DRAW_FONT_CACHE {
+        state.font_cache[i] = empty
+        i += 1u64
+    }
+}
+
+fn x11_font_cache_slot(cp: u32) -> u64 {
+    let x = cp.to_u64()
+    ((x ^ (x >> 6u64) ^ (x >> 12u64)) & (X11_DRAW_FONT_CACHE - 1u64))
+}
+
+fn x11_font_cache_get(state: X11DrawState, cp: u32) -> Option<i32> {
+    let e = state.font_cache[x11_font_cache_slot(cp)]
+    if e.key == (cp.to_u64() + 1u64) {
+        Option<i32>.Some(e.idx)
+    } else {
+        Option<i32>.None
+    }
+}
+
+fn x11_font_cache_put(mut state: X11DrawState, cp: u32, idx: i32) {
+    let slot = x11_font_cache_slot(cp)
+    state.font_cache[slot] = X11FontCacheEntry {
+        key: cp.to_u64() + 1u64, idx: idx, pad: 0u32,
+    }
+}
+
+fn x11_color_cache_clear(host: X11WmHost, mut state: X11DrawState) needs {
+    X11DrawXft,
+} {
+    if host.dpy == 0u64 {
+        state.color_count = 0i32
+        state.color_next = 0u32
+        return
+    }
+    let empty = X11ColorCacheEntry {
+        argb: 0u32, valid: 0u32, color: XftColorMirror.empty(),
+    }
+    let i: u64 = 0u64
+    while i < X11_DRAW_COLOR_CACHE {
+        let e = state.color_cache[i]
+        if e.valid != 0u32 {
+            let mut_color = e.color
+            X11DrawXft.color_free(host.dpy, host.visual, host.colormap, mut mut_color)
+            state.color_cache[i] = empty
+        }
+        i += 1u64
+    }
+    state.color_count = 0i32
+    state.color_next = 0u32
+}
+
+fn x11_color_get(
+    host: X11WmHost, mut state: X11DrawState, argb: u32,
+) -> Option<XftColorMirror> needs { X11DrawCHost, X11DrawXft } {
+    let i: u64 = 0u64
+    while i < X11_DRAW_COLOR_CACHE {
+        let e = state.color_cache[i]
+        if e.valid != 0u32 && e.argb == argb {
+            return Option<XftColorMirror>.Some(e.color)
+        }
+        i += 1u64
+    }
+    let rc = X11DrawCHost.render_color(argb)
+    let color = XftColorMirror.empty()
+    if X11DrawXft.color_alloc_value(
+        host.dpy, host.visual, host.colormap, rc, mut color,
+    ) == 0i32 {
+        return Option<XftColorMirror>.None
+    }
+    let slot = state.color_count.to_u64()
+    let target = if slot < X11_DRAW_COLOR_CACHE {
+        slot
+    } else {
+        (state.color_next.to_u64() % X11_DRAW_COLOR_CACHE)
+    }
+    let old = state.color_cache[target]
+    if old.valid != 0u32 {
+        let mut_old = old.color
+        X11DrawXft.color_free(host.dpy, host.visual, host.colormap, mut mut_old)
+    } else {
+        state.color_count += 1i32
+    }
+    state.color_cache[target] = X11ColorCacheEntry {
+        argb: argb, valid: 1u32, color: color,
+    }
+    if slot >= X11_DRAW_COLOR_CACHE {
+        state.color_next = state.color_next.wrapping_add(1u32)
+    }
+    Option<XftColorMirror>.Some(color)
 }
 
 // ---------------------------------------------------------------------------
@@ -367,6 +505,7 @@ fn x11_font_append(mut state: X11DrawState, xfont: u64, pattern: u64,
     }
     let idx = state.font_count
     state.font_count = idx + 1i32
+    x11_font_cache_clear(mut state)
     let xf = std.ffi.MutPtr.from_raw<XftFontMirror>(xfont).read()
     let ascent = xf.ascent
     let descent = xf.descent
@@ -514,6 +653,8 @@ fn x11_release_fonts_impl() needs {
     }
     state.font_count = 0i32
     state.nomatch_count = 0i32
+    x11_font_cache_clear(mut state)
+    x11_color_cache_clear(host, mut state)
     x11_draw_commit(host, state, raw)
 }
 
@@ -521,6 +662,10 @@ fn x11_font_for_cp(host: X11WmHost, mut state: X11DrawState, cp: u32) -> i32 nee
     X11DrawCHost, X11DrawXft, X11DrawFontconfig, std.Unsafe,
 } {
     if state.font_count == 0i32 { return -1i32 }
+    match x11_font_cache_get(state, cp) {
+        .Some(idx) => return idx,
+        .None => {}
+    }
     let role = raster_role_for_cp(cp)
     let role_mask = 0u32
     let coverage_mask = 0u32
@@ -540,10 +685,16 @@ fn x11_font_for_cp(host: X11WmHost, mut state: X11DrawState, cp: u32) -> i32 nee
     let match_idx = X11DrawCHost.font_loaded_match(
         role_mask, coverage_mask, state.font_count,
     )
-    if match_idx >= 0i32 { return match_idx }
+    if match_idx >= 0i32 {
+        x11_font_cache_put(mut state, cp, match_idx)
+        return match_idx
+    }
     let base = X11DrawCHost.font_base_index(role_mask, state.font_count)
     if base < 0i32 { return -1i32 }
-    if x11_nomatch_contains(state, cp) { return base }
+    if x11_nomatch_contains(state, cp) {
+        x11_font_cache_put(mut state, cp, base)
+        return base
+    }
     let pattern_mask = 0u32
     let p = 0i32
     while p < state.font_count && p < X11_DRAW_MAX_FONTS {
@@ -583,6 +734,7 @@ fn x11_font_for_cp(host: X11WmHost, mut state: X11DrawState, cp: u32) -> i32 nee
                             )
                             if idx >= 0i32 {
                                 X11DrawFontconfig.charset_destroy(charset)
+                                x11_font_cache_put(mut state, cp, idx)
                                 return idx
                             }
                         }
@@ -594,6 +746,7 @@ fn x11_font_for_cp(host: X11WmHost, mut state: X11DrawState, cp: u32) -> i32 nee
         }
     }
     x11_nomatch_add(mut state, cp)
+    x11_font_cache_put(mut state, cp, base)
     base
 }
 
@@ -698,6 +851,7 @@ pub fn release_draw_host() {
                     i += 1i32
                 }
             }
+            x11_color_cache_clear(host, mut state)
             state.xft_draw = 0u64
             state.drawable = 0u64
             state.gc = 0u64
@@ -823,12 +977,31 @@ pub fn wm_text_width_host(text: Option<std.ffi.Ptr<u8>>, text_len: u64, role: u3
             if fi < 0i32 {
                 at += n
             } else {
+                let run_start = at
+                let run_end = at + n
+                let scan = run_end
+                let extending = cp != 0xFFFDu32
+                while scan < text_len && extending {
+                    let (cp2, n2) = x11_utf8_next(text_ptr, text_len, scan)
+                    if cp2 == 0xFFFDu32 {
+                        extending = false
+                    } else {
+                        let fi2 = x11_font_for_cp(host, mut state, cp2)
+                        if fi2 == fi {
+                            scan += n2
+                            run_end = scan
+                        } else {
+                            extending = false
+                        }
+                    }
+                }
                 let font = state.fonts[fi.to_u32().to_u64()]
                 let adv = x11_glyph_advance(
-                    host.dpy, font.xfont, text_ptr + at, n.to_i32(),
+                    host.dpy, font.xfont, text_ptr + run_start,
+                    (run_end - run_start).to_i32(),
                 )
                 width += adv.to_i32()
-                at += n
+                at = run_end
             }
         }
         x11_draw_commit(host, state, raw)
@@ -876,17 +1049,14 @@ pub fn wm_draw_rect_host(x: i32, y: i32, w: i32, h: i32, argb: u32) -> i32 {
         if raw == 0u64 { return 0i32 }
         let state = x11_draw_state_read(raw)
         if state.xft_draw == 0u64 || w <= 0i32 || h <= 0i32 { return 0i32 }
-        let rc = X11DrawCHost.render_color(argb)
-        let color = XftColorMirror.empty()
-        if X11DrawXft.color_alloc_value(
-            host.dpy, host.visual, host.colormap, rc, mut color,
-        ) == 0i32 {
-            return 0i32
+        let color = match x11_color_get(host, mut state, argb) {
+            .Some(c) => c,
+            .None => return 0i32,
         }
         X11DrawXft.draw_rect(
             state.xft_draw, color, x, y, w.to_u32(), h.to_u32(),
         )
-        X11DrawXft.color_free(host.dpy, host.visual, host.colormap, mut color)
+        x11_draw_commit(host, state, raw)
         1i32
     }
 }
@@ -911,34 +1081,76 @@ pub fn wm_draw_text_host(
             .None => 0u64,
         }
         if text_ptr == 0u64 || text_len == 0u64 { return 0i32 }
-        let rc = X11DrawCHost.render_color(argb)
-        let color = XftColorMirror.empty()
-        if X11DrawXft.color_alloc_value(
-            host.dpy, host.visual, host.colormap, rc, mut color,
-        ) == 0i32 {
-            return 0i32
+        let color = match x11_color_get(host, mut state, argb) {
+            .Some(c) => c,
+            .None => return 0i32,
         }
         let pen = x
         let at = 0u64
-        while at < text_len {
+        let stopped = false
+        while at < text_len && !stopped {
             let (cp, n) = x11_utf8_next(text_ptr, text_len, at)
             let fi = x11_font_for_cp(host, mut state, cp)
             if fi < 0i32 { break }
-            let font = state.fonts[fi.to_u32().to_u64()]
-            let adv = x11_glyph_advance(
-                host.dpy, font.xfont, text_ptr + at, n.to_i32(),
-            )
-            if X11DrawCHost.text_clip_allows(pen - x, adv.to_i32(), clip_w) == 0i32 {
-                break
+            let run_start = at
+            let run_end = at + n
+            let scan = run_end
+            let extending = cp != 0xFFFDu32
+            while scan < text_len && extending {
+                let (cp2, n2) = x11_utf8_next(text_ptr, text_len, scan)
+                if cp2 == 0xFFFDu32 {
+                    extending = false
+                } else {
+                    let fi2 = x11_font_for_cp(host, mut state, cp2)
+                    if fi2 == fi {
+                        scan += n2
+                        run_end = scan
+                    } else {
+                        extending = false
+                    }
+                }
             }
-            X11DrawXft.draw_string_utf8(
-                state.xft_draw, color, font.xfont, pen, baseline,
-                text_ptr + at, n.to_i32(),
+            let font = state.fonts[fi.to_u32().to_u64()]
+            let run_len = (run_end - run_start).to_i32()
+            let adv = x11_glyph_advance(
+                host.dpy, font.xfont, text_ptr + run_start, run_len,
             )
-            pen += adv.to_i32()
-            at += n
+            if X11DrawCHost.text_clip_allows(pen - x, adv.to_i32(), clip_w) != 0i32 {
+                X11DrawXft.draw_string_utf8(
+                    state.xft_draw, color, font.xfont, pen, baseline,
+                    text_ptr + run_start, run_len,
+                )
+                pen += adv.to_i32()
+                at = run_end
+            } else {
+                let sub = run_start
+                while sub < run_end {
+                    let (cp2, n2) = x11_utf8_next(text_ptr, text_len, sub)
+                    let fi2 = x11_font_for_cp(host, mut state, cp2)
+                    if fi2 < 0i32 {
+                        stopped = true
+                        break
+                    }
+                    let font2 = state.fonts[fi2.to_u32().to_u64()]
+                    let adv2 = x11_glyph_advance(
+                        host.dpy, font2.xfont, text_ptr + sub, n2.to_i32(),
+                    )
+                    if X11DrawCHost.text_clip_allows(
+                        pen - x, adv2.to_i32(), clip_w,
+                    ) == 0i32 {
+                        stopped = true
+                        break
+                    }
+                    X11DrawXft.draw_string_utf8(
+                        state.xft_draw, color, font2.xfont, pen, baseline,
+                        text_ptr + sub, n2.to_i32(),
+                    )
+                    pen += adv2.to_i32()
+                    sub += n2
+                }
+                at = run_end
+            }
         }
-        X11DrawXft.color_free(host.dpy, host.visual, host.colormap, mut color)
         x11_draw_commit(host, state, raw)
         pen - x
     }
@@ -1010,32 +1222,83 @@ pub fn wm_draw_image_host(
         let gm = (im.green_mask >> gs.to_u64()).to_u32()
         let bm = (im.blue_mask >> bs.to_u64()).to_u32()
         let row = 0i32
-        while row < h {
-            let col = 0i32
-            while col < w {
-                let off = (row.to_u64() * w.to_u64() + col.to_u64()) * 4u64
-                let p = std.ffi.Ptr.from_raw<u8>(rgba_ptr + off)
-                let dst = X11DrawXlib.get_pixel(img, col, row)
-                let dr0 = ((dst & im.red_mask) >> rs.to_u64()).to_u32()
-                let dg0 = ((dst & im.green_mask) >> gs.to_u64()).to_u32()
-                let db0 = ((dst & im.blue_mask) >> bs.to_u64()).to_u32()
-                let dr = if rm != 0u32 { dr0 * 255u32 / rm } else { dr0 }
-                let dg = if gm != 0u32 { dg0 * 255u32 / gm } else { dg0 }
-                let db = if bm != 0u32 { db0 * 255u32 / bm } else { db0 }
-                let a = p.read_at(3u64).to_u32()
-                let r = (p.read_at(0u64).to_u32() * a + dr * (255u32 - a)) / 255u32
-                let g = (p.read_at(1u64).to_u32() * a + dg * (255u32 - a)) / 255u32
-                let b = (p.read_at(2u64).to_u32() * a + db * (255u32 - a)) / 255u32
-                if rm != 0u32 { r = r * rm / 255u32 }
-                if gm != 0u32 { g = g * gm / 255u32 }
-                if bm != 0u32 { b = b * bm / 255u32 }
-                let pixel = ((r << rs).to_u64() & im.red_mask) |
-                            ((g << gs).to_u64() & im.green_mask) |
-                            ((b << bs).to_u64() & im.blue_mask)
-                let _ = X11DrawXlib.put_pixel(img, col, row, pixel)
-                col += 1i32
+        let fast = im.data != 0u64 && im.bits_per_pixel == 32i32 &&
+            im.byte_order == 0i32 &&
+            im.bytes_per_line.to_u64() >= w.to_u64() * 4u64
+        let unit_masks = rm == 255u32 && gm == 255u32 && bm == 255u32
+        if fast {
+            let stride = im.bytes_per_line.to_u64()
+            while row < h {
+                let row_addr = im.data + row.to_u64() * stride
+                let col = 0i32
+                while col < w {
+                    let off = (row.to_u64() * w.to_u64() + col.to_u64()) * 4u64
+                    let p = std.ffi.Ptr.from_raw<u8>(rgba_ptr + off)
+                    let pix = std.ffi.MutPtr.from_raw<u32>(
+                        row_addr + col.to_u64() * 4u64,
+                    )
+                    let a = p.read_at(3u64).to_u32()
+                    if a != 0u32 || !unit_masks {
+                        let sr = p.read_at(0u64).to_u32()
+                        let sg = p.read_at(1u64).to_u32()
+                        let sb = p.read_at(2u64).to_u32()
+                        if a == 255u32 && unit_masks {
+                            let pixel = ((sr.to_u64() << rs.to_u64()) & im.red_mask) |
+                                ((sg.to_u64() << gs.to_u64()) & im.green_mask) |
+                                ((sb.to_u64() << bs.to_u64()) & im.blue_mask)
+                            pix.write_at(0u64, pixel.to_u32())
+                        } else {
+                            let dst = pix.read_at(0u64).to_u64()
+                            let dr0 = ((dst & im.red_mask) >> rs.to_u64()).to_u32()
+                            let dg0 = ((dst & im.green_mask) >> gs.to_u64()).to_u32()
+                            let db0 = ((dst & im.blue_mask) >> bs.to_u64()).to_u32()
+                            let dr = if rm != 0u32 { dr0 * 255u32 / rm } else { dr0 }
+                            let dg = if gm != 0u32 { dg0 * 255u32 / gm } else { dg0 }
+                            let db = if bm != 0u32 { db0 * 255u32 / bm } else { db0 }
+                            let mut_r = (sr * a + dr * (255u32 - a)) / 255u32
+                            let mut_g = (sg * a + dg * (255u32 - a)) / 255u32
+                            let mut_b = (sb * a + db * (255u32 - a)) / 255u32
+                            if rm != 0u32 { mut_r = mut_r * rm / 255u32 }
+                            if gm != 0u32 { mut_g = mut_g * gm / 255u32 }
+                            if bm != 0u32 { mut_b = mut_b * bm / 255u32 }
+                            let pixel = ((mut_r.to_u64() << rs.to_u64()) & im.red_mask) |
+                                ((mut_g.to_u64() << gs.to_u64()) & im.green_mask) |
+                                ((mut_b.to_u64() << bs.to_u64()) & im.blue_mask)
+                            pix.write_at(0u64, pixel.to_u32())
+                        }
+                    }
+                    col += 1i32
+                }
+                row += 1i32
             }
-            row += 1i32
+        } else {
+            while row < h {
+                let col = 0i32
+                while col < w {
+                    let off = (row.to_u64() * w.to_u64() + col.to_u64()) * 4u64
+                    let p = std.ffi.Ptr.from_raw<u8>(rgba_ptr + off)
+                    let dst = X11DrawXlib.get_pixel(img, col, row)
+                    let dr0 = ((dst & im.red_mask) >> rs.to_u64()).to_u32()
+                    let dg0 = ((dst & im.green_mask) >> gs.to_u64()).to_u32()
+                    let db0 = ((dst & im.blue_mask) >> bs.to_u64()).to_u32()
+                    let dr = if rm != 0u32 { dr0 * 255u32 / rm } else { dr0 }
+                    let dg = if gm != 0u32 { dg0 * 255u32 / gm } else { dg0 }
+                    let db = if bm != 0u32 { db0 * 255u32 / bm } else { db0 }
+                    let a = p.read_at(3u64).to_u32()
+                    let r = (p.read_at(0u64).to_u32() * a + dr * (255u32 - a)) / 255u32
+                    let g = (p.read_at(1u64).to_u32() * a + dg * (255u32 - a)) / 255u32
+                    let b = (p.read_at(2u64).to_u32() * a + db * (255u32 - a)) / 255u32
+                    if rm != 0u32 { r = r * rm / 255u32 }
+                    if gm != 0u32 { g = g * gm / 255u32 }
+                    if bm != 0u32 { b = b * bm / 255u32 }
+                    let pixel = ((r << rs).to_u64() & im.red_mask) |
+                                ((g << gs).to_u64() & im.green_mask) |
+                                ((b << bs).to_u64() & im.blue_mask)
+                    let _ = X11DrawXlib.put_pixel(img, col, row, pixel)
+                    col += 1i32
+                }
+                row += 1i32
+            }
         }
         let gc = if state.gc != 0u64 {
             state.gc

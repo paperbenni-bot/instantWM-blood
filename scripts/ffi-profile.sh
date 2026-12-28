@@ -49,9 +49,7 @@ echo "== build ffi_workload (-DWM_FFI_COUNT)"
 ) || exit 1
 
 run_with_display() {
-    if [ -n "${DISPLAY:-}" ]; then
-        "$@"
-    elif command -v xvfb-run >/dev/null 2>&1; then
+    if command -v xvfb-run >/dev/null 2>&1; then
         xvfb-run -a -s "-screen 0 1280x800x24" "$@"
     else
         "$@"
