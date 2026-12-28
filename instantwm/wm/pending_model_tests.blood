@@ -1,0 +1,511 @@
+namespace instantwm
+
+// Exhaustive timing models for the pending launch queue (wm/rules.blood).
+// Bounded projection: at most two queued launches, created at time 0 and
+// observed before, at and after the exact LAUNCH_TTL_MS boundary. Production
+// keeps up to MAX_PENDING_LAUNCHES (128); the capacity trim is checked
+// directly in the accompanying test.
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct PendingLaunchState {
+    /// 0: 0ms, 1: 29999ms, 2: 30000ms (deadline), 3: 30001ms.
+    pub time: u8,
+    pub count: u8,
+    pub kind0: u8,
+    pub kind1: u8,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum PendingLaunchAction {
+    Advance,
+    Record(u8),
+    Take(u8, u8),
+}
+
+@derive(std.Copy)
+pub struct PendingLaunchModel {}
+
+fn pending_model_now(code: u8) -> u64 {
+    match code {
+        1u8 => LAUNCH_TTL_MS - 1u64,
+        2u8 => LAUNCH_TTL_MS,
+        3u8 => LAUNCH_TTL_MS + 1u64,
+        _ => 0u64,
+    }
+}
+
+fn pending_model_launch(kind: u8) -> PendingLaunch {
+    let startup: Option<str> = match kind {
+        0u8 => .Some("a".clone()),
+        1u8 => .Some("b".clone()),
+        2u8 => .None,
+        _ => .Some("a".clone()),
+    }
+    let pid: u32 = match kind {
+        0u8 => 10u32,
+        1u8 => 20u32,
+        2u8 => 30u32,
+        _ => 40u32,
+    }
+    let context: LaunchContext = match kind {
+        0u8 => LaunchContext { monitor_id: 1u64, tags: tag_single(1), floating: false },
+        1u8 => LaunchContext { monitor_id: 1u64, tags: tag_single(2), floating: true },
+        2u8 => LaunchContext { monitor_id: 2u64, tags: tag_single(1), floating: false },
+        _ => LaunchContext { monitor_id: 2u64, tags: tag_single(2), floating: true },
+    }
+    PendingLaunch {
+        startup_id: startup,
+        pid,
+        context,
+        expires_at_ms: LAUNCH_TTL_MS,
+    }
+}
+
+fn pending_model_context(kind: u8) -> LaunchContext {
+    pending_model_launch(kind).context
+}
+
+fn pending_model_launches(state: PendingLaunchState) -> Vec<PendingLaunch> {
+    let out: Vec<PendingLaunch> = []
+    if state.count >= 1u8 { out.push(pending_model_launch(state.kind0)) }
+    if state.count >= 2u8 { out.push(pending_model_launch(state.kind1)) }
+    out
+}
+
+fn pending_model_query_startup(code: u8) -> Option<str> {
+    match code {
+        1u8 => Option<str>.Some("a".clone()),
+        2u8 => Option<str>.Some("b".clone()),
+        3u8 => Option<str>.Some("".clone()),
+        _ => Option<str>.None,
+    }
+}
+
+fn pending_model_query_pid(code: u8) -> u32 {
+    match code {
+        1u8 => 10u32,
+        2u8 => 20u32,
+        3u8 => 30u32,
+        4u8 => 40u32,
+        5u8 => 99u32,
+        _ => 0u32,
+    }
+}
+
+fn pending_model_kind_of(entry: PendingLaunch) -> u8 {
+    if entry.pid == 10u32 { 0u8 }
+    else if entry.pid == 20u32 { 1u8 }
+    else if entry.pid == 30u32 { 2u8 }
+    else { 3u8 }
+}
+
+impl verify.Model<PendingLaunchState, PendingLaunchAction> for PendingLaunchModel {
+    fn init(_model: Self, mut out: Vec<PendingLaunchState>) {
+        out.push(PendingLaunchState {
+            time: 0u8, count: 0u8, kind0: 0u8, kind1: 0u8, invalid: false,
+        })
+    }
+
+    fn actions(_model: Self, state: PendingLaunchState, mut out: Vec<PendingLaunchAction>) {
+        if state.time < 3u8 { out.push(PendingLaunchAction.Advance) }
+        if state.time == 0u8 && state.count < 2u8 {
+            let k: u8 = 0u8
+            while k < 4u8 {
+                out.push(PendingLaunchAction.Record(k))
+                k += 1u8
+            }
+        }
+        let sc: u8 = 0u8
+        while sc < 4u8 {
+            let pc: u8 = 0u8
+            while pc < 6u8 {
+                out.push(PendingLaunchAction.Take(sc, pc))
+                pc += 1u8
+            }
+            sc += 1u8
+        }
+    }
+
+    fn step(
+        _model: Self, state: PendingLaunchState, action: PendingLaunchAction,
+    ) -> Option<PendingLaunchState> {
+        let now = pending_model_now(state.time)
+        let next = state
+        match action {
+            .Advance => {
+                if state.time >= 3u8 { return Option<PendingLaunchState>.None }
+                next.time = state.time + 1u8
+            },
+            .Record(kind) => {
+                if state.time != 0u8 || state.count >= 2u8 {
+                    return Option<PendingLaunchState>.None
+                }
+                let launches = pending_model_launches(state)
+                let recorded = pending_model_launch(kind)
+                let actual = pending_launch_record(
+                    launches, recorded.startup_id.clone(), recorded.pid,
+                    recorded.context, now,
+                )
+                let expected_count = state.count + 1u8
+                let expected_ok = actual.len() == expected_count.to_u64()
+                    && pending_model_kind_of(actual[actual.len() - 1u64]) == kind
+                    && actual[actual.len() - 1u64].expires_at_ms == LAUNCH_TTL_MS
+                let prefix_ok = true
+                let i: u64 = 0
+                while i < state.count.to_u64() {
+                    if i < actual.len() {
+                        let want_kind = if i == 0u64 { state.kind0 } else { state.kind1 }
+                        if pending_model_kind_of(actual[i]) != want_kind { prefix_ok = false }
+                    } else { prefix_ok = false }
+                    i += 1u64
+                }
+                if !expected_ok || !prefix_ok { next.invalid = true }
+                if state.count == 0u8 { next.kind0 = kind } else { next.kind1 = kind }
+                next.count = expected_count
+            },
+            .Take(startup_code, pid_code) => {
+                let launches = pending_model_launches(state)
+                let startup = pending_model_query_startup(startup_code)
+                let pid = pending_model_query_pid(pid_code)
+                let (actual_rest, actual_found) = pending_launch_take(
+                    launches.clone(), now, startup.clone(), pid,
+                )
+                // Independent expectation: prune at the exact deadline, then
+                // match startup id first and exact pid second.
+                let live: Vec<u8> = if now >= LAUNCH_TTL_MS {
+                    []
+                } else if state.count >= 2u8 {
+                    [state.kind0, state.kind1]
+                } else if state.count == 1u8 {
+                    [state.kind0]
+                } else {
+                    []
+                }
+                let wanted_startup = match startup {
+                    .Some(s) => if s.is_empty() { Option<str>.None } else { Option<str>.Some(s) },
+                    .None => Option<str>.None,
+                }
+                let idx: i64 = -1
+                if wanted_startup.is_some() {
+                    let i: u64 = 0
+                    while i < live.len() {
+                        let kind = live[i]
+                        let entry = pending_model_launch(kind)
+                        if entry.startup_id == wanted_startup && idx < 0 { idx = i.to_i64() }
+                        i += 1u64
+                    }
+                }
+                if idx < 0 && pid != 0u32 {
+                    let i: u64 = 0
+                    while i < live.len() {
+                        if pending_model_launch(live[i]).pid == pid && idx < 0 {
+                            idx = i.to_i64()
+                        }
+                        i += 1u64
+                    }
+                }
+                let expected_rest: Vec<u8> = []
+                let expected_found: Option<LaunchContext> = .None
+                let i: u64 = 0
+                while i < live.len() {
+                    if i.to_i64() == idx {
+                        expected_found = .Some(pending_model_context(live[i]))
+                    } else {
+                        expected_rest.push(live[i])
+                    }
+                    i += 1u64
+                }
+                let rest_ok = actual_rest.len() == expected_rest.len()
+                let j: u64 = 0
+                while rest_ok && j < expected_rest.len() {
+                    if pending_model_kind_of(actual_rest[j]) != expected_rest[j] {
+                        rest_ok = false
+                    }
+                    j += 1u64
+                }
+                if actual_found != expected_found || !rest_ok { next.invalid = true }
+                next.count = expected_rest.len().to_i64().to_u8()
+                next.kind0 = if next.count >= 1u8 {
+                    match expected_rest.get_cloned(0u64) { .Some(k) => k, .None => 0u8 }
+                } else { 0u8 }
+                next.kind1 = if next.count >= 2u8 {
+                    match expected_rest.get_cloned(1u64) { .Some(k) => k, .None => 0u8 }
+                } else { 0u8 }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: PendingLaunchState, mut broken: Vec<verify.FailureId>) {
+        let ranges = state.time <= 3u8 && state.count <= 2u8
+            && state.kind0 < 4u8 && state.kind1 < 4u8
+            && (state.count >= 1u8 || state.kind0 == 0u8)
+            && (state.count >= 2u8 || state.kind1 == 0u8)
+        if state.invalid || !ranges {
+            broken.push(verify.FailureId.invariant(
+                "pending_launch", verify.FailureKind.Custom("ttl-match-consume-once"),
+            ))
+        }
+    }
+}
+
+test "pending launch model matches by startup id or pid and expires once" {
+    let spec = verify.spec<PendingLaunchModel, PendingLaunchState, PendingLaunchAction>(
+        PendingLaunchModel {},
+    )
+    let space = spec.explore(.{ name: "pending_launch" })
+    assert space.is_exhausted() && space.states_len() >= 40u64
+    let saw_pair = false
+    let saw_expired = false
+    let i: u64 = 0
+    while i < space.states_len() {
+        let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        if s.count == 2u8 { saw_pair = true }
+        if s.time == 3u8 { saw_expired = true }
+        i += 1u64
+    }
+    assert saw_pair && saw_expired
+
+    // Production capacity keeps the newest MAX_PENDING_LAUNCHES entries.
+    let context = LaunchContext { monitor_id: 1u64, tags: 1u32, floating: false }
+    let launches: Vec<PendingLaunch> = []
+    let n: u64 = 0
+    while n < MAX_PENDING_LAUNCHES + 4u64 {
+        launches = pending_launch_record(
+            launches, .Some("s${n}"), 100u32 + n.to_u32(), context.clone(), LAUNCH_TTL_MS,
+        )
+        n += 1u64
+    }
+    assert launches.len() == MAX_PENDING_LAUNCHES
+    assert launches[0u64].pid == 104u32
+    assert launches[launches.len() - 1u64].pid == 100u32 + (MAX_PENDING_LAUNCHES + 3u64).to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Pending one-shot rule timing model: exact deadline prune and first match.
+// Bounded projection: two rules created at time 0 with a 5000ms timeout,
+// observed before, at and after the deadline.
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct PendingTmpState {
+    /// 0: 0ms, 1: 4999ms, 2: 5000ms (deadline), 3: 5001ms.
+    pub time: u8,
+    pub count: u8,
+    pub kind0: u8,
+    pub kind1: u8,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum PendingTmpAction {
+    Advance,
+    Add(u8),
+    Prune,
+    Take(u8),
+}
+
+@derive(std.Copy)
+pub struct PendingTmpRuleModel {}
+
+const PENDING_TMP_MODEL_TIMEOUT: u64 = 5000u64;
+
+fn pending_tmp_model_now(code: u8) -> u64 {
+    match code {
+        1u8 => PENDING_TMP_MODEL_TIMEOUT - 1u64,
+        2u8 => PENDING_TMP_MODEL_TIMEOUT,
+        3u8 => PENDING_TMP_MODEL_TIMEOUT + 1u64,
+        _ => 0u64,
+    }
+}
+
+fn pending_tmp_model_kind_rule(kind: u8) -> Rule {
+    let r = Rule.new()
+    r.class_name = Option<str>.Some(if kind == 0u8 { "fire".clone() } else { "other".clone() })
+    r
+}
+
+fn pending_tmp_model_rule(kind: u8, index: u64) -> PendingTmpRule {
+    PendingTmpRule {
+        id: index + 1u64,
+        rule: pending_tmp_model_kind_rule(kind),
+        deadline_ms: PENDING_TMP_MODEL_TIMEOUT,
+    }
+}
+
+fn pending_tmp_model_rules(state: PendingTmpState) -> Vec<PendingTmpRule> {
+    let out: Vec<PendingTmpRule> = []
+    if state.count >= 1u8 { out.push(pending_tmp_model_rule(state.kind0, 0u64)) }
+    if state.count >= 2u8 { out.push(pending_tmp_model_rule(state.kind1, 1u64)) }
+    out
+}
+
+fn pending_tmp_model_query(code: u8) -> str {
+    match code {
+        0u8 => "fire".clone(),
+        1u8 => "other".clone(),
+        _ => "missing".clone(),
+    }
+}
+
+fn pending_tmp_model_kind_of_index(index: u8, state: PendingTmpState) -> u8 {
+    if index == 0u8 { state.kind0 } else { state.kind1 }
+}
+
+impl verify.Model<PendingTmpState, PendingTmpAction> for PendingTmpRuleModel {
+    fn init(_model: Self, mut out: Vec<PendingTmpState>) {
+        out.push(PendingTmpState {
+            time: 0u8, count: 0u8, kind0: 0u8, kind1: 0u8, invalid: false,
+        })
+    }
+
+    fn actions(_model: Self, state: PendingTmpState, mut out: Vec<PendingTmpAction>) {
+        if state.time < 3u8 { out.push(PendingTmpAction.Advance) }
+        if state.time == 0u8 && state.count < 2u8 {
+            out.push(PendingTmpAction.Add(0u8))
+            out.push(PendingTmpAction.Add(1u8))
+        }
+        out.push(PendingTmpAction.Prune)
+        out.push(PendingTmpAction.Take(0u8))
+        out.push(PendingTmpAction.Take(1u8))
+        out.push(PendingTmpAction.Take(2u8))
+    }
+
+    fn step(
+        _model: Self, state: PendingTmpState, action: PendingTmpAction,
+    ) -> Option<PendingTmpState> {
+        let now = pending_tmp_model_now(state.time)
+        let next = state
+        match action {
+            .Advance => {
+                if state.time >= 3u8 { return Option<PendingTmpState>.None }
+                next.time = state.time + 1u8
+            },
+            .Add(kind) => {
+                if state.time != 0u8 || state.count >= 2u8 {
+                    return Option<PendingTmpState>.None
+                }
+                if state.count == 0u8 { next.kind0 = kind } else { next.kind1 = kind }
+                next.count = state.count + 1u8
+            },
+            .Prune => {
+                let actual = pending_tmp_prune(pending_tmp_model_rules(state), now)
+                let expected_count: u8 = if now >= PENDING_TMP_MODEL_TIMEOUT { 0u8 } else { state.count }
+                let ok = actual.len() == expected_count.to_u64()
+                let i: u64 = 0
+                while ok && i < expected_count.to_u64() {
+                    let want = pending_tmp_model_kind_of_index(i.to_u8(), state)
+                    let name = match actual[i].rule.class_name {
+                        .Some(c) => c,
+                        .None => "",
+                    }
+                    if name != (if want == 0u8 { "fire" } else { "other" }) { ok = false }
+                    i += 1u64
+                }
+                if !ok { next.invalid = true }
+                if expected_count == 0u8 {
+                    next.kind0 = 0u8
+                    next.kind1 = 0u8
+                } else if expected_count == 1u8 {
+                    next.kind0 = state.kind0
+                    next.kind1 = 0u8
+                }
+                next.count = expected_count
+            },
+            .Take(query) => {
+                let (actual_rest, actual_found) = pending_tmp_take(
+                    pending_tmp_model_rules(state), pending_tmp_model_query(query),
+                    "", "", now,
+                )
+                let live_kinds: Vec<u8> = if now >= PENDING_TMP_MODEL_TIMEOUT {
+                    []
+                } else if state.count >= 2u8 {
+                    [state.kind0, state.kind1]
+                } else if state.count == 1u8 {
+                    [state.kind0]
+                } else {
+                    []
+                }
+                let want_kind: i32 = if query == 0u8 { 0i32 } else if query == 1u8 { 1i32 } else { -1i32 }
+                let idx: i64 = -1
+                let i: u64 = 0
+                while i < live_kinds.len() {
+                    if idx < 0 && want_kind >= 0i32 && live_kinds[i].to_i32() == want_kind {
+                        idx = i.to_i64()
+                    }
+                    i += 1u64
+                }
+                let expected_rest: Vec<u8> = []
+                let i2: u64 = 0
+                while i2 < live_kinds.len() {
+                    if i2.to_i64() != idx { expected_rest.push(live_kinds[i2]) }
+                    i2 += 1u64
+                }
+                let expected_found = idx >= 0i64
+                let rest_ok = actual_rest.len() == expected_rest.len()
+                let j: u64 = 0
+                while rest_ok && j < expected_rest.len() {
+                    let name = match actual_rest[j].rule.class_name {
+                        .Some(c) => c,
+                        .None => "",
+                    }
+                    let want_name = if expected_rest[j] == 0u8 { "fire" } else { "other" }
+                    if name != want_name { rest_ok = false }
+                    j += 1u64
+                }
+                let found_ok = actual_found.is_some() == expected_found
+                if found_ok && expected_found {
+                    let want = pending_tmp_model_kind_of_index(idx.to_u8(), state)
+                    let want_name = if want == 0u8 { "fire" } else { "other" }
+                    match actual_found {
+                        .Some(r) => match r.class_name {
+                            .Some(name) => if name != want_name { found_ok = false },
+                            .None => found_ok = false,
+                        },
+                        .None => found_ok = false,
+                    }
+                }
+                if !rest_ok || !found_ok { next.invalid = true }
+                next.count = expected_rest.len().to_u8()
+                next.kind0 = if next.count >= 1u8 {
+                    match expected_rest.get_cloned(0u64) { .Some(k) => k, .None => 0u8 }
+                } else { 0u8 }
+                next.kind1 = if next.count >= 2u8 {
+                    match expected_rest.get_cloned(1u64) { .Some(k) => k, .None => 0u8 }
+                } else { 0u8 }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: PendingTmpState, mut broken: Vec<verify.FailureId>) {
+        let ranges = state.time <= 3u8 && state.count <= 2u8
+            && state.kind0 <= 1u8 && state.kind1 <= 1u8
+            && (state.count >= 1u8 || state.kind0 == 0u8)
+            && (state.count >= 2u8 || state.kind1 == 0u8)
+        if state.invalid || !ranges {
+            broken.push(verify.FailureId.invariant(
+                "pending_tmp", verify.FailureKind.Custom("deadline-and-first-match"),
+            ))
+        }
+    }
+}
+
+test "pending tmp rule model expires exactly and consumes one match" {
+    let spec = verify.spec<PendingTmpRuleModel, PendingTmpState, PendingTmpAction>(
+        PendingTmpRuleModel {},
+    )
+    let space = spec.explore(.{ name: "pending_tmp_rule" })
+    assert space.is_exhausted() && space.states_len() >= 10u64
+    let saw_pair = false
+    let saw_expired = false
+    let i: u64 = 0
+    while i < space.states_len() {
+        let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        if s.count == 2u8 { saw_pair = true }
+        if s.time == 3u8 { saw_expired = true }
+        i += 1u64
+    }
+    assert saw_pair && saw_expired
+}

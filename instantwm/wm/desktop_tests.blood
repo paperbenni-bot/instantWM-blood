@@ -224,3 +224,134 @@ test "wallpaper and startup argv follow the backend" {
     assert autostart_enabled(.Some("0")) == false
     assert autostart_enabled(Option<str>.None) == true
 }
+
+// ---------------------------------------------------------------------------
+// Monitor hook tracker model: silenced startup, empty snapshot retention,
+// ordered disconnect/connect events and geometry/order change coalescing.
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct HookTrackerState {
+    /// 0 empty, 1 A, 2 A moved, 3 B, 4 A+B, 5 A+B swapped.
+    pub stored: u8,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum HookTrackerAction { Tick(u8) }
+
+@derive(std.Copy)
+pub struct HookTrackerModel {}
+
+fn hook_model_snapshots(code: u8) -> Vec<MonitorSnapshot> {
+    match code {
+        1u8 => [monitor_snapshot_fixture("A", 0)],
+        2u8 => [monitor_snapshot_fixture("A", 10)],
+        3u8 => [monitor_snapshot_fixture("B", 0)],
+        4u8 => [monitor_snapshot_fixture("A", 0), monitor_snapshot_fixture("B", 1920)],
+        5u8 => [monitor_snapshot_fixture("A", 1920), monitor_snapshot_fixture("B", 0)],
+        _ => [],
+    }
+}
+
+fn hook_model_has_a(code: u8) -> bool {
+    code == 1u8 || code == 2u8 || code == 4u8 || code == 5u8
+}
+
+fn hook_model_has_b(code: u8) -> bool {
+    code == 3u8 || code == 4u8 || code == 5u8
+}
+
+fn hook_model_expected(prev: u8, now: u8) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = []
+    if now == 0u8 || prev == 0u8 || prev == now { return out }
+    if hook_model_has_a(prev) && !hook_model_has_a(now) {
+        out.push(("monitor_disconnected", Option<str>.Some("A".clone())))
+    }
+    if hook_model_has_b(prev) && !hook_model_has_b(now) {
+        out.push(("monitor_disconnected", Option<str>.Some("B".clone())))
+    }
+    if hook_model_has_a(now) && !hook_model_has_a(prev) {
+        out.push(("monitor_connected", Option<str>.Some("A".clone())))
+    }
+    if hook_model_has_b(now) && !hook_model_has_b(prev) {
+        out.push(("monitor_connected", Option<str>.Some("B".clone())))
+    }
+    // All distinct fixture codes differ in a hook-visible field or order.
+    out.push(("monitors_changed", Option<str>.None))
+    out
+}
+
+fn hook_model_tracker_matches(stored: Vec<MonitorSnapshot>, code: u8) -> bool {
+    let want = hook_model_snapshots(code)
+    if stored.len() != want.len() { return false }
+    let i: u64 = 0
+    while i < want.len() {
+        if stored[i].name != want[i].name || stored[i].rect != want[i].rect
+            || stored[i].scale != want[i].scale {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+impl verify.Model<HookTrackerState, HookTrackerAction> for HookTrackerModel {
+    fn init(_model: Self, mut out: Vec<HookTrackerState>) {
+        out.push(HookTrackerState { stored: 0u8, invalid: false })
+    }
+
+    fn actions(_model: Self, _state: HookTrackerState, mut out: Vec<HookTrackerAction>) {
+        let code: u8 = 0u8
+        while code < 6u8 {
+            out.push(HookTrackerAction.Tick(code))
+            code += 1u8
+        }
+    }
+
+    fn step(
+        _model: Self, state: HookTrackerState, action: HookTrackerAction,
+    ) -> Option<HookTrackerState> {
+        let HookTrackerAction.Tick(code) = action
+        let tracker = HookTracker.new()
+        tracker.hooked_monitors = hook_model_snapshots(state.stored)
+        let actual = HookTracker.tick(mut tracker, hook_model_snapshots(code))
+        let expected = hook_model_expected(state.stored, code)
+        let expected_stored: u8 = if code == 0u8 { state.stored } else { code }
+        let next = state
+        if actual != expected
+            || !hook_model_tracker_matches(tracker.hooked_monitors, expected_stored) {
+            next.invalid = true
+        }
+        next.stored = expected_stored
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: HookTrackerState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.stored > 5u8 {
+            broken.push(verify.FailureId.invariant(
+                "hook_tracker", verify.FailureKind.Custom("startup-and-hotplug-order"),
+            ))
+        }
+    }
+}
+
+test "hook tracker model preserves startup silence and ordered hotplug events" {
+    let spec = verify.spec<HookTrackerModel, HookTrackerState, HookTrackerAction>(
+        HookTrackerModel {},
+    )
+    let space = spec.explore(.{ name: "hook_tracker" })
+    assert space.is_exhausted() && space.states_len() == 6u64
+    let seen: [bool; 6] = [false; 6]
+    let i: u64 = 0
+    while i < space.states_len() {
+        let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        if s.stored < 6u8 { seen[s.stored.to_u64()] = true }
+        i += 1u64
+    }
+    let k: u64 = 0
+    while k < 6u64 {
+        assert seen[k]
+        k += 1u64
+    }
+}

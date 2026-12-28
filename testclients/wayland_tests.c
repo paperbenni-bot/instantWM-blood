@@ -4861,6 +4861,15 @@ int32_t wmwl_test_commit_trace(uint64_t handle, WmwlCommitSnapshot *out, size_t 
     wmwl_map(handle, ds->id);
     tc_pump(c, 2);
     TRACE_SNAP();
+    /* 17-18: attach NULL, then cancel it by re-attaching the visible buffer.
+     * The restored buffer stays drawable without waiting for a commit. */
+    wl_surface_attach(surf, NULL, 0, 0);
+    tc_pump(c, 3);
+    TRACE_SNAP();
+    wl_surface_attach(surf, a, 0, 0);
+    wl_surface_damage(surf, 0, 0, 64, 48);
+    tc_pump(c, 3);
+    TRACE_SNAP();
     /* Simulate a completed upload. Layout alone must keep the texture. */
     if (ds->buffer == NULL) goto out;
     ds->buffer->tex_valid = 1;

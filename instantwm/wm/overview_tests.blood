@@ -562,3 +562,153 @@ fn overview_check_invariants(s: CoreState) {
         .None => assert false,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Overview card gesture model: tap/close/cancel and transition boundaries
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct OverviewCardModelState {
+    /// 0: threshold input 0 (clamped to 1), 1: threshold 30.
+    pub threshold: u8,
+    pub pointer: u8,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum OverviewCardModelAction { Move(u8) }
+
+@derive(std.Copy)
+pub struct OverviewCardModel {}
+
+fn overview_card_point(code: u8) -> Point {
+    match code {
+        1u8 => Point { x: 505i32, y: 400i32 },
+        2u8 => Point { x: 495i32, y: 400i32 },
+        3u8 => Point { x: 500i32, y: 405i32 },
+        4u8 => Point { x: 500i32, y: 395i32 },
+        5u8 => Point { x: 515i32, y: 385i32 },
+        6u8 => Point { x: 515i32, y: 384i32 },
+        7u8 => Point { x: 520i32, y: 370i32 },
+        8u8 => Point { x: 530i32, y: 370i32 },
+        9u8 => Point { x: 531i32, y: 370i32 },
+        10u8 => Point { x: 529i32, y: 370i32 },
+        11u8 => Point { x: 520i32, y: 371i32 },
+        12u8 => Point { x: 480i32, y: 370i32 },
+        13u8 => Point { x: 531i32, y: 370i32 },
+        14u8 => Point { x: 500i32, y: 370i32 },
+        15u8 => Point { x: 500i32, y: 369i32 },
+        16u8 => Point { x: 505i32, y: 395i32 },
+        _ => Point { x: 500i32, y: 400i32 },
+    }
+}
+
+fn overview_card_threshold(code: u8) -> i32 {
+    if code == 0u8 { 1i32 } else { 30i32 }
+}
+
+fn overview_card_armed(d: OverviewCardDrag, threshold: i32) -> bool {
+    let dx = d.last.x - d.start.x
+    let up = d.start.y - d.last.y
+    up >= threshold && up >= abs_i32(dx)
+}
+
+impl verify.Model<OverviewCardModelState, OverviewCardModelAction> for OverviewCardModel {
+    fn init(_model: Self, mut out: Vec<OverviewCardModelState>) {
+        out.push(OverviewCardModelState { threshold: 0u8, pointer: 0u8, invalid: false })
+        out.push(OverviewCardModelState { threshold: 1u8, pointer: 0u8, invalid: false })
+    }
+
+    fn actions(_model: Self, _state: OverviewCardModelState, mut out: Vec<OverviewCardModelAction>) {
+        let p: u8 = 0u8
+        while p < 17u8 {
+            out.push(OverviewCardModelAction.Move(p))
+            p += 1u8
+        }
+    }
+
+    fn step(
+        _model: Self, state: OverviewCardModelState, action: OverviewCardModelAction,
+    ) -> Option<OverviewCardModelState> {
+        let OverviewCardModelAction.Move(code) = action
+        let threshold = overview_card_threshold(state.threshold)
+        let input_threshold: i32 = if state.threshold == 0u8 { 0i32 } else { 30i32 }
+        let start = Point { x: 500i32, y: 400i32 }
+        let created = OverviewCardDrag.new(11u32, 1u8, start, input_threshold)
+        let next = state
+        if created.threshold != threshold || created.window != 11u32
+            || created.button != 1u8 || created.last != start {
+            next.invalid = true
+        }
+        let before = OverviewCardDrag {
+            window: 11u32, button: 1u8, start, last: overview_card_point(state.pointer),
+            threshold,
+        }
+        let next_point = overview_card_point(code)
+        let was_armed = overview_card_armed(before, threshold)
+        let (actual, transition) = OverviewCardDrag.update(mut before, next_point)
+        let expected_armed = {
+            let dx = next_point.x - start.x
+            let up = start.y - next_point.y
+            up >= threshold && up >= abs_i32(dx)
+        }
+        let expected_transition: Option<bool> = if was_armed != expected_armed {
+            Option<bool>.Some(expected_armed)
+        } else {
+            Option<bool>.None
+        }
+        let dx = next_point.x - start.x
+        let dy = next_point.y - start.y
+        let expected_action: OverviewCardAction = if abs_i32(dx) < threshold
+            && abs_i32(dy) < threshold {
+            .Select(11u32)
+        } else if expected_armed {
+            .Close(11u32)
+        } else {
+            .Cancel
+        }
+        if transition != expected_transition
+            || OverviewCardDrag.close_armed(actual) != expected_armed
+            || OverviewCardDrag.action(actual) != expected_action
+            || actual.last != next_point || actual.threshold != threshold {
+            next.invalid = true
+        }
+        next.pointer = code
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: OverviewCardModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.threshold > 1u8 || state.pointer >= 17u8 {
+            broken.push(verify.FailureId.invariant(
+                "overview_card", verify.FailureKind.Custom("tap-close-cancel"),
+            ))
+        }
+    }
+}
+
+test "overview card gesture model covers tap close and cancel boundaries" {
+    let spec = verify.spec<OverviewCardModel, OverviewCardModelState, OverviewCardModelAction>(
+        OverviewCardModel {},
+    )
+    let space = spec.explore(.{ name: "overview_card_gesture" })
+    assert space.is_exhausted() && space.states_len() >= 10u64
+    let saw_select = false
+    let saw_close = false
+    let saw_cancel = false
+    let i: u64 = 0
+    while i < space.states_len() {
+        let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        let start = Point { x: 500i32, y: 400i32 }
+        let d = OverviewCardDrag {
+            window: 11u32, button: 1u8, start, last: overview_card_point(s.pointer),
+            threshold: overview_card_threshold(s.threshold),
+        }
+        match OverviewCardDrag.action(d) {
+            .Select(_) => { saw_select = true },
+            .Close(_) => { saw_close = true },
+            .Cancel => { saw_cancel = true },
+        }
+        i += 1u64
+    }
+    assert saw_select && saw_close && saw_cancel
+}
