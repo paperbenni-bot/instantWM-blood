@@ -79,6 +79,7 @@ pub struct OutputHeadRecord {
     pub link_next: u64,
     pub resource: u64,
     pub mode_resource: u64,
+    pub modes: [u64; 32],
     pub manager_res: u64,
     pub mode_announced: u32,
     pub connector_index: u32,
@@ -211,6 +212,9 @@ extern service OutputHostSymbols {
 }
 
 extern service OutputHostCHost {
+    fn drm_set_mode(handle: u64, index: u32, mode: u32) -> i32 = "wmwl_drm_set_mode"
+    fn drm_set_projection(handle: u64, index: u32, x: i32, y: i32, transform: i32, scale_milli: u32, source_w: i32, source_h: i32, cover: i32) -> i32 = "wmwl_drm_set_projection"
+    fn drm_set_output_enabled(handle: u64, index: u32, enabled: i32) -> i32 = "wmwl_drm_set_output_enabled"
     fn host_of(handle: u64) -> u64 = "host_of"
     fn host_window_sync_output(host: u64) = "host_window_sync_output"
     fn output_send_state(host: u64) = "output_send_state"
@@ -459,14 +463,22 @@ fn output_head_send_all(host: u64, head_raw: u64) needs {
         next.mode_announced = 1u32
         output_head_store(head_raw, next)
     }
-    output_head_send_mode(host, head)
+    let current = head.mode_resource
+    let m = 0u64
+    while m < out.mode_count.to_u64() {
+        if connector_mode_matches(out, connector_mode(host, head.connector_index.to_u64(), m)) {
+            current = head.modes[m]
+        }
+        m += 1u64
+    }
+    if head.mode_announced == 0u32 || !drm_active { output_head_send_mode(host, head) }
     let enabled = if out.enabled != 0u32 {
         1i32
     } else {
         0i32
     }
     output_post_int(head.resource, OUTPUT_HEAD_EV_ENABLED, enabled)
-    output_post_object(head.resource, OUTPUT_HEAD_EV_CURRENT_MODE, head.mode_resource)
+    if enabled != 0i32 && current != 0u64 { output_post_object(head.resource, OUTPUT_HEAD_EV_CURRENT_MODE, current) }
     let x = out.x
     let y = out.y
     output_post_pair_int(head.resource, OUTPUT_HEAD_EV_POSITION, x, y)
@@ -555,6 +567,88 @@ fn output_config_head_host(ch: OutputConfigHeadRecord) -> u64 needs {
 
 // --- output configuration apply/test ---------------------------------------
 
+// Validate the full request before touching scanout. A modeset or enable
+// relayouts all heads, so restore per-connector projections in a second pass.
+fn output_apply_connectors(host: u64, cfg_raw: u64, only_test: bool) -> bool needs {
+    WlServerDirect, HostFieldAccessors, OutputHostCHost, std.Unsafe,
+} {
+    let count = hostfield_get_WmwlHost_connector_count(host)
+    let plans = [OutputConfigState.empty(); 8]
+    let seen = [false; 8]
+    let modes = [0u32; 8]
+    let switch_mode = [false; 8]
+    let ch_raw = output_list_read(cfg_raw, 1u64)
+    while ch_raw != 0u64 && ch_raw != cfg_raw {
+        let ch = output_config_head_record_get(ch_raw)
+        let request = output_config_head_state(ch)
+        if ch.head == 0u64 || !output_config_head_valid(request) { return false }
+        let i = ch.head - 1u64
+        if i >= count || seen[i] { return false }
+        seen[i] = true
+        let out = connector_output(host, i)
+        let current = OutputConfigState {
+            enabled: out.enabled, width: out.width, height: out.height,
+            refresh: out.refresh_mhz.to_i32(), scale_milli: out.scale_milli.to_i32(),
+            scale_int: 1i32, x: out.x, y: out.y, transform: out.transform.to_i32(),
+        }
+        let plan = output_head_apply(current, request)
+        plans[i] = plan
+        if plan.enabled != 0u32 && request.mode_set != 0u32 &&
+            (plan.width != current.width || plan.height != current.height ||
+             request.refresh > 0i32 && plan.refresh != current.refresh) {
+            let m = 0u64
+            while m < out.mode_count.to_u64() {
+                let mode = connector_mode(host, i, m)
+                if mode.width.to_i32() == plan.width && mode.height.to_i32() == plan.height &&
+                    (request.refresh == 0i32 || mode.refresh_mhz.to_i32() == request.refresh) {
+                    switch_mode[i] = true
+                    modes[i] = mode.index
+                    break
+                }
+                m += 1u64
+            }
+            if !switch_mode[i] { return false }
+        }
+        ch_raw = output_list_read(ch_raw, 1u64)
+    }
+    let i = 0u64
+    while i < count {
+        if !seen[i] { return false }
+        i += 1u64
+    }
+    if only_test { return true }
+    i = 0u64
+    while i < count {
+        let out = connector_output(host, i)
+        if out.enabled != plans[i].enabled &&
+            OutputHostCHost.drm_set_output_enabled(host, i.to_u32(), plans[i].enabled.to_i32()) == 0i32 {
+            return false
+        }
+        if switch_mode[i] && OutputHostCHost.drm_set_mode(host, i.to_u32(), modes[i]) == 0i32 {
+            return false
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < count {
+        let out = connector_output(host, i)
+        let p = plans[i]
+        if p.enabled != 0u32 && (p.x != out.x || p.y != out.y ||
+            p.transform != out.transform.to_i32() || p.scale_milli != out.scale_milli.to_i32()) {
+            if OutputHostCHost.drm_set_projection(host, i.to_u32(), p.x, p.y, p.transform,
+                p.scale_milli.to_u32(), 0i32, 0i32, 0i32) == 0i32 { return false }
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn output_head_key(res: WireResource) -> u64 needs { WlServerDirect, std.Unsafe } {
+    let raw = WlServerDirect.resource_get_user_data(res)
+    if raw == 0u64 { return 0u64 }
+    output_head_load(raw).connector_index.to_u64() + 1u64
+}
+
 fn output_config_apply_run(
     cfg_raw: u64, host: u64, only_test: bool,
 ) needs {
@@ -563,6 +657,18 @@ fn output_config_apply_run(
 } {
     if cfg_raw == 0u64 || host == 0u64 { return }
     let cfg = output_config_load(cfg_raw)
+    if hostfield_get_WmwlHost_connector_count(host) != 0u64 {
+        let ok = output_apply_connectors(host, cfg_raw, only_test)
+        if ok && !only_test {
+            OutputHostCHost.output_send_state(host)
+            OutputHostCHost.xdg_outputs_update(host)
+            output_heads_broadcast_impl(host)
+            OutputHostCHost.mark_dirty(host)
+        }
+        output_post_empty(cfg.resource, if ok { OUTPUT_CONFIGURATION_EV_SUCCEEDED }
+            else { OUTPUT_CONFIGURATION_EV_FAILED })
+        return
+    }
     let heads: Vec<OutputConfigHead> = []
     let ch_raw = output_list_read(cfg_raw, 1u64)
     while ch_raw != 0u64 && ch_raw != cfg_raw {
@@ -612,6 +718,30 @@ pub fn output_host_config_head_set_mode(
         let head = output_config_head_state(ch)
         let host = output_config_head_host(ch)
         if host == 0u64 { return }
+        if hostfield_get_WmwlHost_connector_count(host) != 0u64 && ch.head != 0u64 {
+            let index = ch.head - 1u64
+            let out = connector_output(host, index)
+            let list = output_hosts_heads_link(host)
+            let raw = output_list_read(list, 1u64)
+            while raw != 0u64 && raw != list {
+                let rec = output_head_load(raw)
+                if rec.connector_index.to_u64() == index {
+                    let m = 0u64
+                    while m < out.mode_count.to_u64() {
+                        if rec.modes[m] == wire_resource_identity(_mode) {
+                            let mode = connector_mode(host, index, m)
+                            let next = output_config_head_set_mode(head, mode.width.to_i32(), mode.height.to_i32())
+                            next.refresh = mode.refresh_mhz.to_i32()
+                            output_config_head_apply_state(ch_raw, ch, next)
+                            return
+                        }
+                        m += 1u64
+                    }
+                }
+                raw = rec.link_next
+            }
+            return
+        }
         let next = output_config_head_set_mode(
             head, output_host_width(host), output_host_height(host),
         )
@@ -745,7 +875,7 @@ pub fn output_config_enable_head_host(
             link_next: 0u64,
             cfg: cfg_raw,
             host: cfg.host,
-            head: WlServerDirect.resource_get_user_data(head_res),
+            head: output_head_key(head_res),
             has_resource: 1u32,
             enabled: 1u32,
             mode_set: 0u32,
@@ -786,7 +916,7 @@ pub fn output_config_disable_head_host(
             link_next: 0u64,
             cfg: cfg_raw,
             host: cfg.host,
-            head: WlServerDirect.resource_get_user_data(head_res),
+            head: output_head_key(head_res),
             has_resource: 0u32,
             enabled: 0u32,
             mode_set: 0u32,
@@ -961,6 +1091,14 @@ pub fn output_mode_destroyed_host(res: WireResource) {
         while head_raw != 0u64 && head_raw != list_head {
             let head = output_head_load(head_raw)
             let next = head.link_next
+            let m = 0u64
+            while m < 32u64 {
+                if head.modes[m] == res_raw {
+                    head.modes[m] = 0u64
+                    output_head_store(head_raw, head)
+                }
+                m += 1u64
+            }
             if head.mode_resource == res_raw {
                 let detached = head
                 detached.mode_resource = 0u64
@@ -1026,6 +1164,7 @@ pub fn output_manager_bind_host(client: WireClient, data: u64, version: u32, id:
                 link_next: 0u64,
                 resource: head_res_raw,
                 mode_resource: mode_res_raw,
+                modes: [0u64; 32],
                 manager_res: r_raw,
                 mode_announced: 0u32,
                 connector_index: index.to_u32(),
@@ -1043,6 +1182,30 @@ pub fn output_manager_bind_host(client: WireClient, data: u64, version: u32, id:
                 OutputHostSymbols.head_destroyed().raw(),
             )
             output_post_object(r_raw, OUTPUT_MANAGER_EV_HEAD, head_res_raw)
+            let out = connector_output(host, index)
+            let head = output_head_load(head_raw)
+            let m = 0u64
+            while m < out.mode_count.to_u64() {
+                let mode = connector_mode(host, index, m)
+                if connector_mode_matches(out, mode) {
+                    head.modes[m] = mode_res_raw
+                } else {
+                    let resource = WlServerDirect.resource_create(client, mode_iface, version.to_i32(), 0u32)
+                    if resource == 0u64 {
+                        WlServerDirect.client_post_no_memory(client)
+                        return
+                    }
+                    head.modes[m] = resource
+                    WlServerDirect.resource_set_implementation(wire_resource_of(resource),
+                        0u64, 0u64, OutputHostSymbols.mode_destroyed().raw())
+                    output_post_object(head_res_raw, OUTPUT_HEAD_EV_MODE, resource)
+                    output_post_pair_int(resource, OUTPUT_MODE_EV_SIZE, mode.width.to_i32(), mode.height.to_i32())
+                    output_post_int(resource, OUTPUT_MODE_EV_REFRESH, mode.refresh_mhz.to_i32())
+                    if mode.preferred != 0u32 { output_post_empty(resource, OUTPUT_MODE_EV_PREFERRED) }
+                }
+                m += 1u64
+            }
+            output_head_store(head_raw, head)
             output_head_send_all(host, head_raw)
             index += 1u64
         }

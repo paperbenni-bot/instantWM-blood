@@ -1471,6 +1471,7 @@ fn core_output_copy_name(dst: u64, src: u64, max_len: u64) needs { std.Unsafe } 
 @repr(C) @derive(std.Copy)
 pub struct ConnectorSlot {
     pub output: WmDrmOutput,
+    pub modes: [WmDrmModeInfo; 32],
     pub host: u64,
     pub global: u64,
     pub index: u64,
@@ -1517,21 +1518,24 @@ pub fn core_publish_connectors(h: u64, count: u64) {
         let display = hostfield_get_WmwlHost_display(h)
         if display == 0u64 { return }
         hostfield_set_WmwlHost_connector_count(h, count)
-        let i = 1u64
+        let i = 0u64
         while i < DRM_MAX_OUTPUTS {
             let raw = connector_slot(h, i)
             let ptr = std.ffi.MutPtr.from_raw<ConnectorSlot>(raw)
             let slot = ptr.read()
-            if i < count && slot.global == 0u64 {
+            if i == 0u64 { slot.global = hostfield_get_WmwlHost_output_global(h) }
+            let enabled = i < count && slot.output.enabled != 0u32
+            if enabled && slot.global == 0u64 {
                 slot.host = h
                 slot.index = i
                 slot.global = WlServerDirect.global_create(display,
                     WlServerDirect.wl_output_interface().raw(), 4i32, raw,
                     CoreHostSymbols.output_bind().raw())
-            } else if i >= count && slot.global != 0u64 {
+            } else if !enabled && slot.global != 0u64 {
                 WlServerDirect.global_destroy(slot.global)
                 slot.global = 0u64
             }
+            if i == 0u64 { hostfield_set_WmwlHost_output_global(h, slot.global) }
             ptr.write(slot)
             i += 1u64
         }
@@ -1582,10 +1586,10 @@ fn core_output_send_geometry(
 }
 
 fn core_output_send_mode(
-    res: u64, width: i32, height: i32, refresh: i32,
+    res: u64, width: i32, height: i32, refresh: i32, flags: u32,
 ) needs { WlServerDirect, std.Unsafe } {
     let args: [WlArgumentWord; 4] = [
-        WlArgumentWord { word: CORE_OUTPUT_MODE_CURRENT_PREFERRED.to_u64() },
+        WlArgumentWord { word: flags.to_u64() },
         WlArgumentWord { word: host_i32_bits(width) },
         WlArgumentWord { word: host_i32_bits(height) },
         WlArgumentWord { word: host_i32_bits(refresh) },
@@ -1623,13 +1627,35 @@ fn core_output_send_description(res: u64, ptr: u64) needs { WlServerDirect, std.
     )
 }
 
+pub fn connector_mode(h: u64, index: u64, mode: u64) -> WmDrmModeInfo needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    let slot = connector_slot(h, index)
+    if slot == 0u64 || mode >= 32u64 { return WmDrmModeInfo.zero() }
+    std.ffi.MutPtr.from_raw<ConnectorSlot>(slot).read().modes[mode]
+}
+
+pub fn connector_mode_matches(out: WmDrmOutput, mode: WmDrmModeInfo) -> bool {
+    mode.width == out.width.to_u32() && mode.height == out.height.to_u32() &&
+        mode.refresh_mhz == out.refresh_mhz
+}
+
 fn core_output_send_all_events(
     res: u64, h: u64, version: u32, index: u64,
 ) needs { HostFieldAccessors, WlServerDirect, WlHeap, std.Unsafe } {
     let flags = output_bind_flags(version)
     let out = connector_output(h, index)
     core_output_send_geometry(res, h, index, out.x, out.y, out.transform.to_i32())
-    core_output_send_mode(res, out.width, out.height, out.refresh_mhz.to_i32())
+    let m = 0u64
+    while m < out.mode_count.to_u64() {
+        let mode = connector_mode(h, index, m)
+        if !connector_mode_matches(out, mode) {
+            core_output_send_mode(res, mode.width.to_i32(), mode.height.to_i32(),
+                mode.refresh_mhz.to_i32(), mode.preferred << 1u32)
+        }
+        m += 1u64
+    }
+    core_output_send_mode(res, out.width, out.height, out.refresh_mhz.to_i32(), CORE_OUTPUT_MODE_CURRENT_PREFERRED)
     if (flags & CORE_OUTPUT_BIND_SCALE) != 0u32 {
         core_output_send_scale(res, output_scale_wl_int(out.scale_milli.to_i32(), core_output_scale_wl_int(h)))
     }
@@ -1684,7 +1710,7 @@ fn core_output_send_mode_impl(h: u64) needs {
         let res = hostfield_get_WmwlOutputRes_resource(o)
         if res != 0u64 {
             let out = connector_output(h, hostfield_get_WmwlOutputRes_connector_index(o))
-            core_output_send_mode(res, out.width, out.height, out.refresh_mhz.to_i32())
+            core_output_send_mode(res, out.width, out.height, out.refresh_mhz.to_i32(), CORE_OUTPUT_MODE_CURRENT_PREFERRED)
             let version = WlServerDirect.resource_get_version(
                 wire_resource_of(res),
             ).to_u32()
@@ -2085,7 +2111,7 @@ fn core_display_setup_impl(h: u64, sock_name: u64) -> i32 needs { WlHeap,
     }
     hostfield_set_WmwlHost_connector_slots(h, slots)
     std.ffi.MutPtr.from_raw<ConnectorSlot>(slots).write(ConnectorSlot {
-        output: WmDrmOutput.zero(), host: h, global: 0u64, index: 0u64,
+        output: WmDrmOutput.zero(), modes: [WmDrmModeInfo.zero(); 32], host: h, global: 0u64, index: 0u64,
     })
     let output_global = WlServerDirect.global_create(
         display, WlServerDirect.wl_output_interface().raw(), 4i32,

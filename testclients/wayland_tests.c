@@ -229,6 +229,7 @@ typedef struct TClient {
     struct wl_pointer *pointer;
     struct wl_keyboard *keyboard;
     struct wl_output *output;
+    int output_count;
     struct wl_data_device_manager *ddm;
     struct wl_data_device *data_device;
     struct xdg_wm_base *xdg;
@@ -345,6 +346,7 @@ static void tc_registry_global(void *data, struct wl_registry *reg, uint32_t nam
         tc->seat_version = sv;
         tc->seat = wl_registry_bind(reg, name, &wl_seat_interface, sv);
     } else if (strcmp(iface, wl_output_interface.name) == 0) {
+        tc->output_count++;
         if (tc->output == NULL) tc->output = wl_registry_bind(reg, name, &wl_output_interface, version < 2 ? version : 2);
     } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
         tc->ddm = wl_registry_bind(reg, name, &wl_data_device_manager_interface, version < 3 ? version : 3);
@@ -4191,6 +4193,8 @@ out:
 
 typedef struct TOutMgmt {
     int head_seen, name_seen, enabled_seen, mode_seen, done_seen;
+    struct zwlr_output_head_v1 *first, *second;
+    int first_enabled, second_enabled;
     int32_t mode_w, mode_h;
     uint32_t serial;
     struct zwlr_output_head_v1 *head;
@@ -4215,7 +4219,10 @@ static const struct zwlr_output_mode_v1_listener tom_mode_listener = {
 
 static void tom_head_name(void *data, struct zwlr_output_head_v1 *h, const char *name) {
     (void)h; (void)name;
-    ((TOutMgmt *)data)->name_seen = 1;
+    TOutMgmt *t = data;
+    t->name_seen = 1;
+    if (!strcmp(name, "Virtual-1")) t->first = h;
+    if (!strcmp(name, "Virtual-2")) t->second = h;
 }
 static void tom_head_desc(void *data, struct zwlr_output_head_v1 *h, const char *d) { (void)data; (void)h; (void)d; }
 static void tom_head_phys(void *data, struct zwlr_output_head_v1 *h, int32_t w, int32_t ht) { (void)data; (void)h; (void)w; (void)ht; }
@@ -4225,7 +4232,10 @@ static void tom_head_mode(void *data, struct zwlr_output_head_v1 *h, struct zwlr
 }
 static void tom_head_enabled(void *data, struct zwlr_output_head_v1 *h, int32_t e) {
     (void)h; (void)e;
-    ((TOutMgmt *)data)->enabled_seen = 1;
+    TOutMgmt *t = data;
+    t->enabled_seen = 1;
+    if (t->first == h) t->first_enabled = e;
+    if (t->second == h) t->second_enabled = e;
 }
 static void tom_head_current_mode(void *data, struct zwlr_output_head_v1 *h, struct zwlr_output_mode_v1 *m) { (void)data; (void)h; (void)m; }
 static void tom_head_position(void *data, struct zwlr_output_head_v1 *h, int32_t x, int32_t y) { (void)data; (void)h; (void)x; (void)y; }
@@ -4246,7 +4256,7 @@ static const struct zwlr_output_head_v1_listener tom_head_listener = {
 static void tom_manager_head(void *data, struct zwlr_output_manager_v1 *m, struct zwlr_output_head_v1 *h) {
     (void)m;
     TOutMgmt *t = data;
-    t->head_seen = 1;
+    t->head_seen++;
     t->head = h;
     /* Head events follow immediately: the listener must exist first. */
     zwlr_output_head_v1_add_listener(h, &tom_head_listener, t);
@@ -4291,6 +4301,19 @@ int32_t wmwl_test_output_management(uint64_t handle) {
     stage = 3;
     if (!t.head_seen || !t.name_seen || !t.enabled_seen || !t.mode_seen || !t.done_seen) goto out;
     stage = 4;
+    if (h->drm_output_active) {
+        if (c->output_count != 2 || t.head_seen != 2 || !t.first || !t.second ||
+            !t.first_enabled || !t.second_enabled || t.mode_w != 1024 || t.mode_h != 768) goto out;
+        stage = 40;
+        cfg = zwlr_output_manager_v1_create_configuration(mgr, t.serial);
+        zwlr_output_configuration_v1_add_listener(cfg, &tom_config_listener, &t);
+        zwlr_output_configuration_v1_enable_head(cfg, t.first);
+        zwlr_output_configuration_v1_disable_head(cfg, t.second);
+        zwlr_output_configuration_v1_apply(cfg);
+        tc_pump(c, 8);
+        rc = t.succeeded && !t.failed && t.first_enabled && !t.second_enabled;
+        goto out;
+    }
     if (t.mode_w != h->width || t.mode_h != h->height) goto out;
     cfg = zwlr_output_manager_v1_create_configuration(mgr, t.serial);
     zwlr_output_configuration_v1_add_listener(cfg, &tom_config_listener, &t);
