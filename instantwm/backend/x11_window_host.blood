@@ -194,6 +194,9 @@ extern service X11WindowXcb {
     fn set_input_focus_checked(
         conn: u64, revert_to: u8, focus: u32, time: u32,
     ) -> XcbCookie = "xcb_set_input_focus_checked"
+    fn set_input_focus(
+        conn: u64, revert_to: u8, focus: u32, time: u32,
+    ) -> XcbCookie = "xcb_set_input_focus"
     fn get_input_focus(conn: u64) -> XcbCookie = "xcb_get_input_focus"
     fn get_input_focus_reply(
         conn: u64, move cookie: XcbCookie, error: u64,
@@ -226,8 +229,18 @@ extern service X11WindowXcb {
         conn: u64, mode: u8, window: u32, property: u32, type_: u32,
         format: u8, data_len: u32, @ptr data: [u32],
     ) -> XcbCookie = "xcb_change_property_checked"
+    fn change_property_array(
+        conn: u64, mode: u8, window: u32, property: u32, type_: u32,
+        format: u8, data_len: u32, @ptr data: [u32],
+    ) -> XcbCookie = "xcb_change_property"
+    fn change_property_raw(
+        conn: u64, mode: u8, window: u32, property: u32, type_: u32,
+        format: u8, data_len: u32, data: u64,
+    ) -> XcbCookie = "xcb_change_property"
     fn delete_property_checked(conn: u64, window: u32, property: u32)
         -> XcbCookie = "xcb_delete_property_checked"
+    fn delete_property(conn: u64, window: u32, property: u32)
+        -> XcbCookie = "xcb_delete_property"
 
     fn get_property(
         conn: u64, delete_: u8, window: u32, property: u32, type_: u32,
@@ -525,12 +538,12 @@ fn x11w_set_border_color(win: u64, pixel: u32) -> i32 needs {
         .None => return 0i32,
     }
     let values: [u32; 1] = [pixel]
-    let cookie = X11WindowXcb.change_window_attributes_checked(
+    let _ = X11WindowXcb.change_window_attributes(
         host.conn, x11w_win(win), X11W_CW_BORDER_PIXEL, values,
     )
-    let rc = X11WindowCHost.check_void(move cookie)
-    if rc != 0i32 { x11w_border_remember(x11w_win(win), pixel) }
-    rc
+    let _ = X11WindowXcb.flush(host.conn)
+    x11w_border_remember(x11w_win(win), pixel)
+    1i32
 }
 
 fn x11w_get_border_color(win: u64) -> u64
@@ -550,10 +563,11 @@ fn x11w_raise(win: u64) -> i32
         .None => return 0i32,
     }
     let values: [u32; 1] = [X11W_STACK_MODE_ABOVE]
-    let cookie = X11WindowXcb.configure_window_checked(
+    let _ = X11WindowXcb.configure_window(
         host.conn, x11w_win(win), X11W_CONFIG_WINDOW_STACK_MODE, values,
     )
-    X11WindowCHost.check_void(move cookie)
+    let _ = X11WindowXcb.flush(host.conn)
+    1i32
 }
 
 fn x11w_focus(win: u64) -> i32
@@ -564,11 +578,12 @@ fn x11w_focus(win: u64) -> i32
         .None => return 0i32,
     }
     let focus_win = if win == 0u64 { host.root } else { x11w_win(win) }
-    let cookie = X11WindowXcb.set_input_focus_checked(
+    let _ = X11WindowXcb.set_input_focus(
         host.conn, X11W_INPUT_FOCUS_POINTER_ROOT, focus_win,
         X11W_CURRENT_TIME,
     )
-    X11WindowCHost.check_void(move cookie)
+    let _ = X11WindowXcb.flush(host.conn)
+    1i32
 }
 
 fn x11w_get_focus() -> u64 needs {
@@ -744,17 +759,17 @@ fn x11w_set_active_window(win: u64) -> i32 needs {
     let atom = X11WindowCHost.atom_intern_cached(c"_NET_ACTIVE_WINDOW")
     if atom == 0u32 { return 0i32 }
     if win == 0u64 {
-        let cookie = X11WindowXcb.delete_property_checked(
-            host.conn, host.root, atom,
-        )
-        return X11WindowCHost.check_void(move cookie)
+        let _ = X11WindowXcb.delete_property(host.conn, host.root, atom)
+        let _ = X11WindowXcb.flush(host.conn)
+        return 1i32
     }
     let value: [u32; 1] = [x11w_win(win)]
-    let cookie = X11WindowXcb.change_property_checked_array(
+    let _ = X11WindowXcb.change_property_array(
         host.conn, X11W_PROP_MODE_REPLACE, host.root, atom,
         X11W_ATOM_WINDOW, X11W_PROP_FORMAT_32, 1u32, value,
     )
-    X11WindowCHost.check_void(move cookie)
+    let _ = X11WindowXcb.flush(host.conn)
+    1i32
 }
 
 // ---------------------------------------------------------------------------
@@ -779,6 +794,30 @@ fn x11w_change_property32_impl(
         x11w_opt_ptr_raw(values),
     )
     X11WindowCHost.check_void(move cookie)
+}
+
+/// Non-blocking 32-bit property write for WM-owned EWMH/mirror updates.
+/// Direct host callers keep the synchronous `wm_change_property32` entry
+/// point; the WM's own mirror writes must not wait for a reply per property.
+fn x11w_change_property32_async_impl(
+    win: u64, prop: u64, type_atom: u64,
+    values: Option<std.ffi.Ptr<u32>>, values_len: u64,
+) -> i32 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let _ = X11WindowXcb.change_property_raw(
+        host.conn, X11W_PROP_MODE_REPLACE, x11w_win(win),
+        x11w_u64_low_u32(prop), x11w_u64_low_u32(type_atom),
+        X11W_PROP_FORMAT_32, x11w_u64_low_u32(values_len),
+        x11w_opt_ptr_raw(values),
+    )
+    let _ = X11WindowXcb.flush(host.conn)
+    1i32
 }
 
 fn x11w_change_property8_impl(
@@ -1238,13 +1277,12 @@ fn x11w_set_cursor(shape: u32) -> i32 needs {
     let cursor = X11WindowCHost.cursor_for_shape(shape)
     if cursor == 0u32 { return 0i32 }
     let values: [u32; 1] = [cursor]
-    let cookie = X11WindowXcb.change_window_attributes_checked(
+    let _ = X11WindowXcb.change_window_attributes(
         host.conn, host.root, X11W_CW_CURSOR, values,
     )
-    let rc = X11WindowCHost.check_void(move cookie)
     X11WindowCHost.cursor_note_root(cursor)
     let _ = X11WindowXcb.flush(host.conn)
-    rc
+    1i32
 }
 
 fn x11w_change_save_set(win: u64, insert: u32) -> i32 needs {
@@ -1464,6 +1502,16 @@ pub fn x11_window_change_property32_host(
 ) -> i32 {
     provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
         x11w_change_property32_impl(win, prop, type_atom, values, values_len)
+    }
+}
+
+@c_fn("wm_change_property32_async")
+pub fn x11_window_change_property32_async_host(
+    win: u64, prop: u64, type_atom: u64,
+    values: Option<std.ffi.Ptr<u32>>, values_len: u64,
+) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_change_property32_async_impl(win, prop, type_atom, values, values_len)
     }
 }
 
