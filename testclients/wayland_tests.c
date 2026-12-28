@@ -204,6 +204,89 @@ out:
     return rc;
 }
 
+/*
+ * A client that submits a burst of requests and then stops reading must not
+ * be disconnected by libwayland's per-connection buffer limit. OpenCode/Rune
+ * can pause Wayland reads during startup; with the default 4 KiB limit the
+ * server destroys the connection ("Data too big for buffer") and the app
+ * crashes or falls back to a stuck X11 window.
+ */
+typedef struct SlowClientState {
+    int sync_done;
+} SlowClientState;
+
+static void slow_client_sync_done(void *data, struct wl_callback *cb, uint32_t serial) {
+    (void)cb;
+    (void)serial;
+    ((SlowClientState *)data)->sync_done = 1;
+}
+
+static const struct wl_callback_listener slow_client_sync_listener = {
+    .done = slow_client_sync_done,
+};
+
+int32_t wmwl_test_slow_client(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    struct wl_display *c = wl_display_connect(h->socket);
+    if (c == NULL) return 0;
+
+    enum { SLOW_REGISTRIES = 300 };
+    struct wl_registry *regs[SLOW_REGISTRIES];
+    memset(regs, 0, sizeof regs);
+    int32_t rc = 0;
+    struct wl_callback *sync_cb = NULL;
+    SlowClientState st = { 0 };
+
+    /* Queue enough registry requests that the replies exceed both the 212 KiB
+     * socket buffer and libwayland's tiny default connection buffer. */
+    for (int i = 0; i < SLOW_REGISTRIES; i++) {
+        regs[i] = wl_display_get_registry(c);
+        if (regs[i] == NULL) goto out;
+    }
+    if (wl_display_flush(c) < 0) goto out;
+
+    /* Let the server process the requests without draining the client. */
+    for (int i = 0; i < 16; i++) {
+        if (wl_event_loop_dispatch(h->loop, 0) < 0) goto out;
+        wl_display_flush_clients(h->display);
+    }
+
+    sync_cb = wl_display_sync(c);
+    if (sync_cb == NULL) goto out;
+    wl_callback_add_listener(sync_cb, &slow_client_sync_listener, &st);
+    if (wl_display_flush(c) < 0) goto out;
+
+    /* Resume reading on both sides. If the server destroyed the client while
+     * buffering its reply burst, the sync callback never completes. */
+    for (int i = 0; i < 8000 && !st.sync_done; i++) {
+        if (wl_event_loop_dispatch(h->loop, 0) < 0) break;
+        wl_display_flush_clients(h->display);
+        if (wl_display_dispatch_pending(c) < 0) break;
+        if (wl_display_prepare_read(c) != 0) {
+            if (wl_display_get_error(c) != 0) break;
+            continue;
+        }
+        struct pollfd p = { wl_display_get_fd(c), POLLIN, 0 };
+        if (poll(&p, 1, 0) > 0) {
+            if (wl_display_read_events(c) < 0) break;
+            if (wl_display_dispatch_pending(c) < 0) break;
+        } else {
+            wl_display_cancel_read(c);
+        }
+    }
+    if (st.sync_done) rc = 1;
+
+out:
+    if (sync_cb != NULL) wl_callback_destroy(sync_cb);
+    for (int i = 0; i < SLOW_REGISTRIES; i++) {
+        if (regs[i] != NULL) wl_registry_destroy(regs[i]);
+    }
+    wl_display_flush(c);
+    wl_display_disconnect(c);
+    return rc;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Per-feature protocol tests: real in-process clients over our socket        */
 /* ------------------------------------------------------------------------- */
