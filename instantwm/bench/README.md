@@ -18,6 +18,7 @@ increments only.
 | `events_bench_tests.blood` | event-loop throughput through `Runtime.handle_event` with `FakeBackend`: ns/event and heap allocations per 1000 events |
 | `x11_roundtrip_tests.blood` | synchronous X round trips for focus, arranging 20 windows and a tag switch (Xvfb) |
 | `wayland_roundtrip_tests.blood` | Wayland event-loop dispatches, plus parent round trips when nested under weston |
+| `ffi_workload.blood` | Native bar/x11/cursor FFI and host-field access counts used by `scripts/ffi-profile.sh` |
 
 ## Running
 
@@ -100,6 +101,14 @@ Without `INSTANTWM_STRICT_PERF=1` the throughput and round-trip tests still
 measure and print their counts (`# bench ...`, `# roundtrip ...`), but only
 functional assertions run. Raise a budget only together with a documented
 reason in `docs/RUNTIME-PERF.md`.
+
+## FFI call counts
+
+`scripts/ffi-profile.sh` builds `ffi_workload.blood` with `-DWM_FFI_COUNT` and
+runs it under the `scripts/ffi-count.c` preload shim, `strace` and `perf`.
+It reports shared-library FFI calls by category and symbol, generated
+host-field accessor counts, file syscalls, and PMU counters. See
+[`docs/TESTING.md`](../../docs/TESTING.md#ffi-call-profiling).
 
 ## Historical measurements
 

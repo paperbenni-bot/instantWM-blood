@@ -32,6 +32,9 @@ scripts/check_floating_focus.sh             # Xvfb focus check with overlapping 
 scripts/bench-builds.sh                     # compilation-time benchmark vs Rust
 scripts/bench-iteration.sh                  # edit/test iteration benchmark
 scripts/bench-runtime.sh                    # runtime benchmark + optional regression gate
+scripts/ffi-profile.sh                      # FFI/host-field/strace/perf call-count report
+scripts/ffi-cc.sh                           # compiler wrapper enabling -DWM_FFI_COUNT
+scripts/ffi-count.c                         # LD_PRELOAD shared-library FFI call counter
 scripts/agent_worktree.sh                   # per-agent git worktrees
 scripts/instantwm-debug.sh                  # debug DRM session launcher (logs to ~/.instantwm.log)
 scripts/instantwm-session                   # systemd session target + activation environment helper
@@ -64,6 +67,13 @@ environment, layer-shell request and keyboard enter event. It also launches
 Kitty when installed and checks that a Wayland EGL window maps.
 `check_backend_conformance.py` checks [the Backend conformance matrix](../docs/BACKEND-CONFORMANCE.md)
 against `pub service Backend` and the production layers.
+
+`ffi-profile.sh` builds `bench/ffi_workload.blood` with `-DWM_FFI_COUNT`
+and runs its bar, x11 and cursor workloads with an `LD_PRELOAD` counter,
+generated host-field counters, `strace -c` file syscalls and `perf stat`
+hardware counters. Use `--save FILE` to record the setup-subtracted operation
+deltas and `--check FILE` to fail when a deterministic FFI/field/syscall
+count grows.
 
 `capture_cursor_shapes.sh` runs the nested Wayland backend under
 Xvfb + weston with one floating window, moves the pointer over the interior

@@ -127,6 +127,34 @@ Replace `-c` with `-s 0 -o "$TMPDIR/io.trace"` to see repeated paths.
 Trace the executable directly to exclude compiler and test runner I/O.
 Reads and writes also include pipes and sockets.
 
+## FFI call profiling
+
+`@budget` and `CountFileAccess` cannot see work inside shared-library calls.
+For native processes, `scripts/ffi-profile.sh` measures it in four layers:
+
+- `scripts/ffi-count.c` is an `LD_PRELOAD` shim counting direct calls from
+  the main executable into fontconfig, FreeType, Xft, xkbcommon, X11 pixel
+  access (`XGetPixel`/`XPutPixel`), xcb flush, Wayland display calls, EGL and
+  GLES2. Library-internal calls between shared libraries are excluded.
+- Generated `wmwl_field_*` accessors tally get/set/addr/offset/size calls when
+  built with `scripts/ffi-cc.sh` (`-DWM_FFI_COUNT`). Production builds compile
+  the tally to nothing; `wm_ffi_field_read`/`reset` return zero.
+- `strace -c -e trace=%file,read,write` totals file syscalls.
+- `perf stat` records cycles, instructions, branches, branch misses and
+  cache misses for real cost attribution.
+
+```sh
+scripts/ffi-profile.sh
+scripts/ffi-profile.sh --save /tmp/ffi-baseline.tsv
+scripts/ffi-profile.sh --check /tmp/ffi-baseline.tsv
+```
+
+The bar, x11 and cursor workloads each run as a setup pass and a full pass;
+reported `*_delta` rows subtract setup so they describe the operation loop.
+A full pass with `--check` fails on any deterministic FFI, symbol, field or
+syscall count regression (PMU rows are reported but not gated; they vary with
+host timing). Baselines are environment-specific when installed fonts differ.
+
 ## Capability audit
 
 | Boundary | Default or substitute | Integration coverage |
