@@ -374,6 +374,8 @@ pub struct FocusState {
 pub enum FocusAct {
     FocusNext,
     FocusPrev,
+    FocusLeft,
+    FocusRight,
     Activate(u32),
     View(u32),
     Remove(u32),
@@ -492,6 +494,38 @@ fn fm_project(m: Model) -> FocusState {
     out
 }
 
+fn fm_set_presentation(mut m: Model, maximized: bool) {
+    let monitor = match m.monitors.get_cloned(0u64) {
+        .Some(x) => x,
+        .None => return,
+    }
+    for mask in [tag_single(1), tag_single(2), tag_single(1) | tag_single(2)] {
+        let pt = PerTagState.new()
+        if maximized { pt.presentation = .Maximized }
+        monitor.per_tag.insert(mask, move pt)
+    }
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), 0u64, monitor)
+}
+
+fn fm_finalize_view(mut m: Model) {
+    let target = focus_resolve(m.clone(), 1u64, Option<u32>.None)
+    let _ = focus_commit(mut m, 1u64, target)
+}
+
+/// Mirror the named focus action: directional focus, then an adjacent tag
+/// scroll on Overflow, with the view-change focus handoff.
+fn fm_focus_horizontal(mut m: Model, dir: Direction) {
+    let (effects, outcome) = focus_direction(mut m, 1u64, dir, .Overflow, .Wrap)
+    let _ = effects
+    match outcome {
+        .ScrollTag(d) => {
+            let delta: i64 = if d == .Left || d == .Up { -1 } else { 1 }
+            if scroll_view(mut m, 1u64, delta, 2u32) { fm_finalize_view(mut m) }
+        }
+        _ => {}
+    }
+}
+
 fn fm_apply(mut m: Model, a: FocusAct) -> bool {
     match a {
         .FocusNext => {
@@ -502,6 +536,14 @@ fn fm_apply(mut m: Model, a: FocusAct) -> bool {
         .FocusPrev => {
             let effects = focus_stack(mut m, 1u64, StackDirection.Previous)
             let _ = effects
+            true
+        }
+        .FocusLeft => {
+            fm_focus_horizontal(mut m, .Left)
+            true
+        }
+        .FocusRight => {
+            fm_focus_horizontal(mut m, .Right)
             true
         }
         .Activate(w) => {
@@ -516,8 +558,7 @@ fn fm_apply(mut m: Model, a: FocusAct) -> bool {
             // (Rust finalize_view_change). Without this a selected client on the
             // old tag would stay selected while invisible - exactly what the
             // selected-visible invariant catches.
-            let target = focus_resolve(m.clone(), 1u64, Option<u32>.None)
-            let _ = focus_commit(mut m, 1u64, target)
+            fm_finalize_view(mut m)
             true
         }
         .Remove(w) => match Model.remove_client(mut m, w) {
@@ -567,6 +608,8 @@ impl verify.Model<FocusState, FocusAct> for FocusModel {
     fn actions(_m: Self, _s: FocusState, mut out: Vec<FocusAct>) {
         out.push(FocusAct.FocusNext)
         out.push(FocusAct.FocusPrev)
+        out.push(FocusAct.FocusLeft)
+        out.push(FocusAct.FocusRight)
         for w in [10u32, 11u32, 12u32] {
             out.push(FocusAct.Activate(w))
             out.push(FocusAct.Remove(w))
@@ -617,6 +660,8 @@ impl verify.Named<FocusAct> for FocusModel {
         match a {
             FocusAct.FocusNext => "focus_next",
             FocusAct.FocusPrev => "focus_prev",
+            FocusAct.FocusLeft => "focus_left",
+            FocusAct.FocusRight => "focus_right",
             FocusAct.Activate(w) => "activate(${w})",
             FocusAct.View(mask) => "view(${mask})",
             FocusAct.Remove(w) => "remove(${w})",
@@ -631,17 +676,21 @@ test "focus model: exhaustive safety over every reachable state" {
     assert space.is_exhausted()
     assert space.states_len() >= 100u64
 
-    // Non-vacuity: the walk reaches visible, selected, sticky, multi-tag view
-    // and shrunk-stack states, so the invariants above are not vacuous.
+    // Non-vacuity: the walk reaches visible, selected, sticky, multi-tag view,
+    // shrunk-stack and empty-workspace states, so the invariants above are not
+    // vacuous.
     let saw_visible = false
     let saw_selected = false
     let saw_sticky = false
     let saw_multi_view = false
     let saw_shrunk = false
+    let saw_empty_workspace = false
 
     // "focus_stack always terminates with a selected element when any window
-    // is visible" is a property of one transition, so check it exhaustively on
-    // every state the walk proved reachable (both directions).
+    // is visible" and "horizontal Overflow focus always leaves an empty or
+    // boundary workspace when another tag exists" are properties of one
+    // transition, so check them exhaustively on every state the walk proved
+    // reachable, in both tiled and maximized presentation.
     let i: u64 = 0
     while i < space.states_len() {
         let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
@@ -650,6 +699,9 @@ test "focus model: exhaustive safety over every reachable state" {
         if s.sticky != 0u32 { saw_sticky = true }
         if tag_number_of_single(s.view) == 0u32 { saw_multi_view = true }
         if s.stack[2] == 0u32 { saw_shrunk = true }
+        if !fm_any_visible(s) && tag_number_of_single(s.view) != 0u32 {
+            saw_empty_workspace = true
+        }
         if fm_any_visible(s) {
             for dir in [StackDirection.Next, StackDirection.Previous] {
                 let m = fm_model(s)
@@ -660,6 +712,25 @@ test "focus model: exhaustive safety over every reachable state" {
                 }
             }
         }
+        let tag_num = tag_number_of_single(s.view)
+        for maximized in [false, true] {
+            for dir in [Direction.Left, Direction.Right] {
+                let adjacent = if dir == .Left {
+                    tag_num > 1u32
+                } else if dir == .Right {
+                    tag_num >= 1u32 && tag_num < 2u32
+                } else {
+                    false
+                }
+                let m = fm_model(s)
+                fm_set_presentation(mut m, maximized)
+                fm_focus_horizontal(mut m, dir)
+                let after = fm_project(m)
+                if adjacent && after == s {
+                    std.test.fail_msg("horizontal focus overflow stuck on a single-tag workspace")
+                }
+            }
+        }
         i += 1
     }
     assert saw_visible
@@ -667,6 +738,7 @@ test "focus model: exhaustive safety over every reachable state" {
     assert saw_sticky
     assert saw_multi_view
     assert saw_shrunk
+    assert saw_empty_workspace
 }
 
 // ---------------------------------------------------------------------------
