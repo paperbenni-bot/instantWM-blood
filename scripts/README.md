@@ -14,6 +14,7 @@ scripts/package_layout_test.py              # self-tests for the package layout 
 scripts/check_backend_conformance.py        # machine-checked Backend service matrix
 scripts/check_wayland_protocols.py          # protocol descriptors + Blood global versions
 scripts/check_x11_offsets.py                # WmHost raw offsets vs x11_host.h asserts
+scripts/check_docs_paths.py                 # live doc links and moved-doc-path drift
 scripts/check_test_isolation.sh             # sandbox probe for the test runner
 scripts/check_wayland_disconnect.py         # nested peer-disconnect regression probe
 scripts/generate_host_fields.py [--check]   # generated Wayland host accessors/offsets and host mirrors

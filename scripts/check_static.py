@@ -22,6 +22,7 @@ COMMANDS = [
     ["python3", "scripts/generate_keysym_lookup.py", "--check"],
     ["python3", "scripts/check_wayland_protocols.py"],
     ["python3", "scripts/check_x11_offsets.py"],
+    ["python3", "scripts/check_docs_paths.py"],
 ]
 
 

@@ -110,7 +110,7 @@
  *   backend/wayland/output_host.blood     wlr-output-management/power and output registry
  *   backend/wayland/workspace_host.blood  ext-workspace host
  *   backend/wayland/gamma_host.blood      wlr-gamma-control host
- *   wayland_tests.c               selftest and per-feature protocol tests (in-process clients)
+ *   testclients/wayland_tests.c   selftest and per-feature protocol tests (in-process clients)
  *   protocols/wayland_protocols.c           embedded generated protocol bindings (private code + server headers)
  */
 
@@ -2676,7 +2676,7 @@ int32_t wmwl_set_tiled(uint64_t handle, uint32_t win, int32_t on);
 int32_t wmwl_set_border(uint64_t handle, uint32_t win, int32_t width, uint32_t argb);
 int32_t wmwl_read_props(uint64_t handle, uint32_t win, WmwlProps *out);
 
-/* --- wayland_tests.c: selftest and per-feature protocol tests (in-process clients) --- */
+/* --- testclients/wayland_tests.c: selftest and per-feature protocol tests --- */
 int32_t wmwl_test_capture(uint64_t handle, uint8_t *out, size_t len);
 int32_t wmwl_test_bar_lifecycle(uint64_t handle);
 int32_t wmwl_test_border_layout(uint64_t handle);

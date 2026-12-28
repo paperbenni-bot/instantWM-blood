@@ -52,7 +52,8 @@ a stand-in compiler. Run `python3 scripts/test_boundaries_test.py` to check
 the source guard against valid and invalid test fixtures. `just check`
 runs `python3 scripts/check_static.py` (boundary inventory, package layout,
 backend conformance, generated ABI/event/keysym/mirror checks, Wayland
-protocol-wire checks and X11 offset checks) before compiling both packages.
+protocol-wire checks, X11 offset checks and live-doc path/link checks) before
+compiling both packages.
 Native C clients live in the workspace `testclients/` test-only package; test
 hooks live in `instantwm/**/*_test_hooks.blood` and are excluded from
 production builds by the `test_hooks` batch.

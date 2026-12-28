@@ -49,42 +49,6 @@ pub fn gesture_deliver_host(
 //   client proxies destroyed in gestures_host_disconnect.
 // - implementation/listener tables are C allocations owned by GestureState.
 
-// wl_argument is an 8-byte union on the 64-bit libwayland ABI. Structs made
-// only of WlArgumentWord fields are contiguous arrays of wl_argument words;
-// passing a flat @repr(C) struct by value to an extern service crosses as a
-// pointer to that struct, matching wl_resource_post_event_array's
-// union wl_argument * argument. Never use these as variable-length arrays.
-@repr(C) @derive(std.Copy)
-pub struct GestureBeginArgs {
-    pub serial: WlArgumentWord,
-    pub time: WlArgumentWord,
-    pub surface: WlArgumentWord,
-    pub fingers: WlArgumentWord,
-}
-
-@repr(C) @derive(std.Copy)
-pub struct GestureSwipeUpdateArgs {
-    pub time: WlArgumentWord,
-    pub dx: WlArgumentWord,
-    pub dy: WlArgumentWord,
-}
-
-@repr(C) @derive(std.Copy)
-pub struct GesturePinchUpdateArgs {
-    pub time: WlArgumentWord,
-    pub dx: WlArgumentWord,
-    pub dy: WlArgumentWord,
-    pub scale: WlArgumentWord,
-    pub rotation: WlArgumentWord,
-}
-
-@repr(C) @derive(std.Copy)
-pub struct GestureEndArgs {
-    pub serial: WlArgumentWord,
-    pub time: WlArgumentWord,
-    pub cancelled: WlArgumentWord,
-}
-
 // Prefix mirror of the C WmwlPtr struct in wayland_host.h:
 //   wl_resource *resource;  // offset 0
 //   WmwlHost *host;         // offset 8
@@ -169,39 +133,6 @@ pub struct GestureHoldListener {
     pub end: std.ffi.CFn<fn(u64, u64, u32, u32, i32)>,
 }
 
-// One flat @repr(C) word block reused for wl_registry.bind (4 args),
-// get_*_gesture (2 args: new_id + pointer), and zero-argument release/destroy
-// requests. The marshal_array_flags helper writes the new proxy into the
-// signature's new_id slot, so the argument block must stay mutable.
-@repr(C) @derive(std.Copy)
-pub struct WlProxyArgs4 {
-    pub w0: WlArgumentWord,
-    pub w1: WlArgumentWord,
-    pub w2: WlArgumentWord,
-    pub w3: WlArgumentWord,
-}
-
-extern service WlClientDirect {
-    fn proxy_marshal_array_flags(
-        proxy: u64, opcode: u32, interface: u64, version: u32, flags: u32,
-        mut args: WlProxyArgs4,
-    ) -> u64 = "wl_proxy_marshal_array_flags"
-    fn proxy_add_listener(proxy: u64, listener: u64, data: u64) -> i32 = "wl_proxy_add_listener"
-    fn proxy_get_version(proxy: u64) -> u32 = "wl_proxy_get_version"
-    fn proxy_destroy(proxy: u64) = "wl_proxy_destroy"
-}
-
-extern service GestureEvents {
-    fn post_begin(resource: WireResource, opcode: u32,
-                  args: GestureBeginArgs) = "wl_resource_post_event_array"
-    fn post_swipe_update(resource: WireResource, opcode: u32,
-                         args: GestureSwipeUpdateArgs) = "wl_resource_post_event_array"
-    fn post_pinch_update(resource: WireResource, opcode: u32,
-                         args: GesturePinchUpdateArgs) = "wl_resource_post_event_array"
-    fn post_end(resource: WireResource, opcode: u32,
-                args: GestureEndArgs) = "wl_resource_post_event_array"
-}
-
 extern service GestureSymbols {
     @c_symbol("zwp_pointer_gestures_v1_interface")
     fn manager_interface() -> std.ffi.Ptr<u8>
@@ -259,12 +190,12 @@ fn gesture_word(value: u64) -> WlArgumentWord {
     WlArgumentWord { word: value }
 }
 
-fn gesture_args_zero() -> WlProxyArgs4 {
-    WlProxyArgs4 {
-        w0: WlArgumentWord { word: 0u64 },
-        w1: WlArgumentWord { word: 0u64 },
-        w2: WlArgumentWord { word: 0u64 },
-        w3: WlArgumentWord { word: 0u64 },
+fn gesture_args_zero() -> WlArgumentQuad {
+    WlArgumentQuad {
+        first: WlArgumentWord { word: 0u64 },
+        second: WlArgumentWord { word: 0u64 },
+        third: WlArgumentWord { word: 0u64 },
+        fourth: WlArgumentWord { word: 0u64 },
     }
 }
 
@@ -472,24 +403,19 @@ pub fn gesture_bind(client: WireClient, data: u64, version: u32, id: u32) {
 
 fn gesture_send_swipe_begin(
     display: u64, obj: GestureObj, time: u32, fingers: u32,
-) needs { WlServerDirect, GestureEvents, std.Unsafe } {
+) needs { WlServerDirect, std.Unsafe } {
     if !gesture_obj_deliver(obj, GESTURE_KIND_SWIPE) { return }
     let focused = gesture_focused_resource(obj)
     let serial = WlServerDirect.display_next_serial(display)
-    let args = GestureBeginArgs {
-        serial: gesture_word(serial.to_u64()),
-        time: gesture_word(time.to_u64()),
-        surface: gesture_word(focused),
-        fingers: gesture_word(fingers.to_u64()),
-    }
-    GestureEvents.post_begin(
-        wire_resource_of(obj.resource), GESTURE_EVENT_BEGIN, args,
+    wl_event_quad_words(
+        wire_resource_of(obj.resource), GESTURE_EVENT_BEGIN,
+        serial.to_u64(), time.to_u64(), focused, fingers.to_u64(),
     )
 }
 
 fn gesture_swipe_begin_impl(
     h: u64, time: u32, fingers: u32,
-) needs { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+) needs { WlServerDirect, BloodGlobals, std.Unsafe } {
     if h == 0u64 { return }
     let state_raw = gesture_slot_ptr()
     if state_raw == 0u64 { return }
@@ -506,14 +432,14 @@ fn gesture_swipe_begin_impl(
 
 @c_fn("host_gesture_swipe_begin")
 pub fn host_gesture_swipe_begin(h: u64, time: u32, fingers: u32) {
-    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
         gesture_swipe_begin_impl(h, time, fingers)
     }
 }
 
 fn gesture_swipe_update_impl(
     h: u64, time: u32, dx: i32, dy: i32,
-) needs { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+) needs { WlServerDirect, BloodGlobals, std.Unsafe } {
     if h == 0u64 { return }
     let state_raw = gesture_slot_ptr()
     if state_raw == 0u64 { return }
@@ -522,13 +448,9 @@ fn gesture_swipe_update_impl(
     while obj_raw != 0u64 {
         let obj = gesture_obj_load(obj_raw)
         if gesture_obj_deliver(obj, GESTURE_KIND_SWIPE) {
-            let args = GestureSwipeUpdateArgs {
-                time: gesture_word(time.to_u64()),
-                dx: gesture_word(dx.to_u64()),
-                dy: gesture_word(dy.to_u64()),
-            }
-            GestureEvents.post_swipe_update(
-                wire_resource_of(obj.resource), GESTURE_EVENT_UPDATE, args,
+            wl_event_triple_words(
+                wire_resource_of(obj.resource), GESTURE_EVENT_UPDATE,
+                time.to_u64(), dx.to_u64(), dy.to_u64(),
             )
         }
         obj_raw = obj.next
@@ -537,14 +459,14 @@ fn gesture_swipe_update_impl(
 
 @c_fn("host_gesture_swipe_update")
 pub fn host_gesture_swipe_update(h: u64, time: u32, dx: i32, dy: i32) {
-    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
         gesture_swipe_update_impl(h, time, dx, dy)
     }
 }
 
 fn gesture_swipe_end_impl(
     h: u64, time: u32, cancelled: i32,
-) needs { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+) needs { WlServerDirect, BloodGlobals, std.Unsafe } {
     if h == 0u64 { return }
     let state_raw = gesture_slot_ptr()
     if state_raw == 0u64 { return }
@@ -555,13 +477,9 @@ fn gesture_swipe_end_impl(
         let obj = gesture_obj_load(obj_raw)
         if gesture_obj_deliver(obj, GESTURE_KIND_SWIPE) {
             let serial = WlServerDirect.display_next_serial(state.display)
-            let args = GestureEndArgs {
-                serial: gesture_word(serial.to_u64()),
-                time: gesture_word(time.to_u64()),
-                cancelled: gesture_word(cancelled_word),
-            }
-            GestureEvents.post_end(
-                wire_resource_of(obj.resource), GESTURE_EVENT_END, args,
+            wl_event_triple_words(
+                wire_resource_of(obj.resource), GESTURE_EVENT_END,
+                serial.to_u64(), time.to_u64(), cancelled_word,
             )
         }
         obj_raw = obj.next
@@ -570,14 +488,14 @@ fn gesture_swipe_end_impl(
 
 @c_fn("host_gesture_swipe_end")
 pub fn host_gesture_swipe_end(h: u64, time: u32, cancelled: i32) {
-    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
         gesture_swipe_end_impl(h, time, cancelled)
     }
 }
 
 fn gesture_pinch_begin_impl(
     h: u64, time: u32, fingers: u32,
-) needs { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+) needs { WlServerDirect, BloodGlobals, std.Unsafe } {
     if h == 0u64 { return }
     let state_raw = gesture_slot_ptr()
     if state_raw == 0u64 { return }
@@ -588,14 +506,9 @@ fn gesture_pinch_begin_impl(
         if gesture_obj_deliver(obj, GESTURE_KIND_PINCH) {
             let focused = gesture_focused_resource(obj)
             let serial = WlServerDirect.display_next_serial(state.display)
-            let args = GestureBeginArgs {
-                serial: gesture_word(serial.to_u64()),
-                time: gesture_word(time.to_u64()),
-                surface: gesture_word(focused),
-                fingers: gesture_word(fingers.to_u64()),
-            }
-            GestureEvents.post_begin(
-                wire_resource_of(obj.resource), GESTURE_EVENT_BEGIN, args,
+            wl_event_quad_words(
+                wire_resource_of(obj.resource), GESTURE_EVENT_BEGIN,
+                serial.to_u64(), time.to_u64(), focused, fingers.to_u64(),
             )
         }
         obj_raw = obj.next
@@ -604,14 +517,14 @@ fn gesture_pinch_begin_impl(
 
 @c_fn("host_gesture_pinch_begin")
 pub fn host_gesture_pinch_begin(h: u64, time: u32, fingers: u32) {
-    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
         gesture_pinch_begin_impl(h, time, fingers)
     }
 }
 
 fn gesture_pinch_update_impl(
     h: u64, time: u32, dx: i32, dy: i32, scale: i32, rotation: i32,
-) needs { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+) needs { WlServerDirect, BloodGlobals, std.Unsafe } {
     if h == 0u64 { return }
     let state_raw = gesture_slot_ptr()
     if state_raw == 0u64 { return }
@@ -620,15 +533,10 @@ fn gesture_pinch_update_impl(
     while obj_raw != 0u64 {
         let obj = gesture_obj_load(obj_raw)
         if gesture_obj_deliver(obj, GESTURE_KIND_PINCH) {
-            let args = GesturePinchUpdateArgs {
-                time: gesture_word(time.to_u64()),
-                dx: gesture_word(dx.to_u64()),
-                dy: gesture_word(dy.to_u64()),
-                scale: gesture_word(scale.to_u64()),
-                rotation: gesture_word(rotation.to_u64()),
-            }
-            GestureEvents.post_pinch_update(
-                wire_resource_of(obj.resource), GESTURE_EVENT_UPDATE, args,
+            wl_event_words5(
+                wire_resource_of(obj.resource), GESTURE_EVENT_UPDATE,
+                time.to_u64(), dx.to_u64(), dy.to_u64(),
+                scale.to_u64(), rotation.to_u64(),
             )
         }
         obj_raw = obj.next
@@ -639,14 +547,14 @@ fn gesture_pinch_update_impl(
 pub fn host_gesture_pinch_update(
     h: u64, time: u32, dx: i32, dy: i32, scale: i32, rotation: i32,
 ) {
-    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
         gesture_pinch_update_impl(h, time, dx, dy, scale, rotation)
     }
 }
 
 fn gesture_pinch_end_impl(
     h: u64, time: u32, cancelled: i32,
-) needs { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+) needs { WlServerDirect, BloodGlobals, std.Unsafe } {
     if h == 0u64 { return }
     let state_raw = gesture_slot_ptr()
     if state_raw == 0u64 { return }
@@ -657,13 +565,9 @@ fn gesture_pinch_end_impl(
         let obj = gesture_obj_load(obj_raw)
         if gesture_obj_deliver(obj, GESTURE_KIND_PINCH) {
             let serial = WlServerDirect.display_next_serial(state.display)
-            let args = GestureEndArgs {
-                serial: gesture_word(serial.to_u64()),
-                time: gesture_word(time.to_u64()),
-                cancelled: gesture_word(cancelled_word),
-            }
-            GestureEvents.post_end(
-                wire_resource_of(obj.resource), GESTURE_EVENT_END, args,
+            wl_event_triple_words(
+                wire_resource_of(obj.resource), GESTURE_EVENT_END,
+                serial.to_u64(), time.to_u64(), cancelled_word,
             )
         }
         obj_raw = obj.next
@@ -672,14 +576,14 @@ fn gesture_pinch_end_impl(
 
 @c_fn("host_gesture_pinch_end")
 pub fn host_gesture_pinch_end(h: u64, time: u32, cancelled: i32) {
-    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
         gesture_pinch_end_impl(h, time, cancelled)
     }
 }
 
 fn gesture_hold_begin_impl(
     h: u64, time: u32, fingers: u32,
-) needs { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+) needs { WlServerDirect, BloodGlobals, std.Unsafe } {
     if h == 0u64 { return }
     let state_raw = gesture_slot_ptr()
     if state_raw == 0u64 { return }
@@ -690,14 +594,9 @@ fn gesture_hold_begin_impl(
         if gesture_obj_deliver(obj, GESTURE_KIND_HOLD) {
             let focused = gesture_focused_resource(obj)
             let serial = WlServerDirect.display_next_serial(state.display)
-            let args = GestureBeginArgs {
-                serial: gesture_word(serial.to_u64()),
-                time: gesture_word(time.to_u64()),
-                surface: gesture_word(focused),
-                fingers: gesture_word(fingers.to_u64()),
-            }
-            GestureEvents.post_begin(
-                wire_resource_of(obj.resource), GESTURE_HOLD_EVENT_BEGIN, args,
+            wl_event_quad_words(
+                wire_resource_of(obj.resource), GESTURE_HOLD_EVENT_BEGIN,
+                serial.to_u64(), time.to_u64(), focused, fingers.to_u64(),
             )
         }
         obj_raw = obj.next
@@ -706,14 +605,14 @@ fn gesture_hold_begin_impl(
 
 @c_fn("host_gesture_hold_begin")
 pub fn host_gesture_hold_begin(h: u64, time: u32, fingers: u32) {
-    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
         gesture_hold_begin_impl(h, time, fingers)
     }
 }
 
 fn gesture_hold_end_impl(
     h: u64, time: u32, cancelled: i32,
-) needs { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+) needs { WlServerDirect, BloodGlobals, std.Unsafe } {
     if h == 0u64 { return }
     let state_raw = gesture_slot_ptr()
     if state_raw == 0u64 { return }
@@ -724,13 +623,9 @@ fn gesture_hold_end_impl(
         let obj = gesture_obj_load(obj_raw)
         if gesture_obj_deliver(obj, GESTURE_KIND_HOLD) {
             let serial = WlServerDirect.display_next_serial(state.display)
-            let args = GestureEndArgs {
-                serial: gesture_word(serial.to_u64()),
-                time: gesture_word(time.to_u64()),
-                cancelled: gesture_word(cancelled_word),
-            }
-            GestureEvents.post_end(
-                wire_resource_of(obj.resource), GESTURE_HOLD_EVENT_END, args,
+            wl_event_triple_words(
+                wire_resource_of(obj.resource), GESTURE_HOLD_EVENT_END,
+                serial.to_u64(), time.to_u64(), cancelled_word,
             )
         }
         obj_raw = obj.next
@@ -739,7 +634,7 @@ fn gesture_hold_end_impl(
 
 @c_fn("host_gesture_hold_end")
 pub fn host_gesture_hold_end(h: u64, time: u32, cancelled: i32) {
-    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
         gesture_hold_end_impl(h, time, cancelled)
     }
 }
@@ -766,74 +661,74 @@ pub fn gestures_pointer_gone_host(p: u64) {
 // --- parent compositor binding ---------------------------------------------
 
 fn gesture_client_marshal_no_args(proxy: u64, opcode: u32, flags: u32)
-    needs { WlClientDirect } {
+    needs { WlProxyDirect } {
     let args = gesture_args_zero()
-    let version = WlClientDirect.proxy_get_version(proxy)
-    let _ = WlClientDirect.proxy_marshal_array_flags(
+    let version = WlProxyDirect.proxy_get_version(proxy)
+    let _ = WlProxyDirect.proxy_marshal_array_flags(
         proxy, opcode, 0u64, version, flags, mut args,
     )
 }
 
 fn gesture_host_attach_impl(h: u64, host_pointer: u64)
-    needs { WlClientDirect, GestureSymbols, BloodGlobals, std.Unsafe } {
+    needs { WlProxyDirect, GestureSymbols, BloodGlobals, std.Unsafe } {
     if h == 0u64 || host_pointer == 0u64 { return }
     let state_raw = gesture_slot_ptr()
     if state_raw == 0u64 { return }
     let state = gesture_state_at(state_raw)
     if state.parent_mgr == 0u64 { return }
     if state.parent_swipe == 0u64 {
-        let args = WlProxyArgs4 {
-            w0: gesture_word(0u64),
-            w1: gesture_word(host_pointer),
-            w2: gesture_word(0u64),
-            w3: gesture_word(0u64),
+        let args = WlArgumentQuad {
+            first: gesture_word(0u64),
+            second: gesture_word(host_pointer),
+            third: gesture_word(0u64),
+            fourth: gesture_word(0u64),
         }
-        let version = WlClientDirect.proxy_get_version(state.parent_mgr)
-        let proxy = WlClientDirect.proxy_marshal_array_flags(
+        let version = WlProxyDirect.proxy_get_version(state.parent_mgr)
+        let proxy = WlProxyDirect.proxy_marshal_array_flags(
             state.parent_mgr, GESTURE_GET_SWIPE,
             GestureSymbols.swipe_interface().raw(), version, 0u32, mut args,
         )
         if proxy != 0u64 {
             state.parent_swipe = proxy
-            let _ = WlClientDirect.proxy_add_listener(
+            let _ = WlProxyDirect.proxy_add_listener(
                 proxy, state.swipe_listener, h,
             )
         }
     }
     if state.parent_pinch == 0u64 {
-        let args = WlProxyArgs4 {
-            w0: gesture_word(0u64),
-            w1: gesture_word(host_pointer),
-            w2: gesture_word(0u64),
-            w3: gesture_word(0u64),
+        let args = WlArgumentQuad {
+            first: gesture_word(0u64),
+            second: gesture_word(host_pointer),
+            third: gesture_word(0u64),
+            fourth: gesture_word(0u64),
         }
-        let version = WlClientDirect.proxy_get_version(state.parent_mgr)
-        let proxy = WlClientDirect.proxy_marshal_array_flags(
+        let version = WlProxyDirect.proxy_get_version(state.parent_mgr)
+        let proxy = WlProxyDirect.proxy_marshal_array_flags(
             state.parent_mgr, GESTURE_GET_PINCH,
             GestureSymbols.pinch_interface().raw(), version, 0u32, mut args,
         )
         if proxy != 0u64 {
             state.parent_pinch = proxy
-            let _ = WlClientDirect.proxy_add_listener(
+            let _ = WlProxyDirect.proxy_add_listener(
                 proxy, state.pinch_listener, h,
             )
         }
     }
     if state.parent_version >= 3u32 && state.parent_hold == 0u64 {
-        let args = WlProxyArgs4 {
-            w0: gesture_word(0u64),
-            w1: gesture_word(host_pointer),
-            w2: gesture_word(0u64),
-            w3: gesture_word(0u64),
+        let args = WlArgumentQuad {
+            first: gesture_word(0u64),
+            second: gesture_word(host_pointer),
+            third: gesture_word(0u64),
+            fourth: gesture_word(0u64),
         }
-        let version = WlClientDirect.proxy_get_version(state.parent_mgr)
-        let proxy = WlClientDirect.proxy_marshal_array_flags(
+        let version = WlProxyDirect.proxy_get_version(state.parent_mgr)
+        let proxy = WlProxyDirect.proxy_marshal_array_flags(
             state.parent_mgr, GESTURE_GET_HOLD,
             GestureSymbols.hold_interface().raw(), version, 0u32, mut args,
         )
         if proxy != 0u64 {
             state.parent_hold = proxy
-            let _ = WlClientDirect.proxy_add_listener(
+            let _ = WlProxyDirect.proxy_add_listener(
                 proxy, state.hold_listener, h,
             )
         }
@@ -843,7 +738,7 @@ fn gesture_host_attach_impl(h: u64, host_pointer: u64)
 
 @c_fn("gestures_host_attach")
 pub fn gestures_host_attach_host(h: u64, host_pointer: u64) {
-    provide { WlClientDirect, GestureSymbols, BloodGlobals, std.Unsafe } {
+    provide { WlProxyDirect, GestureSymbols, BloodGlobals, std.Unsafe } {
         gesture_host_attach_impl(h, host_pointer)
     }
 }
@@ -852,7 +747,7 @@ pub fn gestures_host_attach_host(h: u64, host_pointer: u64) {
 pub fn gestures_host_global_host(
     h: u64, reg: u64, name: u32, version: u32, host_pointer: u64,
 ) {
-    provide { WlClientDirect, GestureSymbols, BloodGlobals, std.Unsafe } {
+    provide { WlProxyDirect, GestureSymbols, BloodGlobals, std.Unsafe } {
         if h == 0u64 || reg == 0u64 { return }
         let state_raw = gesture_slot_ptr()
         if state_raw == 0u64 { return }
@@ -861,13 +756,13 @@ pub fn gestures_host_global_host(
         let ver = if version > 3u32 { 3u32 } else { version }
         if ver < 1u32 { ver = 1u32 }
         state.parent_version = ver
-        let args = WlProxyArgs4 {
-            w0: gesture_word(name.to_u64()),
-            w1: gesture_word(std.ffi.CStr.as_ptr(c"zwp_pointer_gestures_v1")),
-            w2: gesture_word(ver.to_u64()),
-            w3: gesture_word(0u64),
+        let args = WlArgumentQuad {
+            first: gesture_word(name.to_u64()),
+            second: gesture_word(std.ffi.CStr.as_ptr(c"zwp_pointer_gestures_v1")),
+            third: gesture_word(ver.to_u64()),
+            fourth: gesture_word(0u64),
         }
-        let bound = WlClientDirect.proxy_marshal_array_flags(
+        let bound = WlProxyDirect.proxy_marshal_array_flags(
             reg, GESTURE_REGISTRY_BIND,
             GestureSymbols.manager_interface().raw(), ver, 0u32, mut args,
         )
@@ -879,7 +774,7 @@ pub fn gestures_host_global_host(
 
 @c_fn("gestures_host_disconnect")
 pub fn gestures_host_disconnect_host(_h: u64) {
-    provide { WlClientDirect, BloodGlobals, std.Unsafe } {
+    provide { WlProxyDirect, BloodGlobals, std.Unsafe } {
         let state_raw = gesture_slot_ptr()
         if state_raw == 0u64 { return }
         let state = gesture_state_at(state_raw)
@@ -911,7 +806,7 @@ pub fn gestures_host_disconnect_host(_h: u64) {
                     GESTURE_MARSHAL_DESTROY,
                 )
             } else {
-                WlClientDirect.proxy_destroy(state.parent_mgr)
+                WlProxyDirect.proxy_destroy(state.parent_mgr)
             }
             state.parent_mgr = 0u64
         }
@@ -931,7 +826,7 @@ fn gesture_parent_host(data: u64) -> u64 needs { BloodGlobals, std.Unsafe } {
 pub fn gesture_parent_swipe_begin_host(
     data: u64, _proxy: u64, _serial: u32, time: u32, _surface: u64, fingers: u32,
 ) {
-    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
         let host = gesture_parent_host(data)
         gesture_swipe_begin_impl(host, time, fingers)
     }
@@ -941,7 +836,7 @@ pub fn gesture_parent_swipe_begin_host(
 pub fn gesture_parent_swipe_update_host(
     data: u64, _proxy: u64, time: u32, dx: i32, dy: i32,
 ) {
-    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
         let host = gesture_parent_host(data)
         gesture_swipe_update_impl(host, time, dx, dy)
     }
@@ -951,7 +846,7 @@ pub fn gesture_parent_swipe_update_host(
 pub fn gesture_parent_swipe_end_host(
     data: u64, _proxy: u64, _serial: u32, time: u32, cancelled: i32,
 ) {
-    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
         let host = gesture_parent_host(data)
         gesture_swipe_end_impl(host, time, cancelled)
     }
@@ -961,7 +856,7 @@ pub fn gesture_parent_swipe_end_host(
 pub fn gesture_parent_pinch_begin_host(
     data: u64, _proxy: u64, _serial: u32, time: u32, _surface: u64, fingers: u32,
 ) {
-    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
         let host = gesture_parent_host(data)
         gesture_pinch_begin_impl(host, time, fingers)
     }
@@ -971,7 +866,7 @@ pub fn gesture_parent_pinch_begin_host(
 pub fn gesture_parent_pinch_update_host(
     data: u64, _proxy: u64, time: u32, dx: i32, dy: i32, scale: i32, rotation: i32,
 ) {
-    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
         let host = gesture_parent_host(data)
         gesture_pinch_update_impl(host, time, dx, dy, scale, rotation)
     }
@@ -981,7 +876,7 @@ pub fn gesture_parent_pinch_update_host(
 pub fn gesture_parent_pinch_end_host(
     data: u64, _proxy: u64, _serial: u32, time: u32, cancelled: i32,
 ) {
-    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
         let host = gesture_parent_host(data)
         gesture_pinch_end_impl(host, time, cancelled)
     }
@@ -991,7 +886,7 @@ pub fn gesture_parent_pinch_end_host(
 pub fn gesture_parent_hold_begin_host(
     data: u64, _proxy: u64, _serial: u32, time: u32, _surface: u64, fingers: u32,
 ) {
-    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
         let host = gesture_parent_host(data)
         gesture_hold_begin_impl(host, time, fingers)
     }
@@ -1001,7 +896,7 @@ pub fn gesture_parent_hold_begin_host(
 pub fn gesture_parent_hold_end_host(
     data: u64, _proxy: u64, _serial: u32, time: u32, cancelled: i32,
 ) {
-    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
         let host = gesture_parent_host(data)
         gesture_hold_end_impl(host, time, cancelled)
     }
