@@ -420,6 +420,331 @@ int32_t wmwl_misc_test_output_policy(uint64_t handle) {
 }
 
 /* ------------------------------------------------------------------------- */
+/* Multi-mode output-management enumeration (new object ID ordering)          */
+/* ------------------------------------------------------------------------- */
+
+#define OM_ENUM_MAX_MODES 8
+#define OM_ENUM_MAX_IDS 16
+
+typedef struct OmEnumMode {
+    struct zwlr_output_mode_v1 *proxy;
+    int size_seen;
+    int refresh_seen;
+    int preferred_seen;
+    int32_t w;
+    int32_t h;
+    int32_t refresh;
+} OmEnumMode;
+
+typedef struct OmEnumState {
+    int done;
+    int done_count;
+    uint32_t serial;
+    int heads;
+    struct zwlr_output_head_v1 *head;
+    int name_seen;
+    char name[64];
+    int enabled_seen;
+    int32_t enabled;
+    int current_seen;
+    int current_index;
+    int current_ready;
+    OmEnumMode modes[OM_ENUM_MAX_MODES];
+    int mode_count;
+    uint32_t ids[OM_ENUM_MAX_IDS];
+    int id_count;
+    int ids_increasing;
+} OmEnumState;
+
+static void om_enum_note_id(OmEnumState *e, struct wl_proxy *proxy) {
+    uint32_t id = wl_proxy_get_id(proxy);
+    if (e->id_count > 0 && id <= e->ids[e->id_count - 1]) e->ids_increasing = 0;
+    if (e->id_count < OM_ENUM_MAX_IDS) {
+        e->ids[e->id_count++] = id;
+    } else {
+        e->ids_increasing = 0;
+    }
+}
+
+static void om_enum_mode_size(void *data, struct zwlr_output_mode_v1 *m,
+                              int32_t w, int32_t h) {
+    (void)m;
+    OmEnumMode *mode = data;
+    mode->size_seen = 1;
+    mode->w = w;
+    mode->h = h;
+}
+static void om_enum_mode_refresh(void *data, struct zwlr_output_mode_v1 *m,
+                                 int32_t refresh) {
+    (void)m;
+    OmEnumMode *mode = data;
+    mode->refresh_seen = 1;
+    mode->refresh = refresh;
+}
+static void om_enum_mode_preferred(void *data, struct zwlr_output_mode_v1 *m) {
+    (void)m;
+    ((OmEnumMode *)data)->preferred_seen = 1;
+}
+static void om_enum_mode_finished(void *data, struct zwlr_output_mode_v1 *m) {
+    (void)data; (void)m;
+}
+static const struct zwlr_output_mode_v1_listener om_enum_mode_listener = {
+    .size = om_enum_mode_size, .refresh = om_enum_mode_refresh,
+    .preferred = om_enum_mode_preferred, .finished = om_enum_mode_finished,
+};
+
+static void om_enum_head_name(void *data, struct zwlr_output_head_v1 *h,
+                              const char *name) {
+    (void)h;
+    OmEnumState *e = data;
+    e->name_seen = 1;
+    snprintf(e->name, sizeof e->name, "%s", name != NULL ? name : "");
+}
+static void om_enum_head_description(void *data, struct zwlr_output_head_v1 *h,
+                                     const char *d) {
+    (void)data; (void)h; (void)d;
+}
+static void om_enum_head_phys(void *data, struct zwlr_output_head_v1 *h,
+                              int32_t w, int32_t ht) {
+    (void)data; (void)h; (void)w; (void)ht;
+}
+static void om_enum_head_mode(void *data, struct zwlr_output_head_v1 *h,
+                              struct zwlr_output_mode_v1 *m) {
+    (void)h;
+    OmEnumState *e = data;
+    om_enum_note_id(e, (struct wl_proxy *)m);
+    if (e->mode_count >= OM_ENUM_MAX_MODES) {
+        e->ids_increasing = 0;
+        return;
+    }
+    OmEnumMode *mode = &e->modes[e->mode_count++];
+    memset(mode, 0, sizeof *mode);
+    mode->proxy = m;
+    zwlr_output_mode_v1_add_listener(m, &om_enum_mode_listener, mode);
+}
+static void om_enum_head_enabled(void *data, struct zwlr_output_head_v1 *h,
+                                 int32_t enabled) {
+    (void)h;
+    OmEnumState *e = data;
+    e->enabled_seen = 1;
+    e->enabled = enabled;
+}
+static void om_enum_head_current_mode(void *data, struct zwlr_output_head_v1 *h,
+                                      struct zwlr_output_mode_v1 *m) {
+    (void)h;
+    OmEnumState *e = data;
+    e->current_seen = 1;
+    e->current_index = -1;
+    e->current_ready = 0;
+    for (int i = 0; i < e->mode_count; i++) {
+        if (e->modes[i].proxy == m) {
+            e->current_index = i;
+            e->current_ready = e->modes[i].size_seen && e->modes[i].refresh_seen;
+            break;
+        }
+    }
+}
+static void om_enum_head_position(void *data, struct zwlr_output_head_v1 *h,
+                                  int32_t x, int32_t y) {
+    (void)data; (void)h; (void)x; (void)y;
+}
+static void om_enum_head_transform(void *data, struct zwlr_output_head_v1 *h,
+                                   int32_t tr) {
+    (void)data; (void)h; (void)tr;
+}
+static void om_enum_head_scale(void *data, struct zwlr_output_head_v1 *h,
+                               wl_fixed_t sc) {
+    (void)data; (void)h; (void)sc;
+}
+static void om_enum_head_finished(void *data, struct zwlr_output_head_v1 *h) {
+    (void)data; (void)h;
+}
+static void om_enum_head_make(void *data, struct zwlr_output_head_v1 *h,
+                              const char *m) {
+    (void)data; (void)h; (void)m;
+}
+static void om_enum_head_model(void *data, struct zwlr_output_head_v1 *h,
+                               const char *m) {
+    (void)data; (void)h; (void)m;
+}
+static void om_enum_head_serial(void *data, struct zwlr_output_head_v1 *h,
+                                const char *s) {
+    (void)data; (void)h; (void)s;
+}
+static const struct zwlr_output_head_v1_listener om_enum_head_listener = {
+    .name = om_enum_head_name, .description = om_enum_head_description,
+    .physical_size = om_enum_head_phys, .mode = om_enum_head_mode,
+    .enabled = om_enum_head_enabled, .current_mode = om_enum_head_current_mode,
+    .position = om_enum_head_position, .transform = om_enum_head_transform,
+    .scale = om_enum_head_scale, .finished = om_enum_head_finished,
+    .make = om_enum_head_make, .model = om_enum_head_model,
+    .serial_number = om_enum_head_serial,
+};
+
+static void om_enum_manager_head(void *data, struct zwlr_output_manager_v1 *m,
+                                 struct zwlr_output_head_v1 *head) {
+    (void)m;
+    OmEnumState *e = data;
+    e->heads++;
+    if (e->head == NULL) e->head = head;
+    om_enum_note_id(e, (struct wl_proxy *)head);
+    zwlr_output_head_v1_add_listener(head, &om_enum_head_listener, e);
+}
+static void om_enum_manager_done(void *data, struct zwlr_output_manager_v1 *m,
+                                 uint32_t serial) {
+    (void)m;
+    OmEnumState *e = data;
+    e->done = 1;
+    e->done_count++;
+    e->serial = serial;
+}
+static void om_enum_manager_finished(void *data, struct zwlr_output_manager_v1 *m) {
+    (void)data; (void)m;
+}
+static const struct zwlr_output_manager_v1_listener om_enum_manager_listener = {
+    .head = om_enum_manager_head, .done = om_enum_manager_done,
+    .finished = om_enum_manager_finished,
+};
+
+typedef struct OmEnumCfg {
+    int succeeded;
+    int failed;
+} OmEnumCfg;
+
+static void om_enum_cfg_succeeded(void *data, struct zwlr_output_configuration_v1 *cfg) {
+    (void)cfg;
+    ((OmEnumCfg *)data)->succeeded++;
+}
+static void om_enum_cfg_failed(void *data, struct zwlr_output_configuration_v1 *cfg) {
+    (void)cfg;
+    ((OmEnumCfg *)data)->failed++;
+}
+static const struct zwlr_output_configuration_v1_listener om_enum_cfg_listener = {
+    .succeeded = om_enum_cfg_succeeded, .failed = om_enum_cfg_failed,
+};
+
+static void om_enum_init(OmEnumState *e) {
+    memset(e, 0, sizeof *e);
+    e->current_index = -1;
+    e->ids_increasing = 1;
+}
+
+static int om_enum_verify(const OmEnumState *e) {
+    static const struct {
+        int32_t w;
+        int32_t h;
+        int32_t refresh;
+        int preferred;
+    } want[3] = {
+        { 1920, 1080, 60000, 0 },
+        { 1280, 800, 75000, 1 },
+        { 640, 480, 60000, 0 },
+    };
+    if (!e->done || e->done_count != 1 || e->heads != 1 || e->head == NULL) return 0;
+    if (!e->ids_increasing || e->id_count != 1 + 3) return 0;
+    if (!e->name_seen || strcmp(e->name, "Virtual-1") != 0) return 0;
+    if (!e->enabled_seen || e->enabled != 1) return 0;
+    if (e->mode_count != 3) return 0;
+    for (int i = 0; i < 3; i++) {
+        const OmEnumMode *mode = &e->modes[i];
+        if (mode->proxy == NULL || !mode->size_seen || !mode->refresh_seen) return 0;
+        if (mode->w != want[i].w || mode->h != want[i].h ||
+            mode->refresh != want[i].refresh) return 0;
+        if (mode->preferred_seen != want[i].preferred) return 0;
+    }
+    if (!e->current_seen || e->current_index != 1 || !e->current_ready) return 0;
+    if (e->modes[1].w != 1280 || e->modes[1].h != 800 ||
+        e->modes[1].refresh != 75000) return 0;
+    return 1;
+}
+
+static int om_enum_open_and_bind(WmwlHost *h, uint64_t handle, MiscClient *c,
+                                 OmEnumState *e) {
+    memset(c, 0, sizeof *c);
+    om_enum_init(e);
+    if (!misc_open(h, handle, c)) return 0;
+    c->output_manager = misc_bind_global(
+        c, zwlr_output_manager_v1_interface.name,
+        &zwlr_output_manager_v1_interface, 4u);
+    if (c->output_manager == NULL) return 0;
+    zwlr_output_manager_v1_add_listener(c->output_manager, &om_enum_manager_listener, e);
+    misc_pump(c, 16);
+    return c->alive && wl_display_get_error(c->display) == 0 && om_enum_verify(e);
+}
+
+static int om_enum_config_test(MiscClient *c, const OmEnumState *e) {
+    if (c->output_manager == NULL || e->head == NULL || e->mode_count < 1) return 0;
+    OmEnumCfg res;
+    memset(&res, 0, sizeof res);
+    struct zwlr_output_configuration_v1 *cfg =
+        zwlr_output_manager_v1_create_configuration(c->output_manager, e->serial);
+    if (cfg == NULL) return 0;
+    zwlr_output_configuration_v1_add_listener(cfg, &om_enum_cfg_listener, &res);
+    struct zwlr_output_configuration_head_v1 *ch =
+        zwlr_output_configuration_v1_enable_head(cfg, e->head);
+    if (ch == NULL) {
+        zwlr_output_configuration_v1_destroy(cfg);
+        return 0;
+    }
+    /* Switch to the first advertised mode; test only validates without
+     * touching the mock scanout. This exercises modes[] lookup bookkeeping. */
+    zwlr_output_configuration_head_v1_set_mode(ch, e->modes[0].proxy);
+    zwlr_output_configuration_v1_test(cfg);
+    misc_pump(c, 12);
+    int ok = c->alive && wl_display_get_error(c->display) == 0 &&
+        res.succeeded == 1 && res.failed == 0;
+    zwlr_output_configuration_v1_destroy(cfg);
+    return ok;
+}
+
+int32_t wmwl_misc_test_output_enumeration(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == '\0') return 0;
+    MiscClient a, b, c;
+    OmEnumState ea, eb, ec;
+    memset(&a, 0, sizeof a);
+    memset(&b, 0, sizeof b);
+    memset(&c, 0, sizeof c);
+    om_enum_init(&ea);
+    om_enum_init(&eb);
+    om_enum_init(&ec);
+    int first_ok = om_enum_open_and_bind(h, handle, &a, &ea);
+    int second_ok = 0;
+    int live_ok = 0;
+    int third_ok = 0;
+
+    if (first_ok) {
+        /* A second manager binding while the first stays connected must
+         * enumerate its own ordered resource set without disturbing A. */
+        second_ok = om_enum_open_and_bind(h, handle, &b, &eb);
+        if (second_ok) {
+            /* Dropping A runs the mode/head destroy callbacks across the head
+             * list; B's mode mapping must still resolve and remain intact. */
+            misc_close(&a);
+            live_ok = om_enum_config_test(&b, &eb);
+        }
+    }
+    if (b.display != NULL) misc_close(&b);
+    if (a.display != NULL) misc_close(&a);
+    if (second_ok && live_ok) {
+        /* A fresh bind after all prior clients are gone re-enumerates. */
+        third_ok = om_enum_open_and_bind(h, handle, &c, &ec);
+    }
+    if (c.display != NULL) misc_close(&c);
+    if (!(first_ok && second_ok && live_ok && third_ok)) {
+        fprintf(stderr,
+                "misc-out enum first=%d second=%d live=%d third=%d "
+                "modes=%d/%d/%d ids_inc=%d/%d/%d cur=%d/%d/%d\n",
+                first_ok, second_ok, live_ok, third_ok,
+                ea.mode_count, eb.mode_count, ec.mode_count,
+                ea.ids_increasing, eb.ids_increasing, ec.ids_increasing,
+                ea.current_index, eb.current_index, ec.current_index);
+        return 0;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------------- */
 /* Bar overlay runtime policy                                                 */
 /* ------------------------------------------------------------------------- */
 
