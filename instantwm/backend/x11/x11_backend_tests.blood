@@ -2436,11 +2436,33 @@ test "x11 net wm moveresize client message starts runtime move and resize drags"
             Backend.flush()
             let moveresize = XcbHost.intern_atom(h, b"_NET_WM_MOVERESIZE")
             assert moveresize != 0u64
+            // A mapped scratch window selects the physical press so it does
+            // not propagate to the root and trigger the default root binding.
+            // The X server still tracks the real button state for query_pointer.
+            let scratch = x11_fixture_window(130i32, 130i32, 60i32, 60i32)
+            if scratch == 0u32 { Runtime.close(move rt); return }
+            defer { let _ = XcbHost.kill(scratch.to_u64()) }
+            let button_mask: u32 = 0x00000004u32 | 0x00000008u32
+            assert XcbHost.select_input(scratch.to_u64(), button_mask) == 1
+            assert XcbHost.map(scratch.to_u64()) == 1
+            let _ = XcbHost.flush(h)
+            let _ = x11_fixture_geometry(scratch)
+            assert x11_fixture_run_xdotool_wait(["mousemove", "150", "150"])
+            assert x11_fixture_wait_pointer_mask(0u32)
 
-            // Direction 0: move.
+            // A CSD request with no physical button held is stale and ignored.
             let move_msg: [i64; 5] = [150i64, 150i64, 0i64, 1i64, 1i64]
             let _ = XcbHost.send_client_message_slice(win.to_u64(), moveresize, move_msg)
-            let _ = XcbHost.flush(h);
+            let _ = XcbHost.flush(h)
+            x11_fixture_pump(mut rt, scr.root, 3u64)
+            assert rt.float_drag.is_none()
+
+            // Direction 0: move while the left button is physically held.
+            assert x11_fixture_run_xdotool_wait(["mousedown", "1"])
+            assert x11_fixture_wait_pointer_mask(1u32)
+            x11_fixture_pump(mut rt, scr.root, 1u64)
+            let _ = XcbHost.send_client_message_slice(win.to_u64(), moveresize, move_msg)
+            let _ = XcbHost.flush(h)
             x11_fixture_pump(mut rt, scr.root, 3u64)
             match rt.float_drag {
                 .Some(d) => assert d.kind == FloatDragKind.Move,
@@ -2452,16 +2474,32 @@ test "x11 net wm moveresize client message starts runtime move and resize drags"
             Backend.flush()
             let g1 = x11_fixture_geometry(win)
             assert g1.x == 220i32 && g1.y == 160i32 && g1.w == 300i32 && g1.h == 200i32
-            let rel = handle_event(mut rt, .ButtonRelease {
-                target: ButtonTarget.Root, button: 1u8, x: 170i32, y: 160i32,
-            })
-            apply_test_effects(rel)
+            // Move the physical pointer to the requested release coordinate so
+            // the real release sample commits the same geometry.
+            assert x11_fixture_run_xdotool_wait(["mousemove", "170", "160"])
+            x11_fixture_pump(mut rt, scr.root, 1u64)
+            assert x11_fixture_run_xdotool_wait(["mouseup", "1"])
+            assert x11_fixture_wait_pointer_mask(0u32)
+            x11_fixture_pump(mut rt, scr.root, 4u64)
             assert rt.float_drag.is_none()
 
-            // Direction 5: bottom-right corner resize.
+            // After the physical release, a late moveresize is stale again.
+            let _ = XcbHost.send_client_message_slice(win.to_u64(), moveresize, move_msg)
+            let _ = XcbHost.flush(h)
+            x11_fixture_pump(mut rt, scr.root, 3u64)
+            assert rt.float_drag.is_none()
+
+            // Direction 5: bottom-right corner resize while held. Keep the
+            // physical pointer at the request anchor so grab activation does
+            // not apply a spurious motion delta.
             let resize_msg: [i64; 5] = [170i64, 160i64, 5i64, 1i64, 1i64]
+            assert x11_fixture_run_xdotool_wait(["mousemove", "170", "160"])
+            x11_fixture_pump(mut rt, scr.root, 1u64)
+            assert x11_fixture_run_xdotool_wait(["mousedown", "1"])
+            assert x11_fixture_wait_pointer_mask(1u32)
+            x11_fixture_pump(mut rt, scr.root, 1u64)
             let _ = XcbHost.send_client_message_slice(win.to_u64(), moveresize, resize_msg)
-            let _ = XcbHost.flush(h);
+            let _ = XcbHost.flush(h)
             x11_fixture_pump(mut rt, scr.root, 3u64)
             match rt.float_drag {
                 .Some(d) => match d.kind {
@@ -2476,10 +2514,11 @@ test "x11 net wm moveresize client message starts runtime move and resize drags"
             Backend.flush()
             let g2 = x11_fixture_geometry(win)
             assert g2.x == 220i32 && g2.y == 160i32 && g2.w == 320i32 && g2.h == 210i32
-            let rel2 = handle_event(mut rt, .ButtonRelease {
-                target: ButtonTarget.Root, button: 1u8, x: 190i32, y: 170i32,
-            })
-            apply_test_effects(rel2)
+            assert x11_fixture_run_xdotool_wait(["mousemove", "190", "170"])
+            x11_fixture_pump(mut rt, scr.root, 1u64)
+            assert x11_fixture_run_xdotool_wait(["mouseup", "1"])
+            assert x11_fixture_wait_pointer_mask(0u32)
+            x11_fixture_pump(mut rt, scr.root, 4u64)
             assert rt.float_drag.is_none()
             assert XcbHost.error_count(h) == 0u32
             Runtime.close(move rt)
@@ -3150,6 +3189,31 @@ fn x11_fixture_run_xdotool(args: Vec<str>) needs { std.sys.Process, std.sys.Stdi
             },
         }
     } catch { std.sys.IoError { .. } => false }
+}
+
+fn x11_fixture_run_xdotool_wait(args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("xdotool")
+    for a in args.view_of() {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    try {
+        let _ = std.sys.Process.run_status(cmd)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn x11_fixture_wait_pointer_mask(want: u32) -> bool needs { Backend, std.sys.Clock } {
+    let tries: u64 = 0u64
+    let ok = false
+    while tries < 200u64 && !ok {
+        match Backend.pointer_button_mask() {
+            .Some(mask) => if mask == want { ok = true },
+            .None => {},
+        }
+        if !ok { std.sys.Clock.sleep(std.time.millis(1i64)) }
+        tries += 1u64
+    }
+    ok
 }
 
 fn x11_fixture_new_window_since(before: [u32; 64], before_n: u32) -> u32 needs { XcbHost } {

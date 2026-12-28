@@ -1,0 +1,154 @@
+namespace instantwm
+
+// Physical pointer-button capture policy shared by runtime event tracking,
+// client-side-decoration move/resize requests (`_NET_WM_MOVERESIZE` and
+// xdg_toplevel move/resize) and backend queries.
+//
+// A CSD drag request arrives asynchronously after the initiating ButtonPress.
+// If the user already released the button, the matching release has been
+// delivered (or missed after a replay) before the drag starts, so a gate on the
+// currently held button is required to avoid a capture that can never finish.
+
+/// Set of held pointer buttons, indexed by X11 button detail (1..=32).
+@derive(std.Eq, std.Show, std.Copy)
+pub struct PointerButtons {
+    pub mask: u32,
+}
+
+/// Bit for one X11 pointer button detail. Zero/out-of-range buttons map to 0.
+pub fn pointer_button_bit(button: u8) -> u32 {
+    if button == 0u8 || button > 32u8 {
+        0u32
+    } else {
+        1u32 << (button - 1u8).to_u32()
+    }
+}
+
+pub fn pointer_button_mask_press(mask: u32, button: u8) -> u32 {
+    mask | pointer_button_bit(button)
+}
+
+pub fn pointer_button_mask_release(mask: u32, button: u8) -> u32 {
+    mask & (0xFFFFFFFFu32 ^ pointer_button_bit(button))
+}
+
+pub fn PointerButtons.empty() -> PointerButtons {
+    PointerButtons { mask: 0u32 }
+}
+
+pub fn PointerButtons.of_mask(mask: u32) -> PointerButtons {
+    PointerButtons { mask: mask }
+}
+
+pub fn PointerButtons.mask_of(p: PointerButtons) -> u32 {
+    p.mask
+}
+
+pub fn PointerButtons.press(p: PointerButtons, button: u8) -> PointerButtons {
+    PointerButtons { mask: pointer_button_mask_press(p.mask, button) }
+}
+
+pub fn PointerButtons.release(p: PointerButtons, button: u8) -> PointerButtons {
+    PointerButtons { mask: pointer_button_mask_release(p.mask, button) }
+}
+
+pub fn PointerButtons.clear(_p: PointerButtons) -> PointerButtons {
+    PointerButtons { mask: 0u32 }
+}
+
+pub fn PointerButtons.holds(p: PointerButtons, button: u8) -> bool {
+    let bit = pointer_button_bit(button)
+    bit != 0u32 && (p.mask & bit) != 0u32
+}
+
+/// Track one ButtonPress event. Pseudo transport buttons never set a physical
+/// hold bit.
+pub fn pointer_buttons_after_press(buttons: PointerButtons, button: u8) -> PointerButtons {
+    if button == TOUCH_RELEASE_UP_BUTTON || button == TOUCH_RELEASE_CANCEL_BUTTON
+        || button == XDG_DRAG_BUTTON || button == XDG_DRAG_CANCEL_BUTTON {
+        return buttons
+    }
+    buttons.press(button)
+}
+
+/// Track one ButtonRelease event. Pseudo touch releases map to the emulated
+/// left button, touch cancel clears every held button, and xdg-toplevel-drag
+/// transport releases leave pointer button state alone.
+pub fn pointer_buttons_after_release(buttons: PointerButtons, button: u8) -> PointerButtons {
+    if button == TOUCH_RELEASE_CANCEL_BUTTON {
+        return buttons.clear()
+    }
+    if button == TOUCH_RELEASE_UP_BUTTON {
+        return buttons.release(1u8)
+    }
+    if button == XDG_DRAG_BUTTON || button == XDG_DRAG_CANCEL_BUTTON {
+        return buttons
+    }
+    buttons.release(button)
+}
+
+/// Decode the core X11 pointer state mask (Button1Mask..Button5Mask at bits
+/// 8..12) into the shared button-bit layout.
+pub fn pointer_buttons_from_x11_state(state: u16) -> PointerButtons {
+    let raw = state.to_u32()
+    let mask: u32 = 0u32
+    let i: u8 = 0u8
+    while i < 5u8 {
+        if (raw & (1u32 << (8u8 + i).to_u32())) != 0u32 {
+            mask = pointer_button_mask_press(mask, i + 1u8)
+        }
+        i += 1u8
+    }
+    PointerButtons { mask: mask }
+}
+
+/// Whether `button` is currently held. A backend-provided mask is
+/// authoritative (it also catches releases the runtime never saw, e.g. a
+/// replayed X11 press whose release went to the client); otherwise fall back
+/// to the runtime-tracked physical button set.
+pub fn pointer_button_held(
+    tracked: PointerButtons, backend_mask: Option<u32>, button: u8,
+) -> bool {
+    match backend_mask {
+        .Some(mask) => PointerButtons.of_mask(mask).holds(button),
+        .None => tracked.holds(button),
+    }
+}
+
+/// Normalize the EWMH/xdg moveresize button argument: 0 means left (1), 1..=9
+/// pass through, anything else is invalid.
+pub fn moveresize_button(button: u32) -> Option<u8> {
+    if button == 0u32 {
+        Option<u8>.Some(1u8)
+    } else if button <= 9u32 {
+        Option<u8>.Some(button.to_u8())
+    } else {
+        Option<u8>.None
+    }
+}
+
+/// Gate an asynchronous CSD move/resize request on the requested pointer
+/// button still being held. Returns the normalized button when the drag may
+/// start, or None for ignored directions, invalid buttons and stale requests.
+pub fn moveresize_start_button(
+    action: MoveresizeAction, raw_button: u32,
+    tracked: PointerButtons, backend_mask: Option<u32>,
+) -> Option<u8> {
+    if action == MoveresizeAction.Ignore {
+        return Option<u8>.None
+    }
+    let button = match moveresize_button(raw_button) {
+        .Some(b) => b,
+        .None => return Option<u8>.None,
+    };
+    if !pointer_button_held(tracked, backend_mask, button) {
+        return Option<u8>.None
+    }
+    Option<u8>.Some(button)
+}
+
+/// Release ownership rule shared by pointer drags: only the initiating button
+/// ends a capture (a different button's release does not).
+pub fn pointer_drag_release_matches(drag_button: u8, released: u8) -> bool {
+    drag_button != 0u8 && drag_button == released
+}

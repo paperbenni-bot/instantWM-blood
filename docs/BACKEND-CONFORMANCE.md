@@ -32,6 +32,8 @@ actual layers around each `run_session` call in `session.blood`.
 | key_policy | noop: X server delivers keys directly and the runtime consumes bindings | impl | impl |
 | next_event | impl | impl | impl |
 | pointer_button_policy | noop: X server delivers pointer buttons directly and the runtime consumes bindings | impl | impl |
+| pointer_button_mask | impl | impl | impl |
+| pointer_drag_grab_held | impl | noop: compositor delivers pointer events without a WM drag grab | noop: compositor delivers pointer events without a WM drag grab |
 | numlock_mask | impl | noop: Wayland/DRM hosts have no X11 modifier mask | noop: Wayland/DRM hosts have no X11 modifier mask |
 | outputs | impl | impl | impl |
 | paint_bar | impl | impl | impl |

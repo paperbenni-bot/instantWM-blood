@@ -205,6 +205,7 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `TagDragModel` | Press, leave, transfer, release and cancel | Two modeled tag cells |
 | `DragModel` | Floating move, resize, release and cursor | Bounded pointer grid |
 | `TitleDragModel` | Title drag armed/reorder/move phases, reorder targets and click plans | Two pointer thresholds and title/client origins |
+| `PointerCaptureModel` | Physical/runtime button tracking, authoritative backend release, CSD move/resize start gate, release/cancel and post-grab race | Two buttons, with/without backend mask, raw EWMH buttons 0/1/3/invalid; X11 pointer query, Wayland host input edges and native drags cover transport details |
 | `OverviewCardModel` | Overview card tap, upward-close and cancel gesture transitions | Two thresholds and pointer offsets |
 | `HotCornerModel` | Top-right hot-corner latch, startup silence, monitor jump and rearm | Two monitor ids and four zone classes |
 | `BottomBarGestureModel` | Bottom-bar swipe direction latch and click/hold/wrap resolution | Two thresholds and pointer grid |

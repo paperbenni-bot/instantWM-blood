@@ -1585,6 +1585,9 @@ struct WmwlHost {
      * presses are forwarded to the focused client. */
     int pointer_policy;
     uint32_t pending_pointer_button;
+    /* Physical pointer buttons currently held (shared PointerButtons layout,
+     * updated at host input edges including touch pointer emulation). */
+    uint32_t pointer_button_mask;
 
     uint32_t next_win;
     uint32_t next_bar;

@@ -329,6 +329,7 @@ _Static_assert(offsetof(xcb_grab_pointer_reply_t, status) == 1, "xcb_grab_pointe
 _Static_assert(sizeof(xcb_query_pointer_reply_t) == 28, "xcb_query_pointer_reply_t layout");
 _Static_assert(offsetof(xcb_query_pointer_reply_t, root_x) == 16, "xcb_query_pointer_reply_t.root_x offset");
 _Static_assert(offsetof(xcb_query_pointer_reply_t, root_y) == 18, "xcb_query_pointer_reply_t.root_y offset");
+_Static_assert(offsetof(xcb_query_pointer_reply_t, mask) == 24, "xcb_query_pointer_reply_t.mask offset");
 _Static_assert(sizeof(xcb_input_xi_query_version_reply_t) == 32, "xcb xi query version reply layout");
 _Static_assert(offsetof(xcb_input_xi_query_version_reply_t, major_version) == 8, "xcb xi version major offset");
 _Static_assert(offsetof(xcb_input_xi_query_version_reply_t, minor_version) == 10, "xcb xi version minor offset");
@@ -463,6 +464,7 @@ int32_t wm_ungrab_pointer(void);
 int32_t wm_allow_events(uint8_t mode);
 int32_t wm_warp_pointer(int32_t x, int32_t y);
 int32_t wm_query_pointer(WmPoint *out);
+int32_t wm_query_pointer_mask(void);
 int32_t wm_grab_server(void);
 int32_t wm_ungrab_server(void);
 uint32_t wm_xi_query_version(uint64_t handle);

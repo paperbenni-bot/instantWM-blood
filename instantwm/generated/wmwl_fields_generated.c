@@ -2092,6 +2092,24 @@ uint64_t wmwl_field_offset_WmwlHost_pending_pointer_button(void) {
     WM_FFI_FIELD_TALLY(3u);
     return (uint64_t)offsetof(WmwlHost, pending_pointer_button);
 }
+uint64_t wmwl_field_get_WmwlHost_pointer_button_mask(const WmwlHost *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->pointer_button_mask, sizeof p->pointer_button_mask < 8u ? sizeof p->pointer_button_mask : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_pointer_button_mask(WmwlHost *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->pointer_button_mask, &v, sizeof p->pointer_button_mask < 8u ? sizeof p->pointer_button_mask : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_pointer_button_mask(WmwlHost *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->pointer_button_mask;
+}
+uint64_t wmwl_field_offset_WmwlHost_pointer_button_mask(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlHost, pointer_button_mask);
+}
 uint64_t wmwl_field_get_WmwlHost_next_win(const WmwlHost *p) {
     WM_FFI_FIELD_TALLY(0u);
     uint64_t v = 0u;
