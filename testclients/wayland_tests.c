@@ -1136,7 +1136,38 @@ int32_t wmwl_test_window_geometry(uint64_t handle) {
                 (int)wl_fixed_to_int(c->last_ptr_x), (int)wl_fixed_to_int(c->last_ptr_y));
         goto out;
     }
+    /* A right tile expands leftward. Withhold the replacement until
+     * after the final frame, then commit it without another WM tick. */
+    WmwlSurface *tile = surface_by_id(h, mw.win);
+    if (!tile || !wmwl_configure(handle, mw.win, 100, 20, 100, 90)) goto out;
+    uint32_t resize_serial = 0;
+    for (int x = 80; x >= 0; x -= 20) {
+        if (!wmwl_animate_surface(handle, mw.win, x, 20, 200 - x, 90, 200, 90, 1, 0)) goto out;
+        if (tile->sx != 100 || tile->sw != 200) goto out;
+        if (x == 80) resize_serial = tile->configure_serial;
+        if (!resize_serial || tile->configure_serial != resize_serial) goto out;
+        if (!capture_scene_rgba(h, 0, 0, 200, 150, px)) goto out;
+        if (px[(60u * 200u + 190u) * 4u] <= 0x60u) goto out;
+    }
+    uint8_t *wide_data = NULL;
+    struct wl_buffer *wide = tc_shm_buffer(c, 200, 80, &wide_data);
+    if (!wide) goto out;
+    memset(wide_data, 0xff, 200u * 80u * 4u);
+    munmap(wide_data, 200u * 80u * 4u);
+    xdg_surface_set_window_geometry(mw.xs, 0, -10, 200, 90);
+    wl_surface_attach(mw.surf, wide, 0, 0);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 6);
+    if (tile->sx != 0 || tile->resize_far_x) goto out_wide;
+    /* Restore the right tile while the wide buffer is still committed.
+     * Clip to the displayed frame, keeping the right edge interactive. */
+    if (!wmwl_animate_surface(handle, mw.win, 60, 20, 140, 90, 100, 90, 1, 0)) goto out_wide;
+    if (!capture_scene_rgba(h, 0, 0, 200, 150, px)) goto out_wide;
+    if (px[(60u * 200u + 190u) * 4u] != 0xff || px[(60u * 200u + 30u) * 4u] == 0xff ||
+        surface_at(h, 190, 60) != tile || surface_at(h, 30, 60) == tile) goto out_wide;
     rc = 1;
+out_wide:
+    wl_buffer_destroy(wide);
 out:
     if (buf != NULL) wl_buffer_destroy(buf);
     if (data != NULL) munmap(data, (size_t)100 * 80 * 4u);

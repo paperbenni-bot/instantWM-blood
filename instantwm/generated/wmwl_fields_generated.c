@@ -6951,6 +6951,90 @@ uint64_t wmwl_field_addr_WmwlSurface_drag_y_offset(WmwlSurface *p) {
 uint64_t wmwl_field_offset_WmwlSurface_drag_y_offset(void) {
     return (uint64_t)offsetof(WmwlSurface, drag_y_offset);
 }
+uint64_t wmwl_field_get_WmwlSurface_resize_right(const WmwlSurface *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->resize_right, sizeof p->resize_right < 8u ? sizeof p->resize_right : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSurface_resize_right(WmwlSurface *p, uint64_t v) {
+    memcpy(&p->resize_right, &v, sizeof p->resize_right < 8u ? sizeof p->resize_right : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSurface_resize_right(WmwlSurface *p) {
+    return (uint64_t)(uintptr_t)&p->resize_right;
+}
+uint64_t wmwl_field_offset_WmwlSurface_resize_right(void) {
+    return (uint64_t)offsetof(WmwlSurface, resize_right);
+}
+uint64_t wmwl_field_get_WmwlSurface_resize_bottom(const WmwlSurface *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->resize_bottom, sizeof p->resize_bottom < 8u ? sizeof p->resize_bottom : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSurface_resize_bottom(WmwlSurface *p, uint64_t v) {
+    memcpy(&p->resize_bottom, &v, sizeof p->resize_bottom < 8u ? sizeof p->resize_bottom : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSurface_resize_bottom(WmwlSurface *p) {
+    return (uint64_t)(uintptr_t)&p->resize_bottom;
+}
+uint64_t wmwl_field_offset_WmwlSurface_resize_bottom(void) {
+    return (uint64_t)offsetof(WmwlSurface, resize_bottom);
+}
+uint64_t wmwl_field_get_WmwlSurface_resize_frame_w(const WmwlSurface *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->resize_frame_w, sizeof p->resize_frame_w < 8u ? sizeof p->resize_frame_w : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSurface_resize_frame_w(WmwlSurface *p, uint64_t v) {
+    memcpy(&p->resize_frame_w, &v, sizeof p->resize_frame_w < 8u ? sizeof p->resize_frame_w : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSurface_resize_frame_w(WmwlSurface *p) {
+    return (uint64_t)(uintptr_t)&p->resize_frame_w;
+}
+uint64_t wmwl_field_offset_WmwlSurface_resize_frame_w(void) {
+    return (uint64_t)offsetof(WmwlSurface, resize_frame_w);
+}
+uint64_t wmwl_field_get_WmwlSurface_resize_frame_h(const WmwlSurface *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->resize_frame_h, sizeof p->resize_frame_h < 8u ? sizeof p->resize_frame_h : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSurface_resize_frame_h(WmwlSurface *p, uint64_t v) {
+    memcpy(&p->resize_frame_h, &v, sizeof p->resize_frame_h < 8u ? sizeof p->resize_frame_h : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSurface_resize_frame_h(WmwlSurface *p) {
+    return (uint64_t)(uintptr_t)&p->resize_frame_h;
+}
+uint64_t wmwl_field_offset_WmwlSurface_resize_frame_h(void) {
+    return (uint64_t)offsetof(WmwlSurface, resize_frame_h);
+}
+uint64_t wmwl_field_get_WmwlSurface_resize_far_x(const WmwlSurface *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->resize_far_x, sizeof p->resize_far_x < 8u ? sizeof p->resize_far_x : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSurface_resize_far_x(WmwlSurface *p, uint64_t v) {
+    memcpy(&p->resize_far_x, &v, sizeof p->resize_far_x < 8u ? sizeof p->resize_far_x : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSurface_resize_far_x(WmwlSurface *p) {
+    return (uint64_t)(uintptr_t)&p->resize_far_x;
+}
+uint64_t wmwl_field_offset_WmwlSurface_resize_far_x(void) {
+    return (uint64_t)offsetof(WmwlSurface, resize_far_x);
+}
+uint64_t wmwl_field_get_WmwlSurface_resize_far_y(const WmwlSurface *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->resize_far_y, sizeof p->resize_far_y < 8u ? sizeof p->resize_far_y : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSurface_resize_far_y(WmwlSurface *p, uint64_t v) {
+    memcpy(&p->resize_far_y, &v, sizeof p->resize_far_y < 8u ? sizeof p->resize_far_y : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSurface_resize_far_y(WmwlSurface *p) {
+    return (uint64_t)(uintptr_t)&p->resize_far_y;
+}
+uint64_t wmwl_field_offset_WmwlSurface_resize_far_y(void) {
+    return (uint64_t)offsetof(WmwlSurface, resize_far_y);
+}
 uint64_t wmwl_field_size_WmwlSurface(void) {
     return (uint64_t)sizeof(WmwlSurface);
 }

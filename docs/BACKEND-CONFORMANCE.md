@@ -14,6 +14,7 @@ actual layers around each `run_session` call in `session.blood`.
 
 | Method | X11 | Nested | DRM |
 | --- | --- | --- | --- |
+| animate_surface | noop: X11 uses per-frame Configure | impl | impl |
 | apply | impl | impl | impl |
 | apply_cursor_config | noop: X11 cursor configuration uses the bar/cursor host path | impl | impl |
 | apply_fonts_config | impl | impl | impl |

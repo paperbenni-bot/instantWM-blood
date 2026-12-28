@@ -385,72 +385,111 @@ fn window_apply_actions(
 pub fn window_configure_host(
     handle: u64, win: u32, x: i32, y: i32, w: i32, ht: i32,
 ) -> i32 {
-    provide {
-        HostFieldAccessors, WlServerDirect, WindowCHost, std.Unsafe,
-    } {
+    provide { HostFieldAccessors, WlServerDirect, WindowCHost, std.Unsafe } {
+        window_configure_impl(handle, win, x, y, w, ht)
+    }
+}
+
+// Request only the destination size. Position the committed content separately
+// so a slow client can keep painting up to the stationary edge.
+@c_fn("wmwl_animate_surface")
+pub fn window_animate_surface_host(
+    handle: u64, win: u32, x: i32, y: i32, w: i32, ht: i32,
+    target_w: i32, target_h: i32, far_x: i32, far_y: i32,
+) -> i32 {
+    provide { HostFieldAccessors, WlServerDirect, WindowCHost, std.Unsafe } {
         let host = WindowCHost.host_of(handle)
         if host == 0u64 { return 0i32 }
-        let bar = window_bar(host, win)
-        if bar != 0u64 {
-            let actions = window_bar_apply(bar, BAR_WIN_OP_CONFIGURE, x, y, w, ht)
-            if (actions & BAR_WIN_ACT_MARK_DIRTY) != 0u32 {
-                WindowCHost.mark_dirty(host)
-            }
-            return 1i32
-        }
-        let xw = WindowCHost.xwl_win_by_id(host, win)
-        if xw != 0u64 {
-            return WindowCHost.xwl_configure_win(host, xw, x, y, w, ht)
-        }
         let s = WindowCHost.surface_by_id(host, win)
-        if s == 0u64 { return 0i32 }
-        let track_output = connector_count(host) > 1u64 && hostfield_get_WmwlSurface_drawable(s) != 0u64
-        let client = if track_output { WindowCHost.surface_client(s) } else { 0u64 }
-        let before = if track_output { surface_output_for_client(host, s, client) } else { 0u64 }
-        let border_raw = window_i32_get(hostfield_get_WmwlSurface_border_w(s))
-        let border = if border_raw > 0i32 { border_raw } else { 0i32 }
-        // Configure rects use the model convention: outer origin, content
-        // size. The surface content is inset by the border ring.
-        hostfield_set_WmwlSurface_sx(s, host_i32_bits(x + border))
-        hostfield_set_WmwlSurface_sy(s, host_i32_bits(y + border))
-        let changed = false
-        if w > 0i32 && ht > 0i32 &&
-            hostfield_get_WmwlSurface_layout_assigned(s).to_u32() == 0u32 {
-            hostfield_set_WmwlSurface_layout_assigned(s, 1u64)
-            changed = true
+        if s == 0u64 || hostfield_get_WmwlSurface_xdg_toplevel(s) == 0u64 { return 0i32 }
+        let border = max_i32(0, window_i32_get(hostfield_get_WmwlSurface_border_w(s)))
+        let size = Size { w: WindowCHost.surface_logical_w(s), h: WindowCHost.surface_logical_h(s) }
+        let anchors = SurfaceAnchors {
+            x: if far_x != 0 { .Far } else { .Near },
+            y: if far_y != 0 { .Far } else { .Near },
         }
-        if w > 0i32 &&
-            w != window_i32_get(hostfield_get_WmwlSurface_sw(s)) {
-            hostfield_set_WmwlSurface_sw(s, host_i32_bits(w))
-            changed = true
+        let pos = anchored_surface_location(Rect { x, y, w, h: ht }, size, border, anchors)
+        let ok = window_configure_impl(handle, win, pos.x - border, pos.y - border, target_w, target_h)
+        hostfield_set_WmwlSurface_resize_far_x(s, window_bool_bits(far_x != 0 && size.w != target_w))
+        hostfield_set_WmwlSurface_resize_far_y(s, window_bool_bits(far_y != 0 && size.h != target_h))
+        if w != target_w || ht != target_h || pos.x != x + border || pos.y != y + border {
+            hostfield_set_WmwlSurface_resize_frame_w(s, host_i32_bits(w))
+            hostfield_set_WmwlSurface_resize_frame_h(s, host_i32_bits(ht))
         }
-        if ht > 0i32 &&
-            ht != window_i32_get(hostfield_get_WmwlSurface_sh(s)) {
-            hostfield_set_WmwlSurface_sh(s, host_i32_bits(ht))
-            changed = true
-        }
-        if track_output {
-            let after = surface_output_for_client(host, s, client)
-            let res = hostfield_get_WmwlSurface_resource(s)
-            if before != after && res != 0u64 {
-                if before != 0u64 { wl_event_object(wire_resource_of(res), 1u32, before) }
-                window_surface_send_enter(res, after)
-            }
-        }
-        if changed &&
-            hostfield_get_WmwlSurface_xdg_toplevel(s) != 0u64 &&
-            (hostfield_get_WmwlSurface_wm_mapped(s).to_u32() != 0u32 ||
-             hostfield_get_WmwlSurface_wm_presentation_hidden(s).to_u32() != 0u32) {
-            WindowCHost.toplevel_configure_send(s)
-        }
-        if hostfield_get_WmwlSurface_layer_surface(s) != 0u64 &&
-            hostfield_get_WmwlSurface_layer_configured(s).to_u32() != 0u32 {
-            WindowCHost.layer_surface_configure_send(s)
-        }
-        WindowCHost.text_input_popups_reposition(host)
-        WindowCHost.mark_dirty(host)
-        1i32
+        hostfield_set_WmwlSurface_resize_right(s, host_i32_bits(x + w + border))
+        hostfield_set_WmwlSurface_resize_bottom(s, host_i32_bits(y + ht + border))
+        ok
     }
+}
+
+fn window_configure_impl(
+    handle: u64, win: u32, x: i32, y: i32, w: i32, ht: i32,
+) -> i32 needs { HostFieldAccessors, WlServerDirect, WindowCHost, std.Unsafe } {
+    let host = WindowCHost.host_of(handle)
+    if host == 0u64 { return 0i32 }
+    let bar = window_bar(host, win)
+    if bar != 0u64 {
+        let actions = window_bar_apply(bar, BAR_WIN_OP_CONFIGURE, x, y, w, ht)
+        if (actions & BAR_WIN_ACT_MARK_DIRTY) != 0u32 {
+            WindowCHost.mark_dirty(host)
+        }
+        return 1i32
+    }
+    let xw = WindowCHost.xwl_win_by_id(host, win)
+    if xw != 0u64 {
+        return WindowCHost.xwl_configure_win(host, xw, x, y, w, ht)
+    }
+    let s = WindowCHost.surface_by_id(host, win)
+    if s == 0u64 { return 0i32 }
+    hostfield_set_WmwlSurface_resize_frame_w(s, 0u64)
+    hostfield_set_WmwlSurface_resize_far_x(s, 0u64)
+    hostfield_set_WmwlSurface_resize_far_y(s, 0u64)
+    let track_output = connector_count(host) > 1u64 && hostfield_get_WmwlSurface_drawable(s) != 0u64
+    let client = if track_output { WindowCHost.surface_client(s) } else { 0u64 }
+    let before = if track_output { surface_output_for_client(host, s, client) } else { 0u64 }
+    let border_raw = window_i32_get(hostfield_get_WmwlSurface_border_w(s))
+    let border = if border_raw > 0i32 { border_raw } else { 0i32 }
+    // Configure rects use the model convention: outer origin, content
+    // size. The surface content is inset by the border ring.
+    hostfield_set_WmwlSurface_sx(s, host_i32_bits(x + border))
+    hostfield_set_WmwlSurface_sy(s, host_i32_bits(y + border))
+    let changed = false
+    if w > 0i32 && ht > 0i32 &&
+        hostfield_get_WmwlSurface_layout_assigned(s).to_u32() == 0u32 {
+        hostfield_set_WmwlSurface_layout_assigned(s, 1u64)
+        changed = true
+    }
+    if w > 0i32 &&
+        w != window_i32_get(hostfield_get_WmwlSurface_sw(s)) {
+        hostfield_set_WmwlSurface_sw(s, host_i32_bits(w))
+        changed = true
+    }
+    if ht > 0i32 &&
+        ht != window_i32_get(hostfield_get_WmwlSurface_sh(s)) {
+        hostfield_set_WmwlSurface_sh(s, host_i32_bits(ht))
+        changed = true
+    }
+    if track_output {
+        let after = surface_output_for_client(host, s, client)
+        let res = hostfield_get_WmwlSurface_resource(s)
+        if before != after && res != 0u64 {
+            if before != 0u64 { wl_event_object(wire_resource_of(res), 1u32, before) }
+            window_surface_send_enter(res, after)
+        }
+    }
+    if changed &&
+        hostfield_get_WmwlSurface_xdg_toplevel(s) != 0u64 &&
+        (hostfield_get_WmwlSurface_wm_mapped(s).to_u32() != 0u32 ||
+         hostfield_get_WmwlSurface_wm_presentation_hidden(s).to_u32() != 0u32) {
+        WindowCHost.toplevel_configure_send(s)
+    }
+    if hostfield_get_WmwlSurface_layer_surface(s) != 0u64 &&
+        hostfield_get_WmwlSurface_layer_configured(s).to_u32() != 0u32 {
+        WindowCHost.layer_surface_configure_send(s)
+    }
+    WindowCHost.text_input_popups_reposition(host)
+    WindowCHost.mark_dirty(host)
+    1i32
 }
 
 @c_fn("wmwl_map")

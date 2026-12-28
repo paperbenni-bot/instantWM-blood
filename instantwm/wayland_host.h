@@ -911,6 +911,9 @@ struct WmwlSurface {
      * request handlers check for NULL). */
     struct wl_resource *dialog_res;
     int32_t drag_x_offset, drag_y_offset;
+    /* Fixed content edges while an animated resize awaits client commit. */
+    int32_t resize_right, resize_bottom, resize_frame_w, resize_frame_h;
+    int resize_far_x, resize_far_y;
 };
 
 typedef struct WmwlBar {
@@ -2772,6 +2775,8 @@ void wmwl_activation_tokens_prune(WmwlHost *h);
 
 /* --- flat per-window ABI shared by Wayland surfaces, bars and X11 windows
  *     (implemented in Blood by backend/common/window_host.blood) --- */
+int32_t wmwl_animate_surface(uint64_t handle, uint32_t win, int32_t x, int32_t y,
+    int32_t w, int32_t ht, int32_t target_w, int32_t target_h, int32_t far_x, int32_t far_y);
 int32_t wmwl_configure(uint64_t handle, uint32_t win, int32_t x, int32_t y, int32_t w, int32_t ht);
 int32_t wmwl_map(uint64_t handle, uint32_t win);
 int32_t wmwl_unmap(uint64_t handle, uint32_t win);
