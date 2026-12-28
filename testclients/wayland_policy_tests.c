@@ -510,7 +510,7 @@ out:
     return ok;
 }
 
-int32_t wmwl_test_desktop_layers_lock(uint64_t handle) {
+int32_t wmwl_test_desktop_layers_lock(uint64_t handle, int32_t duplicate) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;
     int32_t rc = 0;
@@ -629,16 +629,13 @@ out_a:
     if (b.alive) dl_close(&b);
     dl_close(&a);
     if (rc != 1) return 0;
-    /* Duplicate output raises DUPLICATE_OUTPUT and disconnect tears down. */
-    if (!dl_lock_error_case(h, 1, &ext_session_lock_v1_interface,
-                            EXT_SESSION_LOCK_V1_ERROR_DUPLICATE_OUTPUT))
+    /* Each protocol error disconnects the lock owner. Only a fresh
+     * compositor can run the next case. */
+    if (!dl_lock_error_case(h, duplicate, &ext_session_lock_v1_interface,
+                            duplicate ? EXT_SESSION_LOCK_V1_ERROR_DUPLICATE_OUTPUT
+                                      : EXT_SESSION_LOCK_V1_ERROR_ROLE))
         return 0;
-    if (wmwl_session_locked(handle) != 0 || h->session_lock != NULL ||
-        h->lock_focus != NULL) return 0;
-    if (!dl_lock_error_case(h, 0, &ext_session_lock_v1_interface,
-                            EXT_SESSION_LOCK_V1_ERROR_ROLE))
-        return 0;
-    if (wmwl_session_locked(handle) != 0 || h->session_lock != NULL ||
+    if (wmwl_session_locked(handle) != 1 || !h->session_lock ||
         h->lock_focus != NULL) return 0;
     return 1;
 }
@@ -685,12 +682,11 @@ int32_t wmwl_test_desktop_layers_idle(uint64_t handle) {
         wl_proxy_get_version(c.idle_notifier), 0, NULL, 25u, c.seat);
     if (notif == NULL) goto out;
     wl_proxy_add_listener(notif, (void (**)(void))&dl_idle_listener, &idle);
-    if (!dl_pump(&c, 4) || wmwl_idle_inhibited(handle) != 1) goto out;
-    /* Inhibited: timeout must not send idled. */
+    if (!dl_pump(&c, 4) || wmwl_idle_inhibited(handle) != 0) goto out;
+    /* An uncommitted surface cannot suppress the timeout. */
     if (!dl_pump_wait(&c, 70)) goto out;
-    if (idle.idled != 0) goto out;
-    /* Destroying the inhibitor surface stops counting even though the
-     * inhibitor resource is still alive; timeout then delivers idled. */
+    if (!idle.idled) goto out;
+    /* Destroy the surface before the inhibitor resource. */
     wl_surface_destroy(s1);
     s1 = NULL;
     if (!dl_pump(&c, 6) || wmwl_idle_inhibited(handle) != 0) goto out;
@@ -699,15 +695,14 @@ int32_t wmwl_test_desktop_layers_idle(uint64_t handle) {
     (void)wmwl_test_inject_key(handle, 30u, 1);
     (void)wmwl_test_inject_key(handle, 30u, 0);
     if (!dl_pump_wait(&c, 50) || idle.resumed < 1) goto out;
-    /* A fresh surface inhibitor suppresses notifications; destroying the
-     * notifier while suppressed is a clean disable. */
+    /* A second uncommitted surface must not restart the idle timer. */
     s2 = wl_compositor_create_surface(c.compositor);
     if (s2 == NULL) goto out;
     struct wl_proxy *inhibitor2 = wl_proxy_marshal_flags(
         c.idle_inhibit, DL_IDLE_INHIBIT_CREATE, &zwp_idle_inhibitor_v1_interface,
         wl_proxy_get_version(c.idle_inhibit), 0, NULL, s2);
     if (inhibitor2 == NULL) goto out;
-    if (!dl_pump(&c, 4) || wmwl_idle_inhibited(handle) != 1) goto out;
+    if (!dl_pump(&c, 4) || wmwl_idle_inhibited(handle) != 0) goto out;
     int idled_before = idle.idled;
     if (!dl_pump_wait(&c, 70) || idle.idled != idled_before) goto out;
     wl_proxy_marshal_flags(notif, DL_IDLE_NOTIFICATION_DESTROY, NULL,

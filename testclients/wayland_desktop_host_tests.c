@@ -448,51 +448,6 @@ int32_t wmwl_test_desktop_host_lock(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;
     int32_t rc = 0;
-    /* Invalid configure serial raises INVALID_SERIAL and disconnects cleanly. */
-    {
-        DhClient c;
-        if (!dh_open(h, &c)) return 0;
-        struct wl_compositor *comp = dh_bind(
-            &c, c.compositor_name, &wl_compositor_interface, 4u);
-        struct wl_output *output = dh_bind(
-            &c, c.output_name, &wl_output_interface, 4u);
-        struct wl_proxy *mgr = dh_bind(
-            &c, c.lock_manager_name, &ext_session_lock_manager_v1_interface, 1u);
-        int ok = 0;
-        struct wl_surface *surf = NULL;
-        struct wl_proxy *lk = NULL, *lsurf = NULL;
-        if (comp == NULL || output == NULL || mgr == NULL) goto bad_out;
-        lk = wl_proxy_marshal_flags(mgr, DH_LOCK_MANAGER_LOCK,
-                                    &ext_session_lock_v1_interface,
-                                    wl_proxy_get_version(mgr), 0, NULL);
-        if (lk == NULL) goto bad_out;
-        DhLock lock;
-        memset(&lock, 0, sizeof lock);
-        wl_proxy_add_listener(lk, (void (**)(void))&dh_lock_listener, &lock);
-        if (!dh_pump(&c, 8) || !lock.locked) goto bad_out;
-        surf = wl_compositor_create_surface(comp);
-        if (surf == NULL) goto bad_out;
-        DhLockSurface lsa;
-        memset(&lsa, 0, sizeof lsa);
-        lsurf = wl_proxy_marshal_flags(lk, DH_LOCK_GET_SURFACE,
-                                       &ext_session_lock_surface_v1_interface,
-                                       wl_proxy_get_version(lk), 0, NULL,
-                                       surf, output);
-        if (lsurf == NULL) goto bad_out;
-        wl_proxy_add_listener(lsurf, (void (**)(void))&dh_lock_surface_listener,
-                              &lsa);
-        if (!dh_pump(&c, 8) || lsa.configured < 1) goto bad_out;
-        wl_proxy_marshal_flags(lsurf, DH_LOCK_SURFACE_ACK, NULL,
-                               wl_proxy_get_version(lsurf), 0,
-                               lsa.serial + 1000u);
-        ok = dh_expect_error(&c, &ext_session_lock_surface_v1_interface,
-                             EXT_SESSION_LOCK_SURFACE_V1_ERROR_INVALID_SERIAL);
-bad_out:
-        if (surf != NULL) wl_surface_destroy(surf);
-        dh_close(&c);
-        if (!ok || wmwl_session_locked(handle) != 0 || h->session_lock != NULL)
-            return 0;
-    }
     /* Valid ack sets configured; destroying the surface clears focus; unlock
      * tears down the lock. */
     {
@@ -556,6 +511,52 @@ bad_out:
         if (surf != NULL) wl_surface_destroy(surf);
         dh_close(&c);
     }
+    if (!rc) return 0;
+    /* Invalid configure serial raises INVALID_SERIAL and disconnects cleanly. */
+    {
+        DhClient c;
+        if (!dh_open(h, &c)) return 0;
+        struct wl_compositor *comp = dh_bind(
+            &c, c.compositor_name, &wl_compositor_interface, 4u);
+        struct wl_output *output = dh_bind(
+            &c, c.output_name, &wl_output_interface, 4u);
+        struct wl_proxy *mgr = dh_bind(
+            &c, c.lock_manager_name, &ext_session_lock_manager_v1_interface, 1u);
+        int ok = 0;
+        struct wl_surface *surf = NULL;
+        struct wl_proxy *lk = NULL, *lsurf = NULL;
+        if (comp == NULL || output == NULL || mgr == NULL) goto bad_out;
+        lk = wl_proxy_marshal_flags(mgr, DH_LOCK_MANAGER_LOCK,
+                                    &ext_session_lock_v1_interface,
+                                    wl_proxy_get_version(mgr), 0, NULL);
+        if (lk == NULL) goto bad_out;
+        DhLock lock;
+        memset(&lock, 0, sizeof lock);
+        wl_proxy_add_listener(lk, (void (**)(void))&dh_lock_listener, &lock);
+        if (!dh_pump(&c, 8) || !lock.locked) goto bad_out;
+        surf = wl_compositor_create_surface(comp);
+        if (surf == NULL) goto bad_out;
+        DhLockSurface lsa;
+        memset(&lsa, 0, sizeof lsa);
+        lsurf = wl_proxy_marshal_flags(lk, DH_LOCK_GET_SURFACE,
+                                       &ext_session_lock_surface_v1_interface,
+                                       wl_proxy_get_version(lk), 0, NULL,
+                                       surf, output);
+        if (lsurf == NULL) goto bad_out;
+        wl_proxy_add_listener(lsurf, (void (**)(void))&dh_lock_surface_listener,
+                              &lsa);
+        if (!dh_pump(&c, 8) || lsa.configured < 1) goto bad_out;
+        wl_proxy_marshal_flags(lsurf, DH_LOCK_SURFACE_ACK, NULL,
+                               wl_proxy_get_version(lsurf), 0,
+                               lsa.serial + 1000u);
+        ok = dh_expect_error(&c, &ext_session_lock_surface_v1_interface,
+                             EXT_SESSION_LOCK_SURFACE_V1_ERROR_INVALID_SERIAL);
+bad_out:
+        if (surf != NULL) wl_surface_destroy(surf);
+        dh_close(&c);
+        if (!ok || wmwl_session_locked(handle) != 1 || h->session_lock == NULL || h->lock_focus != NULL)
+            return 0;
+    }
     return rc == 1 ? 1 : 0;
 }
 
@@ -608,20 +609,19 @@ int32_t wmwl_test_desktop_host_idle(uint64_t handle) {
         wl_proxy_get_version(notifier), 0, NULL, 25u, seat);
     if (notif == NULL) goto out;
     wl_proxy_add_listener(notif, (void (**)(void))&dh_idle_listener, &idle);
-    if (!dh_pump(&c, 4) || wmwl_idle_inhibited(handle) != 1) goto out;
-    /* A second inhibitor on its own surface keeps inhibition when the first
-     * surface goes away. */
+    if (!dh_pump(&c, 4) || wmwl_idle_inhibited(handle) != 0) goto out;
+    /* Neither surface is mapped. Their inhibitors must remain inactive
+     * even when both resources exist. */
     s2 = wl_compositor_create_surface(comp);
     if (s2 == NULL) goto out;
     in2 = wl_proxy_marshal_flags(
         inhibit_mgr, DH_IDLE_INHIBIT_CREATE, &zwp_idle_inhibitor_v1_interface,
         wl_proxy_get_version(inhibit_mgr), 0, NULL, s2);
     if (in2 == NULL) goto out;
-    if (!dh_pump(&c, 4) || wmwl_idle_inhibited(handle) != 1) goto out;
+    if (!dh_pump(&c, 4) || wmwl_idle_inhibited(handle) != 0) goto out;
     wl_surface_destroy(s1);
     s1 = NULL;
-    if (!dh_pump(&c, 6) || wmwl_idle_inhibited(handle) != 1) goto out;
-    /* Activity on an idled notification resumes even while inhibited. */
+    if (!dh_pump(&c, 6) || wmwl_idle_inhibited(handle) != 0) goto out;
     wl_surface_destroy(s2);
     s2 = NULL;
     if (!dh_pump(&c, 6) || wmwl_idle_inhibited(handle) != 0) goto out;

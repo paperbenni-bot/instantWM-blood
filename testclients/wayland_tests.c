@@ -1561,13 +1561,20 @@ int32_t wmwl_test_idle_cycle(uint64_t handle) {
     if (h == NULL || h->socket[0] == 0) return -1;
     TClient *c = tc_open(h);
     int32_t rc = 0;
+    TMapWin mw = {0};
+    struct wl_buffer *buf = NULL;
     if (c == NULL) return 0;
     if (c->inhibit_manager == NULL || c->idle_notifier == NULL || c->compositor == NULL || c->seat == NULL) goto out;
-    struct wl_surface *surf = wl_compositor_create_surface(c->compositor);
+    if (!tc_map_toplevel(c, 0, 0, 64, 64, &mw)) goto out;
+    buf = tc_shm_buffer(c, 64, 64, NULL);
+    if (!buf) goto out;
+    wl_surface_attach(mw.surf, buf, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 64, 64);
+    wl_surface_commit(mw.surf);
     struct wl_proxy *inhibitor = wl_proxy_marshal_flags(c->inhibit_manager, IDLE_INHIBIT_CREATE,
                                                        &zwp_idle_inhibitor_v1_interface,
                                                        wl_proxy_get_version(c->inhibit_manager), 0,
-                                                       NULL, surf);
+                                                       NULL, mw.surf);
     TIdle idle = { 0, 0 };
     struct wl_proxy *notif = wl_proxy_marshal_flags(c->idle_notifier, IDLE_NOTIFIER_GET,
                                                    &ext_idle_notification_v1_interface,
@@ -1578,6 +1585,16 @@ int32_t wmwl_test_idle_cycle(uint64_t handle) {
     /* Inhibited: the 20ms timeout must not produce idled. */
     tc_idle_pump(c, 60);
     int inhibited_ok = idle.idled == 0 ? 1 : 0;
+    /* Keep the same inhibitor alive across two tag changes. */
+    if (!wmwl_set_presented(handle, mw.win, 0) || wmwl_idle_inhibited(handle)) goto out;
+    tc_idle_pump(c, 80);
+    if (!idle.idled) goto out;
+    if (!wmwl_set_presented(handle, mw.win, 1) || !wmwl_idle_inhibited(handle)) goto out;
+    (void)wmwl_test_inject_key(handle, 30, 1);
+    (void)wmwl_test_inject_key(handle, 30, 0);
+    tc_idle_pump(c, 40);
+    if (!idle.resumed || idle.idled != 1) goto out;
+    idle.idled = idle.resumed = 0;
     /* Releasing the inhibitor restarts the timer. */
     wl_proxy_marshal_flags(inhibitor, IDLE_INHIBITOR_DESTROY, NULL,
                           wl_proxy_get_version(inhibitor), WL_MARSHAL_FLAG_DESTROY);
@@ -1593,8 +1610,9 @@ int32_t wmwl_test_idle_cycle(uint64_t handle) {
                         inhibited_ok, idled_ok, resumed_ok);
     wl_proxy_marshal_flags(notif, IDLE_NOTIFICATION_DESTROY, NULL,
                           wl_proxy_get_version(notif), WL_MARSHAL_FLAG_DESTROY);
-    wl_surface_destroy(surf);
 out:
+    if (buf) wl_buffer_destroy(buf);
+    tc_map_win_destroy(&mw);
     tc_close(c);
     return rc;
 }
@@ -2719,6 +2737,30 @@ int32_t wmwl_test_border_layout(uint64_t handle) {
         tc_pump(lower, 6);
         int content_click_ok = c->ptr_button_count >= 2 && lower->ptr_button_count == 0;
         while (pop_event(h, &ev)) {}
+        /* Cross onto the other client while holding two buttons. The
+         * final release must precede the framed leave on the first client. */
+        for (int buttons = 1; buttons <= 2; buttons++) {
+            (void)wmwl_test_inject_pointer(handle, 63, 63, 0, 0);
+            tc_pump(c, 4);
+            tc_pump(lower, 4);
+            int leaves = c->ptr_leave_count, enters = lower->ptr_enter_count;
+            c->ptr_button_count = lower->ptr_button_count = 0;
+            (void)wmwl_test_inject_pointer(handle, 63, 63, 0x110u, 1);
+            if (buttons == 2) (void)wmwl_test_inject_pointer(handle, 63, 63, 0x111u, 1);
+            (void)wmwl_test_inject_pointer(handle, 141, 63, 0, 0);
+            if (buttons == 2) (void)wmwl_test_inject_pointer(handle, 141, 63, 0x111u, 0);
+            tc_pump(c, 4);
+            tc_pump(lower, 4);
+            if (c->ptr_leave_count != leaves || lower->ptr_enter_count != enters ||
+                c->ptr_button_count != 2 * buttons - 1) rc = 0;
+            int frames = c->axis_frame_count;
+            (void)wmwl_test_inject_pointer(handle, 141, 63, 0x110u, 0);
+            tc_pump(c, 4);
+            tc_pump(lower, 4);
+            if (c->ptr_button_count != 2 * buttons || lower->ptr_button_count != 0 ||
+                c->ptr_leave_count != leaves + 1 || lower->ptr_enter_count != enters + 1 ||
+                c->axis_frame_count < frames + 2) rc = 0;
+        }
         if (!border_ok || !content_click_ok) {
             fprintf(stderr, "instantwm[test]: border click press_win=%d release_win=%d want=%u counts top=%d lower=%d content_ok=%d\n",
                     press_win, release_win, (unsigned)mw.win,
@@ -3102,13 +3144,13 @@ int32_t wmwl_test_input_protocols(uint64_t handle) {
     t.rel_count = 0;
     t.rel_dx = t.rel_dy = t.rel_dx_unaccel = t.rel_dy_unaccel = 0.0;
     t.rel_time = 0;
-    host_pointer_motion_full(h, 99.0, 99.0, 12.0, -3.0, 7.5, -1.5, 4242u);
+    host_pointer_motion_full(h, 99.0, 99.0, 12.0, -3.0, 7.5, -1.5, UINT64_C(0x12345678abcdef01));
     tc_pump(c, 4);
     if (t.rel_count < 1 || t.rel_dx < 11.9 || t.rel_dx > 12.1 ||
         t.rel_dy > -2.9 || t.rel_dy < -3.1 ||
         t.rel_dx_unaccel < 7.4 || t.rel_dx_unaccel > 7.6 ||
         t.rel_dy_unaccel > -1.4 || t.rel_dy_unaccel < -1.6 ||
-        t.rel_time != 4242u) goto out;
+        t.rel_time != UINT64_C(0x12345678abcdef01)) goto out;
     stage = 6;
     if (t.locked_ev != 1 || t.confined_ev != 1) goto out;
     zwp_locked_pointer_v1_destroy(t.lock);

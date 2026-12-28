@@ -943,7 +943,7 @@ int32_t wmwl_test_lock_destroy_uaf(uint64_t handle) {
             fprintf(stderr, "instantwm[sub-test]: lock destroy mode %d failed\n", mode);
             return 0;
         }
-        if (h->session_lock != NULL || h->lock_focus != NULL) {
+        if ((h->session_lock != NULL) != (mode == 3) || h->lock_focus != NULL) {
             fprintf(stderr, "instantwm[sub-test]: lock state leaked after mode %d\n", mode);
             return 0;
         }
@@ -1019,10 +1019,10 @@ static int sub_lock_destroy_raw(uint64_t handle, int mode) {
              && h->session_lock == NULL && h->lock_focus == NULL;
         goto out;
     } else if (mode == 2) {
-        /* Destroy the lock object while lock surface + wl_surface are alive:
+        /* Explicitly unlock while lock surface + wl_surface are alive:
          * leaves the session, destroys the lock surface resource, clears all
          * focus/state without leaving stale pointers. */
-        wl_proxy_marshal_flags(lock, SUB_LOCK_SURFACE_DESTROY, NULL,
+        wl_proxy_marshal_flags(lock, SUB_LOCK_UNLOCK, NULL,
                                wl_proxy_get_version(lock), WL_MARSHAL_FLAG_DESTROY);
         lock = NULL;
         sub_pump(c, 8);
@@ -1037,12 +1037,12 @@ static int sub_lock_destroy_raw(uint64_t handle, int mode) {
         goto out;
     } else {
         /* Abrupt disconnect while a lock surface is active: resource teardown
-         * order must clear focus and session lock without UAF. */
+         * must clear focus but leave the session locked. */
         sub_close(c);
         c = NULL;
         sub_pump_host(h, 10);
-        ok = h->session_lock == NULL && h->lock_focus == NULL
-             && wmwl_session_locked(handle) == 0;
+        ok = h->session_lock != NULL && h->lock_focus == NULL
+             && wmwl_session_locked(handle) == 1;
         return ok;
     }
 
