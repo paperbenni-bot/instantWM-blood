@@ -81,36 +81,73 @@ pub fn relative_destroyed_host(resource: WireResource) {
     }
 }
 
-fn relative_motion_send_impl(
-    h: u64, dx: f64, dy: f64, dx_unaccel: f64, dy_unaccel: f64, time: u64,
-) needs {
-    HostFieldAccessors, WlServerDirect, InputExtCHost, std.Unsafe,
+/// Post relative_motion to every eligible relative-pointer object attached to
+/// `ptr` while that pointer is focused. Does not send wl_pointer.frame: the
+/// caller groups relative events into the pointer report's single frame.
+/// `time` must already be resolved (non-zero microseconds timestamp).
+pub fn relative_motion_emit_ptr_at(
+    h: u64, ptr: u64, dx: f64, dy: f64,
+    dx_unaccel: f64, dy_unaccel: f64, time: u64,
+) -> bool needs {
+    HostFieldAccessors, WlServerDirect, std.Unsafe,
 } {
-    if h == 0u64 { return }
+    if h == 0u64 || ptr == 0u64 { return false }
+    let focused_live = hostfield_get_WmwlPtr_focused(ptr) != 0u64
+    if !relative_pointer_eligible(ptr != 0u64, focused_live) { return false }
     let head = hostfield_addr_WmwlHost_relative_pointers(h)
     let link = ffi_list_read(head, 1u64)
+    let mut_sent = false
     while link != 0u64 && link != head {
         let next = ffi_list_read(link, 1u64)
         let rp = relative_at(link)
         let ptr_alive = rp.ptr != 0u64
-        let focused_live = ptr_alive &&
+        let rp_focused = ptr_alive &&
             hostfield_get_WmwlPtr_focused(rp.ptr) != 0u64
-        if relative_pointer_eligible(ptr_alive, focused_live) &&
-            rp.resource != 0u64 {
-            let t = if time != 0u64 { time } else { InputExtCHost.now_ns() / 1000u64 }
+        if rp.ptr == ptr && rp.resource != 0u64 &&
+            relative_pointer_eligible(ptr_alive, rp_focused) {
             let fdx = host_wl_fixed_from_double(dx)
             let fdy = host_wl_fixed_from_double(dy)
             let fdxu = host_wl_fixed_from_double(dx_unaccel)
             let fdyu = host_wl_fixed_from_double(dy_unaccel)
             input_post_six(
                 rp.resource, IE_RELATIVE_MOTION_OPCODE,
-                t >> 32u64,
-                t & 0xFFFFFFFFu64,
+                time >> 32u64,
+                time & 0xFFFFFFFFu64,
                 host_i32_bits(fdx),
                 host_i32_bits(fdy),
                 host_i32_bits(fdxu),
                 host_i32_bits(fdyu),
             )
+            mut_sent = true
+        }
+        link = next
+    }
+    mut_sent
+}
+
+fn relative_motion_send_impl(
+    h: u64, dx: f64, dy: f64, dx_unaccel: f64, dy_unaccel: f64, time: u64,
+) needs {
+    HostFieldAccessors, WlServerDirect, InputExtCHost, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let t = if time != 0u64 { time } else { InputExtCHost.now_ns() / 1000u64 }
+    let head = hostfield_addr_WmwlHost_pointer_resources(h)
+    let link_off = hostfield_addr_WmwlPtr_link(0u64)
+    let link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = ffi_list_read(link, 1u64)
+        let p = link - link_off
+        if relative_motion_emit_ptr_at(
+            h, p, dx, dy, dx_unaccel, dy_unaccel, t,
+        ) {
+            let pres = hostfield_get_WmwlPtr_resource(p)
+            let ver = WlServerDirect.resource_get_version(
+                wire_resource_of(pres),
+            ).to_u32()
+            if pointer_frame_supported(ver) {
+                input_send_pointer_frame(pres)
+            }
         }
         link = next
     }

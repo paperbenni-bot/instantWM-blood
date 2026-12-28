@@ -217,6 +217,7 @@ out:
 
 #define TC_MAX_MIMES 8
 #define TC_KB_EVENT_MAX 128
+#define TC_INPUT_TRACE_MAX 64
 
 typedef struct TKbEvent {
     uint32_t kind; /* 1 = key, 2 = modifiers */
@@ -294,6 +295,11 @@ typedef struct TClient {
     uint32_t axis_relative_last_dir;
     uint32_t axis_order[64];
     int axis_order_count;
+    /* Ordered trace of pointer/relative-pointer events for frame tests. */
+    int input_trace[TC_INPUT_TRACE_MAX];
+    int input_trace_count;
+    int ptr_frame_count;
+    int ptr_motion_count;
 } TClient;
 
 enum {
@@ -306,8 +312,26 @@ enum {
     TC_AXIS_EVENT_RELATIVE = 7,
 };
 
+enum {
+    TC_INPUT_EVENT_REL_MOTION = 1,
+    TC_INPUT_EVENT_PTR_MOTION = 2,
+    TC_INPUT_EVENT_PTR_FRAME = 3,
+};
+
 static void tc_record_axis(TClient *tc, uint32_t code) {
     if (tc->axis_order_count < 64) tc->axis_order[tc->axis_order_count++] = code;
+}
+
+static void tc_record_input(TClient *tc, uint32_t code) {
+    if (tc->input_trace_count < TC_INPUT_TRACE_MAX) {
+        tc->input_trace[tc->input_trace_count++] = (int)code;
+    }
+}
+
+static void tc_reset_input_trace(TClient *tc) {
+    tc->input_trace_count = 0;
+    tc->ptr_frame_count = 0;
+    tc->ptr_motion_count = 0;
 }
 
 static void tc_reset_axis(TClient *tc) {
@@ -632,7 +656,10 @@ static void tc_pointer_leave(void *data, struct wl_pointer *p, uint32_t serial, 
     if (s == NULL) tc->ptr_leave_null++;
 }
 static void tc_pointer_motion(void *data, struct wl_pointer *p, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
-    (void)data; (void)p; (void)time; (void)x; (void)y;
+    (void)p; (void)time; (void)x; (void)y;
+    TClient *tc = data;
+    tc->ptr_motion_count++;
+    tc_record_input(tc, TC_INPUT_EVENT_PTR_MOTION);
 }
 static void tc_pointer_button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time,
                               uint32_t button, uint32_t state) {
@@ -655,6 +682,8 @@ static void tc_pointer_frame(void *data, struct wl_pointer *p) {
     TClient *tc = data;
     tc->axis_frame_count++;
     tc_record_axis(tc, TC_AXIS_EVENT_FRAME);
+    tc->ptr_frame_count++;
+    tc_record_input(tc, TC_INPUT_EVENT_PTR_FRAME);
 }
 static void tc_pointer_axis_source(void *data, struct wl_pointer *p, uint32_t src) {
     (void)p;
@@ -3127,6 +3156,7 @@ static void tin_rel_motion(void *data, struct zwp_relative_pointer_v1 *r,
     (void)r;
     TInput *t = data;
     t->rel_count++;
+    tc_record_input(t->tc, TC_INPUT_EVENT_REL_MOTION);
     t->rel_dx = wl_fixed_to_double(dx);
     t->rel_dy = wl_fixed_to_double(dy);
     t->rel_dx_unaccel = wl_fixed_to_double(dx_unaccel);
@@ -3238,17 +3268,73 @@ int32_t wmwl_test_input_protocols(uint64_t handle) {
     t.rel_count = 0;
     t.rel_dx = t.rel_dy = t.rel_dx_unaccel = t.rel_dy_unaccel = 0.0;
     t.rel_time = 0;
+    tc_reset_input_trace(c);
     host_pointer_motion_full(h, 99.0, 99.0, 12.0, -3.0, 7.5, -1.5, UINT64_C(0x12345678abcdef01));
-    tc_pump(c, 4);
-    if (t.rel_count < 1 || t.rel_dx < 11.9 || t.rel_dx > 12.1 ||
+    tc_pump(c, 1);
+    /* Pure locked relative motion: no absolute motion or focus change, but
+     * relative_motion must still be followed by exactly one pointer frame. */
+    if (t.rel_count != 1 || t.rel_dx < 11.9 || t.rel_dx > 12.1 ||
         t.rel_dy > -2.9 || t.rel_dy < -3.1 ||
         t.rel_dx_unaccel < 7.4 || t.rel_dx_unaccel > 7.6 ||
         t.rel_dy_unaccel > -1.4 || t.rel_dy_unaccel < -1.6 ||
-        t.rel_time != UINT64_C(0x12345678abcdef01)) goto out;
+        t.rel_time != UINT64_C(0x12345678abcdef01) ||
+        c->ptr_motion_count != 0 || c->ptr_frame_count != 1 ||
+        c->input_trace_count != 2 ||
+        c->input_trace[0] != TC_INPUT_EVENT_REL_MOTION ||
+        c->input_trace[1] != TC_INPUT_EVENT_PTR_FRAME) goto out;
+    /* Each subsequent locked report flushes its own relative motion + frame
+     * immediately, without waiting for a later button or focus event. */
+    for (int i = 0; i < 3; i++) {
+        uint64_t ts = UINT64_C(0x12345678abcdef02) + (uint64_t)i;
+        t.rel_count = 0;
+        t.rel_dx = t.rel_dy = t.rel_dx_unaccel = t.rel_dy_unaccel = 0.0;
+        t.rel_time = 0;
+        tc_reset_input_trace(c);
+        host_pointer_motion_full(h, 99.0, 99.0,
+                                 12.0 + (double)i, -3.0 - (double)i,
+                                 7.5 + (double)i, -1.5 - (double)i, ts);
+        tc_pump(c, 1);
+        if (t.rel_count != 1 ||
+            t.rel_dx < 11.9 + (double)i || t.rel_dx > 12.1 + (double)i ||
+            t.rel_dy > -2.9 - (double)i || t.rel_dy < -3.1 - (double)i ||
+            t.rel_dx_unaccel < 7.4 + (double)i ||
+            t.rel_dx_unaccel > 7.6 + (double)i ||
+            t.rel_dy_unaccel > -1.4 - (double)i ||
+            t.rel_dy_unaccel < -1.6 - (double)i ||
+            t.rel_time != ts ||
+            c->ptr_motion_count != 0 || c->ptr_frame_count != 1 ||
+            c->input_trace_count != 2 ||
+            c->input_trace[0] != TC_INPUT_EVENT_REL_MOTION ||
+            c->input_trace[1] != TC_INPUT_EVENT_PTR_FRAME) goto out;
+    }
     stage = 6;
     if (t.locked_ev != 1 || t.confined_ev != 1) goto out;
     zwp_locked_pointer_v1_destroy(t.lock);
     t.lock = NULL;
+    tc_pump(c, 4);
+
+    /* Unlocked motion reports relative motion and pointer motion in one frame;
+     * no frame may precede relative_motion and none is duplicated. */
+    t.rel_count = 0;
+    t.rel_dx = t.rel_dy = t.rel_dx_unaccel = t.rel_dy_unaccel = 0.0;
+    t.rel_time = 0;
+    tc_reset_input_trace(c);
+    wmwl_test_inject_pointer(handle, 120, 110, 0, 0);
+    tc_pump(c, 1);
+    if (t.rel_count != 1 || c->ptr_motion_count < 1 ||
+        c->ptr_frame_count != 1 || c->input_trace_count < 2) goto out;
+    {
+        int rel_idx = -1, frame_idx = -1, frames = 0;
+        for (int i = 0; i < c->input_trace_count; i++) {
+            if (c->input_trace[i] == TC_INPUT_EVENT_REL_MOTION) rel_idx = i;
+            if (c->input_trace[i] == TC_INPUT_EVENT_PTR_FRAME) {
+                frame_idx = i;
+                frames++;
+            }
+        }
+        if (rel_idx < 0 || frame_idx < 0 || rel_idx >= frame_idx ||
+            frames != 1) goto out;
+    }
 
     /* shortcuts inhibit: the WM stops seeing keys, the client still gets them */
     inh = tc_bind(c, "zwp_keyboard_shortcuts_inhibit_manager_v1",
