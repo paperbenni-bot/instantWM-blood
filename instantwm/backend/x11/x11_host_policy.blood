@@ -1,0 +1,786 @@
+namespace instantwm
+
+// X11 host policy shared with the C wire shims (x11_core/window/input/draw/
+// randr/tray.c). The C modules keep the xcb connection, cookies/replies,
+// Xlib/Xft/Cairo resources, XKB/XRandR handles and memory allocation; the
+// decisions and small state machines below are Blood-owned and routed through
+// @c_fn hooks so production and finite verification models share one rule.
+//
+// Models live in backend/x11/x11_host_policy_tests.blood:
+// - X11HostEventModel: property-notify mirror filter, close cleanup names
+//   and resource-ownership predicate.
+// - X11WindowPolicyModel: ConfigureWindow protocol clamp, visibility wire
+//   parking/clamp and map/unmap event-mask suppression.
+// - X11InputPolicyModel: keysym offset bounds, lock-grab mask dedupe and
+//   cursor-name lookup.
+// - X11DrawPolicyModel / X11TextClipModel: straight-ARGB premultiply, image
+//   bounds and clip-window advance gating.
+// - X11OutputRecordModel / X11LidCacheModel: RandR output record mapping,
+//   free-CRTC offer and UPower lid cache state.
+// - X11TrayBridgeModel: XEmbed bar table, pinned/top-bar selection, mapping
+//   and configure transitions.
+
+// ---------------------------------------------------------------------------
+// Shared constants / helpers
+// ---------------------------------------------------------------------------
+
+pub const X11_I16_MIN: i32 = -32768i32
+pub const X11_I16_MAX: i32 = 32767i32
+pub const X11_U16_MAX: i32 = 65535i32
+
+pub const X11_EVENT_MASK_STRUCTURE_NOTIFY: u32 = 0x00020000u32
+pub const X11_EVENT_MASK_SUBSTRUCTURE_NOTIFY: u32 = 0x00080000u32
+
+fn x11_clamp_i16(v: i32) -> i32 {
+    if v < X11_I16_MIN { X11_I16_MIN } else if v > X11_I16_MAX { X11_I16_MAX } else { v }
+}
+
+fn x11_clamp_size(v: i32) -> i32 {
+    if v < 1i32 { 1i32 } else if v > X11_U16_MAX { X11_U16_MAX } else { v }
+}
+
+fn x11_slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// X11 ICCCM/EWMH mirror properties the WM writes itself: root mirror
+/// PropertyNotify echoes are skipped, and the three client mirrors are skipped
+/// on every window so a snapshot update does not trigger another property
+/// refresh round trip. Client-owned properties (title/class/hints/state) stay
+/// delivered.
+pub fn x11_property_notify_ignored(root_window: bool, name: [u8]) -> bool {
+    let root_mirror =
+        x11_slice_eq(name, b"_NET_CLIENT_LIST") ||
+        x11_slice_eq(name, b"_NET_ACTIVE_WINDOW") ||
+        x11_slice_eq(name, b"_NET_NUMBER_OF_DESKTOPS") ||
+        x11_slice_eq(name, b"_NET_CURRENT_DESKTOP") ||
+        x11_slice_eq(name, b"_NET_DESKTOP_NAMES") ||
+        x11_slice_eq(name, b"_NET_DESKTOP_VIEWPORT") ||
+        x11_slice_eq(name, b"_NET_DESKTOP_GEOMETRY") ||
+        x11_slice_eq(name, b"_NET_WORKAREA")
+    let client_mirror =
+        x11_slice_eq(name, b"_NET_WM_DESKTOP") ||
+        x11_slice_eq(name, b"_NET_CLIENT_INFO") ||
+        x11_slice_eq(name, b"WM_STATE")
+    if root_window && root_mirror { return true }
+    client_mirror
+}
+
+/// Root properties cleared when the WM connection closes so a successor does
+/// not inherit this connection's check window/supported list.
+pub fn x11_close_clears_property(name: [u8]) -> bool {
+    x11_slice_eq(name, b"_NET_SUPPORTED") ||
+        x11_slice_eq(name, b"_NET_SUPPORTING_WM_CHECK")
+}
+
+/// A resource id belongs to this connection when its high resource-id-base
+/// bits (outside the server's resource-id mask) equal the base.
+pub fn x11_window_is_ours(win: u32, resource_base: u32, resource_mask: u32) -> bool {
+    (win & (0xFFFFFFFFu32 ^ resource_mask)) == resource_base
+}
+
+@c_fn("wm_x11_property_notify_ignored")
+pub fn property_notify_ignored_host(root_window: i32, name: [u8]) -> i32 {
+    if x11_property_notify_ignored(root_window != 0i32, name) { 1i32 } else { 0i32 }
+}
+
+@c_fn("wm_x11_close_clears_property")
+pub fn close_clears_property_host(name: [u8]) -> i32 {
+    if x11_close_clears_property(name) { 1i32 } else { 0i32 }
+}
+
+@c_fn("wm_x11_window_is_ours")
+pub fn window_is_ours_host(win: u32, resource_base: u32, resource_mask: u32) -> i32 {
+    if x11_window_is_ours(win, resource_base, resource_mask) { 1i32 } else { 0i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Window geometry / visibility / masks
+// ---------------------------------------------------------------------------
+
+/// Protocol-safe ConfigureWindow request (shared with x11_sane_configure).
+@c_fn("wm_x11_clamp_configure")
+pub fn clamp_configure_host(x: i32, y: i32, w: i32, h: i32, border: i32) -> WmGeometry {
+    let (sx, sy, sw, sh, sb) = x11_sane_configure(x, y, w, h, border)
+    WmGeometry { x: sx, y: sy, w: sw, h: sh, border: sb }
+}
+
+/// One visibility transaction wire entry: clamp width/height into CARD16,
+/// clamp x/y into INT16 and park invisible windows at a negative x computed
+/// from total decorated width, with the same INT16 clamp.
+pub fn x11_visibility_wire(
+    win: u32, x: i32, y: i32, w: i32, h: i32, border: i32, visible: bool,
+) -> WmVisEntry {
+    let sw = x11_clamp_size(w)
+    let sh = x11_clamp_size(h)
+    let positive_border = if border > 0i32 { border } else { 0i32 }
+    let sx = if visible {
+        x11_clamp_i16(x)
+    } else {
+        let total_width = sw.to_i64() + 2i64 * positive_border.to_i64()
+        let parked = -2i64 * total_width
+        let clamped = if parked < X11_I16_MIN.to_i64() {
+            X11_I16_MIN.to_i64()
+        } else if parked > X11_I16_MAX.to_i64() {
+            X11_I16_MAX.to_i64()
+        } else {
+            parked
+        }
+        clamped.to_i32()
+    }
+    let sy = x11_clamp_i16(y)
+    WmVisEntry {
+        win, x: sx, y: sy, w: sw, h: sh, border,
+        visible: if visible { 1u8 } else { 0u8 },
+        pad: [0u8; 3],
+    }
+}
+
+/// Map/unmap event-mask suppression around a WM-driven client map/unmap:
+/// clear SUBSTRUCTURE_NOTIFY on the root and STRUCTURE_NOTIFY on the client.
+/// Returns `root << 32 | client`.
+pub fn x11_suppress_masks(root_mask: u32, client_mask: u32) -> u64 {
+    let root = root_mask & (0xFFFFFFFFu32 ^ X11_EVENT_MASK_SUBSTRUCTURE_NOTIFY)
+    let client = client_mask & (0xFFFFFFFFu32 ^ X11_EVENT_MASK_STRUCTURE_NOTIFY)
+    root.to_u64() << 32u64 | client.to_u64()
+}
+
+@c_fn("wm_x11_suppress_masks")
+pub fn suppress_masks_host(root_mask: u32, client_mask: u32) -> u64 {
+    x11_suppress_masks(root_mask, client_mask)
+}
+
+// ---------------------------------------------------------------------------
+// Input policy
+// ---------------------------------------------------------------------------
+
+/// Flat keymap offset for `(code, column)`, or -1 when out of the server's
+/// advertised min/max/keysyms-per-code bounds.
+pub fn x11_keysym_offset(
+    code: u8, column: u8, min_keycode: u8, max_keycode: u8, per_code: u8,
+) -> i64 {
+    if code < min_keycode || code > max_keycode || column >= per_code { return -1i64 }
+    ((code - min_keycode).to_u64() * per_code.to_u64() + column.to_u64()).to_i64()
+}
+
+@c_fn("wm_x11_keysym_offset")
+pub fn keysym_offset_host(
+    code: u8, column: u8, min_keycode: u8, max_keycode: u8, per_code: u8,
+) -> i64 {
+    x11_keysym_offset(code, column, min_keycode, max_keycode, per_code)
+}
+
+/// X cursor-font shape -> Xcursor theme cursor name used by the old x11_input.c
+/// cache. Unknown shapes fall back to the default pointer.
+pub fn x11_cursor_name(shape: u32) -> str {
+    match shape {
+        34u32 => "crosshair",
+        52u32 => "fleur",
+        60u32 => "hand2",
+        116u32 => "sb_v_double_arrow",
+        108u32 => "sb_h_double_arrow",
+        138u32 => "top_side",
+        16u32 => "bottom_side",
+        96u32 => "right_side",
+        70u32 => "left_side",
+        134u32 => "top_left_corner",
+        136u32 => "top_right_corner",
+        14u32 => "bottom_right_corner",
+        12u32 => "bottom_left_corner",
+        _ => "left_ptr",
+    }
+}
+
+@c_fn("wm_x11_cursor_name")
+pub fn x11_cursor_name_host(shape: u32, mut out: [u8]) -> i32 {
+    let name = x11_cursor_name(shape)
+    let bytes = std.bytes.of_str(name)
+    let n = if bytes.len() < out.len() { bytes.len() } else { out.len() }
+    let i: u64 = 0
+    while i < n {
+        out[i] = bytes[i]
+        i += 1u64
+    }
+    n.to_i32()
+}
+
+/// Unique lock-modifier variants for passive grabs. A server without NumLock
+/// reports mask 0; dropping duplicates avoids grabbing every chord twice.
+@c_fn("wm_x11_grab_lock_masks")
+pub fn grab_lock_masks_host(numlock: u16, mut out: [u16]) -> i32 {
+    let masks = grab_lock_masks(numlock)
+    let n = if masks.len() < out.len() { masks.len() } else { out.len() }
+    let i: u64 = 0
+    while i < n {
+        out[i] = masks[i]
+        i += 1u64
+    }
+    n.to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// Draw policy
+// ---------------------------------------------------------------------------
+
+/// XRenderColor layout (must match `typedef struct _XRenderColor`).
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct X11RenderColor {
+    pub red: u16,
+    pub green: u16,
+    pub blue: u16,
+    pub alpha: u16,
+}
+
+/// Straight (non-premultiplied) ARGB8 -> premultiplied 16-bit XRenderColor.
+/// Each channel is multiplied by alpha/255 and scaled 0..255 -> 0..65535.
+pub fn x11_render_color(argb: u32) -> X11RenderColor {
+    let a = (argb >> 24u32) & 0xFFu32
+    let r = ((argb >> 16u32) & 0xFFu32) * a / 255u32
+    let g = ((argb >> 8u32) & 0xFFu32) * a / 255u32
+    let b = (argb & 0xFFu32) * a / 255u32
+    X11RenderColor {
+        red: (r * 0x101u32).to_u16(),
+        green: (g * 0x101u32).to_u16(),
+        blue: (b * 0x101u32).to_u16(),
+        alpha: (a * 0x101u32).to_u16(),
+    }
+}
+
+@c_fn("wm_x11_render_color")
+pub fn render_color_host(argb: u32) -> X11RenderColor {
+    x11_render_color(argb)
+}
+
+/// Whether the next scalar advance fits inside a positive clip width. A
+/// clip of 0 or less means unlimited.
+pub fn x11_text_clip_allows(pen_delta: i32, advance: i32, clip_w: i32) -> bool {
+    if clip_w <= 0i32 { return true }
+    pen_delta.to_i64() + advance.to_i64() <= clip_w.to_i64()
+}
+
+@c_fn("wm_x11_text_clip_allows")
+pub fn text_clip_allows_host(pen_delta: i32, advance: i32, clip_w: i32) -> i32 {
+    if x11_text_clip_allows(pen_delta, advance, clip_w) { 1i32 } else { 0i32 }
+}
+
+/// Validate an RGBA blit: positive dimensions, enough source bytes for
+/// w*h*4, and a rectangle wholly inside the off-screen draw surface.
+pub fn x11_image_fits(
+    rgba_len: u64, x: i32, y: i32, w: i32, h: i32, surface_w: i32, surface_h: i32,
+) -> bool {
+    if w <= 0i32 || h <= 0i32 { return false }
+    let need = w.to_u64() * h.to_u64() * 4u64
+    if rgba_len < need { return false }
+    if x < 0i32 || y < 0i32 { return false }
+    x.to_i64() + w.to_i64() <= surface_w.to_i64() &&
+        y.to_i64() + h.to_i64() <= surface_h.to_i64()
+}
+
+@c_fn("wm_x11_image_fits")
+pub fn image_fits_host(
+    rgba_len: u64, x: i32, y: i32, w: i32, h: i32, surface_w: i32, surface_h: i32,
+) -> i32 {
+    if x11_image_fits(rgba_len, x, y, w, h, surface_w, surface_h) { 1i32 } else { 0i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Font role/fallback selection (Xft loading and matching stay in C)
+// ---------------------------------------------------------------------------
+
+pub const X11_MAX_FONTS: u32 = 32u32
+
+fn x11_font_count_clamped(count: i32) -> u64 {
+    if count <= 0i32 { 0u64 }
+    else if count > X11_MAX_FONTS.to_i32() { X11_MAX_FONTS.to_u64() }
+    else { count.to_u64() }
+}
+
+/// Whether another loaded-face slot fits in the fixed 32-face table.
+pub fn x11_font_capacity_ok(count: i32) -> bool {
+    count >= 0i32 && count.to_u32() < X11_MAX_FONTS
+}
+
+/// First loaded face whose role bit and coverage bit are both set, or -1.
+/// The C host supplies `role_mask` for faces matching the scalar's role and
+/// `coverage_mask` for those where XftCharExists succeeded.
+pub fn x11_font_loaded_match(role_mask: u32, coverage_mask: u32, count: i32) -> i32 {
+    let n = x11_font_count_clamped(count)
+    let bits = role_mask & coverage_mask
+    let i: u64 = 0
+    while i < n {
+        if (bits & (1u32 << i.to_u32())) != 0u32 { return i.to_i32() }
+        i += 1u64
+    }
+    -1i32
+}
+
+/// Fallback base face for a role: first matching face, else face 0 when any
+/// font is loaded, else -1.
+pub fn x11_font_base_index(role_mask: u32, count: i32) -> i32 {
+    let n = x11_font_count_clamped(count)
+    let i: u64 = 0
+    while i < n {
+        if (role_mask & (1u32 << i.to_u32())) != 0u32 { return i.to_i32() }
+        i += 1u64
+    }
+    if n > 0u64 { 0i32 } else { -1i32 }
+}
+
+/// Fontconfig fallback anchor: first role face with a pattern, else the first
+/// face with a pattern, else -1 (no fallback query).
+pub fn x11_font_anchor_index(role_mask: u32, pattern_mask: u32, count: i32) -> i32 {
+    let n = x11_font_count_clamped(count)
+    let i: u64 = 0
+    while i < n {
+        let bit = 1u32 << i.to_u32()
+        if (role_mask & bit) != 0u32 && (pattern_mask & bit) != 0u32 {
+            return i.to_i32()
+        }
+        i += 1u64
+    }
+    i = 0
+    while i < n {
+        if (pattern_mask & (1u32 << i.to_u32())) != 0u32 { return i.to_i32() }
+        i += 1u64
+    }
+    -1i32
+}
+
+@c_fn("wm_x11_font_capacity_ok")
+pub fn font_capacity_ok_host(count: i32) -> i32 {
+    if x11_font_capacity_ok(count) { 1i32 } else { 0i32 }
+}
+
+@c_fn("wm_x11_font_loaded_match")
+pub fn font_loaded_match_host(role_mask: u32, coverage_mask: u32, count: i32) -> i32 {
+    x11_font_loaded_match(role_mask, coverage_mask, count)
+}
+
+@c_fn("wm_x11_font_base_index")
+pub fn font_base_index_host(role_mask: u32, count: i32) -> i32 {
+    x11_font_base_index(role_mask, count)
+}
+
+@c_fn("wm_x11_font_anchor_index")
+pub fn font_anchor_index_host(role_mask: u32, pattern_mask: u32, count: i32) -> i32 {
+    x11_font_anchor_index(role_mask, pattern_mask, count)
+}
+
+// ---------------------------------------------------------------------------
+// RandR output records / free CRTC / lid cache
+// ---------------------------------------------------------------------------
+
+fn x11_output_name_bytes(name: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let n = if name.len() > 31u64 { 31u64 } else { name.len() }
+    let i: u64 = 0
+    while i < n {
+        out[i] = name[i]
+        i += 1u64
+    }
+    out
+}
+
+/// Build the flat WmOutput record for the active-output query.
+pub fn x11_build_output(
+    name: [u8], connected: bool, has_crtc: bool,
+    x: i32, y: i32, w: i32, h: i32,
+    rotation: u32, refresh_milli: u32, primary: bool,
+) -> WmOutput {
+    let out = WmOutput.zero()
+    out.name = x11_output_name_bytes(name)
+    out.connected = if connected { 1u8 } else { 0u8 }
+    out.primary = if primary { 1u8 } else { 0u8 }
+    if has_crtc {
+        out.x = x
+        out.y = y
+        out.w = w
+        out.h = h
+        out.active = if connected { 1u8 } else { 0u8 }
+        out.rotation = rotation
+        out.refresh_milli = refresh_milli
+    }
+    out
+}
+
+@c_fn("wm_x11_build_output")
+pub fn build_output_host(
+    name: [u8], connected: i32, has_crtc: i32,
+    x: i32, y: i32, w: i32, h: i32,
+    rotation: u32, refresh_milli: u32, primary: i32,
+) -> WmOutput {
+    x11_build_output(
+        name, connected != 0i32, has_crtc != 0i32,
+        x, y, w, h, rotation, refresh_milli, primary != 0i32,
+    )
+}
+
+/// Build the flat WmRandrOutput record for monitor configuration. Without a
+/// CRTC reply the output keeps mode=0/rotation=1/active=0; a free offered CRTC
+/// is passed in `crtc` by the caller.
+pub fn x11_build_randr_output(
+    name: [u8], output: u32, connected: bool, crtc: u32, has_crtc: bool,
+    x: i32, y: i32, w: u32, h: u32, mode: u32,
+    rotation: u32, rotations: u32, refresh_milli: u32,
+) -> WmRandrOutput {
+    let out = WmRandrOutput.zero()
+    out.name = x11_output_name_bytes(name)
+    out.output = output
+    out.connected = if connected { 1u8 } else { 0u8 }
+    out.crtc = crtc
+    out.mode = 0u32
+    out.rotation = 1u32
+    if has_crtc {
+        out.x = x
+        out.y = y
+        out.w = w
+        out.h = h
+        out.mode = mode
+        out.rotation = rotation
+        out.rotations = rotations
+        out.refresh_milli = refresh_milli
+        out.active = if connected { 1u8 } else { 0u8 }
+    }
+    out
+}
+
+@c_fn("wm_x11_build_randr_output")
+pub fn build_randr_output_host(
+    name: [u8], output: u32, connected: i32, crtc: u32, has_crtc: i32,
+    x: i32, y: i32, w: u32, h: u32, mode: u32,
+    rotation: u32, rotations: u32, refresh_milli: u32,
+) -> WmRandrOutput {
+    x11_build_randr_output(
+        name, output, connected != 0i32, crtc, has_crtc != 0i32,
+        x, y, w, h, mode, rotation, rotations, refresh_milli,
+    )
+}
+
+/// First unused CRTC index for a connected head without one (-1 when none).
+/// A flag byte other than 0 means used; entries past either list are ignored.
+pub fn free_crtc_index(used: [u8], crtcs: [u32]) -> i64 {
+    let limit = if used.len() < crtcs.len() { used.len() } else { crtcs.len() }
+    let i: u64 = 0
+    while i < limit {
+        if used[i] == 0u8 { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+@c_fn("wm_x11_free_crtc")
+pub fn free_crtc_host(used: [u8], crtcs: [u32]) -> i64 {
+    free_crtc_index(used, crtcs)
+}
+
+/// UPower lid query cache (must match the static struct in old x11_randr.c).
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct X11LidCacheC {
+    pub cached: i32,
+    pub checked_ms: u64,
+}
+
+pub fn X11LidCacheC.empty() -> X11LidCacheC {
+    X11LidCacheC { cached: -1i32, checked_ms: 0u64 }
+}
+
+pub const X11_LID_CACHE_MS: u64 = 500u64
+
+fn x11_lid_cache_valid(cache: X11LidCacheC, now: u64) -> bool {
+    cache.checked_ms != 0u64 && now >= cache.checked_ms &&
+        now - cache.checked_ms < X11_LID_CACHE_MS
+}
+
+/// Decide whether the UPower query is due. On a miss the cache timestamp is
+/// advanced to `now` (the C host then performs the blocking query and stores
+/// its result); on a hit the previous value (including unavailable -1) stays.
+pub fn x11_lid_cache_prepare(mut cache: X11LidCacheC, now: u64) -> bool {
+    if x11_lid_cache_valid(cache, now) { return true }
+    cache.checked_ms = now
+    false
+}
+
+pub fn x11_lid_cache_store(mut cache: X11LidCacheC, value: i32) {
+    cache.cached = value
+}
+
+@c_fn("wm_x11_lid_cache_prepare")
+pub fn lid_cache_prepare_host(mut cache: X11LidCacheC, now: u64) -> i32 {
+    if x11_lid_cache_prepare(mut cache, now) { 1i32 } else { 0i32 }
+}
+
+@c_fn("wm_x11_lid_cache_store")
+pub fn lid_cache_store_host(mut cache: X11LidCacheC, value: i32) {
+    x11_lid_cache_store(mut cache, value)
+}
+
+// ---------------------------------------------------------------------------
+// XEmbed tray host bridge state
+// ---------------------------------------------------------------------------
+
+pub const X11_TRAY_BAR_CAP: u64 = 16u64
+
+/// One tracked bar window (must match X11TrayBarC in old x11_tray.c).
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct X11TrayBarC {
+    pub win: u32,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub mapped: u8,
+    pub pad: [u8; 3],
+}
+
+pub fn X11TrayBarC.zero() -> X11TrayBarC {
+    X11TrayBarC {
+        win: 0u32, x: 0i32, y: 0i32, w: 0i32, h: 0i32,
+        mapped: 0u8, pad: [0u8; 3],
+    }
+}
+
+/// Live tray bar/selection state (must match X11TrayBridgeC in old x11_tray.c).
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct X11TrayBridgeC {
+    pub enabled: i32,
+    pub spacing: i32,
+    pub bar_count: u32,
+    pub active_bar: u32,
+    pub target_bar: u32,
+    pub bars: [X11TrayBarC; 16],
+}
+
+fn x11_tray_bridge_zero_bars() -> [X11TrayBarC; 16] {
+    [
+        X11TrayBarC.zero(), X11TrayBarC.zero(), X11TrayBarC.zero(),
+        X11TrayBarC.zero(), X11TrayBarC.zero(), X11TrayBarC.zero(),
+        X11TrayBarC.zero(), X11TrayBarC.zero(), X11TrayBarC.zero(),
+        X11TrayBarC.zero(), X11TrayBarC.zero(), X11TrayBarC.zero(),
+        X11TrayBarC.zero(), X11TrayBarC.zero(), X11TrayBarC.zero(),
+        X11TrayBarC.zero(),
+    ]
+}
+
+pub fn X11TrayBridgeC.empty() -> X11TrayBridgeC {
+    X11TrayBridgeC {
+        enabled: 1i32, spacing: 0i32, bar_count: 0u32,
+        active_bar: 0u32, target_bar: 0u32,
+        bars: x11_tray_bridge_zero_bars(),
+    }
+}
+
+/// Connection reset: forget tracked bars/selection but keep the configured
+/// show flag and spacing.
+pub fn x11_tray_bridge_reset(mut st: X11TrayBridgeC) {
+    st.bar_count = 0u32
+    st.active_bar = 0u32
+    st.target_bar = 0u32
+    let i: u64 = 0
+    while i < 16u64 {
+        st.bars[i] = X11TrayBarC.zero()
+        i += 1u64
+    }
+}
+
+fn x11_tray_bridge_index(st: X11TrayBridgeC, win: u32, cap: u32) -> i64 {
+    let limit = if cap.to_u64() < X11_TRAY_BAR_CAP { cap.to_u64() } else { X11_TRAY_BAR_CAP }
+    let count = if st.bar_count.to_u64() < limit { st.bar_count.to_u64() } else { limit }
+    let i: u64 = 0
+    while i < count {
+        if st.bars[i].win == win { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+pub fn x11_tray_bridge_find_bar(st: X11TrayBridgeC, win: u32) -> i32 {
+    x11_tray_bridge_index(st, win, X11_TRAY_BAR_CAP.to_u32()).to_i32()
+}
+
+/// Configure show/spacing and return the enabled flag.
+pub fn x11_tray_bridge_configure(
+    mut st: X11TrayBridgeC, show: i32, spacing: i32,
+) -> bool {
+    st.enabled = if show != 0i32 { 1i32 } else { 0i32 }
+    st.spacing = spacing
+    st.enabled != 0i32
+}
+
+/// Track/update one bar window and pick the active bar: a pinned target
+/// always wins once tracked; otherwise the first bar or the top-most (smallest
+/// y) wins. Returns false when a new bar overflows `cap`.
+pub fn x11_tray_bridge_track_bar(
+    mut st: X11TrayBridgeC, cap: u32, win: u32,
+    x: i32, y: i32, w: i32, h: i32,
+) -> bool {
+    let limit = if cap.to_u64() < X11_TRAY_BAR_CAP { cap.to_u64() } else { X11_TRAY_BAR_CAP }
+    let mut_idx = x11_tray_bridge_index(st, win, cap)
+    if mut_idx < 0i64 {
+        if st.bar_count.to_u64() >= limit { return false }
+        let idx = st.bar_count.to_u64()
+        st.bars[idx] = X11TrayBarC.zero()
+        st.bars[idx].win = win
+        st.bar_count = (idx + 1u64).to_u32()
+        mut_idx = idx.to_i64()
+    }
+    let idx = mut_idx.to_u64()
+    st.bars[idx].x = x
+    st.bars[idx].y = y
+    st.bars[idx].w = w
+    st.bars[idx].h = h
+    if st.target_bar == win {
+        st.active_bar = win
+    } else if st.active_bar == 0u32 || st.target_bar == 0u32 {
+        if st.active_bar == 0u32 {
+            st.active_bar = win
+        } else if st.active_bar != win {
+            let ai = x11_tray_bridge_index(st, st.active_bar, cap)
+            if ai < 0i64 || y < st.bars[ai.to_u64()].y {
+                st.active_bar = win
+            }
+        }
+    }
+    true
+}
+
+/// Pin the tray monitor's bar. Returns true only when the bar is already
+/// tracked and became active; an untracked win is remembered as the target.
+pub fn x11_tray_bridge_set_target(mut st: X11TrayBridgeC, win: u32) -> bool {
+    st.target_bar = win
+    if win == 0u32 { return false }
+    if x11_tray_bridge_index(st, win, X11_TRAY_BAR_CAP.to_u32()) < 0i64 { return false }
+    st.active_bar = win
+    true
+}
+
+/// Update a tracked bar's geometry; returns true when it is the active bar
+/// (and therefore needs a tray re-sync).
+pub fn x11_tray_bridge_configure_bar(
+    mut st: X11TrayBridgeC, win: u32, x: i32, y: i32, w: i32, h: i32,
+) -> bool {
+    let idx = x11_tray_bridge_index(st, win, X11_TRAY_BAR_CAP.to_u32())
+    if idx < 0i64 { return false }
+    let i = idx.to_u64()
+    st.bars[i].x = x
+    st.bars[i].y = y
+    st.bars[i].w = w
+    st.bars[i].h = h
+    st.active_bar == win
+}
+
+/// Record bar visibility; returns true when it is the active bar.
+pub fn x11_tray_bridge_set_mapped(
+    mut st: X11TrayBridgeC, win: u32, mapped: bool,
+) -> bool {
+    let idx = x11_tray_bridge_index(st, win, X11_TRAY_BAR_CAP.to_u32())
+    if idx < 0i64 { return false }
+    let i = idx.to_u64()
+    st.bars[i].mapped = if mapped { 1u8 } else { 0u8 }
+    st.active_bar == win
+}
+
+/// Signature of a WM bar window creation: override-redirect child of root
+/// with the bar event mask and a wide, short geometry.
+pub fn x11_tray_bar_create_matches(
+    parent_is_root: bool, value_mask: u32, event_mask: u32, width: i32, height: i32,
+) -> bool {
+    let want_value_mask = 0x00000A02u32 // BACK_PIXEL | OVERRIDE_REDIRECT | EVENT_MASK
+    let want_event_mask = 0x0000802Cu32 // BUTTON_PRESS|RELEASE|EXPOSURE|LEAVE
+    parent_is_root && value_mask == want_value_mask &&
+        event_mask == want_event_mask &&
+        width >= 32i32 && height >= 4i32 && width > height * 2i32
+}
+
+/// Map raw XCB core event type to a TRAY_C_EV_* kind (0 = not tray-relevant).
+pub fn x11_tray_event_kind(xcb_type: u32) -> u32 {
+    match xcb_type {
+        33u32 => TRAY_C_EV_CLIENT_MESSAGE,
+        28u32 => TRAY_C_EV_PROPERTY,
+        23u32 => TRAY_C_EV_CONFIGURE_REQUEST,
+        25u32 => TRAY_C_EV_RESIZE_REQUEST,
+        17u32 => TRAY_C_EV_DESTROY,
+        18u32 => TRAY_C_EV_UNMAP,
+        20u32 => TRAY_C_EV_MAP_REQUEST,
+        4u32 => TRAY_C_EV_BUTTON_PRESS,
+        5u32 => TRAY_C_EV_BUTTON_RELEASE,
+        _ => 0u32,
+    }
+}
+
+@c_fn("wm_x11_tray_bridge_reset")
+pub fn tray_bridge_reset_host(mut st: X11TrayBridgeC) {
+    x11_tray_bridge_reset(mut st)
+}
+
+@c_fn("wm_x11_tray_bridge_configure")
+pub fn tray_bridge_configure_host(
+    mut st: X11TrayBridgeC, show: i32, spacing: i32,
+) -> i32 {
+    if x11_tray_bridge_configure(mut st, show, spacing) { 1i32 } else { 0i32 }
+}
+
+@c_fn("wm_x11_tray_bridge_track_bar")
+pub fn tray_bridge_track_bar_host(
+    mut st: X11TrayBridgeC, win: u32, x: i32, y: i32, w: i32, h: i32,
+) -> i32 {
+    if x11_tray_bridge_track_bar(mut st, X11_TRAY_BAR_CAP.to_u32(), win, x, y, w, h) {
+        1i32
+    } else { 0i32 }
+}
+
+@c_fn("wm_x11_tray_bridge_set_target")
+pub fn tray_bridge_set_target_host(mut st: X11TrayBridgeC, win: u32) -> i32 {
+    if x11_tray_bridge_set_target(mut st, win) { 1i32 } else { 0i32 }
+}
+
+@c_fn("wm_x11_tray_bridge_configure_bar")
+pub fn tray_bridge_configure_bar_host(
+    mut st: X11TrayBridgeC, win: u32, x: i32, y: i32, w: i32, h: i32,
+) -> i32 {
+    if x11_tray_bridge_configure_bar(mut st, win, x, y, w, h) { 1i32 } else { 0i32 }
+}
+
+@c_fn("wm_x11_tray_bridge_set_mapped")
+pub fn tray_bridge_set_mapped_host(
+    mut st: X11TrayBridgeC, win: u32, mapped: i32,
+) -> i32 {
+    if x11_tray_bridge_set_mapped(mut st, win, mapped != 0i32) { 1i32 } else { 0i32 }
+}
+
+@c_fn("wm_x11_tray_bridge_find_bar")
+pub fn tray_bridge_find_bar_host(st: X11TrayBridgeC, win: u32) -> i32 {
+    x11_tray_bridge_find_bar(st, win)
+}
+
+@c_fn("wm_x11_tray_bar_create_matches")
+pub fn tray_bar_create_matches_host(
+    parent_is_root: i32, value_mask: u32, event_mask: u32,
+    width: i32, height: i32,
+) -> i32 {
+    if x11_tray_bar_create_matches(
+        parent_is_root != 0i32, value_mask, event_mask, width, height,
+    ) { 1i32 } else { 0i32 }
+}
+
+@c_fn("wm_x11_tray_event_kind")
+pub fn tray_event_kind_host(xcb_type: u32) -> u32 {
+    x11_tray_event_kind(xcb_type)
+}
+
+/// Whether `win` is currently an embedded tray icon in the C mirror.
+@c_fn("wm_tray_c_has_icon")
+pub fn tray_c_has_icon_host(st: XEmbedTrayCState, win: u32) -> i32 {
+    let count = if st.count.to_u64() < 32u64 { st.count.to_u64() } else { 32u64 }
+    let i: u64 = 0
+    while i < count {
+        if st.icons[i].win == win { return 1i32 }
+        i += 1u64
+    }
+    0i32
+}

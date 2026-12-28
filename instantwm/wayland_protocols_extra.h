@@ -1,9 +1,9 @@
 /*
  * wayland_protocols_extra.h - private interface for the extra Wayland
  * protocols implemented outside the original host split:
- *   ext-workspace-v1        (backend/workspace_host.blood)
- *   xdg-toplevel-icon-v1    (backend/toplevel_icon_host.blood)
- *   ext-transient-seat-v1   (backend/transient_seat.blood)
+ *   ext-workspace-v1        (backend/wayland/workspace_host.blood)
+ *   xdg-toplevel-icon-v1    (backend/wayland/toplevel_icon_host.blood)
+ *   ext-transient-seat-v1   (backend/wayland/transient_seat.blood)
  *
  * The host struct is intentionally left untouched: each module keeps its
  * own side state keyed from the single process-global host handle.
@@ -20,7 +20,7 @@
 
 /* Client-message sub-kind pushed when an ext-workspace client activates a
  * workspace. data[1] is the zero-based desktop index (monitor 0); the Blood
- * policy in backend/wayland.blood maps it to ClientMsgKind.NetCurrentDesktop. */
+ * policy in backend/wayland/wayland.blood maps it to ClientMsgKind.NetCurrentDesktop. */
 #define WM_CLIENT_MSG_WORKSPACE_ACTIVATE 4
 
 /* Default workspace count: matches instantWM's default tag count. */

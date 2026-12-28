@@ -1,0 +1,959 @@
+namespace instantwm
+
+// Wayland renderer policy shared by old wayland_render.c / old wayland_core.c and
+// backend/wayland/render_policy_tests.blood. C keeps live EGL/GL objects, shaders, textures,
+// framebuffers, pixel uploads/draws, shm mappings, pointer lists and wire
+// sends; this module owns the coordinate/projection math, buffer sampling
+// decisions, frame pacing/dirty bookkeeping and capture region layout.
+
+// Render policy ABI outputs (mirrored in wayland_host.h).
+@repr(C) @derive(std.Copy)
+pub struct WmwlRenderPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct WmwlRenderSize {
+    pub w: i32,
+    pub h: i32,
+}
+
+// ---------------------------------------------------------------------------
+// Output transform group
+// ---------------------------------------------------------------------------
+
+// wl_output_transform 0..7 swaps axes for 90/270 and their flipped variants.
+fn render_transform_swaps(transform: i32) -> bool {
+    transform == 1i32 || transform == 3i32 || transform == 5i32 || transform == 7i32
+}
+
+@c_fn("wmwl_render_transform_swaps")
+pub fn render_transform_swaps_host(transform: i32) -> i32 {
+    if render_transform_swaps(transform) { 1i32 } else { 0i32 }
+}
+
+// Inverse transform in the renderer's transform table.
+fn render_transform_invert(transform: i32) -> i32 {
+    match transform {
+        1i32 => 3i32,
+        3i32 => 1i32,
+        2i32 | 4i32 | 5i32 | 6i32 | 7i32 => transform,
+        _ => 0i32,
+    }
+}
+
+@c_fn("wmwl_render_transform_invert")
+pub fn render_transform_invert_host(transform: i32) -> i32 {
+    render_transform_invert(transform)
+}
+
+// Transform over continuous coordinates inside an area (area_w, area_h).
+// This preserves the existing renderer/pointer table in old wayland_core.c
+// exactly (including flipped-90/270 coordinate ordering); backend/drm/drm_input.blood
+// keeps its separate Smithay touch table.
+fn render_transform_point(
+    transform: i32, area_w: f64, area_h: f64, x: f64, y: f64,
+) -> (f64, f64) {
+    match transform {
+        1i32 => (area_h - y, x),
+        2i32 => (area_w - x, area_h - y),
+        3i32 => (y, area_w - x),
+        4i32 => (area_w - x, y),
+        5i32 => (area_h - y, area_w - x),
+        6i32 => (x, area_h - y),
+        7i32 => (y, x),
+        _ => (x, y),
+    }
+}
+
+@c_fn("wmwl_render_transform_point")
+pub fn render_transform_point_host(
+    transform: i32, area_w: f64, area_h: f64, x: f64, y: f64,
+    mut out: WmwlRenderPoint,
+) {
+    let (ox, oy) = render_transform_point(transform, area_w, area_h, x, y)
+    out.x = ox
+    out.y = oy
+}
+
+// ---------------------------------------------------------------------------
+// Output scale and logical/physical projection
+// ---------------------------------------------------------------------------
+
+pub const RENDER_MAX_BUFFER_DIM: i32 = 8192i32
+pub const RENDER_MAX_BUFFER_PIXELS: i64 = 33554432i64
+pub const RENDER_MAX_OUTPUT_DIM: i32 = 16384i32
+
+// Output scale is stored in thousandths when available, else as a legacy
+// integer factor; 0 means unset and resolves to 1.0.
+fn render_output_scale_milli(scale_milli: u32, scale: i32) -> u32 {
+    if scale_milli > 0u32 { return scale_milli }
+    if scale > 0i32 { return (scale.to_i64() * 1000i64).to_u32() }
+    1000u32
+}
+
+@c_fn("wmwl_render_output_scale_milli")
+pub fn render_output_scale_milli_host(scale_milli: u32, scale: i32) -> u32 {
+    render_output_scale_milli(scale_milli, scale)
+}
+
+pub fn render_output_scale(scale_milli: u32, scale: i32) -> f64 {
+    if scale_milli > 0u32 { return scale_milli.to_f64() / 1000.0 }
+    if scale > 0i32 { return scale.to_f64() }
+    1.0
+}
+
+@c_fn("wmwl_render_output_scale")
+pub fn render_output_scale_host(scale_milli: u32, scale: i32) -> f64 {
+    render_output_scale(scale_milli, scale)
+}
+
+fn render_output_scale_int(scale_milli: u32, scale: i32) -> i32 {
+    let sc = render_output_scale(scale_milli, scale)
+    let i = ceil_f64(sc).to_i32()
+    if i > 0i32 { i } else { 1i32 }
+}
+
+@c_fn("wmwl_render_output_scale_int")
+pub fn render_output_scale_int_host(scale_milli: u32, scale: i32) -> i32 {
+    render_output_scale_int(scale_milli, scale)
+}
+
+// Physical transformed mode size (upright display orientation), clamped to
+// at least 1 like the host's output reporting.
+fn render_transformed_size(mode_w: i32, mode_h: i32, transform: i32) -> (i32, i32) {
+    let swaps = render_transform_swaps(transform)
+    let w = if swaps {
+        if mode_h > 0i32 { mode_h } else { 1i32 }
+    } else {
+        if mode_w > 0i32 { mode_w } else { 1i32 }
+    }
+    let h = if swaps {
+        if mode_w > 0i32 { mode_w } else { 1i32 }
+    } else {
+        if mode_h > 0i32 { mode_h } else { 1i32 }
+    }
+    (w, h)
+}
+
+@c_fn("wmwl_render_output_transformed_size")
+pub fn render_output_transformed_size_host(
+    mode_w: i32, mode_h: i32, transform: i32, mut out: WmwlRenderSize,
+) {
+    let (w, h) = render_transformed_size(mode_w, mode_h, transform)
+    out.w = w
+    out.h = h
+}
+
+fn render_logical_dim(pixels: i32, scale: f64) -> i32 {
+    let v = pixels.to_f64() / scale
+    if v <= 0.0f64 { return 1i32 }
+    let t = v.to_i64()
+    let c = if v > t.to_f64() { t + 1i64 } else { t }
+    if c < 1i64 { return 1i32 }
+    if c > 2147483647i64 { return 2147483647i32 }
+    c.to_i32()
+}
+
+// Logical output size = transformed mode size divided by scale, rounded up.
+fn render_output_logical_size(
+    mode_w: i32, mode_h: i32, transform: i32, scale_milli: u32, scale: i32,
+) -> (i32, i32) {
+    let (tw, th) = render_transformed_size(mode_w, mode_h, transform)
+    let s = render_output_scale(scale_milli, scale)
+    (render_logical_dim(tw, s), render_logical_dim(th, s))
+}
+
+@c_fn("wmwl_render_output_logical_size")
+pub fn render_output_logical_size_host(
+    mode_w: i32, mode_h: i32, transform: i32,
+    scale_milli: u32, scale: i32, mut out: WmwlRenderSize,
+) {
+    let (w, h) = render_output_logical_size(
+        mode_w, mode_h, transform, scale_milli, scale,
+    )
+    out.w = w
+    out.h = h
+}
+
+// Root logical scene point -> raw output framebuffer pixel.
+fn render_output_logical_to_raw(
+    mode_w: i32, mode_h: i32, origin_x: i32, origin_y: i32,
+    transform: i32, scale_milli: u32, scale: i32,
+    lx: f64, ly: f64,
+) -> (f64, f64) {
+    let s = render_output_scale(scale_milli, scale)
+    let ux = (lx - origin_x.to_f64()) * s
+    let uy = (ly - origin_y.to_f64()) * s
+    let (aw, ah) = render_transformed_size(mode_w, mode_h, transform)
+    let t = if transform >= 0i32 && transform <= 7i32 { transform } else { 0i32 }
+    render_transform_point(
+        render_transform_invert(t), aw.to_f64(), ah.to_f64(), ux, uy,
+    )
+}
+
+@c_fn("wmwl_render_output_logical_to_raw")
+pub fn render_output_logical_to_raw_host(
+    mode_w: i32, mode_h: i32, origin_x: i32, origin_y: i32,
+    transform: i32, scale_milli: u32, scale: i32,
+    lx: f64, ly: f64, mut out: WmwlRenderPoint,
+) {
+    let (rx, ry) = render_output_logical_to_raw(
+        mode_w, mode_h, origin_x, origin_y, transform, scale_milli, scale,
+        lx, ly,
+    )
+    out.x = rx
+    out.y = ry
+}
+
+// Raw output framebuffer pixel -> root logical scene point.
+fn render_output_raw_to_logical(
+    mode_w: i32, mode_h: i32, origin_x: i32, origin_y: i32,
+    transform: i32, scale_milli: u32, scale: i32,
+    rx: f64, ry: f64,
+) -> (f64, f64) {
+    let s = render_output_scale(scale_milli, scale)
+    let t = if transform >= 0i32 && transform <= 7i32 { transform } else { 0i32 }
+    let w = if mode_w > 0i32 { mode_w.to_f64() } else { 1.0f64 }
+    let h = if mode_h > 0i32 { mode_h.to_f64() } else { 1.0f64 }
+    let (ux, uy) = render_transform_point(t, w, h, rx, ry)
+    (ux / s + origin_x.to_f64(), uy / s + origin_y.to_f64())
+}
+
+@c_fn("wmwl_render_output_raw_to_logical")
+pub fn render_output_raw_to_logical_host(
+    mode_w: i32, mode_h: i32, origin_x: i32, origin_y: i32,
+    transform: i32, scale_milli: u32, scale: i32,
+    rx: f64, ry: f64, mut out: WmwlRenderPoint,
+) {
+    let (lx, ly) = render_output_raw_to_logical(
+        mode_w, mode_h, origin_x, origin_y, transform, scale_milli, scale,
+        rx, ry,
+    )
+    out.x = lx
+    out.y = ly
+}
+
+// ---------------------------------------------------------------------------
+// Projection state (output view and mirror fit)
+// ---------------------------------------------------------------------------
+
+// Mirrors RenderProjection in old wayland_render.c field-for-field.
+@repr(C) @derive(std.Copy)
+pub struct RenderProjection {
+    pub active: i32,
+    pub mirror: i32,
+    pub mode_w: i32,
+    pub mode_h: i32,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub transform: i32,
+    pub scale: f64,
+    pub mirror_scale: f64,
+    pub mirror_off_x: f64,
+    pub mirror_off_y: f64,
+    pub mirror_src_x: f64,
+    pub mirror_src_y: f64,
+    pub mirror_src_w: f64,
+    pub mirror_src_h: f64,
+    pub base_clip: i32,
+    pub base_clip_x: i32,
+    pub base_clip_y: i32,
+    pub base_clip_w: i32,
+    pub base_clip_h: i32,
+}
+
+pub fn RenderProjection.empty() -> RenderProjection {
+    RenderProjection {
+        active: 0i32, mirror: 0i32, mode_w: 0i32, mode_h: 0i32,
+        origin_x: 0i32, origin_y: 0i32, transform: 0i32,
+        scale: 0.0f64,
+        mirror_scale: 0.0f64, mirror_off_x: 0.0f64, mirror_off_y: 0.0f64,
+        mirror_src_x: 0.0f64, mirror_src_y: 0.0f64,
+        mirror_src_w: 0.0f64, mirror_src_h: 0.0f64,
+        base_clip: 0i32, base_clip_x: 0i32, base_clip_y: 0i32,
+        base_clip_w: 0i32, base_clip_h: 0i32,
+    }
+}
+
+@repr(C) @derive(std.Copy)
+pub struct RenderRawRect {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+}
+
+// Forward logical scene point -> raw framebuffer pixel.
+pub fn render_projection_forward(
+    p: RenderProjection, lx: f64, ly: f64,
+) -> (f64, f64) {
+    let swaps = render_transform_swaps(p.transform)
+    let aw = if swaps { p.mode_h } else { p.mode_w }.to_f64()
+    let ah = if swaps { p.mode_w } else { p.mode_h }.to_f64()
+    let ux = if p.mirror != 0i32 {
+        (lx - p.mirror_src_x) * p.mirror_scale + p.mirror_off_x
+    } else {
+        (lx - p.origin_x.to_f64()) * p.scale
+    }
+    let uy = if p.mirror != 0i32 {
+        (ly - p.mirror_src_y) * p.mirror_scale + p.mirror_off_y
+    } else {
+        (ly - p.origin_y.to_f64()) * p.scale
+    }
+    render_transform_point(
+        render_transform_invert(p.transform), aw, ah, ux, uy,
+    )
+}
+
+// Inverse raw framebuffer pixel -> logical scene point.
+pub fn render_projection_inverse(
+    p: RenderProjection, rx: f64, ry: f64,
+) -> (f64, f64) {
+    let (ux, uy) = render_transform_point(
+        p.transform, p.mode_w.to_f64(), p.mode_h.to_f64(), rx, ry,
+    )
+    if p.mirror != 0i32 {
+        return (
+            (ux - p.mirror_off_x) / p.mirror_scale + p.mirror_src_x,
+            (uy - p.mirror_off_y) / p.mirror_scale + p.mirror_src_y,
+        )
+    }
+    (
+        ux / p.scale + p.origin_x.to_f64(),
+        uy / p.scale + p.origin_y.to_f64(),
+    )
+}
+
+pub fn render_projection_map_rect(
+    p: RenderProjection, x: f64, y: f64, w: f64, ht: f64,
+) -> RenderRawRect {
+    let xs: [f64; 4] = [x, x + w, x, x + w]
+    let ys: [f64; 4] = [y, y, y + ht, y + ht]
+    let minx = 0.0f64
+    let miny = 0.0f64
+    let maxx = 0.0f64
+    let maxy = 0.0f64
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let (rx, ry) = render_projection_forward(p, xs[i], ys[i])
+        if i == 0u64 || rx < minx { minx = rx }
+        if i == 0u64 || ry < miny { miny = ry }
+        if i == 0u64 || rx > maxx { maxx = rx }
+        if i == 0u64 || ry > maxy { maxy = ry }
+        i += 1u64
+    }
+    RenderRawRect { x0: minx, y0: miny, x1: maxx, y1: maxy }
+}
+
+fn render_raw_floor(v: f64) -> i32 {
+    let v2 = v + 0.000001f64
+    if v2 < 0.0f64 { return 0i32 }
+    if v2 >= 1000000000.0f64 { return 1000000000i32 }
+    v2.to_i64().to_i32()
+}
+
+fn render_raw_ceil(v: f64) -> i32 {
+    let v2 = v - 0.000001f64
+    if v2 <= 0.0f64 { return 0i32 }
+    if v2 >= 1000000000.0f64 { return 1000000000i32 }
+    let t = v2.to_i64()
+    let c = if v2 > t.to_f64() { t + 1i64 } else { t }
+    c.to_i32()
+}
+
+// Map a logical scissor rectangle to integer raw coordinates intersected with
+// the projection's base clip and target bounds.
+pub fn render_projection_clip(
+    p: RenderProjection, has_scissor: bool,
+    sx: f64, sy: f64, sw: f64, sh: f64,
+) -> Option<WmwlRect> {
+    let x0 = 0i32
+    let y0 = 0i32
+    let x1 = p.mode_w
+    let y1 = p.mode_h
+    if p.base_clip != 0i32 {
+        x0 = p.base_clip_x
+        y0 = p.base_clip_y
+        x1 = p.base_clip_x + p.base_clip_w
+        y1 = p.base_clip_y + p.base_clip_h
+        if x0 < 0i32 { x0 = 0i32 }
+        if y0 < 0i32 { y0 = 0i32 }
+        if x1 > p.mode_w { x1 = p.mode_w }
+        if y1 > p.mode_h { y1 = p.mode_h }
+    }
+    if has_scissor {
+        let r = render_projection_map_rect(p, sx, sy, sw, sh)
+        let rx0 = render_raw_floor(r.x0)
+        let ry0 = render_raw_floor(r.y0)
+        let rx1 = render_raw_ceil(r.x1)
+        let ry1 = render_raw_ceil(r.y1)
+        if rx0 > x0 { x0 = rx0 }
+        if ry0 > y0 { y0 = ry0 }
+        if rx1 < x1 { x1 = rx1 }
+        if ry1 < y1 { y1 = ry1 }
+    }
+    if x1 <= x0 || y1 <= y0 { return Option<WmwlRect>.None }
+    Option<WmwlRect>.Some(WmwlRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}
+
+// Build the active projection from the output view and optional mirror fit.
+// Mirror fit reuses monitor_policy.mirror_projection_fit (contain/cover).
+pub fn render_projection_build(
+    width: i32, height: i32, x: i32, y: i32, transform: i32, scale: f64,
+    mirror_enabled: bool, content_w: i32, content_h: i32, fit: i32,
+) -> RenderProjection {
+    if width <= 0i32 || height <= 0i32 { return RenderProjection.empty() }
+    let proj = RenderProjection {
+        active: 1i32,
+        mirror: 0i32,
+        mode_w: width,
+        mode_h: height,
+        origin_x: x,
+        origin_y: y,
+        transform: if transform >= 0i32 && transform <= 7i32 { transform } else { 0i32 },
+        scale: scale,
+        mirror_scale: 0.0f64,
+        mirror_off_x: 0.0f64,
+        mirror_off_y: 0.0f64,
+        mirror_src_x: 0.0f64,
+        mirror_src_y: 0.0f64,
+        mirror_src_w: 0.0f64,
+        mirror_src_h: 0.0f64,
+        base_clip: 1i32,
+        base_clip_x: 0i32,
+        base_clip_y: 0i32,
+        base_clip_w: width,
+        base_clip_h: height,
+    }
+    if !mirror_enabled { return proj }
+    let swaps = render_transform_swaps(proj.transform)
+    let target_w = if swaps { proj.mode_h } else { proj.mode_w }
+    let target_h = if swaps { proj.mode_w } else { proj.mode_h }
+    let fit_name = if fit == 1i32 { "cover".clone() } else { "contain".clone() }
+    match mirror_projection_fit(content_w, content_h, target_w, target_h, fit_name) {
+        .None => proj,
+        .Some(m) => {
+            let mirror_proj = RenderProjection {
+                active: proj.active,
+                mirror: 1i32,
+                mode_w: proj.mode_w,
+                mode_h: proj.mode_h,
+                origin_x: proj.origin_x,
+                origin_y: proj.origin_y,
+                transform: proj.transform,
+                scale: proj.scale,
+                mirror_scale: m.scale,
+                mirror_off_x: m.offset_x.to_f64(),
+                mirror_off_y: m.offset_y.to_f64(),
+                mirror_src_x: proj.origin_x.to_f64(),
+                mirror_src_y: proj.origin_y.to_f64(),
+                mirror_src_w: content_w.to_f64(),
+                mirror_src_h: content_h.to_f64(),
+                base_clip: proj.base_clip,
+                base_clip_x: proj.base_clip_x,
+                base_clip_y: proj.base_clip_y,
+                base_clip_w: proj.base_clip_w,
+                base_clip_h: proj.base_clip_h,
+            }
+            // Crop source elements outside the content rect and keep contain
+            // bars clear: raw clip = mapped content rect clamped to target.
+            let cr = render_projection_map_rect(
+                mirror_proj, mirror_proj.mirror_src_x, mirror_proj.mirror_src_y,
+                mirror_proj.mirror_src_w, mirror_proj.mirror_src_h,
+            )
+            let x0 = render_raw_floor(cr.x0)
+            let y0 = render_raw_floor(cr.y0)
+            let x1 = render_raw_ceil(cr.x1)
+            let y1 = render_raw_ceil(cr.y1)
+            if x0 < 0i32 { x0 = 0i32 }
+            if y0 < 0i32 { y0 = 0i32 }
+            if x1 > mirror_proj.mode_w { x1 = mirror_proj.mode_w }
+            if y1 > mirror_proj.mode_h { y1 = mirror_proj.mode_h }
+            if x1 < x0 { x1 = x0 }
+            if y1 < y0 { y1 = y0 }
+            RenderProjection {
+                active: mirror_proj.active,
+                mirror: mirror_proj.mirror,
+                mode_w: mirror_proj.mode_w,
+                mode_h: mirror_proj.mode_h,
+                origin_x: mirror_proj.origin_x,
+                origin_y: mirror_proj.origin_y,
+                transform: mirror_proj.transform,
+                scale: mirror_proj.scale,
+                mirror_scale: mirror_proj.mirror_scale,
+                mirror_off_x: mirror_proj.mirror_off_x,
+                mirror_off_y: mirror_proj.mirror_off_y,
+                mirror_src_x: mirror_proj.mirror_src_x,
+                mirror_src_y: mirror_proj.mirror_src_y,
+                mirror_src_w: mirror_proj.mirror_src_w,
+                mirror_src_h: mirror_proj.mirror_src_h,
+                base_clip: 1i32,
+                base_clip_x: x0,
+                base_clip_y: y0,
+                base_clip_w: x1 - x0,
+                base_clip_h: y1 - y0,
+            }
+        },
+    }
+}
+
+@c_fn("wmwl_render_projection_build")
+pub fn render_projection_build_host(
+    width: i32, height: i32, x: i32, y: i32, transform: i32, scale: f64,
+    mirror_enabled: u32, content_w: i32, content_h: i32, fit: i32,
+    mut out: RenderProjection,
+) {
+    let p = render_projection_build(
+        width, height, x, y, transform, scale,
+        mirror_enabled != 0u32, content_w, content_h, fit,
+    )
+    out.active = p.active
+    out.mirror = p.mirror
+    out.mode_w = p.mode_w
+    out.mode_h = p.mode_h
+    out.origin_x = p.origin_x
+    out.origin_y = p.origin_y
+    out.transform = p.transform
+    out.scale = p.scale
+    out.mirror_scale = p.mirror_scale
+    out.mirror_off_x = p.mirror_off_x
+    out.mirror_off_y = p.mirror_off_y
+    out.mirror_src_x = p.mirror_src_x
+    out.mirror_src_y = p.mirror_src_y
+    out.mirror_src_w = p.mirror_src_w
+    out.mirror_src_h = p.mirror_src_h
+    out.base_clip = p.base_clip
+    out.base_clip_x = p.base_clip_x
+    out.base_clip_y = p.base_clip_y
+    out.base_clip_w = p.base_clip_w
+    out.base_clip_h = p.base_clip_h
+}
+
+@c_fn("wmwl_render_projection_forward")
+pub fn render_projection_forward_host(
+    p: RenderProjection, lx: f64, ly: f64, mut out: WmwlRenderPoint,
+) {
+    let (rx, ry) = render_projection_forward(p, lx, ly)
+    out.x = rx
+    out.y = ry
+}
+
+@c_fn("wmwl_render_projection_inverse")
+pub fn render_projection_inverse_host(
+    p: RenderProjection, rx: f64, ry: f64, mut out: WmwlRenderPoint,
+) {
+    let (lx, ly) = render_projection_inverse(p, rx, ry)
+    out.x = lx
+    out.y = ly
+}
+
+@c_fn("wmwl_render_projection_map_rect")
+pub fn render_projection_map_rect_host(
+    p: RenderProjection, x: f64, y: f64, w: f64, ht: f64,
+    mut out: RenderRawRect,
+) {
+    let r = render_projection_map_rect(p, x, y, w, ht)
+    out.x0 = r.x0
+    out.y0 = r.y0
+    out.x1 = r.x1
+    out.y1 = r.y1
+}
+
+@c_fn("wmwl_render_projection_clip")
+pub fn render_projection_clip_host(
+    p: RenderProjection, has_scissor: u32,
+    sx: f64, sy: f64, sw: f64, sh: f64, mut out: WmwlRect,
+) -> i32 {
+    match render_projection_clip(p, has_scissor != 0u32, sx, sy, sw, sh) {
+        .Some(r) => {
+            out.x = r.x
+            out.y = r.y
+            out.w = r.w
+            out.h = r.h
+            1i32
+        },
+        .None => 0i32,
+    }
+}
+
+fn render_mirror_valid(enabled: bool, content_w: i32, content_h: i32) -> bool {
+    enabled && content_w > 0i32 && content_h > 0i32
+        && content_w <= RENDER_MAX_OUTPUT_DIM && content_h <= RENDER_MAX_OUTPUT_DIM
+}
+
+@c_fn("wmwl_render_mirror_valid")
+pub fn render_mirror_valid_host(enabled: u32, content_w: i32, content_h: i32) -> i32 {
+    if render_mirror_valid(enabled != 0u32, content_w, content_h) { 1i32 } else { 0i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Frame pacing and present/dirty bookkeeping
+// ---------------------------------------------------------------------------
+
+pub const RENDER_FRAME_ACT_PRESENT: u32 = 1u32
+pub const RENDER_FRAME_ACT_CLEAR_PENDING: u32 = 2u32
+pub const RENDER_FRAME_NS: u64 = 16666666u64
+pub const RENDER_FRAME_TIMEOUT_NS: u64 = 100000000u64
+
+// One nested render attempt gate. A pending frame callback that timed out is
+// cleared (so it cannot freeze the output) before checking the rate limit.
+pub fn render_frame_gate(
+    tearing_async: bool, host_frame_pending: bool, requested_age_ns: u64,
+    last_present_ns: u64, present_age_ns: u64,
+) -> u32 {
+    let act = 0u32
+    if !tearing_async {
+        if host_frame_pending {
+            if requested_age_ns < RENDER_FRAME_TIMEOUT_NS { return 0u32 }
+            act = act | RENDER_FRAME_ACT_CLEAR_PENDING
+        }
+        if last_present_ns != 0u64 &&
+            present_age_ns < (RENDER_FRAME_NS / 2u64) {
+            return act
+        }
+    }
+    act | RENDER_FRAME_ACT_PRESENT
+}
+
+@c_fn("wmwl_render_frame_gate")
+pub fn render_frame_gate_host(
+    tearing_async: u32, host_frame_pending: u32, requested_age_ns: u64,
+    last_present_ns: u64, present_age_ns: u64,
+) -> u32 {
+    render_frame_gate(
+        tearing_async != 0u32, host_frame_pending != 0u32,
+        requested_age_ns, last_present_ns, present_age_ns,
+    )
+}
+
+// frame_presented begins by moving sync_blocked into dirty and clearing it.
+pub fn render_present_begin(sync_blocked: bool) -> (bool, bool) {
+    (sync_blocked, false)
+}
+
+@c_fn("wmwl_render_present_begin")
+pub fn render_present_begin_host(sync_blocked: u32) -> u32 {
+    let (dirty, pending_sync) = render_present_begin(sync_blocked != 0u32)
+    (if dirty { 1u32 } else { 0u32 }) |
+        (if pending_sync { 2u32 } else { 0u32 })
+}
+
+pub const RENDER_PRESENT_ACT_RETRY_DIRTY: u32 = 1u32
+pub const RENDER_PRESENT_ACT_SEND_DONE: u32 = 2u32
+pub const RENDER_PRESENT_ACT_RELEASE_BUFFER: u32 = 4u32
+pub const RENDER_PRESENT_ACT_EXT_PRESENTED: u32 = 8u32
+
+// Per-surface completion decision for one presented frame. An unsignalled
+// explicit-sync acquire point defers callbacks and buffer release and keeps
+// the host dirty; otherwise callbacks and ext feedback complete and a still
+// attached, not-held-back busy buffer is released.
+pub fn render_present_surface_plan(
+    acquire_set: bool, has_buffer: bool, buffer_is_pending: bool,
+    attached: bool, busy: bool,
+) -> u32 {
+    if acquire_set { return RENDER_PRESENT_ACT_RETRY_DIRTY }
+    let act = RENDER_PRESENT_ACT_SEND_DONE | RENDER_PRESENT_ACT_EXT_PRESENTED
+    if has_buffer && !buffer_is_pending && attached && busy {
+        act | RENDER_PRESENT_ACT_RELEASE_BUFFER
+    } else {
+        act
+    }
+}
+
+@c_fn("wmwl_render_present_surface_plan")
+pub fn render_present_surface_plan_host(
+    acquire_set: u32, has_buffer: u32, buffer_is_pending: u32,
+    attached: u32, busy: u32,
+) -> u32 {
+    render_present_surface_plan(
+        acquire_set != 0u32, has_buffer != 0u32, buffer_is_pending != 0u32,
+        attached != 0u32, busy != 0u32,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Surface content size, UV crop and draw ordering
+// ---------------------------------------------------------------------------
+
+@c_fn("wmwl_render_content_size")
+pub fn render_content_size_host(
+    bw: i32, bh: i32, transform: i32, scale: i32, mut out: WmwlRenderSize,
+) {
+    let (w, h) = render_content_size(bw, bh, transform, scale)
+    out.w = w
+    out.h = h
+}
+
+pub fn render_content_size(
+    bw: i32, bh: i32, transform: i32, scale: i32,
+) -> (i32, i32) {
+    let bwp = if bw > 0i32 { bw } else { 0i32 }
+    let bhp = if bh > 0i32 { bh } else { 0i32 }
+    let swaps = render_transform_swaps(transform)
+    let tw = if swaps { bhp } else { bwp }
+    let th = if swaps { bwp } else { bhp }
+    let sc = if scale > 0i32 { scale } else { 1i32 }
+    let w = tw / sc
+    let h = th / sc
+    (if w < 1i32 { 1i32 } else { w }, if h < 1i32 { 1i32 } else { h })
+}
+
+// Rendered logical size of a surface content: buffer transform/scale, then
+// single-pixel override, then viewporter destination size, at least 1x1.
+pub fn render_surface_render_size(
+    bw: i32, bh: i32, transform: i32, scale: i32,
+    solid: bool, sw: i32, sh: i32,
+    vp_dst_set: bool, vp_dst_w: i32, vp_dst_h: i32,
+) -> (i32, i32) {
+    let (cw, ch) = render_content_size(bw, bh, transform, scale)
+    let w = cw
+    let ht = ch
+    if solid && sw > 0i32 {
+        w = sw
+        ht = if sh > 0i32 { sh } else { sw }
+    }
+    if vp_dst_set {
+        w = if vp_dst_w > 0i32 { vp_dst_w } else { 1i32 }
+        ht = if vp_dst_h > 0i32 { vp_dst_h } else { 1i32 }
+    }
+    if w < 1i32 { w = 1i32 }
+    if ht < 1i32 { ht = 1i32 }
+    (w, ht)
+}
+
+@c_fn("wmwl_render_surface_size")
+pub fn render_surface_size_host(
+    bw: i32, bh: i32, transform: i32, scale: i32,
+    solid: u32, sw: i32, sh: i32,
+    vp_dst_set: u32, vp_dst_w: i32, vp_dst_h: i32,
+    mut out: WmwlRenderSize,
+) {
+    let (w, ht) = render_surface_render_size(
+        bw, bh, transform, scale, solid != 0u32, sw, sh,
+        vp_dst_set != 0u32, vp_dst_w, vp_dst_h,
+    )
+    out.w = w
+    out.h = ht
+}
+
+// Map a normalized surface-content corner (nx, ny) to buffer texture UV,
+// applying wp_viewporter source crop and wl_surface.buffer_transform.
+pub fn render_surface_uv_at(
+    nx: f64, ny: f64, bw: i32, bh: i32, transform: i32, scale: i32,
+    vp_src_set: bool, vp_src_x: f64, vp_src_y: f64,
+    vp_src_w: f64, vp_src_h: f64,
+) -> (f64, f64) {
+    let sc = if scale > 0i32 { scale } else { 1i32 }
+    let tb = if transform >= 0i32 && transform <= 7i32 { transform } else { 0i32 }
+    let swaps = render_transform_swaps(tb)
+    let tw = if swaps { bh } else { bw }.to_f64()
+    let th = if swaps { bw } else { bh }.to_f64()
+    if bw <= 0i32 || bh <= 0i32 || tw <= 0.0f64 || th <= 0.0f64 {
+        return (nx, ny)
+    }
+    let sx_px = if vp_src_set {
+        (vp_src_x + nx * vp_src_w) * sc.to_f64()
+    } else {
+        nx * tw
+    }
+    let sy_px = if vp_src_set {
+        (vp_src_y + ny * vp_src_h) * sc.to_f64()
+    } else {
+        ny * th
+    }
+    let (bx, by) = render_transform_point(
+        render_transform_invert(tb), tw, th, sx_px, sy_px,
+    )
+    (bx / bw.to_f64(), by / bh.to_f64())
+}
+
+@c_fn("wmwl_render_surface_uv_at")
+pub fn render_surface_uv_at_host(
+    nx: f64, ny: f64, bw: i32, bh: i32, transform: i32, scale: i32,
+    vp_src_set: u32, vp_src_x: f64, vp_src_y: f64,
+    vp_src_w: f64, vp_src_h: f64, mut out: WmwlRenderPoint,
+) {
+    let (u, v) = render_surface_uv_at(
+        nx, ny, bw, bh, transform, scale, vp_src_set != 0u32,
+        vp_src_x, vp_src_y, vp_src_w, vp_src_h,
+    )
+    out.x = u
+    out.y = v
+}
+
+// wp_alpha_modifier surface multiplier (wl_fixed 0x10000 = opaque).
+pub fn render_alpha_modifier(alpha: u32) -> f64 {
+    alpha.to_f64() / 65536.0f64
+}
+
+@c_fn("wmwl_render_alpha_modifier")
+pub fn render_alpha_modifier_host(alpha: u32) -> f64 {
+    render_alpha_modifier(alpha)
+}
+
+// Client cursor origin at the pointer with the rounded output scale.
+pub fn render_cursor_origin(
+    pointer_x: f64, pointer_y: f64, hot_x: i32, hot_y: i32, scale: f64,
+) -> (f64, f64) {
+    let rx = round_i32((pointer_x - hot_x.to_f64()) * scale).to_f64()
+    let ry = round_i32((pointer_y - hot_y.to_f64()) * scale).to_f64()
+    (rx / scale, ry / scale)
+}
+
+@c_fn("wmwl_render_cursor_origin")
+pub fn render_cursor_origin_host(
+    pointer_x: f64, pointer_y: f64, hot_x: i32, hot_y: i32, scale: f64,
+    mut out: WmwlRenderPoint,
+) {
+    let (x, y) = render_cursor_origin(pointer_x, pointer_y, hot_x, hot_y, scale)
+    out.x = x
+    out.y = y
+}
+
+// Surface tree split index: children below the parent, clamped to count.
+// Reuses the committed subsurface ordering clamp.
+pub fn render_tree_below(pending_below: i32, count: i32) -> i32 {
+    subsurface_below_clamp(pending_below, count)
+}
+
+@c_fn("wmwl_render_tree_below")
+pub fn render_tree_below_host(pending_below: i32, count: i32) -> i32 {
+    render_tree_below(pending_below, count)
+}
+
+// Whether a mapped/layer/popup surface tree participates in scene drawing.
+pub fn render_surface_draw_visible(
+    wm_mapped: bool, layer_mapped: bool, role: u32,
+) -> bool {
+    wm_mapped || layer_mapped || role == WM_ROLE_POPUP
+}
+
+@c_fn("wmwl_render_surface_draw_visible")
+pub fn render_surface_draw_visible_host(
+    wm_mapped: u32, layer_mapped: u32, role: u32,
+) -> i32 {
+    if render_surface_draw_visible(wm_mapped != 0u32, layer_mapped != 0u32, role) {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Buffer sampling policy
+// ---------------------------------------------------------------------------
+
+pub const RENDER_SAMPLE_INVALID: u32 = 0u32
+pub const RENDER_SAMPLE_CACHED: u32 = 1u32
+pub const RENDER_SAMPLE_DIRECT: u32 = 2u32
+pub const RENDER_SAMPLE_PACKED: u32 = 3u32
+
+// shm texture upload decision. A cached texture is reused while the pool
+// mapping exists; otherwise the buffer dimensions, total pixel cap and pool
+// bounds are checked before choosing a direct upload or a stride-packed upload.
+// Reuses backend/wayland/wayland.blood.shm_buffer_fits.
+pub fn render_shm_sample_plan(
+    w: i32, h: i32, offset: i32, stride: i32, pool_size: i64,
+    pool_has_data: bool, tex_valid: bool,
+) -> u32 {
+    if !pool_has_data { return RENDER_SAMPLE_INVALID }
+    if tex_valid { return RENDER_SAMPLE_CACHED }
+    if w <= 0i32 || h <= 0i32 ||
+        w > RENDER_MAX_BUFFER_DIM || h > RENDER_MAX_BUFFER_DIM {
+        return RENDER_SAMPLE_INVALID
+    }
+    if w.to_i64() * h.to_i64() > RENDER_MAX_BUFFER_PIXELS {
+        return RENDER_SAMPLE_INVALID
+    }
+    if !shm_buffer_fits(pool_size, offset, stride, h) {
+        return RENDER_SAMPLE_INVALID
+    }
+    if stride == w * 4i32 { RENDER_SAMPLE_DIRECT } else { RENDER_SAMPLE_PACKED }
+}
+
+@c_fn("wmwl_render_shm_sample_plan")
+pub fn render_shm_sample_plan_host(
+    w: i32, h: i32, offset: i32, stride: i32, pool_size: i64,
+    pool_has_data: u32, tex_valid: u32,
+) -> u32 {
+    render_shm_sample_plan(
+        w, h, offset, stride, pool_size,
+        pool_has_data != 0u32, tex_valid != 0u32,
+    )
+}
+
+// C shm bounds check entry point, reusing backend/wayland/wayland.blood.shm_buffer_fits.
+@c_fn("wmwl_render_shm_buffer_fits")
+pub fn render_shm_buffer_fits_host(
+    pool_size: i64, offset: i32, stride: i32, height: i32,
+) -> i32 {
+    if shm_buffer_fits(pool_size, offset, stride, height) { 1i32 } else { 0i32 }
+}
+
+// Buffer draw mode reuses backend/wayland/wayland.blood.wl_buffer_draw_mode (BGRX shm/solid
+// swap, RGBA dmabuf, opaque alpha skip).
+pub fn render_buffer_mode(kind: u32, format: u32, solid_argb: u32) -> u32 {
+    wl_buffer_draw_mode(kind, format, solid_argb)
+}
+
+@c_fn("wmwl_render_buffer_mode")
+pub fn render_buffer_mode_host(kind: u32, format: u32, solid_argb: u32) -> u32 {
+    render_buffer_mode(kind, format, solid_argb)
+}
+
+// ---------------------------------------------------------------------------
+// Capture layout
+// ---------------------------------------------------------------------------
+
+// Capture follows the visible desktop axes: 90/270 output transforms swap the
+// raw mode dimensions.
+pub fn render_capture_size(
+    mode_w: i32, mode_h: i32, transform: i32,
+) -> (i32, i32) {
+    if render_transform_swaps(transform) { (mode_h, mode_w) } else { (mode_w, mode_h) }
+}
+
+@c_fn("wmwl_render_capture_size")
+pub fn render_capture_size_host(
+    mode_w: i32, mode_h: i32, transform: i32, mut out: WmwlRenderSize,
+) {
+    let (w, h) = render_capture_size(mode_w, mode_h, transform)
+    out.w = w
+    out.h = h
+}
+
+// Clamp a capture region into the output (non-positive width/height mean to
+// the edge), reusing backend/wayland/desktop_layers.blood.screencopy_clamp_region.
+pub fn render_capture_clip(
+    capture_w: i32, capture_h: i32, x: i32, y: i32, w: i32, h: i32,
+) -> Option<WmwlRect> {
+    screencopy_clamp_region(capture_w, capture_h, x, y, w, h)
+}
+
+@c_fn("wmwl_render_capture_clip")
+pub fn render_capture_clip_host(
+    capture_w: i32, capture_h: i32, x: i32, y: i32, w: i32, h: i32,
+    mut out: WmwlRect,
+) -> i32 {
+    match render_capture_clip(capture_w, capture_h, x, y, w, h) {
+        .Some(r) => {
+            out.x = r.x
+            out.y = r.y
+            out.w = r.w
+            out.h = r.h
+            1i32
+        },
+        .None => 0i32,
+    }
+}
+
+// GL readback row offset for top-down capture, reusing backend/wayland/wayland.blood's
+// capture_row_offset.
+@c_fn("wmwl_render_capture_row_offset")
+pub fn render_capture_row_offset_host(
+    gl_row: i32, height: i32, stride: i32, y_invert: u32,
+) -> u64 {
+    capture_row_offset(gl_row, height, stride, y_invert != 0u32)
+}

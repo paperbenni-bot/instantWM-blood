@@ -1,0 +1,969 @@
+namespace instantwm
+
+// Shared host policy for the extension protocols in backend/wayland/workspace_host.blood,
+// backend/wayland/toplevel_icon_host.blood, old wayland_image_capture.c,
+// backend/wayland/security_context.blood, backend/wayland/gamma_host.blood (ramp in backend/wayland/gamma.blood) and the
+// Blood DRM-lease host in backend/drm/drm_lease_host.blood. The C hosts keep live wl_resource/wl_client pointers,
+// wl_lists, timers, file descriptors, string/filename buffers, pixel/GL/DRM
+// resources and wire event sends. The decisions and finite host-side state
+// mirrored here are shared with the verification models in
+// backend/wayland/extension_host_policy_tests.blood.
+
+// ---------------------------------------------------------------------------
+// Protocol globals, bind versions and sandbox capability filter
+// ---------------------------------------------------------------------------
+
+pub const EXT_PROTO_UNKNOWN: u32 = 0u32
+pub const EXT_PROTO_WORKSPACE: u32 = 1u32
+pub const EXT_PROTO_TOPLEVEL_ICON: u32 = 2u32
+pub const EXT_PROTO_IMAGE_CAPTURE: u32 = 3u32
+pub const EXT_PROTO_OUTPUT_SOURCE: u32 = 4u32
+pub const EXT_PROTO_FOREIGN_SOURCE: u32 = 5u32
+pub const EXT_PROTO_GAMMA: u32 = 6u32
+pub const EXT_PROTO_DRM_LEASE: u32 = 7u32
+pub const EXT_PROTO_SECURITY_CONTEXT: u32 = 8u32
+
+// All extension globals in the audited hosts are v1. Unknown protocol ids
+// report 0 so a bad C caller fails closed instead of advertising a version.
+pub fn extension_protocol_version(protocol: u32) -> u32 {
+    if protocol >= EXT_PROTO_WORKSPACE && protocol <= EXT_PROTO_SECURITY_CONTEXT {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+// A client may request any uint in wl_registry.bind; the server clamps the
+// created wl_resource version to the advertised global version and never
+// creates a v0 resource.
+pub fn extension_bind_version(requested: u32, supported: u32) -> u32 {
+    if supported == 0u32 { return 0u32 }
+    if requested == 0u32 { return 1u32 }
+    if requested > supported { supported } else { requested }
+}
+
+fn extension_text_bytes_eq(candidate: [u8], name: [u8]) -> bool {
+    if candidate.len() != name.len() { return false }
+    let i: u64 = 0u64
+    while i < name.len() {
+        if candidate[i] != name[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+// Privileged/control globals hidden from clients accepted through
+// wp_security_context_manager_v1. Normal clipboard/primary/data-device,
+// compositor/shell base protocols and cursor/decoration stay available.
+// Mirrors the previous old wayland_security_context.c list exactly.
+pub fn extension_global_restricted(name: [u8]) -> bool {
+    let restricted: [str; 28] = [
+        "wp_security_context_manager_v1",
+        "ext_transient_seat_manager_v1",
+        "ext_data_control_manager_v1",
+        "zwlr_data_control_manager_v1",
+        "zwlr_screencopy_manager_v1",
+        "ext_image_copy_capture_manager_v1",
+        "ext_output_image_capture_source_manager_v1",
+        "ext_foreign_toplevel_image_capture_source_manager_v1",
+        "zwlr_output_manager_v1",
+        "zxdg_output_manager_v1",
+        "zwlr_output_power_manager_v1",
+        "zwp_input_method_manager_v2",
+        "zwp_virtual_keyboard_manager_v1",
+        "zwlr_virtual_pointer_manager_v1",
+        "zwp_keyboard_shortcuts_inhibit_manager_v1",
+        "ext_session_lock_manager_v1",
+        "xwayland_shell_v1",
+        "zwlr_gamma_control_manager_v1",
+        "wp_drm_lease_device_v1",
+        "ext_workspace_manager_v1",
+        "zwlr_foreign_toplevel_manager_v1",
+        "ext_foreign_toplevel_list_v1",
+        "zwlr_layer_shell_v1",
+        "ext_idle_notifier_v1",
+        "zxdg_exporter_v1",
+        "zxdg_importer_v1",
+        "zxdg_exporter_v2",
+        "zxdg_importer_v2",
+    ]
+    let i: u64 = 0u64
+    while i < 28u64 {
+        let candidate = std.bytes.of_str(restricted[i])
+        if extension_text_bytes_eq(candidate, name) { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn extension_global_allowed(sandboxed: bool, name: [u8]) -> bool {
+    if !sandboxed { return true }
+    !extension_global_restricted(name)
+}
+
+@c_fn("wmwl_protocol_supported_version")
+pub fn extension_protocol_version_host(protocol: u32) -> u32 {
+    extension_protocol_version(protocol)
+}
+
+@c_fn("wmwl_protocol_bind_version")
+pub fn extension_protocol_bind_version_host(protocol: u32, requested: u32) -> u32 {
+    extension_bind_version(requested, extension_protocol_version(protocol))
+}
+
+@c_fn("wmwl_security_context_global_allowed")
+pub fn extension_global_allowed_host(sandboxed: u32, name: [u8]) -> u32 {
+    if extension_global_allowed(sandboxed != 0u32, name) { 1u32 } else { 0u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Shared text sizing/composition (workspace ids/names, icon names)
+// ---------------------------------------------------------------------------
+
+// Length of the NUL-terminated prefix that fits in cap (cap includes the
+// terminator). A cap of 0 copies nothing. Embedded NUL cuts the field early.
+pub fn extension_text_copy_len(name: [u8], cap: u32) -> u32 {
+    if cap == 0u32 { return 0u32 }
+    let limit = cap - 1u32
+    let len = name.len()
+    let max = if len < limit.to_u64() { len } else { limit.to_u64() }
+    let n: u64 = 0u64
+    while n < max {
+        if name[n] == 0u8 { break }
+        n += 1u64
+    }
+    n.to_u32()
+}
+
+fn extension_copy_text(mut out: [u8], text: str) -> i32 {
+    let bytes = std.bytes.of_str(text)
+    let n = if bytes.len() < out.len() { bytes.len() } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = bytes[i]
+        i += 1u64
+    }
+    n.to_i32()
+}
+
+pub fn workspace_item_id_text(dynamic: u32, seq: u32, desktop: u32) -> str {
+    if dynamic != 0u32 {
+        "ws-${seq}"
+    } else {
+        let n = desktop.wrapping_add(1u32)
+        "tag-${n}"
+    }
+}
+
+pub fn workspace_item_number_text(name_number: u32) -> str {
+    "${name_number}"
+}
+
+@c_fn("wmwl_workspace_name_sanitize_len")
+pub fn workspace_name_sanitize_len_host(name: [u8], cap: u32) -> u32 {
+    extension_text_copy_len(name, cap)
+}
+
+@c_fn("wmwl_workspace_format_id")
+pub fn workspace_format_id_host(
+    dynamic: u32, seq: u32, desktop: u32, mut out: [u8],
+) -> i32 {
+    extension_copy_text(mut out, workspace_item_id_text(dynamic, seq, desktop))
+}
+
+@c_fn("wmwl_workspace_format_number")
+pub fn workspace_format_number_host(name_number: u32, mut out: [u8]) -> i32 {
+    extension_copy_text(mut out, workspace_item_number_text(name_number))
+}
+
+@c_fn("wmwl_toplevel_icon_name_sanitize_len")
+pub fn toplevel_icon_name_sanitize_len_host(name: [u8], cap: u32) -> u32 {
+    extension_text_copy_len(name, cap)
+}
+
+// ---------------------------------------------------------------------------
+// ext-workspace host name cache (backend/wayland/workspace_host.blood)
+// ---------------------------------------------------------------------------
+
+pub const EXTENSION_WORKSPACE_MAX: u32 = 32u32
+
+// Mirrors WorkspaceNameSlots in backend/wayland/workspace_host.blood. Slot i holds the stable
+// item seq whose custom name lives in the C host's string buffer i; 0 marks
+// a free slot. The set rule is: reuse the existing seq slot, else the first
+// free slot, else overwrite slot 0 (preserved host behavior at capacity).
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct WorkspaceNameSlots {
+    pub seqs: [u32; 32],
+}
+
+pub fn WorkspaceNameSlots.empty() -> WorkspaceNameSlots {
+    WorkspaceNameSlots { seqs: [0u32; 32] }
+}
+
+fn workspace_name_capacity(capacity: u32) -> u32 {
+    if capacity < EXTENSION_WORKSPACE_MAX { capacity } else { EXTENSION_WORKSPACE_MAX }
+}
+
+pub fn workspace_name_find(state: WorkspaceNameSlots, capacity: u32, seq: u32) -> i32 {
+    if seq == 0u32 { return -1i32 }
+    let cap = workspace_name_capacity(capacity)
+    let i: u32 = 0u32
+    while i < cap {
+        if state.seqs[i.to_u64()] == seq { return i.to_i32() }
+        i += 1u32
+    }
+    -1i32
+}
+
+pub fn workspace_name_set(
+    state: WorkspaceNameSlots, capacity: u32, seq: u32,
+) -> (WorkspaceNameSlots, i32) {
+    if seq == 0u32 || capacity == 0u32 { return (state, -1i32) }
+    let cap = workspace_name_capacity(capacity)
+    let existing = workspace_name_find(state, cap, seq)
+    if existing >= 0i32 { return (state, existing) }
+    let next = state
+    let slot: u32 = 0u32
+    let free = false
+    let i: u32 = 0u32
+    while i < cap {
+        if next.seqs[i.to_u64()] == 0u32 {
+            slot = i
+            free = true
+            break
+        }
+        i += 1u32
+    }
+    if !free { slot = 0u32 }
+    next.seqs[slot.to_u64()] = seq
+    (next, slot.to_i32())
+}
+
+pub fn workspace_name_clear(
+    state: WorkspaceNameSlots, capacity: u32, seq: u32,
+) -> (WorkspaceNameSlots, i32) {
+    let cap = workspace_name_capacity(capacity)
+    let slot = workspace_name_find(state, cap, seq)
+    if slot < 0i32 { return (state, -1i32) }
+    let next = state
+    next.seqs[slot.to_u32().to_u64()] = 0u32
+    (next, slot)
+}
+
+fn workspace_name_store(mut dst: WorkspaceNameSlots, src: WorkspaceNameSlots) {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        dst.seqs[i] = src.seqs[i]
+        i += 1u64
+    }
+}
+
+@c_fn("wmwl_workspace_name_find")
+pub fn workspace_name_find_host(
+    state: WorkspaceNameSlots, capacity: u32, seq: u32,
+) -> i32 {
+    workspace_name_find(state, capacity, seq)
+}
+
+@c_fn("wmwl_workspace_name_set")
+pub fn workspace_name_set_host(
+    mut state: WorkspaceNameSlots, capacity: u32, seq: u32,
+) -> i32 {
+    let (next, slot) = workspace_name_set(state, capacity, seq)
+    workspace_name_store(mut state, next)
+    slot
+}
+
+@c_fn("wmwl_workspace_name_clear")
+pub fn workspace_name_clear_host(
+    mut state: WorkspaceNameSlots, capacity: u32, seq: u32,
+) -> i32 {
+    let (next, slot) = workspace_name_clear(state, capacity, seq)
+    workspace_name_store(mut state, next)
+    slot
+}
+
+// ---------------------------------------------------------------------------
+// xdg-toplevel-icon manager advertisement and applied-buffer selection
+// ---------------------------------------------------------------------------
+
+pub fn toplevel_icon_manager_sizes(mut out: [i32]) -> u32 {
+    if out.len() >= 1u64 { out[0] = 16i32 }
+    if out.len() >= 2u64 { out[1] = 32i32 }
+    if out.len() < 2u64 { out.len().to_u32() } else { 2u32 }
+}
+
+// The applied icon prefers a scale-1 buffer; otherwise the first snapshot
+// buffer in insertion order. Empty snapshots yield -1.
+pub fn toplevel_icon_pick_buffer(scales: [i32]) -> i32 {
+    if scales.len() == 0u64 { return -1i32 }
+    let limit = if scales.len() < 8u64 { scales.len() } else { 8u64 }
+    let i: u64 = 0u64
+    while i < limit {
+        if scales[i] == 1i32 { return i.to_i32() }
+        i += 1u64
+    }
+    0i32
+}
+
+@c_fn("wmwl_toplevel_icon_manager_sizes")
+pub fn toplevel_icon_manager_sizes_host(mut out: [i32]) -> u32 {
+    toplevel_icon_manager_sizes(mut out)
+}
+
+@c_fn("wmwl_toplevel_icon_pick_buffer")
+pub fn toplevel_icon_pick_buffer_host(scales: [i32]) -> i32 {
+    toplevel_icon_pick_buffer(scales)
+}
+
+// ---------------------------------------------------------------------------
+// ext-image-copy-capture target/cursor/dmabuf host policy
+// ---------------------------------------------------------------------------
+
+pub const IMAGE_CAPTURE_CURSOR_MAX_DIM: i32 = 16384i32
+pub const IMAGE_CAPTURE_CURSOR_FALLBACK: i32 = 16i32
+
+// Mirrors ImageCaptureTargetInput in old wayland_image_capture.c. The C host
+// fills one observation record from live output/surface/cursor state; all
+// fallback, enable/map and size decisions stay here.
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ImageCaptureTargetInput {
+    pub kind: u32,
+    pub cursor_mode: u32,
+    pub alive: u32,
+    pub output_enabled: u32,
+    pub output_w: i32,
+    pub output_h: i32,
+    pub surface_found: u32,
+    pub surface_toplevel: u32,
+    pub surface_mapped: u32,
+    pub surface_sw: i32,
+    pub surface_sh: i32,
+    pub surface_has_buffer: u32,
+    pub surface_logical_w: i32,
+    pub surface_logical_h: i32,
+    pub surface_x: i32,
+    pub surface_y: i32,
+    pub snapshot_ok: u32,
+    pub snapshot_w: i32,
+    pub snapshot_h: i32,
+}
+
+pub fn ImageCaptureTargetInput.empty() -> ImageCaptureTargetInput {
+    ImageCaptureTargetInput {
+        kind: 0u32, cursor_mode: 0u32, alive: 0u32,
+        output_enabled: 0u32, output_w: 0i32, output_h: 0i32,
+        surface_found: 0u32, surface_toplevel: 0u32, surface_mapped: 0u32,
+        surface_sw: 0i32, surface_sh: 0i32, surface_has_buffer: 0u32,
+        surface_logical_w: 0i32, surface_logical_h: 0i32,
+        surface_x: 0i32, surface_y: 0i32,
+        snapshot_ok: 0u32, snapshot_w: 0i32, snapshot_h: 0i32,
+    }
+}
+
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ImageCaptureTargetResult {
+    pub available: u32,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+pub fn ImageCaptureTargetResult.empty() -> ImageCaptureTargetResult {
+    ImageCaptureTargetResult {
+        available: 0u32, x: 0i32, y: 0i32, w: 0i32, h: 0i32,
+    }
+}
+
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ImageCaptureCursorPlan {
+    pub valid: u32,
+    pub width: i32,
+    pub height: i32,
+    pub hot_x: i32,
+    pub hot_y: i32,
+}
+
+pub fn ImageCaptureCursorPlan.empty() -> ImageCaptureCursorPlan {
+    ImageCaptureCursorPlan {
+        valid: 0u32, width: 0i32, height: 0i32, hot_x: 0i32, hot_y: 0i32,
+    }
+}
+
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ImageCapturePoint {
+    pub x: i32,
+    pub y: i32,
+}
+
+pub fn ImageCapturePoint.empty() -> ImageCapturePoint {
+    ImageCapturePoint { x: 0i32, y: 0i32 }
+}
+
+fn image_capture_surface_dims(input: ImageCaptureTargetInput) -> (i32, i32) {
+    let sw = if input.surface_sw > 0i32 {
+        input.surface_sw
+    } else if input.surface_has_buffer != 0u32 {
+        input.surface_logical_w
+    } else {
+        0i32
+    }
+    let sh = if input.surface_sh > 0i32 {
+        input.surface_sh
+    } else if input.surface_has_buffer != 0u32 {
+        input.surface_logical_h
+    } else {
+        0i32
+    }
+    (sw, sh)
+}
+
+// Session constraints target size. Cursor-mode sessions use the cursor image
+// dimensions (falling back to 16x16 when no snapshot exists); output sessions
+// require a live enabled output; toplevel sessions require a mapped toplevel
+// with a positive logical size (`sw > 0` or a buffer's logical size).
+pub fn image_capture_target_size(input: ImageCaptureTargetInput) -> ImageCaptureTargetResult {
+    let out = ImageCaptureTargetResult.empty()
+    if input.cursor_mode != 0u32 {
+        if input.snapshot_ok != 0u32 && input.snapshot_w > 0i32 && input.snapshot_h > 0i32 {
+            out.w = input.snapshot_w
+            out.h = input.snapshot_h
+        } else {
+            out.w = IMAGE_CAPTURE_CURSOR_FALLBACK
+            out.h = IMAGE_CAPTURE_CURSOR_FALLBACK
+        }
+        if input.alive != 0u32 && out.w > 0i32 && out.h > 0i32 { out.available = 1u32 }
+        return out
+    }
+    if input.kind == IMAGE_CAPTURE_SRC_OUTPUT {
+        out.w = input.output_w
+        out.h = input.output_h
+        if input.alive != 0u32 && input.output_enabled != 0u32
+            && out.w > 0i32 && out.h > 0i32 {
+            out.available = 1u32
+        }
+        return out
+    }
+    if input.surface_found == 0u32 || input.surface_toplevel == 0u32
+        || input.surface_mapped == 0u32 {
+        return out
+    }
+    let (sw, sh) = image_capture_surface_dims(input)
+    if sw <= 0i32 || sh <= 0i32 { return out }
+    out.w = sw
+    out.h = sh
+    if input.alive != 0u32 { out.available = 1u32 }
+    out
+}
+
+// Pointer-cursor session target rectangle. Output sessions report the full
+// enabled output at 0,0; toplevel sessions report the mapped toplevel's
+// screen rectangle. Unlike target_size this does not require session.alive
+// (a stopped session still tracks the surviving target for leave events).
+pub fn image_capture_cursor_rect(input: ImageCaptureTargetInput) -> ImageCaptureTargetResult {
+    let out = ImageCaptureTargetResult.empty()
+    if input.kind == IMAGE_CAPTURE_SRC_OUTPUT {
+        if input.output_enabled != 0u32 && input.output_w > 0i32 && input.output_h > 0i32 {
+            out.available = 1u32
+            out.x = 0i32
+            out.y = 0i32
+            out.w = input.output_w
+            out.h = input.output_h
+        }
+        return out
+    }
+    if input.surface_found == 0u32 || input.surface_toplevel == 0u32
+        || input.surface_mapped == 0u32 {
+        return out
+    }
+    let (sw, sh) = image_capture_surface_dims(input)
+    if sw <= 0i32 || sh <= 0i32 { return out }
+    out.available = 1u32
+    out.x = input.surface_x
+    out.y = input.surface_y
+    out.w = sw
+    out.h = sh
+    out
+}
+
+fn image_capture_ceil_i64(v: f64) -> i64 {
+    if !v.is_finite() { return 0i64 }
+    if v >= 2147483648.0f64 { return 2147483648i64 }
+    if v <= -2147483648.0f64 { return -2147483648i64 }
+    let t = v.to_i64()
+    if v > 0.0f64 && v > t.to_f64() { t + 1i64 } else { t }
+}
+
+fn image_capture_round_i64(v: f64) -> i64 {
+    if !v.is_finite() { return 0i64 }
+    if v >= 2147483648.0f64 { return 2147483648i64 }
+    if v <= -2147483648.0f64 { return -2147483648i64 }
+    let t = v.to_i64()
+    let frac = v - t.to_f64()
+    if frac >= 0.5f64 {
+        t + 1i64
+    } else if frac <= -0.5f64 {
+        t - 1i64
+    } else {
+        t
+    }
+}
+
+fn image_capture_clamp_i32(v: i64) -> i32 {
+    if v > 2147483647i64 { return 2147483647i32 }
+    if v < -2147483648i64 { return -2147483648i32 }
+    v.to_i32()
+}
+
+fn image_capture_clamp_hotspot(hotspot: i32, extent: i32) -> i32 {
+    if extent <= 0i32 { return 0i32 }
+    if hotspot < 0i32 { return 0i32 }
+    if hotspot >= extent { return extent - 1i32 }
+    hotspot
+}
+
+// Output-scaled cursor snapshot plan: ceil the scaled dimensions, reject
+// >16K or non-positive extents, round the scaled hotspot half-away-from-zero
+// and clamp it into the scaled image. Pixel resampling/copy stays in C.
+pub fn image_capture_cursor_scale_plan(
+    scale: f64, width: i32, height: i32, hot_x: i32, hot_y: i32,
+) -> ImageCaptureCursorPlan {
+    let out = ImageCaptureCursorPlan.empty()
+    if width <= 0i32 || height <= 0i32 || !scale.is_finite() || scale <= 0.0f64 {
+        return out
+    }
+    let sw = image_capture_ceil_i64(width.to_f64() * scale)
+    let sh = image_capture_ceil_i64(height.to_f64() * scale)
+    if sw <= 0i64 || sh <= 0i64
+        || sw > IMAGE_CAPTURE_CURSOR_MAX_DIM.to_i64()
+        || sh > IMAGE_CAPTURE_CURSOR_MAX_DIM.to_i64() {
+        return out
+    }
+    out.width = sw.to_i32()
+    out.height = sh.to_i32()
+    let rhx = image_capture_clamp_i32(image_capture_round_i64(hot_x.to_f64() * scale))
+    let rhy = image_capture_clamp_i32(image_capture_round_i64(hot_y.to_f64() * scale))
+    out.hot_x = image_capture_clamp_hotspot(rhx, out.width)
+    out.hot_y = image_capture_clamp_hotspot(rhy, out.height)
+    out.valid = 1u32
+    out
+}
+
+// Cursor-session pointer position in the source coordinate space: output
+// sources subtract the output origin and multiply by the output scale,
+// toplevel sources use logical global coordinates. Cast truncates toward 0.
+pub fn image_capture_cursor_position(
+    kind: u32, pointer_x: f64, pointer_y: f64,
+    output_x: f64, output_y: f64, scale: f64,
+) -> ImageCapturePoint {
+    if kind == IMAGE_CAPTURE_SRC_OUTPUT {
+        ImageCapturePoint {
+            x: host_f64_to_i32_saturating((pointer_x - output_x) * scale),
+            y: host_f64_to_i32_saturating((pointer_y - output_y) * scale),
+        }
+    } else {
+        ImageCapturePoint {
+            x: host_f64_to_i32_saturating(pointer_x),
+            y: host_f64_to_i32_saturating(pointer_y),
+        }
+    }
+}
+
+pub fn image_capture_dmabuf_probe_ready(
+    main_device_present: bool, import_ok: bool, format_count: u32,
+) -> bool {
+    main_device_present && import_ok && format_count > 0u32
+}
+
+// A dmabuf format is advertised only when it has at least one modifier and
+// the session mode accepts its fourcc (cursor captures require alpha).
+pub fn image_capture_dmabuf_format_emit(
+    format: u32, mod_count: i32, cursor_mode: bool,
+) -> bool {
+    mod_count > 0i32 && image_capture_fourcc_allowed(format, cursor_mode)
+}
+
+@c_fn("wmwl_image_capture_target_size")
+pub fn image_capture_target_size_host(
+    input: ImageCaptureTargetInput, mut out: ImageCaptureTargetResult,
+) -> u32 {
+    let r = image_capture_target_size(input)
+    out.available = r.available
+    out.x = r.x
+    out.y = r.y
+    out.w = r.w
+    out.h = r.h
+    r.available
+}
+
+@c_fn("wmwl_image_capture_cursor_rect")
+pub fn image_capture_cursor_rect_host(
+    input: ImageCaptureTargetInput, mut out: ImageCaptureTargetResult,
+) -> u32 {
+    let r = image_capture_cursor_rect(input)
+    out.available = r.available
+    out.x = r.x
+    out.y = r.y
+    out.w = r.w
+    out.h = r.h
+    r.available
+}
+
+@c_fn("wmwl_image_capture_cursor_scale_plan")
+pub fn image_capture_cursor_scale_plan_host(
+    scale: f64, width: i32, height: i32, hot_x: i32, hot_y: i32,
+    mut out: ImageCaptureCursorPlan,
+) -> u32 {
+    let r = image_capture_cursor_scale_plan(scale, width, height, hot_x, hot_y)
+    out.valid = r.valid
+    out.width = r.width
+    out.height = r.height
+    out.hot_x = r.hot_x
+    out.hot_y = r.hot_y
+    r.valid
+}
+
+@c_fn("wmwl_image_capture_cursor_position")
+pub fn image_capture_cursor_position_host(
+    kind: u32, pointer_x: f64, pointer_y: f64,
+    output_x: f64, output_y: f64, scale: f64,
+    mut out: ImageCapturePoint,
+) -> u32 {
+    let r = image_capture_cursor_position(
+        kind, pointer_x, pointer_y, output_x, output_y, scale,
+    )
+    out.x = r.x
+    out.y = r.y
+    1u32
+}
+
+@c_fn("wmwl_image_capture_dmabuf_probe_ready")
+pub fn image_capture_dmabuf_probe_ready_host(
+    main_device_present: u32, import_ok: u32, format_count: u32,
+) -> u32 {
+    if image_capture_dmabuf_probe_ready(
+        main_device_present != 0u32, import_ok != 0u32, format_count,
+    ) { 1u32 } else { 0u32 }
+}
+
+@c_fn("wmwl_image_capture_dmabuf_format_emit")
+pub fn image_capture_dmabuf_format_emit_host(
+    format: u32, mod_count: i32, cursor_mode: u32,
+) -> u32 {
+    if image_capture_dmabuf_format_emit(format, mod_count, cursor_mode != 0u32) {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wp_security_context host lifecycle and listener fd validation
+// ---------------------------------------------------------------------------
+
+pub const SEC_HOST_ACT_NONE: u32 = 0u32
+pub const SEC_HOST_ACT_CLOSE_FDS: u32 = 1u32
+
+// Mirrors SecurityHostState in backend/wayland/security_context.blood. Counts cover
+// live created contexts, committed listeners, accepted clients and the
+// monotonic accepted total; the Blood host owns record buffers and fds.
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct SecurityHostState {
+    pub contexts: u32,
+    pub listeners: u32,
+    pub clients: u32,
+    pub accepted: u32,
+}
+
+pub fn SecurityHostState.empty() -> SecurityHostState {
+    SecurityHostState { contexts: 0u32, listeners: 0u32, clients: 0u32, accepted: 0u32 }
+}
+
+pub const SEC_HOST_EV_CONTEXT_CREATED: u32 = 1u32
+pub const SEC_HOST_EV_CONTEXT_DESTROYED: u32 = 2u32
+pub const SEC_HOST_EV_LISTENER_CREATED: u32 = 3u32
+pub const SEC_HOST_EV_LISTENER_DESTROYED: u32 = 4u32
+pub const SEC_HOST_EV_CLIENT_ACCEPTED: u32 = 5u32
+pub const SEC_HOST_EV_CLIENT_DESTROYED: u32 = 6u32
+pub const SEC_HOST_EV_TEARDOWN: u32 = 7u32
+
+// Shared host lifecycle transition. An uncommitted context owns its fds and
+// closes them when destroyed; a committed context transferred fd ownership to
+// the listener, so its destruction only drops the context count. Teardown
+// drops active listeners/clients/contexts but keeps the accepted total.
+pub fn security_host_transition(
+    state: SecurityHostState, event: u32, committed: bool,
+) -> (SecurityHostState, u32) {
+    match event {
+        SEC_HOST_EV_CONTEXT_CREATED => {
+            let next = state
+            next.contexts = state.contexts + 1u32
+            (next, SEC_HOST_ACT_NONE)
+        },
+        SEC_HOST_EV_CONTEXT_DESTROYED => {
+            let next = state
+            if state.contexts > 0u32 { next.contexts = state.contexts - 1u32 }
+            if committed {
+                (next, SEC_HOST_ACT_NONE)
+            } else {
+                (next, SEC_HOST_ACT_CLOSE_FDS)
+            }
+        },
+        SEC_HOST_EV_LISTENER_CREATED => {
+            let next = state
+            next.listeners = state.listeners + 1u32
+            (next, SEC_HOST_ACT_NONE)
+        },
+        SEC_HOST_EV_LISTENER_DESTROYED => {
+            let next = state
+            if state.listeners > 0u32 { next.listeners = state.listeners - 1u32 }
+            (next, SEC_HOST_ACT_NONE)
+        },
+        SEC_HOST_EV_CLIENT_ACCEPTED => {
+            let next = state
+            next.clients = state.clients + 1u32
+            next.accepted = state.accepted + 1u32
+            (next, SEC_HOST_ACT_NONE)
+        },
+        SEC_HOST_EV_CLIENT_DESTROYED => {
+            let next = state
+            if state.clients > 0u32 { next.clients = state.clients - 1u32 }
+            (next, SEC_HOST_ACT_NONE)
+        },
+        SEC_HOST_EV_TEARDOWN => {
+            let next = state
+            next.contexts = 0u32
+            next.listeners = 0u32
+            next.clients = 0u32
+            (next, SEC_HOST_ACT_NONE)
+        },
+        _ => (state, SEC_HOST_ACT_NONE),
+    }
+}
+
+// create_listener validates all observed fd facts together:
+// listen_fd present + socket + SO_ACCEPTCONN, and close_fd present + valid.
+pub fn security_context_listener_valid(
+    listen_present: bool, is_socket: bool, accepting: bool,
+    close_present: bool, close_valid: bool,
+) -> bool {
+    listen_present && is_socket && accepting && close_present && close_valid
+}
+
+fn security_host_store(mut dst: SecurityHostState, src: SecurityHostState) {
+    dst.contexts = src.contexts
+    dst.listeners = src.listeners
+    dst.clients = src.clients
+    dst.accepted = src.accepted
+}
+
+@c_fn("wmwl_security_host_reset")
+pub fn security_host_reset_host(mut state: SecurityHostState) {
+    security_host_store(mut state, SecurityHostState.empty())
+}
+
+@c_fn("wmwl_security_host_context_created")
+pub fn security_host_context_created_host(mut state: SecurityHostState) {
+    let (next, _) = security_host_transition(
+        state, SEC_HOST_EV_CONTEXT_CREATED, false,
+    )
+    security_host_store(mut state, next)
+}
+
+@c_fn("wmwl_security_host_context_destroyed")
+pub fn security_host_context_destroyed_host(
+    mut state: SecurityHostState, committed: u32,
+) -> u32 {
+    let (next, action) = security_host_transition(
+        state, SEC_HOST_EV_CONTEXT_DESTROYED, committed != 0u32,
+    )
+    security_host_store(mut state, next)
+    action
+}
+
+@c_fn("wmwl_security_host_listener_created")
+pub fn security_host_listener_created_host(mut state: SecurityHostState) {
+    let (next, _) = security_host_transition(
+        state, SEC_HOST_EV_LISTENER_CREATED, false,
+    )
+    security_host_store(mut state, next)
+}
+
+@c_fn("wmwl_security_host_listener_destroyed")
+pub fn security_host_listener_destroyed_host(mut state: SecurityHostState) {
+    let (next, _) = security_host_transition(
+        state, SEC_HOST_EV_LISTENER_DESTROYED, false,
+    )
+    security_host_store(mut state, next)
+}
+
+@c_fn("wmwl_security_host_client_accepted")
+pub fn security_host_client_accepted_host(mut state: SecurityHostState) {
+    let (next, _) = security_host_transition(
+        state, SEC_HOST_EV_CLIENT_ACCEPTED, false,
+    )
+    security_host_store(mut state, next)
+}
+
+@c_fn("wmwl_security_host_client_destroyed")
+pub fn security_host_client_destroyed_host(mut state: SecurityHostState) {
+    let (next, _) = security_host_transition(
+        state, SEC_HOST_EV_CLIENT_DESTROYED, false,
+    )
+    security_host_store(mut state, next)
+}
+
+@c_fn("wmwl_security_host_teardown")
+pub fn security_host_teardown_host(mut state: SecurityHostState) {
+    let (next, _) = security_host_transition(state, SEC_HOST_EV_TEARDOWN, false)
+    security_host_store(mut state, next)
+}
+
+@c_fn("wmwl_security_context_listener_valid")
+pub fn security_context_listener_valid_host(
+    listen_present: u32, is_socket: u32, accepting: u32,
+    close_present: u32, close_valid: u32,
+) -> u32 {
+    if security_context_listener_valid(
+        listen_present != 0u32, is_socket != 0u32, accepting != 0u32,
+        close_present != 0u32, close_valid != 0u32,
+    ) { 1u32 } else { 0u32 }
+}
+
+// ---------------------------------------------------------------------------
+// wp_drm_lease host connector/device/uid/test-offer policy
+// ---------------------------------------------------------------------------
+
+pub const EXTENSION_LEASE_TEST_MAX: u32 = 4u32
+
+pub const LEASE_CONN_ACT_NONE: u32 = 0u32
+pub const LEASE_CONN_ACT_WITHDRAW: u32 = 1u32
+
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct LeaseConnectorPolicy {
+    pub withdrawn: u32,
+}
+
+pub fn LeaseConnectorPolicy.empty() -> LeaseConnectorPolicy {
+    LeaseConnectorPolicy { withdrawn: 0u32 }
+}
+
+// A refresh withdraws each live connector resource once; later refreshes skip
+// already-withdrawn resources.
+pub fn lease_connector_refresh(
+    state: LeaseConnectorPolicy,
+) -> (LeaseConnectorPolicy, u32) {
+    if state.withdrawn != 0u32 { return (state, LEASE_CONN_ACT_NONE) }
+    let next = state
+    next.withdrawn = 1u32
+    (next, LEASE_CONN_ACT_WITHDRAW)
+}
+
+pub const LEASE_DEV_ACT_NONE: u32 = 0u32
+pub const LEASE_DEV_ACT_SEND_FD: u32 = 1u32
+pub const LEASE_DEV_ACT_DEFER: u32 = 2u32
+
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct LeaseDevicePolicy {
+    pub sent_fd: u32,
+}
+
+pub fn LeaseDevicePolicy.empty() -> LeaseDevicePolicy {
+    LeaseDevicePolicy { sent_fd: 0u32 }
+}
+
+// A bound device sends its discovery fd once when the host has a card. If
+// that discovery open fails, the initial connector/done handshake is deferred
+// (seat loss) until a later refresh retries.
+pub fn lease_device_needs_fd(state: LeaseDevicePolicy, has_card: bool) -> bool {
+    state.sent_fd == 0u32 && has_card
+}
+
+pub fn lease_device_handshake(
+    state: LeaseDevicePolicy, has_card: bool, discovery_ok: bool,
+) -> (LeaseDevicePolicy, u32) {
+    if !lease_device_needs_fd(state, has_card) {
+        return (state, LEASE_DEV_ACT_NONE)
+    }
+    if !discovery_ok { return (state, LEASE_DEV_ACT_DEFER) }
+    let next = state
+    next.sent_fd = 1u32
+    (next, LEASE_DEV_ACT_SEND_FD)
+}
+
+// Mirrors LeaseHostPolicy in backend/drm/drm_lease_host.blood. next_uid is the per-device
+// identity source; test_count bounds the fixed four-entry test connector list.
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct LeaseHostPolicy {
+    pub next_uid: u64,
+    pub test_count: u32,
+    pub pad: u32,
+}
+
+pub fn LeaseHostPolicy.empty() -> LeaseHostPolicy {
+    LeaseHostPolicy { next_uid: 0u64, test_count: 0u32, pad: 0u32 }
+}
+
+pub fn lease_host_next_device_uid(
+    state: LeaseHostPolicy,
+) -> (LeaseHostPolicy, u64) {
+    let next = state
+    next.next_uid = state.next_uid + 1u64
+    (next, next.next_uid)
+}
+
+pub fn lease_host_test_offer(
+    state: LeaseHostPolicy, capacity: u32,
+) -> (LeaseHostPolicy, i32) {
+    if state.test_count >= capacity || state.test_count >= EXTENSION_LEASE_TEST_MAX {
+        return (state, -1i32)
+    }
+    let next = state
+    let slot = state.test_count
+    next.test_count = slot + 1u32
+    (next, slot.to_i32())
+}
+
+fn lease_host_store(mut dst: LeaseHostPolicy, src: LeaseHostPolicy) {
+    dst.next_uid = src.next_uid
+    dst.test_count = src.test_count
+    dst.pad = src.pad
+}
+
+@c_fn("wmwl_lease_connector_refresh")
+pub fn lease_connector_refresh_host(mut state: LeaseConnectorPolicy) -> u32 {
+    let (next, action) = lease_connector_refresh(state)
+    state.withdrawn = next.withdrawn
+    action
+}
+
+@c_fn("wmwl_lease_device_needs_fd")
+pub fn lease_device_needs_fd_host(
+    state: LeaseDevicePolicy, has_card: u32,
+) -> u32 {
+    if lease_device_needs_fd(state, has_card != 0u32) { 1u32 } else { 0u32 }
+}
+
+@c_fn("wmwl_lease_device_handshake")
+pub fn lease_device_handshake_host(
+    mut state: LeaseDevicePolicy, has_card: u32, discovery_ok: u32,
+) -> u32 {
+    let (next, action) = lease_device_handshake(
+        state, has_card != 0u32, discovery_ok != 0u32,
+    )
+    state.sent_fd = next.sent_fd
+    action
+}
+
+@c_fn("wmwl_lease_host_reset")
+pub fn lease_host_reset_host(mut state: LeaseHostPolicy) {
+    lease_host_store(mut state, LeaseHostPolicy.empty())
+}
+
+@c_fn("wmwl_lease_host_device_uid")
+pub fn lease_host_device_uid_host(mut state: LeaseHostPolicy) -> u64 {
+    let (next, uid) = lease_host_next_device_uid(state)
+    lease_host_store(mut state, next)
+    uid
+}

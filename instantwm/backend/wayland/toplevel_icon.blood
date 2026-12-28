@@ -1,0 +1,452 @@
+namespace instantwm
+
+// xdg-toplevel-icon-v1 lifecycle policy shared by the live Blood host and the
+// finite verification model. backend/wayland/toplevel_icon_host.blood owns wl_resource/
+// wl_buffer pointers, pixel allocation and copies, destroy listeners,
+// snapshots and wire events. This module owns icon-object mutability and
+// buffer slots, validation decisions, pending vs applied toplevel state,
+// commit-generation synchronization and destruction/no_buffer semantics.
+
+pub const TOPLEVEL_ICON_MAX_BUFS: u32 = 8u32
+pub const TOPLEVEL_ICON_NAME_MAX: u32 = 128u32
+pub const TOPLEVEL_ICON_MAX_DIM: i32 = 512i32
+pub const TOPLEVEL_ICON_FORMAT_ARGB8888: u32 = 0u32
+pub const TOPLEVEL_ICON_FORMAT_XRGB8888: u32 = 1u32
+
+pub const ICON_ACT_NONE: u32 = 0u32
+pub const ICON_ACT_IMMUTABLE: u32 = 1u32
+pub const ICON_ACT_SET_NAME: u32 = 2u32
+pub const ICON_ACT_INVALID_BUFFER: u32 = 4u32
+pub const ICON_ACT_NO_MEMORY: u32 = 8u32
+pub const ICON_ACT_BUFFER_STORE: u32 = 16u32
+pub const ICON_ACT_BUFFER_REPLACE: u32 = 32u32
+pub const ICON_ACT_NO_BUFFER: u32 = 64u32
+pub const ICON_ACT_ICON_DESTROYED: u32 = 128u32
+pub const ICON_ACT_SET_PENDING: u32 = 256u32
+pub const ICON_ACT_CLEAR_PENDING: u32 = 512u32
+pub const ICON_ACT_APPLY_PENDING: u32 = 1024u32
+pub const ICON_ACT_CLEAR_APPLIED: u32 = 2048u32
+pub const ICON_ACT_NOTIFY: u32 = 4096u32
+
+// One accepted pixel buffer in an icon object. width/height/scale form the
+// duplicate slot key; live tracks whether the wl_buffer destroy listener is
+// still attached.
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct ToplevelIconSlot {
+    pub width: i32,
+    pub height: i32,
+    pub scale: i32,
+    pub live: u32,
+}
+
+pub fn ToplevelIconSlot.empty() -> ToplevelIconSlot {
+    ToplevelIconSlot { width: 0i32, height: 0i32, scale: 0i32, live: 0u32 }
+}
+
+// Mirrors the icon-object policy state in backend/wayland/toplevel_icon_host.blood.
+// alive tracks the resource, assigned is the immutable flag, has_name records
+// a non-empty icon name, and slots[0..buffer_count] are accepted buffers.
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct ToplevelIconObjectState {
+    pub alive: u32,
+    pub assigned: u32,
+    pub has_name: u32,
+    pub buffer_count: u32,
+    pub slots: [ToplevelIconSlot; 8],
+}
+
+pub fn ToplevelIconObjectState.empty() -> ToplevelIconObjectState {
+    ToplevelIconObjectState {
+        alive: 0u32,
+        assigned: 0u32,
+        has_name: 0u32,
+        buffer_count: 0u32,
+        slots: [ToplevelIconSlot.empty(); 8],
+    }
+}
+
+pub fn ToplevelIconObjectState.created() -> ToplevelIconObjectState {
+    let state = ToplevelIconObjectState.empty()
+    state.alive = 1u32
+    state
+}
+
+// Mirrors the per-surface policy state in backend/wayland/toplevel_icon_host.blood. The host
+// snapshots own the actual name bytes and pixels; these flags/counts describe
+// what pending and applied snapshots contain.
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct ToplevelIconSurfaceState {
+    pub live: u32,
+    pub has_pending: u32,
+    pub pending_clear: u32,
+    pub baseline_gen: u32,
+    pub pending_has_name: u32,
+    pub pending_buffer_count: u32,
+    pub applied_has_name: u32,
+    pub applied_buffer_count: u32,
+}
+
+pub fn ToplevelIconSurfaceState.empty() -> ToplevelIconSurfaceState {
+    ToplevelIconSurfaceState {
+        live: 0u32,
+        has_pending: 0u32,
+        pending_clear: 0u32,
+        baseline_gen: 0u32,
+        pending_has_name: 0u32,
+        pending_buffer_count: 0u32,
+        applied_has_name: 0u32,
+        applied_buffer_count: 0u32,
+    }
+}
+
+pub fn ToplevelIconSurfaceState.created() -> ToplevelIconSurfaceState {
+    let state = ToplevelIconSurfaceState.empty()
+    state.live = 1u32
+    state
+}
+
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct ToplevelIconState {
+    pub icon: ToplevelIconObjectState,
+    pub surface: ToplevelIconSurfaceState,
+}
+
+pub fn ToplevelIconState.empty() -> ToplevelIconState {
+    ToplevelIconState {
+        icon: ToplevelIconObjectState.empty(),
+        surface: ToplevelIconSurfaceState.empty(),
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ToplevelIconBufferInput {
+    pub present: bool,
+    pub kind: u32,
+    pub has_pool_data: bool,
+    pub width: i32,
+    pub height: i32,
+    pub scale: i32,
+    pub format: u32,
+    pub pool_size: i64,
+    pub offset: i32,
+    pub stride: i32,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ToplevelIconEvent {
+    SetName(bool),
+    AddBuffer(ToplevelIconBufferInput),
+    SetIcon(bool, u32),
+    BufferDestroyed(u32),
+    IconDestroyed,
+    Sync(u32),
+    SurfaceDestroyed,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ToplevelIconDecision {
+    pub action: u32,
+    pub slot: u32,
+}
+
+fn icon_decision(action: u32, slot: u32) -> ToplevelIconDecision {
+    ToplevelIconDecision { action: action, slot: slot }
+}
+
+fn icon_buffer_valid(input: ToplevelIconBufferInput) -> bool {
+    if !input.present || input.kind != WM_BUF_SHM || !input.has_pool_data {
+        return false
+    }
+    if input.width <= 0i32 || input.width != input.height
+        || input.width > TOPLEVEL_ICON_MAX_DIM {
+        return false
+    }
+    if input.scale < 1i32 {
+        return false
+    }
+    if input.format != TOPLEVEL_ICON_FORMAT_ARGB8888
+        && input.format != TOPLEVEL_ICON_FORMAT_XRGB8888 {
+        return false
+    }
+    shm_buffer_fits(input.pool_size, input.offset, input.stride, input.height)
+}
+
+fn icon_slot_matches(slot: ToplevelIconSlot, input: ToplevelIconBufferInput) -> bool {
+    slot.width == input.width && slot.height == input.height && slot.scale == input.scale
+}
+
+// Shared transition for C dispatch and the finite verify model. `capacity`
+// bounds accepted pixel slots (production passes TOPLEVEL_ICON_MAX_BUFS; the
+// model uses a smaller finite bound to explore capacity overflow).
+pub fn toplevel_icon_transition(
+    state: ToplevelIconState, event: ToplevelIconEvent, capacity: u32,
+) -> (ToplevelIconState, ToplevelIconDecision) {
+    let max_slots = if capacity > TOPLEVEL_ICON_MAX_BUFS {
+        TOPLEVEL_ICON_MAX_BUFS
+    } else {
+        capacity
+    }
+    match event {
+        .SetName(has_text) => {
+            if state.icon.alive == 0u32 { return (state, icon_decision(ICON_ACT_NONE, 0u32)) }
+            if state.icon.assigned != 0u32 {
+                return (state, icon_decision(ICON_ACT_IMMUTABLE, 0u32))
+            }
+            let next = state
+            next.icon.has_name = if has_text { 1u32 } else { 0u32 }
+            (next, icon_decision(ICON_ACT_SET_NAME, 0u32))
+        },
+        .AddBuffer(input) => {
+            if state.icon.alive == 0u32 { return (state, icon_decision(ICON_ACT_NONE, 0u32)) }
+            if state.icon.assigned != 0u32 {
+                return (state, icon_decision(ICON_ACT_IMMUTABLE, 0u32))
+            }
+            if !icon_buffer_valid(input) {
+                return (state, icon_decision(ICON_ACT_INVALID_BUFFER, 0u32))
+            }
+            let limit = if state.icon.buffer_count < TOPLEVEL_ICON_MAX_BUFS {
+                state.icon.buffer_count
+            } else {
+                TOPLEVEL_ICON_MAX_BUFS
+            }
+            let slot = 0u32
+            let found = false
+            while slot < limit {
+                if icon_slot_matches(state.icon.slots[slot.to_u64()], input) {
+                    found = true
+                    break
+                }
+                slot += 1u32
+            }
+            if found {
+                let next = state
+                next.icon.slots[slot.to_u64()] = ToplevelIconSlot {
+                    width: input.width,
+                    height: input.height,
+                    scale: input.scale,
+                    live: 1u32,
+                }
+                return (
+                    next,
+                    icon_decision(ICON_ACT_BUFFER_STORE | ICON_ACT_BUFFER_REPLACE, slot),
+                )
+            }
+            if state.icon.buffer_count >= max_slots {
+                return (state, icon_decision(ICON_ACT_NO_MEMORY, 0u32))
+            }
+            if state.icon.buffer_count >= TOPLEVEL_ICON_MAX_BUFS {
+                return (state, icon_decision(ICON_ACT_NO_MEMORY, 0u32))
+            }
+            let next = state
+            let new_slot = state.icon.buffer_count
+            next.icon.slots[new_slot.to_u64()] = ToplevelIconSlot {
+                width: input.width,
+                height: input.height,
+                scale: input.scale,
+                live: 1u32,
+            }
+            next.icon.buffer_count = new_slot + 1u32
+            (next, icon_decision(ICON_ACT_BUFFER_STORE, new_slot))
+        },
+        .SetIcon(supplied, commit_gen) => {
+            if state.surface.live == 0u32 {
+                return (state, icon_decision(ICON_ACT_NONE, 0u32))
+            }
+            let next = state
+            let clear = !supplied
+            if supplied {
+                if state.icon.alive == 0u32 {
+                    return (state, icon_decision(ICON_ACT_NONE, 0u32))
+                }
+                next.icon.assigned = 1u32
+                clear = next.icon.has_name == 0u32 && next.icon.buffer_count == 0u32
+            }
+            next.surface.has_pending = 1u32
+            next.surface.baseline_gen = commit_gen
+            if clear {
+                next.surface.pending_clear = 1u32
+                next.surface.pending_has_name = 0u32
+                next.surface.pending_buffer_count = 0u32
+                (
+                    next,
+                    icon_decision(ICON_ACT_CLEAR_PENDING, 0u32),
+                )
+            } else {
+                next.surface.pending_clear = 0u32
+                next.surface.pending_has_name = next.icon.has_name
+                next.surface.pending_buffer_count = next.icon.buffer_count
+                (
+                    next,
+                    icon_decision(ICON_ACT_SET_PENDING, 0u32),
+                )
+            }
+        },
+        .BufferDestroyed(index) => {
+            if state.icon.alive == 0u32 { return (state, icon_decision(ICON_ACT_NONE, 0u32)) }
+            if index >= state.icon.buffer_count || index >= TOPLEVEL_ICON_MAX_BUFS {
+                return (state, icon_decision(ICON_ACT_NONE, 0u32))
+            }
+            let pos = index.to_u64()
+            if state.icon.slots[pos].live == 0u32 {
+                return (state, icon_decision(ICON_ACT_NONE, 0u32))
+            }
+            let next = state
+            next.icon.slots[pos].live = 0u32
+            (next, icon_decision(ICON_ACT_NO_BUFFER, 0u32))
+        },
+        .IconDestroyed => {
+            if state.icon.alive == 0u32 { return (state, icon_decision(ICON_ACT_NONE, 0u32)) }
+            let next = state
+            next.icon = ToplevelIconObjectState.empty()
+            (next, icon_decision(ICON_ACT_ICON_DESTROYED, 0u32))
+        },
+        .Sync(commit_gen) => {
+            if state.surface.live == 0u32 { return (state, icon_decision(ICON_ACT_NONE, 0u32)) }
+            if state.surface.has_pending == 0u32
+                || state.surface.baseline_gen == commit_gen {
+                return (state, icon_decision(ICON_ACT_NONE, 0u32))
+            }
+            let next = state
+            let clear = state.surface.pending_clear != 0u32
+            next.surface.has_pending = 0u32
+            next.surface.pending_clear = 0u32
+            next.surface.pending_has_name = 0u32
+            next.surface.pending_buffer_count = 0u32
+            if clear {
+                next.surface.applied_has_name = 0u32
+                next.surface.applied_buffer_count = 0u32
+                (
+                    next,
+                    icon_decision(ICON_ACT_CLEAR_APPLIED | ICON_ACT_NOTIFY, 0u32),
+                )
+            } else {
+                next.surface.applied_has_name = state.surface.pending_has_name
+                next.surface.applied_buffer_count = state.surface.pending_buffer_count
+                (
+                    next,
+                    icon_decision(ICON_ACT_APPLY_PENDING | ICON_ACT_NOTIFY, 0u32),
+                )
+            }
+        },
+        .SurfaceDestroyed => {
+            if state.surface.live == 0u32 { return (state, icon_decision(ICON_ACT_NONE, 0u32)) }
+            let next = state
+            next.surface = ToplevelIconSurfaceState.empty()
+            (next, icon_decision(ICON_ACT_NONE, 0u32))
+        },
+    }
+}
+
+fn toplevel_icon_state_store(mut dst: ToplevelIconState, next: ToplevelIconState) {
+    dst.icon.alive = next.icon.alive
+    dst.icon.assigned = next.icon.assigned
+    dst.icon.has_name = next.icon.has_name
+    dst.icon.buffer_count = next.icon.buffer_count
+    let i = 0u64
+    while i < 8u64 {
+        let slot = next.icon.slots[i]
+        dst.icon.slots[i].width = slot.width
+        dst.icon.slots[i].height = slot.height
+        dst.icon.slots[i].scale = slot.scale
+        dst.icon.slots[i].live = slot.live
+        i += 1u64
+    }
+    dst.surface.live = next.surface.live
+    dst.surface.has_pending = next.surface.has_pending
+    dst.surface.pending_clear = next.surface.pending_clear
+    dst.surface.baseline_gen = next.surface.baseline_gen
+    dst.surface.pending_has_name = next.surface.pending_has_name
+    dst.surface.pending_buffer_count = next.surface.pending_buffer_count
+    dst.surface.applied_has_name = next.surface.applied_has_name
+    dst.surface.applied_buffer_count = next.surface.applied_buffer_count
+}
+
+fn toplevel_icon_decision_pack(decision: ToplevelIconDecision) -> u64 {
+    decision.action.to_u64() | (decision.slot.to_u64() << 32u64)
+}
+
+// C dispatch wrappers. Each calls toplevel_icon_transition with the production
+// slot capacity, stores the resulting policy state into the caller's mirror
+// and returns the action (plus slot in the high 32 bits for add_buffer).
+@c_fn("wmwl_toplevel_icon_set_name")
+pub fn toplevel_icon_set_name_host(mut state: ToplevelIconState, has_text: u32) -> u32 {
+    let (next, decision) = toplevel_icon_transition(
+        state, ToplevelIconEvent.SetName(has_text != 0u32), TOPLEVEL_ICON_MAX_BUFS,
+    )
+    toplevel_icon_state_store(mut state, next)
+    decision.action
+}
+
+@c_fn("wmwl_toplevel_icon_add_buffer")
+pub fn toplevel_icon_add_buffer_host(
+    mut state: ToplevelIconState,
+    present: u32, kind: u32, has_pool_data: u32,
+    width: i32, height: i32, scale: i32, format: u32,
+    pool_size: i64, offset: i32, stride: i32,
+) -> u64 {
+    let input = ToplevelIconBufferInput {
+        present: present != 0u32,
+        kind: kind,
+        has_pool_data: has_pool_data != 0u32,
+        width: width,
+        height: height,
+        scale: scale,
+        format: format,
+        pool_size: pool_size,
+        offset: offset,
+        stride: stride,
+    }
+    let (next, decision) = toplevel_icon_transition(
+        state, ToplevelIconEvent.AddBuffer(input), TOPLEVEL_ICON_MAX_BUFS,
+    )
+    toplevel_icon_state_store(mut state, next)
+    toplevel_icon_decision_pack(decision)
+}
+
+@c_fn("wmwl_toplevel_icon_set_icon")
+pub fn toplevel_icon_set_icon_host(
+    mut state: ToplevelIconState, supplied: u32, commit_gen: u32,
+) -> u32 {
+    let (next, decision) = toplevel_icon_transition(
+        state, ToplevelIconEvent.SetIcon(supplied != 0u32, commit_gen),
+        TOPLEVEL_ICON_MAX_BUFS,
+    )
+    toplevel_icon_state_store(mut state, next)
+    decision.action
+}
+
+@c_fn("wmwl_toplevel_icon_buffer_destroyed")
+pub fn toplevel_icon_buffer_destroyed_host(mut state: ToplevelIconState, slot: u32) -> u32 {
+    let (next, decision) = toplevel_icon_transition(
+        state, ToplevelIconEvent.BufferDestroyed(slot), TOPLEVEL_ICON_MAX_BUFS,
+    )
+    toplevel_icon_state_store(mut state, next)
+    decision.action
+}
+
+@c_fn("wmwl_toplevel_icon_destroyed")
+pub fn toplevel_icon_destroyed_host(mut state: ToplevelIconState) -> u32 {
+    let (next, decision) = toplevel_icon_transition(
+        state, ToplevelIconEvent.IconDestroyed, TOPLEVEL_ICON_MAX_BUFS,
+    )
+    toplevel_icon_state_store(mut state, next)
+    decision.action
+}
+
+@c_fn("wmwl_toplevel_icon_sync")
+pub fn toplevel_icon_sync_host(mut state: ToplevelIconState, commit_gen: u32) -> u32 {
+    let (next, decision) = toplevel_icon_transition(
+        state, ToplevelIconEvent.Sync(commit_gen), TOPLEVEL_ICON_MAX_BUFS,
+    )
+    toplevel_icon_state_store(mut state, next)
+    decision.action
+}
+
+@c_fn("wmwl_toplevel_icon_surface_destroyed")
+pub fn toplevel_icon_surface_destroyed_host(mut state: ToplevelIconState) -> u32 {
+    let (next, decision) = toplevel_icon_transition(
+        state, ToplevelIconEvent.SurfaceDestroyed, TOPLEVEL_ICON_MAX_BUFS,
+    )
+    toplevel_icon_state_store(mut state, next)
+    decision.action
+}

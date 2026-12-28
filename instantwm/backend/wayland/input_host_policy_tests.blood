@@ -1,0 +1,1945 @@
+namespace instantwm
+
+// Verification models and direct regressions for
+// backend/wayland/input_host_policy.blood. Native protocol clients live in
+// wayland_input_host_tests.c (test-only C source).
+//
+// Finite model bounds:
+// - InputDispatchModel: locked/popup/border-focused flags and touch
+//   capability; checks pointer route, seat caps and constraint target route.
+// - ClaimedButtonModel: two claimed button slots, buttons 1..3, add/take.
+// - LayerFocusModel: pattern tables for reconcile ownership, user-request
+//   gating and exclusive-owner checks; live surfaces/layers stay in C.
+// - ClientCursorModel: mode 0/1/2, two client identities, surface/focus
+//   ownership, wm active flag, serial/role gates, cursor/pull teardown.
+// - AxisPlanModel: pattern batches (one/two axes), versions 1/5/6/8/9 and
+//   scroll factors 0/1/2/-1; libwayland sends and live pointers stay C.
+// - ConstraintRegionModel: scalar latch fields over set/null/commit/gone.
+// - ConstraintActivationModel: phase/focus/target/region flags; rect arrays
+//   and constraint object pointers stay C.
+// - PointerWarpModel: focus/serial/lock gates and coordinate/size patterns.
+// - KeyRoutingModel: same-target flag patterns and shortcut repeat cases.
+// - ShortcutInhibitModel: surface liveness, inhibitor count and destroy.
+// Timers, wl_lists, region arrays, xkb keymaps, client pointers and wire
+// sends are outside every model and exercised by native tests.
+
+// ---------------------------------------------------------------------------
+// 1. InputDispatchModel
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct InputDispatchModelState {
+    pub locked: bool,
+    pub popup: bool,
+    pub over_border: bool,
+    pub touch: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum InputDispatchAction {
+    ToggleLocked,
+    TogglePopup,
+    ToggleBorder,
+    ToggleTouch,
+    Check,
+}
+
+@derive(std.Copy)
+pub struct InputDispatchModel {}
+
+impl verify.Model<InputDispatchModelState, InputDispatchAction> for InputDispatchModel {
+    fn init(_model: Self, mut out: Vec<InputDispatchModelState>) {
+        out.push(InputDispatchModelState {
+            locked: false, popup: false, over_border: false, touch: false,
+            invalid: false,
+        })
+    }
+    fn actions(
+        _model: Self, _state: InputDispatchModelState,
+        mut out: Vec<InputDispatchAction>,
+    ) {
+        out.push(InputDispatchAction.ToggleLocked)
+        out.push(InputDispatchAction.TogglePopup)
+        out.push(InputDispatchAction.ToggleBorder)
+        out.push(InputDispatchAction.ToggleTouch)
+        out.push(InputDispatchAction.Check)
+    }
+    fn step(
+        _model: Self, state: InputDispatchModelState, action: InputDispatchAction,
+    ) -> Option<InputDispatchModelState> {
+        let locked = state.locked
+        let popup = state.popup
+        let over_border = state.over_border
+        let touch = state.touch
+        let mismatch = false
+        match action {
+            .ToggleLocked => locked = !locked,
+            .TogglePopup => popup = !popup,
+            .ToggleBorder => over_border = !over_border,
+            .ToggleTouch => touch = !touch,
+            .Check => {
+                let route = input_pointer_route(locked, popup, over_border)
+                let want_route: u32 = if locked {
+                    INPUT_POINTER_ROUTE_LOCK
+                } else if popup {
+                    INPUT_POINTER_ROUTE_POPUP
+                } else if over_border {
+                    INPUT_POINTER_ROUTE_NONE
+                } else {
+                    INPUT_POINTER_ROUTE_SURFACE
+                }
+                let caps = seat_capabilities(touch)
+                let want_caps: u32 = 3u32 | if touch { 4u32 } else { 0u32 }
+                let ctarget = constraint_target_route(locked, popup)
+                let want_ctarget: u32 = if locked {
+                    INPUT_CONSTRAINT_TARGET_LOCK
+                } else if popup {
+                    INPUT_CONSTRAINT_TARGET_POPUP
+                } else {
+                    INPUT_CONSTRAINT_TARGET_FOCUS
+                }
+                if route != want_route || caps != want_caps || ctarget != want_ctarget {
+                    mismatch = true
+                }
+            },
+        }
+        .Some(InputDispatchModelState {
+            locked, popup, over_border, touch,
+            invalid: state.invalid || mismatch,
+        })
+    }
+    fn check(
+        _model: Self, state: InputDispatchModelState, mut broken: Vec<verify.FailureId>,
+    ) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "input_dispatch", verify.FailureKind.Custom("route-capabilities"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. ClaimedButtonModel
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ClaimedButtonModelState {
+    pub slots: [u32; 2],
+    pub count: u32,
+    pub mask: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ClaimedButtonAction {
+    Add(u32),
+    Take(u32),
+    Check,
+}
+
+@derive(std.Copy)
+pub struct ClaimedButtonModel {}
+
+fn claimed_button_popcount(mask: u32) -> u32 {
+    let n = 0u32
+    if (mask & 1u32) != 0u32 { n += 1u32 }
+    if (mask & 2u32) != 0u32 { n += 1u32 }
+    if (mask & 4u32) != 0u32 { n += 1u32 }
+    n
+}
+
+fn claimed_button_mask_consistent(
+    slots: [u32; 2], count: u32, mask: u32,
+) -> bool {
+    if count > 2u32 || claimed_button_popcount(mask) != count { return false }
+    let seen = 0u32
+    let i = 0u32
+    while i < count {
+        let b = slots[i.to_u64()]
+        if b < 1u32 || b > 3u32 { return false }
+        let bit = 1u32 << (b - 1u32)
+        if (mask & bit) == 0u32 || (seen & bit) != 0u32 { return false }
+        seen = seen | bit
+        i += 1u32
+    }
+    seen == mask
+}
+
+impl verify.Model<ClaimedButtonModelState, ClaimedButtonAction> for ClaimedButtonModel {
+    fn init(_model: Self, mut out: Vec<ClaimedButtonModelState>) {
+        out.push(ClaimedButtonModelState {
+            slots: [0u32; 2], count: 0u32, mask: 0u32, invalid: false,
+        })
+    }
+    fn actions(
+        _model: Self, _state: ClaimedButtonModelState,
+        mut out: Vec<ClaimedButtonAction>,
+    ) {
+        for b in [1u32, 2u32, 3u32] {
+            out.push(ClaimedButtonAction.Add(b))
+            out.push(ClaimedButtonAction.Take(b))
+        }
+        out.push(ClaimedButtonAction.Check)
+    }
+    fn step(
+        _model: Self, state: ClaimedButtonModelState, action: ClaimedButtonAction,
+    ) -> Option<ClaimedButtonModelState> {
+        let slots = state.slots
+        let count = state.count
+        let mask = state.mask
+        let mismatch = false
+        match action {
+            .Add(button) => {
+                let (next, added) = claimed_button_add(mut slots, count, button)
+                let bit = 1u32 << (button - 1u32)
+                let want_added = (mask & bit) == 0u32 &&
+                    claimed_button_popcount(mask) < 2u32
+                let want_count = if want_added { count + 1u32 } else { count }
+                if want_added { mask = mask | bit }
+                if added != want_added || next != want_count { mismatch = true }
+                if !claimed_button_mask_consistent(slots, next, mask) {
+                    mismatch = true
+                }
+                count = next
+            },
+            .Take(button) => {
+                let (next, taken) = claimed_button_take(mut slots, count, button)
+                let bit = 1u32 << (button - 1u32)
+                let want_taken = (mask & bit) != 0u32
+                let want_count = if want_taken { count - 1u32 } else { count }
+                if want_taken { mask = mask & ~bit }
+                if taken != want_taken || next != want_count { mismatch = true }
+                if !claimed_button_mask_consistent(slots, next, mask) {
+                    mismatch = true
+                }
+                count = next
+            },
+            .Check => {
+                if !claimed_button_mask_consistent(slots, count, mask) {
+                    mismatch = true
+                }
+            },
+        }
+        .Some(ClaimedButtonModelState {
+            slots, count, mask,
+            invalid: state.invalid || mismatch,
+        })
+    }
+    fn check(
+        _model: Self, state: ClaimedButtonModelState, mut broken: Vec<verify.FailureId>,
+    ) {
+        if state.invalid || !claimed_button_mask_consistent(
+            state.slots, state.count, state.mask,
+        ) {
+            broken.push(verify.FailureId.invariant(
+                "claimed_buttons", verify.FailureKind.Custom("bounded-set"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. LayerFocusModel
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct LayerFocusModelState {
+    pub pattern: u32,
+    pub request_pattern: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum LayerFocusAction {
+    SetPattern(u32),
+    SetRequest(u32),
+    Check,
+}
+
+@derive(std.Copy)
+pub struct LayerFocusModel {}
+
+fn layer_focus_pattern(p: u32) -> (bool, bool, u32, bool, u32, bool, bool, u32) {
+    // (cur_live, cur_excl, cur_layer, auto_present, auto_layer, locked,
+    //  surface_live, ...) encoded by 24 small patterns.
+    match p {
+        0u32 => (false, false, 0u32, false, 0u32, false, false, 0u32),
+        1u32 => (false, false, 0u32, true, 2u32, false, false, 0u32),
+        2u32 => (true, false, 3u32, true, 2u32, false, false, 0u32),
+        3u32 => (true, true, 3u32, true, 2u32, false, false, 0u32),
+        4u32 => (true, true, 2u32, true, 3u32, false, false, 0u32),
+        5u32 => (true, true, 2u32, true, 2u32, false, false, 2u32),
+        6u32 => (true, true, 1u32, true, 2u32, false, false, 1u32),
+        7u32 => (true, false, 0u32, false, 3u32, false, false, 0u32),
+        8u32 => (true, true, 3u32, false, 0u32, false, false, 2u32),
+        9u32 => (false, true, 3u32, true, 3u32, false, false, 3u32),
+        10u32 => (true, false, 2u32, true, 3u32, false, false, 1u32),
+        11u32 => (true, true, 2u32, true, 2u32, false, false, 1u32),
+        12u32 => (true, false, 3u32, false, 0u32, false, false, 3u32),
+        13u32 => (true, true, 3u32, true, 3u32, false, false, 3u32),
+        14u32 => (false, false, 0u32, false, 0u32, true, true, 0u32),
+        15u32 => (true, true, 3u32, true, 2u32, true, true, 2u32),
+        16u32 => (true, false, 2u32, false, 0u32, false, true, 2u32),
+        17u32 => (true, true, 1u32, false, 0u32, false, true, 2u32),
+        18u32 => (false, false, 0u32, true, 2u32, false, true, 2u32),
+        19u32 => (true, true, 2u32, true, 3u32, false, true, 1u32),
+        20u32 => (true, false, 3u32, true, 2u32, false, true, 1u32),
+        21u32 => (true, true, 3u32, false, 0u32, false, true, 2u32),
+        22u32 => (false, false, 0u32, false, 0u32, false, true, 1u32),
+        _ => (true, false, 2u32, false, 0u32, false, true, 0u32),
+    }
+}
+
+fn layer_focus_request_pattern(p: u32) -> (bool, bool, u32, bool, u32) {
+    // (locked, surface_live, layer, auto_present, auto_layer)
+    match p {
+        0u32 => (false, true, 3u32, false, 0u32),
+        1u32 => (false, true, 2u32, false, 0u32),
+        2u32 => (false, true, 1u32, false, 0u32),
+        3u32 => (false, true, 0u32, false, 0u32),
+        4u32 => (false, false, 3u32, false, 0u32),
+        5u32 => (true, true, 3u32, false, 0u32),
+        6u32 => (false, true, 2u32, true, 3u32),
+        7u32 => (false, true, 3u32, true, 2u32),
+        8u32 => (false, true, 2u32, true, 2u32),
+        9u32 => (false, true, 3u32, true, 3u32),
+        _ => (false, true, 1u32, true, 3u32),
+    }
+}
+
+impl verify.Model<LayerFocusModelState, LayerFocusAction> for LayerFocusModel {
+    fn init(_model: Self, mut out: Vec<LayerFocusModelState>) {
+        out.push(LayerFocusModelState {
+            pattern: 0u32, request_pattern: 0u32, invalid: false,
+        })
+    }
+    fn actions(
+        _model: Self, _state: LayerFocusModelState, mut out: Vec<LayerFocusAction>,
+    ) {
+        for p in 0u32..24u32 { out.push(LayerFocusAction.SetPattern(p)) }
+        for p in 0u32..11u32 { out.push(LayerFocusAction.SetRequest(p)) }
+        out.push(LayerFocusAction.Check)
+    }
+    fn step(
+        _model: Self, state: LayerFocusModelState, action: LayerFocusAction,
+    ) -> Option<LayerFocusModelState> {
+        let pattern = state.pattern
+        let request_pattern = state.request_pattern
+        let mismatch = false
+        match action {
+            .SetPattern(p) => { pattern = p },
+            .SetRequest(p) => { request_pattern = p },
+            .Check => {
+                let f = layer_focus_pattern(pattern)
+                let cur_live = f.0
+                let cur_excl = f.1
+                let cur_layer = f.2
+                let auto_present = f.3
+                let auto_layer = f.4
+                let locked = f.5
+                let surface_live = f.6
+                let req_layer = f.7
+                let cur_id: u32 = if cur_live { 11u32 } else { 0u32 }
+                let auto_id: u32 = if auto_present { 22u32 } else { 0u32 }
+                let actual_id = layer_focus_reconcile_id(
+                    cur_live, cur_excl, cur_layer, cur_id,
+                    auto_present, auto_layer, auto_id,
+                )
+                let base: u32 = if cur_live { cur_id } else { 0u32 }
+                let want_id: u32 = if !auto_present {
+                    base
+                } else if cur_live && cur_excl && cur_layer >= auto_layer {
+                    base
+                } else {
+                    auto_id
+                }
+                let actual_exclusive = layer_exclusive_owns(cur_live, if cur_excl { 1u32 } else { 0u32 })
+                let want_exclusive = cur_live && cur_excl
+                let r = layer_focus_request_pattern(request_pattern)
+                let r_locked = r.0
+                let r_surface = r.1
+                let r_layer = r.2
+                let r_auto_present = r.3
+                let r_auto_layer = r.4
+                // locked/surface-live request patterns use explicit calls.
+                let actual_user_full = layer_user_request_allowed(
+                    r_locked, r_surface, r_layer, 2u32, r_auto_present, r_auto_layer,
+                )
+                let base_user = if r_locked || !r_surface {
+                    false
+                } else {
+                    layer_focus_policy(r_layer, 2u32, true, true) == LAYER_FOCUS_USER &&
+                        !(r_auto_present && r_auto_layer > r_layer)
+                }
+                if actual_id != want_id || actual_exclusive != want_exclusive ||
+                    actual_user_full != base_user {
+                    mismatch = true
+                }
+                // A layer with interactivity 0 never takes user focus.
+                let actual_none = layer_user_request_allowed(
+                    r_locked, r_surface, r_layer, 0u32, r_auto_present, r_auto_layer,
+                )
+                if actual_none { mismatch = true }
+                // Reconcile with a non-exclusive candidate never auto-focuses.
+                let actual_auto_none = layer_focus_reconcile_id(
+                    false, false, 0u32, 0u32, true, auto_layer, 77u32,
+                )
+                if actual_auto_none != 77u32 { mismatch = true }
+            },
+        }
+        .Some(LayerFocusModelState {
+            pattern, request_pattern,
+            invalid: state.invalid || mismatch,
+        })
+    }
+    fn check(
+        _model: Self, state: LayerFocusModelState, mut broken: Vec<verify.FailureId>,
+    ) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "layer_focus", verify.FailureKind.Custom("reconcile-user-policy"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. ClientCursorModel
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ClientCursorModelState {
+    pub mode: u32,
+    pub owner: u32,
+    pub surface_owner: u32,
+    pub focused: u32,
+    pub wm_active: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ClientCursorAction {
+    SetFocus(u32),
+    SetWmActive(bool),
+    SurfaceRequest(u32, bool, bool),
+    HideRequest(u32, bool),
+    SurfaceDestroyed,
+    PointerDestroyed(u32, bool),
+    Check,
+}
+
+@derive(std.Copy)
+pub struct ClientCursorModel {}
+
+fn client_cursor_model_presentation(state: ClientCursorModelState) -> u32 {
+    if state.wm_active || state.mode == 0u32 || state.owner == 0u32 {
+        return 0u32
+    }
+    if state.focused != state.owner { return 0u32 }
+    if state.mode == 2u32 { return 2u32 }
+    if state.surface_owner == 0u32 || state.surface_owner != state.owner {
+        return 0u32
+    }
+    1u32
+}
+
+impl verify.Model<ClientCursorModelState, ClientCursorAction> for ClientCursorModel {
+    fn init(_model: Self, mut out: Vec<ClientCursorModelState>) {
+        out.push(ClientCursorModelState {
+            mode: 0u32, owner: 0u32, surface_owner: 0u32, focused: 0u32,
+            wm_active: false, invalid: false,
+        })
+    }
+    fn actions(
+        _model: Self, _state: ClientCursorModelState, mut out: Vec<ClientCursorAction>,
+    ) {
+        for f in [0u32, 1u32, 2u32] { out.push(ClientCursorAction.SetFocus(f)) }
+        out.push(ClientCursorAction.SetWmActive(false))
+        out.push(ClientCursorAction.SetWmActive(true))
+        for client in [1u32, 2u32] {
+            for serial in [false, true] {
+                for role in [false, true] {
+                    out.push(ClientCursorAction.SurfaceRequest(client, serial, role))
+                }
+                out.push(ClientCursorAction.HideRequest(client, serial))
+            }
+        }
+        out.push(ClientCursorAction.SurfaceDestroyed)
+        for client in [1u32, 2u32] {
+            out.push(ClientCursorAction.PointerDestroyed(client, false))
+            out.push(ClientCursorAction.PointerDestroyed(client, true))
+        }
+        out.push(ClientCursorAction.Check)
+    }
+    fn step(
+        _model: Self, state: ClientCursorModelState, action: ClientCursorAction,
+    ) -> Option<ClientCursorModelState> {
+        let mode = state.mode
+        let owner = state.owner
+        let surface_owner = state.surface_owner
+        let focused = state.focused
+        let wm_active = state.wm_active
+        let mismatch = false
+        match action {
+            .SetFocus(slot) => { focused = slot },
+            .SetWmActive(on) => { wm_active = on },
+            .SurfaceRequest(client, serial_ok, role_ok) => {
+                let want_mode = mode
+                let want_owner = owner
+                let want_surface = surface_owner
+                if serial_ok && role_ok {
+                    let plan = cursor_set_plan(
+                        focused == client, false, mode,
+                        owner != 0u32, owner == client,
+                        surface_owner != 0u32, surface_owner == client,
+                    )
+                    if plan.action == INPUT_CURSOR_ACT_SURFACE {
+                        mode = plan.next_mode
+                        owner = client
+                        surface_owner = client
+                    }
+                    if serial_ok && role_ok &&
+                        (focused == client ||
+                         (state.mode == 1u32 && state.surface_owner == client)) {
+                        want_mode = 1u32
+                        want_owner = client
+                        want_surface = client
+                    }
+                }
+                if mode != want_mode || owner != want_owner ||
+                    surface_owner != want_surface {
+                    mismatch = true
+                }
+            },
+            .HideRequest(client, serial_ok) => {
+                let want_mode = mode
+                let want_owner = owner
+                let want_surface = surface_owner
+                if serial_ok {
+                    let plan = cursor_set_plan(
+                        focused == client, true, mode,
+                        owner != 0u32, owner == client,
+                        surface_owner != 0u32, false,
+                    )
+                    if plan.action == INPUT_CURSOR_ACT_HIDE {
+                        mode = plan.next_mode
+                        owner = client
+                        surface_owner = 0u32
+                    }
+                    if focused == client ||
+                        (state.mode != 0u32 && state.owner == client) {
+                        want_mode = 2u32
+                        want_owner = client
+                        want_surface = 0u32
+                    }
+                }
+                if mode != want_mode || owner != want_owner ||
+                    surface_owner != want_surface {
+                    mismatch = true
+                }
+            },
+            .SurfaceDestroyed => {
+                let resets = cursor_surface_destroy_resets(mode)
+                surface_owner = 0u32
+                let want_reset = mode == 1u32
+                if resets != want_reset { mismatch = true }
+                if resets {
+                    mode = 0u32
+                    owner = 0u32
+                }
+                if want_reset {
+                    if mode != 0u32 || owner != 0u32 { mismatch = true }
+                }
+            },
+            .PointerDestroyed(client, last_pointer) => {
+                let still = !last_pointer
+                let same = owner == client
+                let resets = cursor_pointer_destroy_resets(mode, same, still)
+                let want_reset = mode != 0u32 && same && !still
+                if resets != want_reset { mismatch = true }
+                if resets {
+                    mode = 0u32
+                    owner = 0u32
+                    surface_owner = 0u32
+                }
+                if want_reset {
+                    if mode != 0u32 || owner != 0u32 || surface_owner != 0u32 {
+                        mismatch = true
+                    }
+                }
+            },
+            .Check => {
+                let actual = client_cursor_presentation(
+                    wm_active, mode, owner != 0u32,
+                    owner != 0u32 && focused == owner,
+                    surface_owner != 0u32,
+                    surface_owner != 0u32 && surface_owner == owner,
+                )
+                let s = ClientCursorModelState {
+                    mode, owner, surface_owner, focused, wm_active, invalid: false,
+                }
+                if actual != client_cursor_model_presentation(s) {
+                    mismatch = true
+                }
+                if mode > 2u32 || owner > 2u32 || surface_owner > 2u32 ||
+                    focused > 2u32 {
+                    mismatch = true
+                }
+            },
+        }
+        .Some(ClientCursorModelState {
+            mode, owner, surface_owner, focused, wm_active,
+            invalid: state.invalid || mismatch,
+        })
+    }
+    fn check(
+        _model: Self, state: ClientCursorModelState, mut broken: Vec<verify.FailureId>,
+    ) {
+        if state.invalid || state.mode > 2u32 || state.owner > 2u32 ||
+            state.surface_owner > 2u32 || state.focused > 2u32 {
+            broken.push(verify.FailureId.invariant(
+                "client_cursor", verify.FailureKind.Custom("presentation-state"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. AxisPlanModel
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct AxisPlanModelState {
+    pub pattern: u32,
+    pub version_idx: u32,
+    pub factor_idx: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum AxisPlanAction {
+    SetPattern(u32),
+    SetVersion(u32),
+    SetFactor(u32),
+    Check,
+}
+
+@derive(std.Copy)
+pub struct AxisPlanModel {}
+
+fn axis_model_version(idx: u32) -> u32 {
+    match idx {
+        0u32 => 1u32,
+        1u32 => 5u32,
+        2u32 => 6u32,
+        3u32 => 8u32,
+        _ => 9u32,
+    }
+}
+
+fn axis_model_factor(idx: u32) -> f64 {
+    match idx {
+        0u32 => 0.0f64,
+        1u32 => 1.0f64,
+        2u32 => 2.0f64,
+        _ => -1.0f64,
+    }
+}
+
+fn axis_model_float_close(a: f64, b: f64) -> bool {
+    let d = a - b
+    d > -1.0e-9f64 && d < 1.0e-9f64
+}
+
+fn axis_model_batch(pattern: u32) -> AxisBatch {
+    let b = AxisBatch.empty()
+    match pattern {
+        1u32 => {
+            b.has_axis[0] = 1i32
+            b.amount[0] = 10.0f64
+            b.active = 1i32
+        },
+        2u32 => {
+            b.has_axis[0] = 1i32
+            b.amount[0] = -15.0f64
+            b.active = 1i32
+        },
+        3u32 => {
+            b.has_axis[0] = 1i32
+            b.amount[0] = 10.0f64
+            b.has_v120[0] = 1i32
+            b.v120[0] = -120i32
+            b.has_source = 1i32
+            b.source = INPUT_AXIS_SOURCE_WHEEL
+            b.has_relative[0] = 1i32
+            b.relative[0] = INPUT_AXIS_RELATIVE_INVERTED
+            b.active = 1i32
+        },
+        4u32 => {
+            b.has_axis[0] = 1i32
+            b.amount[0] = -10.0f64
+            b.has_discrete[0] = 1i32
+            b.discrete[0] = -2i32
+            b.has_source = 1i32
+            b.source = INPUT_AXIS_SOURCE_WHEEL
+            b.active = 1i32
+        },
+        5u32 => {
+            b.has_axis[0] = 1i32
+            b.amount[0] = 10.0f64
+            b.has_v120[0] = 1i32
+            b.v120[0] = 60i32
+            b.has_source = 1i32
+            b.source = INPUT_AXIS_SOURCE_WHEEL_TILT
+            b.has_stop[0] = 1i32
+            b.stop_time[0] = 1234u32
+            b.active = 1i32
+        },
+        6u32 => {
+            b.has_axis[1] = 1i32
+            b.amount[1] = 20.0f64
+            b.has_source = 1i32
+            b.source = 1u32
+            b.has_stop[1] = 1i32
+            b.stop_time[1] = 77u32
+            b.active = 1i32
+        },
+        7u32 => {
+            b.has_axis[0] = 1i32
+            b.amount[0] = 10.0f64
+            b.has_v120[0] = 1i32
+            b.v120[0] = 120i32
+            b.has_discrete[0] = 1i32
+            b.discrete[0] = -1i32
+            b.active = 1i32
+        },
+        8u32 => {
+            b.has_axis[0] = 1i32
+            b.amount[0] = 10.0f64
+            b.has_source = 1i32
+            b.source = INPUT_AXIS_SOURCE_WHEEL
+            b.has_relative[0] = 1i32
+            b.relative[0] = INPUT_AXIS_RELATIVE_INVERTED
+            b.active = 1i32
+        },
+        9u32 => {
+            b.has_source = 1i32
+            b.source = 1u32
+            b.has_stop[0] = 1i32
+            b.stop_time[0] = 99u32
+            b.active = 1i32
+        },
+        10u32 => {
+            b.has_axis[0] = 1i32
+            b.amount[0] = 10.0f64
+            b.has_v120[0] = 1i32
+            b.v120[0] = -60i32
+            b.has_axis[1] = 1i32
+            b.amount[1] = -20.0f64
+            b.has_discrete[1] = 1i32
+            b.discrete[1] = -1i32
+            b.has_source = 1i32
+            b.source = INPUT_AXIS_SOURCE_WHEEL
+            b.has_stop[0] = 1i32
+            b.active = 1i32
+        },
+        11u32 => {
+            b.has_axis[0] = 1i32
+            b.amount[0] = 5.0f64
+            b.has_v120[0] = 1i32
+            b.v120[0] = 0i32
+            b.has_discrete[0] = 1i32
+            b.discrete[0] = 2i32
+            b.active = 1i32
+        },
+        12u32 => {
+            b.has_source = 1i32
+            b.source = INPUT_AXIS_SOURCE_WHEEL
+            b.active = 1i32
+        },
+        _ => {},
+    }
+    b
+}
+
+fn axis_model_expected(b: AxisBatch, version: u32, factor_in: f64) -> AxisDeliveryPlan {
+    let out = AxisDeliveryPlan.empty()
+    let factor = if factor_in < 0.0f64 { 0.0f64 } else { factor_in }
+    let a = 0u32
+    while a < 2u32 {
+        let idx = a.to_u64()
+        if b.has_axis[idx] != 0i32 {
+            let scaled = b.amount[idx] * factor
+            if scaled <= -1.0e-9f64 || scaled >= 1.0e-9f64 {
+                out.amount[idx] = scaled
+                out.emit_axis[idx] = 1u32
+                out.any_axis = 1u32
+                if b.has_v120[idx] != 0i32 {
+                    let raw = b.v120[idx].to_f64() * factor
+                    if raw > 2147483647.0f64 {
+                        out.v120[idx] = 2147483647i32
+                    } else if raw < -2147483648.0f64 {
+                        out.v120[idx] = -2147483647i32 - 1i32
+                    } else {
+                        out.v120[idx] = raw.to_i32()
+                    }
+                    out.discrete[idx] = out.v120[idx] / 120i32
+                } else if b.has_discrete[idx] != 0i32 {
+                    let raw = b.discrete[idx].to_f64() * factor
+                    if raw > 2147483647.0f64 {
+                        out.discrete[idx] = 2147483647i32
+                    } else if raw < -2147483648.0f64 {
+                        out.discrete[idx] = -2147483647i32 - 1i32
+                    } else {
+                        out.discrete[idx] = raw.to_i32()
+                    }
+                    let raw120 = out.discrete[idx].to_f64() * 120.0f64
+                    if raw120 > 2147483647.0f64 {
+                        out.v120[idx] = 2147483647i32
+                    } else if raw120 < -2147483648.0f64 {
+                        out.v120[idx] = -2147483647i32 - 1i32
+                    } else {
+                        out.v120[idx] = raw120.to_i32()
+                    }
+                }
+            }
+        }
+        if b.has_stop[idx] != 0i32 { out.any_stop = 1u32 }
+        a += 1u32
+    }
+    if out.any_axis == 0u32 && out.any_stop == 0u32 { return out }
+    out.active = 1u32
+    if b.has_v120[0] != 0i32 {
+        out.wheel_delta = b.v120[0].to_f64()
+    } else if b.has_discrete[0] != 0i32 {
+        out.wheel_delta = b.discrete[0].to_f64()
+    } else if b.has_axis[0] != 0i32 {
+        out.wheel_delta = b.amount[0]
+    }
+    if version >= 5u32 && b.has_source != 0i32 &&
+        (out.any_axis != 0u32 || out.any_stop != 0u32) {
+        out.send_source = 1u32
+        out.source = if version < 6u32 &&
+            b.source == INPUT_AXIS_SOURCE_WHEEL_TILT {
+            INPUT_AXIS_SOURCE_WHEEL
+        } else {
+            b.source
+        }
+    }
+    let i = 0u32
+    while i < 2u32 {
+        let idx = i.to_u64()
+        if out.emit_axis[idx] != 0u32 {
+            if version >= 8u32 && out.v120[idx] != 0i32 {
+                out.send_v120[idx] = 1u32
+            } else if version >= 5u32 && version < 8u32 &&
+                out.discrete[idx] != 0i32 {
+                out.send_discrete[idx] = 1u32
+            }
+            if version >= 9u32 {
+                out.send_relative[idx] = 1u32
+                out.relative[idx] = if b.has_relative[idx] != 0i32 {
+                    b.relative[idx]
+                } else {
+                    INPUT_AXIS_RELATIVE_IDENTICAL
+                }
+            }
+            out.send_axis[idx] = 1u32
+        }
+        if version >= 5u32 && b.has_stop[idx] != 0i32 {
+            out.send_stop[idx] = 1u32
+        }
+        i += 1u32
+    }
+    if version >= 5u32 { out.send_frame = 1u32 }
+    out
+}
+
+fn axis_model_plan_equal(a: AxisDeliveryPlan, b: AxisDeliveryPlan) -> bool {
+    if !axis_model_float_close(a.wheel_delta, b.wheel_delta) ||
+        a.active != b.active || a.any_axis != b.any_axis ||
+        a.any_stop != b.any_stop || a.send_source != b.send_source ||
+        a.source != b.source || a.send_frame != b.send_frame {
+        return false
+    }
+    let i = 0u32
+    while i < 2u32 {
+        let idx = i.to_u64()
+        if !axis_model_float_close(a.amount[idx], b.amount[idx]) ||
+            a.emit_axis[idx] != b.emit_axis[idx] ||
+            a.v120[idx] != b.v120[idx] ||
+            a.discrete[idx] != b.discrete[idx] ||
+            a.send_v120[idx] != b.send_v120[idx] ||
+            a.send_discrete[idx] != b.send_discrete[idx] ||
+            a.send_stop[idx] != b.send_stop[idx] ||
+            a.send_relative[idx] != b.send_relative[idx] ||
+            a.relative[idx] != b.relative[idx] ||
+            a.send_axis[idx] != b.send_axis[idx] {
+            return false
+        }
+        i += 1u32
+    }
+    true
+}
+
+impl verify.Model<AxisPlanModelState, AxisPlanAction> for AxisPlanModel {
+    fn init(_model: Self, mut out: Vec<AxisPlanModelState>) {
+        out.push(AxisPlanModelState {
+            pattern: 0u32, version_idx: 4u32, factor_idx: 1u32, invalid: false,
+        })
+    }
+    fn actions(
+        _model: Self, _state: AxisPlanModelState, mut out: Vec<AxisPlanAction>,
+    ) {
+        for p in 0u32..13u32 { out.push(AxisPlanAction.SetPattern(p)) }
+        for v in 0u32..5u32 { out.push(AxisPlanAction.SetVersion(v)) }
+        for f in 0u32..4u32 { out.push(AxisPlanAction.SetFactor(f)) }
+        out.push(AxisPlanAction.Check)
+    }
+    fn step(
+        _model: Self, state: AxisPlanModelState, action: AxisPlanAction,
+    ) -> Option<AxisPlanModelState> {
+        let pattern = state.pattern
+        let version_idx = state.version_idx
+        let factor_idx = state.factor_idx
+        let mismatch = false
+        match action {
+            .SetPattern(p) => { pattern = p },
+            .SetVersion(v) => { version_idx = v },
+            .SetFactor(f) => { factor_idx = f },
+            .Check => {
+                let batch = axis_model_batch(pattern)
+                let version = axis_model_version(version_idx)
+                let factor = axis_model_factor(factor_idx)
+                let actual = axis_delivery_plan(batch, version, factor)
+                let expected = axis_model_expected(batch, version, factor)
+                if !axis_model_plan_equal(actual, expected) { mismatch = true }
+                if actual.active != 0u32 &&
+                    (actual.any_axis == 0u32 && actual.any_stop == 0u32) {
+                    mismatch = true
+                }
+            },
+        }
+        .Some(AxisPlanModelState {
+            pattern, version_idx, factor_idx,
+            invalid: state.invalid || mismatch,
+        })
+    }
+    fn check(
+        _model: Self, state: AxisPlanModelState, mut broken: Vec<verify.FailureId>,
+    ) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "axis_plan", verify.FailureKind.Custom("version-factor-gating"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. ConstraintRegionModel
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ConstraintRegionModelState {
+    pub fields: ConstraintRegionState,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ConstraintRegionAction {
+    SetNull,
+    SetRegion(i32),
+    Commit,
+    SurfaceGone,
+    Check,
+}
+
+@derive(std.Copy)
+pub struct ConstraintRegionModel {}
+
+impl verify.Model<ConstraintRegionModelState, ConstraintRegionAction> for ConstraintRegionModel {
+    fn init(_model: Self, mut out: Vec<ConstraintRegionModelState>) {
+        out.push(ConstraintRegionModelState {
+            fields: ConstraintRegionState.empty(), invalid: false,
+        })
+    }
+    fn actions(
+        _model: Self, _state: ConstraintRegionModelState, mut out: Vec<ConstraintRegionAction>,
+    ) {
+        out.push(ConstraintRegionAction.SetNull)
+        out.push(ConstraintRegionAction.SetRegion(0i32))
+        out.push(ConstraintRegionAction.SetRegion(2i32))
+        out.push(ConstraintRegionAction.Commit)
+        out.push(ConstraintRegionAction.SurfaceGone)
+        out.push(ConstraintRegionAction.Check)
+    }
+    fn step(
+        _model: Self, state: ConstraintRegionModelState, action: ConstraintRegionAction,
+    ) -> Option<ConstraintRegionModelState> {
+        let fields = state.fields
+        let mismatch = false
+        match action {
+            .SetNull => {
+                let before = fields
+                let act = constraint_region_set(mut fields, false, 0i32)
+                let want = before
+                want.has_region = 0i32
+                want.confine_count = 0i32
+                want.region_pending = 0i32
+                if act != INPUT_CONSTRAINT_REGION_ACT_CLEAR ||
+                    fields != want {
+                    mismatch = true
+                }
+            },
+            .SetRegion(copied) => {
+                let before = fields
+                let act = constraint_region_set(mut fields, true, copied)
+                let want = before
+                want.region_pending = 1i32
+                want.pending_has_region = 1i32
+                want.pending_count = copied
+                if act != INPUT_CONSTRAINT_REGION_ACT_PENDING ||
+                    fields != want {
+                    mismatch = true
+                }
+            },
+            .Commit => {
+                let before = fields
+                let act = constraint_region_commit(mut fields)
+                let want = before
+                let want_act = if before.region_pending != 0i32 {
+                    want.region_pending = 0i32
+                    want.has_region = before.pending_has_region
+                    want.confine_count = before.pending_count
+                    INPUT_CONSTRAINT_REGION_ACT_LATCHED
+                } else {
+                    INPUT_CONSTRAINT_REGION_ACT_NONE
+                }
+                if act != want_act || fields != want { mismatch = true }
+            },
+            .SurfaceGone => {
+                let before = fields
+                constraint_region_surface_gone(mut fields)
+                let want = before
+                want.region_pending = 0i32
+                if fields != want { mismatch = true }
+            },
+            .Check => {
+                if fields.has_region < 0i32 || fields.has_region > 1i32 ||
+                    fields.region_pending < 0i32 || fields.region_pending > 1i32 ||
+                    fields.pending_has_region < 0i32 ||
+                    fields.pending_has_region > 1i32 ||
+                    fields.confine_count < 0i32 ||
+                    fields.confine_count > 2i32 ||
+                    fields.pending_count < 0i32 ||
+                    fields.pending_count > 2i32 {
+                    mismatch = true
+                }
+            },
+        }
+        .Some(ConstraintRegionModelState {
+            fields, invalid: state.invalid || mismatch,
+        })
+    }
+    fn check(
+        _model: Self, state: ConstraintRegionModelState, mut broken: Vec<verify.FailureId>,
+    ) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "constraint_region", verify.FailureKind.Custom("latch-state"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. ConstraintActivationModel
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ConstraintActivationModelState {
+    pub phase: u32,
+    pub has_surface: bool,
+    pub target_matches: bool,
+    pub pointer_focused: bool,
+    pub has_region: bool,
+    pub confine_count: bool,
+    pub in_any_rect: bool,
+    pub allow_warp: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ConstraintActivationAction {
+    SetPhase(u32),
+    ToggleSurface,
+    ToggleTarget,
+    ToggleFocus,
+    ToggleHasRegion,
+    ToggleCount,
+    ToggleInRect,
+    ToggleWarp,
+    Check,
+}
+
+@derive(std.Copy)
+pub struct ConstraintActivationModel {}
+
+impl verify.Model<ConstraintActivationModelState, ConstraintActivationAction>
+    for ConstraintActivationModel
+{
+    fn init(_model: Self, mut out: Vec<ConstraintActivationModelState>) {
+        out.push(ConstraintActivationModelState {
+            phase: CONSTRAINT_INACTIVE, has_surface: true,
+            target_matches: true, pointer_focused: true,
+            has_region: false, confine_count: false, in_any_rect: false,
+            allow_warp: false, invalid: false,
+        })
+    }
+    fn actions(
+        _model: Self, _state: ConstraintActivationModelState,
+        mut out: Vec<ConstraintActivationAction>,
+    ) {
+        out.push(ConstraintActivationAction.SetPhase(CONSTRAINT_INACTIVE))
+        out.push(ConstraintActivationAction.SetPhase(CONSTRAINT_ACTIVE))
+        out.push(ConstraintActivationAction.SetPhase(CONSTRAINT_DEFUNCT))
+        out.push(ConstraintActivationAction.ToggleSurface)
+        out.push(ConstraintActivationAction.ToggleTarget)
+        out.push(ConstraintActivationAction.ToggleFocus)
+        out.push(ConstraintActivationAction.ToggleHasRegion)
+        out.push(ConstraintActivationAction.ToggleCount)
+        out.push(ConstraintActivationAction.ToggleInRect)
+        out.push(ConstraintActivationAction.ToggleWarp)
+        out.push(ConstraintActivationAction.Check)
+    }
+    fn step(
+        _model: Self, state: ConstraintActivationModelState,
+        action: ConstraintActivationAction,
+    ) -> Option<ConstraintActivationModelState> {
+        let phase = state.phase
+        let has_surface = state.has_surface
+        let target_matches = state.target_matches
+        let pointer_focused = state.pointer_focused
+        let has_region = state.has_region
+        let confine_count = state.confine_count
+        let in_any_rect = state.in_any_rect
+        let allow_warp = state.allow_warp
+        let mismatch = false
+        match action {
+            .SetPhase(p) => { phase = p },
+            .ToggleSurface => { has_surface = !has_surface },
+            .ToggleTarget => { target_matches = !target_matches },
+            .ToggleFocus => { pointer_focused = !pointer_focused },
+            .ToggleHasRegion => { has_region = !has_region },
+            .ToggleCount => { confine_count = !confine_count },
+            .ToggleInRect => { in_any_rect = !in_any_rect },
+            .ToggleWarp => { allow_warp = !allow_warp },
+            .Check => {
+                let count_i: i32 = if confine_count { 1i32 } else { 0i32 }
+                let contains = constraint_region_contains(
+                    has_region, count_i, in_any_rect,
+                )
+                let want_contains = !has_region || (confine_count && in_any_rect)
+                if contains != want_contains { mismatch = true }
+                let gate = constraint_activation_gate(
+                    phase, has_surface, target_matches, pointer_focused,
+                    has_region, count_i, contains, allow_warp,
+                )
+                let want_gate: u32 = if phase != CONSTRAINT_INACTIVE ||
+                    !has_surface || !target_matches || !pointer_focused {
+                    INPUT_CONSTRAINT_GATE_DENY
+                } else if contains {
+                    INPUT_CONSTRAINT_GATE_DIRECT
+                } else if allow_warp && has_region && confine_count {
+                    INPUT_CONSTRAINT_GATE_WARP
+                } else {
+                    INPUT_CONSTRAINT_GATE_DENY
+                }
+                if gate != want_gate { mismatch = true }
+                let still = constraint_still_active(
+                    target_matches, pointer_focused, has_region, count_i,
+                    in_any_rect,
+                )
+                let want_still = target_matches && pointer_focused &&
+                    want_contains
+                if still != want_still { mismatch = true }
+                if constraint_filter_allow_warp(true) ||
+                    !constraint_filter_allow_warp(false) {
+                    mismatch = true
+                }
+            },
+        }
+        .Some(ConstraintActivationModelState {
+            phase, has_surface, target_matches, pointer_focused,
+            has_region, confine_count, in_any_rect, allow_warp,
+            invalid: state.invalid || mismatch,
+        })
+    }
+    fn check(
+        _model: Self, state: ConstraintActivationModelState,
+        mut broken: Vec<verify.FailureId>,
+    ) {
+        if state.invalid || state.phase > CONSTRAINT_DEFUNCT {
+            broken.push(verify.FailureId.invariant(
+                "constraint_activation", verify.FailureKind.Custom("gate-region-focus"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. PointerWarpModel
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct PointerWarpModelState {
+    pub focused: bool,
+    pub serial: bool,
+    pub locked: bool,
+    pub coord: u32,
+    pub size: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum PointerWarpAction {
+    ToggleFocused,
+    ToggleSerial,
+    ToggleLocked,
+    SetCoord(u32),
+    SetSize(u32),
+    Check,
+}
+
+@derive(std.Copy)
+pub struct PointerWarpModel {}
+
+fn pointer_warp_coord_code(c: u32) -> (i32, i32, i32, i32) {
+    // (sx, sy, origin_x, origin_y)
+    match c {
+        0u32 => (10i32, 20i32, 5i32, 7i32),
+        1u32 => (-20i32, -5i32, 5i32, 7i32),
+        2u32 => (400i32, 500i32, 0i32, 0i32),
+        _ => (0i32, 0i32, 5i32, 7i32),
+    }
+}
+
+fn pointer_warp_size_code(s: u32) -> (i32, i32) {
+    match s {
+        0u32 => (320i32, 240i32),
+        1u32 => (1i32, 1i32),
+        _ => (0i32, 0i32),
+    }
+}
+
+impl verify.Model<PointerWarpModelState, PointerWarpAction> for PointerWarpModel {
+    fn init(_model: Self, mut out: Vec<PointerWarpModelState>) {
+        out.push(PointerWarpModelState {
+            focused: true, serial: true, locked: false,
+            coord: 0u32, size: 0u32, invalid: false,
+        })
+    }
+    fn actions(
+        _model: Self, _state: PointerWarpModelState, mut out: Vec<PointerWarpAction>,
+    ) {
+        out.push(PointerWarpAction.ToggleFocused)
+        out.push(PointerWarpAction.ToggleSerial)
+        out.push(PointerWarpAction.ToggleLocked)
+        for c in 0u32..4u32 { out.push(PointerWarpAction.SetCoord(c)) }
+        for s in 0u32..3u32 { out.push(PointerWarpAction.SetSize(s)) }
+        out.push(PointerWarpAction.Check)
+    }
+    fn step(
+        _model: Self, state: PointerWarpModelState, action: PointerWarpAction,
+    ) -> Option<PointerWarpModelState> {
+        let focused = state.focused
+        let serial = state.serial
+        let locked = state.locked
+        let coord = state.coord
+        let size = state.size
+        let mismatch = false
+        match action {
+            .ToggleFocused => { focused = !focused },
+            .ToggleSerial => { serial = !serial },
+            .ToggleLocked => { locked = !locked },
+            .SetCoord(c) => { coord = c },
+            .SetSize(s) => { size = s },
+            .Check => {
+                let c = pointer_warp_coord_code(coord)
+                let sz = pointer_warp_size_code(size)
+                let plan = pointer_warp_plan(
+                    focused, serial, locked, c.0, c.1, c.2, c.3, sz.0, sz.1,
+                )
+                let want_allowed = focused && serial && !locked
+                let wx = c.0 + c.2
+                let wy = c.1 + c.3
+                if wx < 0i32 { wx = 0i32 }
+                if wy < 0i32 { wy = 0i32 }
+                if wx > sz.0 - 1i32 { wx = sz.0 - 1i32 }
+                if wy > sz.1 - 1i32 { wy = sz.1 - 1i32 }
+                if want_allowed {
+                    if plan.allowed == 0u32 || plan.x != wx || plan.y != wy {
+                        mismatch = true
+                    }
+                } else if plan.allowed != 0u32 || plan.x != 0i32 || plan.y != 0i32 {
+                    mismatch = true
+                }
+            },
+        }
+        .Some(PointerWarpModelState {
+            focused, serial, locked, coord, size,
+            invalid: state.invalid || mismatch,
+        })
+    }
+    fn check(
+        _model: Self, state: PointerWarpModelState, mut broken: Vec<verify.FailureId>,
+    ) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "pointer_warp", verify.FailureKind.Custom("focus-serial-clamp"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. KeyRoutingModel
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct KeyRoutingModelState {
+    pub same_pattern: u32,
+    pub repeat_pattern: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum KeyRoutingAction {
+    SetSame(u32),
+    SetRepeat(u32),
+    Check,
+}
+
+@derive(std.Copy)
+pub struct KeyRoutingModel {}
+
+fn key_routing_same_pattern(p: u32) -> (bool, bool, u32, bool) {
+    // (target_live, target_matches, state_code 0/1/2, stored_matches)
+    let live = (p & 1u32) != 0u32
+    let matches = (p & 2u32) != 0u32
+    let state = (p / 4u32) % 3u32
+    let stored = (p & 32u32) != 0u32
+    (live, matches, state, stored)
+}
+
+fn key_routing_repeat_pattern(p: u32) -> (bool, u32, u32, bool, bool, i32, u32, bool, u32, i32) {
+    // (has_timer, code, shortcut_code, pressed, serial_matches, rate,
+    //  keysym, consumed, prior_state, delay)
+    match p {
+        0u32 => (true, 30u32, 30u32, true, true, 25i32, 0xff52u32, true, 0u32, 250i32),
+        1u32 => (true, 30u32, 30u32, true, true, 25i32, 0xff52u32, true, 1u32, 250i32),
+        2u32 => (true, 30u32, 30u32, true, true, 0i32, 0xff52u32, true, 1u32, 250i32),
+        3u32 => (true, 30u32, 30u32, true, true, 25i32, 0x61u32, true, 1u32, 250i32),
+        4u32 => (true, 30u32, 30u32, true, true, 25i32, 0xff52u32, false, 1u32, 250i32),
+        5u32 => (false, 30u32, 30u32, true, true, 25i32, 0xff52u32, true, 1u32, 250i32),
+        6u32 => (true, 31u32, 30u32, true, true, 25i32, 0xff52u32, true, 1u32, 250i32),
+        7u32 => (true, 30u32, 30u32, false, true, 25i32, 0xff52u32, true, 1u32, 250i32),
+        8u32 => (true, 30u32, 30u32, true, false, 25i32, 0xff52u32, true, 1u32, 250i32),
+        9u32 => (true, 30u32, 30u32, true, true, 1000i32, 0xff52u32, true, 0u32, 0i32),
+        10u32 => (true, 30u32, 30u32, true, true, 200i32, 0xff52u32, true, 2u32, 0i32),
+        _ => (true, 30u32, 30u32, true, true, 30i32, 0xff54u32, true, 0u32, 250i32),
+    }
+}
+
+impl verify.Model<KeyRoutingModelState, KeyRoutingAction> for KeyRoutingModel {
+    fn init(_model: Self, mut out: Vec<KeyRoutingModelState>) {
+        out.push(KeyRoutingModelState {
+            same_pattern: 0u32, repeat_pattern: 0u32, invalid: false,
+        })
+    }
+    fn actions(
+        _model: Self, _state: KeyRoutingModelState, mut out: Vec<KeyRoutingAction>,
+    ) {
+        for p in 0u32..64u32 { out.push(KeyRoutingAction.SetSame(p)) }
+        for p in 0u32..12u32 { out.push(KeyRoutingAction.SetRepeat(p)) }
+        out.push(KeyRoutingAction.Check)
+    }
+    fn step(
+        _model: Self, state: KeyRoutingModelState, action: KeyRoutingAction,
+    ) -> Option<KeyRoutingModelState> {
+        let same_pattern = state.same_pattern
+        let repeat_pattern = state.repeat_pattern
+        let mismatch = false
+        match action {
+            .SetSame(p) => { same_pattern = p },
+            .SetRepeat(p) => { repeat_pattern = p },
+            .Check => {
+                let s = key_routing_same_pattern(same_pattern)
+                let target_id: u32 = if s.1 { 70u32 } else { 71u32 }
+                let stored_target: u32 = if s.3 { 70u32 } else { 72u32 }
+                let actual = key_same_target(
+                    s.0, target_id, 70u32, s.2, stored_target,
+                )
+                let want = s.0 && s.1 && (s.2 == 0u32 || s.3)
+                if actual != want { mismatch = true }
+                let r = key_routing_repeat_pattern(repeat_pattern)
+                let packed = shortcut_repeat_plan(
+                    r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9,
+                )
+                let action = (packed >> 32u64).to_u32()
+                let delay = (packed & 0xFFFFFFFFu64).to_u32().to_i32()
+                let outer = r.0 && r.1 != 0u32 && r.2 == r.1 && r.3 && r.4
+                let is_arrow = repeat_arrow(r.6, r.7)
+                let want_action: u32 = if !outer {
+                    INPUT_SHORTCUT_REPEAT_NONE
+                } else if r.5 > 0i32 && is_arrow {
+                    INPUT_SHORTCUT_REPEAT_ARM
+                } else {
+                    INPUT_SHORTCUT_REPEAT_CANCEL
+                }
+                let want_delay = 0i32
+                if want_action == INPUT_SHORTCUT_REPEAT_ARM {
+                    want_delay = if r.8 != 0u32 {
+                        1000i32 / r.5
+                    } else {
+                        r.9
+                    }
+                    if want_delay <= 0i32 { want_delay = 1i32 }
+                }
+                if action != want_action || delay != want_delay {
+                    mismatch = true
+                }
+            },
+        }
+        .Some(KeyRoutingModelState {
+            same_pattern, repeat_pattern,
+            invalid: state.invalid || mismatch,
+        })
+    }
+    fn check(
+        _model: Self, state: KeyRoutingModelState, mut broken: Vec<verify.FailureId>,
+    ) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "key_routing", verify.FailureKind.Custom("same-target-repeat"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. ShortcutInhibitModel
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ShortcutInhibitModelState {
+    pub surface_live: bool,
+    pub count: i32,
+    pub inhibitor_live: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ShortcutInhibitAction {
+    Inhibit,
+    DestroyInhibitor,
+    SurfaceGone,
+    Check,
+}
+
+@derive(std.Copy)
+pub struct ShortcutInhibitModel {}
+
+impl verify.Model<ShortcutInhibitModelState, ShortcutInhibitAction> for ShortcutInhibitModel {
+    fn init(_model: Self, mut out: Vec<ShortcutInhibitModelState>) {
+        out.push(ShortcutInhibitModelState {
+            surface_live: true, count: 0i32, inhibitor_live: false,
+            invalid: false,
+        })
+    }
+    fn actions(
+        _model: Self, state: ShortcutInhibitModelState,
+        mut out: Vec<ShortcutInhibitAction>,
+    ) {
+        if state.surface_live { out.push(ShortcutInhibitAction.Inhibit) }
+        if state.inhibitor_live { out.push(ShortcutInhibitAction.DestroyInhibitor) }
+        if state.surface_live { out.push(ShortcutInhibitAction.SurfaceGone) }
+        out.push(ShortcutInhibitAction.Check)
+    }
+    fn step(
+        _model: Self, state: ShortcutInhibitModelState, action: ShortcutInhibitAction,
+    ) -> Option<ShortcutInhibitModelState> {
+        let surface_live = state.surface_live
+        let count = state.count
+        let inhibitor_live = state.inhibitor_live
+        let mismatch = false
+        match action {
+            .Inhibit => {
+                let allowed = inhibitor_request_allowed(surface_live, count)
+                let want_allowed = if surface_live && count > 0i32 {
+                    INPUT_INHIBIT_ERROR
+                } else {
+                    INPUT_INHIBIT_ALLOW
+                }
+                if allowed != want_allowed { mismatch = true }
+                if allowed == INPUT_INHIBIT_ALLOW {
+                    if inhibitor_live { mismatch = true }
+                    inhibitor_live = true
+                    if surface_live { count += 1i32 }
+                }
+            },
+            .DestroyInhibitor => {
+                let released = inhibitor_destroy_release(surface_live, count)
+                let want_released = surface_live && count > 0i32
+                if released != want_released { mismatch = true }
+                if released { count -= 1i32 }
+                inhibitor_live = false
+            },
+            .SurfaceGone => {
+                surface_live = false
+                count = 0i32
+            },
+            .Check => {
+                if count < 0i32 || count > 1i32 { mismatch = true }
+                if surface_live {
+                    if inhibitor_live && count != 1i32 { mismatch = true }
+                    if !inhibitor_live && count != 0i32 { mismatch = true }
+                } else if count != 0i32 {
+                    mismatch = true
+                }
+                if !surface_live && inhibitor_destroy_release(false, 1i32) {
+                    mismatch = true
+                }
+            },
+        }
+        .Some(ShortcutInhibitModelState {
+            surface_live, count, inhibitor_live,
+            invalid: state.invalid || mismatch,
+        })
+    }
+    fn check(
+        _model: Self, state: ShortcutInhibitModelState, mut broken: Vec<verify.FailureId>,
+    ) {
+        if state.invalid || state.count < 0i32 || state.count > 1i32 {
+            broken.push(verify.FailureId.invariant(
+                "shortcut_inhibit", verify.FailureKind.Custom("single-inhibitor"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct regression tests
+// ---------------------------------------------------------------------------
+
+test "input dispatch policy prefers lock then popup then border then surface" {
+    assert seat_capabilities(false) == 3u32
+    assert seat_capabilities(true) == 7u32
+    assert seat_bind_sends_name(1u32) == false
+    assert seat_bind_sends_name(2u32) == true
+    assert seat_repeat_info_supported(3u32) == false
+    assert seat_repeat_info_supported(4u32) == true
+    assert pointer_frame_supported(4u32) == false
+    assert pointer_frame_supported(5u32) == true
+    assert border_button_claim_press(false, false, false, true)
+    assert !border_button_claim_press(true, false, false, true)
+    assert !border_button_claim_press(false, true, false, true)
+    assert !border_button_claim_press(false, false, true, true)
+    assert !border_button_claim_press(false, false, false, false)
+    assert input_pointer_route(true, true, true) == INPUT_POINTER_ROUTE_LOCK
+    assert input_pointer_route(false, true, true) == INPUT_POINTER_ROUTE_POPUP
+    assert input_pointer_route(false, false, true) == INPUT_POINTER_ROUTE_NONE
+    assert input_pointer_route(false, false, false) == INPUT_POINTER_ROUTE_SURFACE
+    assert constraint_target_route(true, true) == INPUT_CONSTRAINT_TARGET_LOCK
+    assert constraint_target_route(false, true) == INPUT_CONSTRAINT_TARGET_POPUP
+    assert constraint_target_route(false, false) == INPUT_CONSTRAINT_TARGET_FOCUS
+    let spec = verify.spec<InputDispatchModel, InputDispatchModelState, InputDispatchAction>(
+        InputDispatchModel {},
+    )
+    let space = spec.explore(.{ name: "input_dispatch_policy" })
+    assert space.is_exhausted() && space.states_len() == 16u64
+}
+
+test "claimed border buttons dedup capacity and swap take match the model" {
+    let buttons: [u32; 8] = [0u32; 8]
+    let (n1, a1) = claimed_button_add(mut buttons, 0u32, 7u32)
+    assert n1 == 1u32 && a1 && buttons[0] == 7u32
+    let (n2, a2) = claimed_button_add(mut buttons, n1, 7u32)
+    assert n2 == 1u32 && !a2
+    let (n3, a3) = claimed_button_add(mut buttons, n2, 8u32)
+    assert n3 == 2u32 && a3 && buttons[1] == 8u32
+    let (n4, t1) = claimed_button_take(mut buttons, n3, 7u32)
+    assert n4 == 1u32 && t1 && buttons[0] == 8u32
+    let (n5, t2) = claimed_button_take(mut buttons, n4, 7u32)
+    assert n5 == 1u32 && !t2
+    let (n6, t3) = claimed_button_take(mut buttons, n5, 8u32)
+    assert n6 == 0u32 && t3
+    // Fill all eight slots, then reject a ninth distinct button.
+    let full: [u32; 8] = [0u32; 8]
+    let count = 0u32
+    let i = 0u32
+    while i < 8u32 {
+        let (next, added) = claimed_button_add(mut full, count, 20u32 + i)
+        assert added
+        count = next
+        i += 1u32
+    }
+    assert count == 8u32
+    let (same, added9) = claimed_button_add(mut full, count, 99u32)
+    assert same == 8u32 && !added9
+    let (after, taken) = claimed_button_take(mut full, count, 20u32)
+    assert after == 7u32 && taken && full[0] == 27u32
+
+    let model = verify.spec<ClaimedButtonModel, ClaimedButtonModelState, ClaimedButtonAction>(
+        ClaimedButtonModel {},
+    )
+    let space = model.explore(.{ name: "claimed_buttons" })
+    assert space.is_exhausted() && space.states_len() == 31u64
+}
+
+test "layer keyboard reconcile and user request rules match the model" {
+    // Exclusive owned from top stays until a higher exclusive appears.
+    assert layer_focus_reconcile_id(
+        true, true, 3u32, 5u32, true, 2u32, 9u32) == 5u32
+    assert layer_focus_reconcile_id(
+        true, true, 2u32, 5u32, true, 3u32, 9u32) == 9u32
+    assert layer_focus_reconcile_id(
+        true, false, 3u32, 5u32, true, 2u32, 9u32) == 9u32
+    assert layer_focus_reconcile_id(
+        false, false, 0u32, 0u32, false, 0u32, 0u32) == 0u32
+    assert layer_focus_reconcile_id(
+        true, true, 3u32, 5u32, false, 0u32, 0u32) == 5u32
+    // On-demand upper layer takes focus from a click unless a higher exclusive
+    // layer owns the seat.
+    assert layer_user_request_allowed(false, true, 3u32, 2u32, false, 0u32)
+    assert !layer_user_request_allowed(true, true, 3u32, 2u32, false, 0u32)
+    assert !layer_user_request_allowed(false, false, 3u32, 2u32, false, 0u32)
+    assert !layer_user_request_allowed(false, true, 3u32, 0u32, false, 0u32)
+    assert !layer_user_request_allowed(false, true, 2u32, 2u32, true, 3u32)
+    assert layer_user_request_allowed(false, true, 3u32, 1u32, true, 2u32)
+    assert layer_exclusive_owns(true, 1u32)
+    assert !layer_exclusive_owns(false, 1u32)
+    assert !layer_exclusive_owns(true, 2u32)
+
+    let spec = verify.spec<LayerFocusModel, LayerFocusModelState, LayerFocusAction>(
+        LayerFocusModel {},
+    )
+    let space = spec.explore(.{ name: "layer_focus_reconcile" })
+    assert space.is_exhausted() && space.states_len() == 264u64
+}
+
+test "cursor size hotspot and client-vs-server presentation policy" {
+    let sz = cursor_logical_size(true, false, 0i32, 0i32, 0i32, 64i32, 32i32, 1i32)
+    assert sz == (64i32, 32i32)
+    let swapped = cursor_logical_size(true, false, 0i32, 0i32, 1i32, 64i32, 32i32, 2i32)
+    assert swapped == (16i32, 32i32)
+    let tiny = cursor_logical_size(true, false, 0i32, 0i32, 0i32, 0i32, 0i32, 4i32)
+    assert tiny == (1i32, 1i32)
+    let vp = cursor_logical_size(true, true, 25i32, 0i32, 1i32, 64i32, 32i32, 2i32)
+    assert vp == (25i32, 1i32)
+    let invalid = cursor_logical_size(false, true, 25i32, 25i32, 0i32, 1i32, 1i32, 1i32)
+    assert invalid == (1i32, 1i32)
+    assert cursor_clamp_hotspot(-5i32, 16i32) == 0i32
+    assert cursor_clamp_hotspot(16i32, 16i32) == 15i32
+    assert cursor_clamp_hotspot(7i32, 16i32) == 7i32
+    assert cursor_clamp_hotspot(99i32, 0i32) == 0i32
+
+    assert cursor_serial_ok(true, true)
+    assert !cursor_serial_ok(true, false)
+    assert !cursor_serial_ok(false, true)
+    let hide = cursor_set_plan(true, true, 1u32, true, true, true, false)
+    assert hide.action == INPUT_CURSOR_ACT_HIDE && hide.next_mode == 2u32
+    assert hide.clear_surface == 1u32 && hide.reset_hot == 1u32
+    assert hide.reset_commit_gen == 1u32 && hide.notify == 1u32
+    let ignored = cursor_set_plan(false, true, 2u32, true, false, false, false)
+    assert ignored.action == INPUT_CURSOR_ACT_IGNORE
+    let surf = cursor_set_plan(true, false, 0u32, false, false, false, false)
+    assert surf.action == INPUT_CURSOR_ACT_SURFACE && surf.next_mode == 1u32
+    assert surf.set_listener == 1u32 && surf.reset_commit_gen == 1u32
+    assert surf.set_hot == 1u32 && surf.notify == 1u32
+    let same = cursor_set_plan(false, false, 1u32, true, true, true, true)
+    assert same.action == INPUT_CURSOR_ACT_SURFACE && same.set_listener == 0u32
+    assert same.reset_commit_gen == 0u32
+    assert client_cursor_presentation(false, 1u32, true, true, true, true) == 1u32
+    assert client_cursor_presentation(false, 1u32, true, false, true, true) == 0u32
+    assert client_cursor_presentation(false, 2u32, true, true, false, false) == 2u32
+    assert client_cursor_presentation(true, 1u32, true, true, true, true) == 0u32
+    assert cursor_surface_destroy_resets(1u32)
+    assert !cursor_surface_destroy_resets(2u32)
+    assert cursor_pointer_destroy_resets(1u32, true, false)
+    assert !cursor_pointer_destroy_resets(1u32, true, true)
+    assert !cursor_pointer_destroy_resets(0u32, true, false)
+    assert cursor_app_shape_visible(false)
+    assert !cursor_app_shape_visible(true)
+
+    let spec = verify.spec<ClientCursorModel, ClientCursorModelState, ClientCursorAction>(
+        ClientCursorModel {},
+    )
+    let space = spec.explore(.{ name: "client_cursor_policy" })
+    assert space.is_exhausted() && space.states_len() == 30u64
+}
+
+test "axis batch mutation and delivery plan keep version and factor policy" {
+    let b = AxisBatch.empty()
+    axis_batch_add(mut b, 0u32, 10.0f64)
+    axis_batch_add(mut b, 0u32, -4.0f64)
+    assert b.active == 1i32 && b.has_axis[0] == 1i32 && b.amount[0] == 6.0f64
+    let tb = AxisBatch.empty()
+    axis_batch_add_timed(mut tb, 0u32, 1.0f64, 1234u32)
+    assert tb.time == 1234u32 && tb.amount[0] == 1.0f64
+    axis_batch_add_timed(mut tb, 0u32, 1.0f64, 0u32)
+    assert tb.time == 1234u32 && tb.amount[0] == 2.0f64
+    axis_batch_set_source(mut b, INPUT_AXIS_SOURCE_WHEEL)
+    assert b.has_source == 1i32 && b.source == INPUT_AXIS_SOURCE_WHEEL
+    axis_batch_set_discrete(mut b, 0u32, -2i32)
+    axis_batch_set_discrete(mut b, 0u32, -1i32)
+    assert b.discrete[0] == -3i32
+    axis_batch_set_value120(mut b, 0u32, 60i32)
+    axis_batch_set_value120(mut b, 0u32, -10i32)
+    assert b.v120[0] == 50i32
+    axis_batch_set_relative(mut b, 0u32, INPUT_AXIS_RELATIVE_INVERTED)
+    assert b.relative[0] == INPUT_AXIS_RELATIVE_INVERTED
+    axis_batch_set_stop(mut b, 0u32, 42u32)
+    assert b.has_stop[0] == 1i32 && b.stop_time[0] == 42u32
+    let plan = axis_delivery_plan(b, 9u32, 2.0f64)
+    assert plan.active == 1u32 && plan.any_axis == 1u32
+    assert plan.amount[0] == 12.0f64 && plan.send_source == 1u32
+    assert plan.source == INPUT_AXIS_SOURCE_WHEEL
+    assert plan.send_v120[0] == 1u32 && plan.v120[0] == 100i32
+    assert plan.discrete[0] == 0i32 // v120 wins over legacy discrete
+    assert plan.send_relative[0] == 1u32 &&
+        plan.relative[0] == INPUT_AXIS_RELATIVE_INVERTED
+    assert plan.wheel_delta == 50.0f64 && plan.send_frame == 1u32
+    assert plan.send_stop[0] == 1u32
+    let v1 = axis_delivery_plan(b, 1u32, 1.0f64)
+    assert v1.send_source == 0u32 && v1.send_frame == 0u32 &&
+        v1.send_v120[0] == 0u32 && v1.send_axis[0] == 1u32
+    let v5 = axis_delivery_plan(b, 5u32, 1.0f64)
+    assert v5.send_source == 1u32 && v5.send_frame == 1u32 &&
+        v5.send_discrete[0] == 0u32 && v5.send_v120[0] == 0u32
+    let tilt = AxisBatch.empty()
+    tilt.has_axis[0] = 1i32
+    tilt.amount[0] = 1.0f64
+    tilt.has_source = 1i32
+    tilt.source = INPUT_AXIS_SOURCE_WHEEL_TILT
+    tilt.active = 1i32
+    let tilt_v5 = axis_delivery_plan(tilt, 5u32, 1.0f64)
+    assert tilt_v5.source == INPUT_AXIS_SOURCE_WHEEL
+    let tilt_v6 = axis_delivery_plan(tilt, 6u32, 1.0f64)
+    assert tilt_v6.source == INPUT_AXIS_SOURCE_WHEEL_TILT
+    let zero = axis_delivery_plan(tilt, 9u32, 0.0f64)
+    assert zero.active == 0u32 && zero.any_axis == 0u32
+
+    // Virtual-pointer replacement semantics and v120 = discrete * 120.
+    let vb = AxisBatch.empty()
+    axis_vptr_set_discrete(mut vb, 0u32, -15.0f64, -1i32)
+    assert vb.active == 1i32 && vb.amount[0] == -15.0f64 &&
+        vb.discrete[0] == -1i32 && vb.v120[0] == -120i32
+    axis_vptr_set_axis(mut vb, 0u32, 3.0f64)
+    assert vb.amount[0] == 3.0f64
+    axis_batch_clear(mut vb)
+    assert vb.active == 0i32 && vb.has_axis[0] == 0i32 && vb.v120[0] == 0i32
+
+    assert axis_valid(0u32) && axis_valid(1u32) && !axis_valid(2u32)
+    assert axis_clamp_i32(1.0e20f64) == 2147483647i32
+    assert axis_clamp_i32(-1.0e20f64) == -2147483647i32 - 1i32
+    assert axis_clamp_i32(-12.9f64) == -12i32
+    assert scroll_factor_from_x10000(0i32) == 0.0f64
+    assert scroll_factor_from_x10000(-5000i32) == 0.0f64
+    assert scroll_factor_from_x10000(20000000i32) == 1000.0f64
+    assert scroll_factor_from_x10000(5000000i32) == 500.0f64
+    assert axis_wheel_button(-15.0f64, false, false, false, false) == 4u32
+    assert axis_wheel_button(15.0f64, false, false, false, false) == 5u32
+    assert axis_wheel_button(-15.0f64, false, false, false, true) == 0u32
+    assert axis_wheel_button(-15.0f64, true, false, false, false) == 0u32
+    assert axis_wheel_button(0.0f64, false, false, false, false) == 0u32
+
+    let spec = verify.spec<AxisPlanModel, AxisPlanModelState, AxisPlanAction>(
+        AxisPlanModel {},
+    )
+    let space = spec.explore(.{ name: "axis_delivery_plan" })
+    assert space.is_exhausted() && space.states_len() == 260u64
+}
+
+test "constraint region latch activation gate and warp plan" {
+    let r = ConstraintRegionState.empty()
+    assert constraint_region_set(mut r, true, 2i32) ==
+        INPUT_CONSTRAINT_REGION_ACT_PENDING
+    assert r.region_pending == 1i32 && r.pending_count == 2i32
+    assert constraint_region_commit(mut r) == INPUT_CONSTRAINT_REGION_ACT_LATCHED
+    assert r.has_region == 1i32 && r.confine_count == 2i32 &&
+        r.region_pending == 0i32
+    assert constraint_region_commit(mut r) == INPUT_CONSTRAINT_REGION_ACT_NONE
+    assert constraint_region_set(mut r, true, 1i32) ==
+        INPUT_CONSTRAINT_REGION_ACT_PENDING
+    constraint_region_surface_gone(mut r)
+    assert r.region_pending == 0i32 && r.has_region == 1i32
+    assert constraint_region_set(mut r, false, 0i32) ==
+        INPUT_CONSTRAINT_REGION_ACT_CLEAR
+    assert r.has_region == 0i32 && r.confine_count == 0i32
+
+    assert constraint_region_contains(false, 0i32, false)
+    assert !constraint_region_contains(true, 0i32, true)
+    assert constraint_region_contains(true, 2i32, true)
+    assert !constraint_region_contains(true, 2i32, false)
+    assert constraint_activation_gate(
+        CONSTRAINT_INACTIVE, true, true, true, false, 0i32, true, false,
+    ) == INPUT_CONSTRAINT_GATE_DIRECT
+    assert constraint_activation_gate(
+        CONSTRAINT_ACTIVE, true, true, true, false, 0i32, true, false,
+    ) == INPUT_CONSTRAINT_GATE_DENY
+    assert constraint_activation_gate(
+        CONSTRAINT_INACTIVE, true, true, true, true, 2i32, false, true,
+    ) == INPUT_CONSTRAINT_GATE_WARP
+    assert constraint_activation_gate(
+        CONSTRAINT_INACTIVE, true, true, true, true, 2i32, false, false,
+    ) == INPUT_CONSTRAINT_GATE_DENY
+    assert constraint_activation_gate(
+        CONSTRAINT_INACTIVE, false, true, true, false, 0i32, true, false,
+    ) == INPUT_CONSTRAINT_GATE_DENY
+    assert constraint_still_active(true, true, false, 0i32, false)
+    assert !constraint_still_active(true, true, true, 1i32, false)
+    assert constraint_filter_allow_warp(false)
+    assert !constraint_filter_allow_warp(true)
+
+    let wp = pointer_warp_plan(true, true, false, 10i32, 20i32, 5i32, 7i32, 320i32, 240i32)
+    assert wp.allowed == 1u32 && wp.x == 15i32 && wp.y == 27i32
+    let neg = pointer_warp_plan(true, true, false, -20i32, -20i32, 5i32, 7i32, 320i32, 240i32)
+    assert neg.allowed == 1u32 && neg.x == 0i32 && neg.y == 0i32
+    let over = pointer_warp_plan(true, true, false, 400i32, 500i32, 0i32, 0i32, 320i32, 240i32)
+    assert over.allowed == 1u32 && over.x == 319i32 && over.y == 239i32
+    assert pointer_warp_plan(false, true, false, 1i32, 1i32, 0i32, 0i32, 10i32, 10i32).allowed == 0u32
+    assert pointer_warp_plan(true, false, false, 1i32, 1i32, 0i32, 0i32, 10i32, 10i32).allowed == 0u32
+    assert pointer_warp_plan(true, true, true, 1i32, 1i32, 0i32, 0i32, 10i32, 10i32).allowed == 0u32
+
+    let region_spec = verify.spec<ConstraintRegionModel, ConstraintRegionModelState, ConstraintRegionAction>(
+        ConstraintRegionModel {},
+    )
+    let region_space = region_spec.explore(.{ name: "constraint_region_latch" })
+    assert region_space.is_exhausted() && region_space.states_len() == 13u64
+    let act_spec = verify.spec<ConstraintActivationModel, ConstraintActivationModelState, ConstraintActivationAction>(
+        ConstraintActivationModel {},
+    )
+    let act_space = act_spec.explore(.{ name: "constraint_activation_gate" })
+    assert act_space.is_exhausted() && act_space.states_len() == 384u64
+    let warp_spec = verify.spec<PointerWarpModel, PointerWarpModelState, PointerWarpAction>(
+        PointerWarpModel {},
+    )
+    let warp_space = warp_spec.explore(.{ name: "pointer_warp_plan" })
+    assert warp_space.is_exhausted() && warp_space.states_len() == 96u64
+}
+
+test "input protocol predicates key routing and virtual input policy" {
+    assert relative_pointer_eligible(true, true)
+    assert !relative_pointer_eligible(false, true)
+    assert !relative_pointer_eligible(true, false)
+    assert inhibitor_request_allowed(false, 3i32) == INPUT_INHIBIT_ALLOW
+    assert inhibitor_request_allowed(true, 0i32) == INPUT_INHIBIT_ALLOW
+    assert inhibitor_request_allowed(true, 1i32) == INPUT_INHIBIT_ERROR
+    assert inhibitor_destroy_release(true, 2i32)
+    assert !inhibitor_destroy_release(false, 2i32)
+    assert !inhibitor_destroy_release(true, 0i32)
+    assert input_key_pressed(1u32) && !input_key_pressed(0u32)
+    assert input_button_pressed(1u32) && !input_button_pressed(0u32)
+    assert virtual_keyboard_keymap_valid(1u32, 64u32)
+    assert !virtual_keyboard_keymap_valid(0u32, 64u32)
+    assert !virtual_keyboard_keymap_valid(1u32, 0u32)
+    let p = virtual_pointer_absolute(160u32, 120u32, 320u32, 240u32, 320i32, 240i32)
+    assert p.allowed == 1u32 && p.x == 160.0f64 && p.y == 120.0f64
+    let z = virtual_pointer_absolute(10u32, 10u32, 0u32, 240u32, 320i32, 240i32)
+    assert z.allowed == 0u32
+    let fallback = virtual_pointer_absolute(1u32, 1u32, 2u32, 2u32, 0i32, -3i32)
+    assert fallback.allowed == 1u32 && fallback.x == 0.5f64 && fallback.y == 0.5f64
+    assert key_code_trackable(1023u32) && !key_code_trackable(1024u32)
+    assert key_same_target(true, 4u32, 4u32, 0u32, 9u32)
+    assert !key_same_target(false, 4u32, 4u32, 0u32, 9u32)
+    assert !key_same_target(true, 5u32, 4u32, 0u32, 9u32)
+    assert key_same_target(true, 4u32, 4u32, 1u32, 4u32)
+    assert !key_same_target(true, 4u32, 4u32, 1u32, 9u32)
+    assert xkb_mod2_active(true, false)
+    assert !xkb_mod2_active(true, true)
+    assert !xkb_mod2_active(false, false)
+    assert repeat_arrow(0xff52u32, true)
+    assert !repeat_arrow(0xff52u32, false)
+    assert !repeat_arrow(0x61u32, true)
+    let arm = shortcut_repeat_plan(
+        true, 30u32, 30u32, true, true, 25i32, 0xff52u32, true, 1u32, 250i32,
+    )
+    assert (arm >> 32u64).to_u32() == INPUT_SHORTCUT_REPEAT_ARM
+    assert (arm & 0xFFFFFFFFu64).to_u32() == 40u32
+    let first = shortcut_repeat_plan(
+        true, 30u32, 30u32, true, true, 25i32, 0xff52u32, true, 0u32, 250i32,
+    )
+    assert (first >> 32u64).to_u32() == INPUT_SHORTCUT_REPEAT_ARM
+    assert (first & 0xFFFFFFFFu64).to_u32() == 250u32
+    let cancel = shortcut_repeat_plan(
+        true, 30u32, 30u32, true, true, 25i32, 0x61u32, true, 1u32, 250i32,
+    )
+    assert (cancel >> 32u64).to_u32() == INPUT_SHORTCUT_REPEAT_CANCEL
+    let none = shortcut_repeat_plan(
+        false, 30u32, 30u32, true, true, 25i32, 0xff52u32, true, 1u32, 250i32,
+    )
+    assert (none >> 32u64).to_u32() == INPUT_SHORTCUT_REPEAT_NONE
+
+    let key_spec = verify.spec<KeyRoutingModel, KeyRoutingModelState, KeyRoutingAction>(
+        KeyRoutingModel {},
+    )
+    let key_space = key_spec.explore(.{ name: "key_routing_policy" })
+    assert key_space.is_exhausted() && key_space.states_len() == 768u64
+    let inh_spec = verify.spec<ShortcutInhibitModel, ShortcutInhibitModelState, ShortcutInhibitAction>(
+        ShortcutInhibitModel {},
+    )
+    let inh_space = inh_spec.explore(.{ name: "shortcut_inhibit_policy" })
+    assert inh_space.is_exhausted() && inh_space.states_len() == 4u64
+}
+
+// ---------------------------------------------------------------------------
+// Native protocol regressions (test-only C: wayland_input_host_tests.c)
+// ---------------------------------------------------------------------------
+
+
+
+@tag("integration")
+test "wayland claimed border buttons cap releases and move-out withholding" {
+    provide { WlHost, testclients.InputHostTestHost } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        assert h != 0u64
+        defer { WlHost.close(h) }
+        assert testclients.InputHostTestHost.test_claimed_buttons(h) == 1i32
+    }
+}
+
+@tag("integration")
+test "wayland pointer warp gates stale serials and locks and clamps coordinates" {
+    provide { WlHost, testclients.InputHostTestHost } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        assert h != 0u64
+        defer { WlHost.close(h) }
+        assert testclients.InputHostTestHost.test_pointer_warp(h) == 1i32
+    }
+}
+
+@tag("integration")
+test "wayland virtual pointer absolute extent and scroll factor clamp" {
+    provide { WlHost, testclients.InputHostTestHost } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        assert h != 0u64
+        defer { WlHost.close(h) }
+        assert testclients.InputHostTestHost.test_virtual_axis(h) == 1i32
+    }
+}
+
+@tag("integration")
+test "wayland keyboard layout client moved to test-only source still applies" {
+    provide { WlHost, testclients.InputHostTestHost } {
+        let h = WlHost.open_headless(b"", 640i32, 480i32)
+        assert h != 0u64
+        defer { WlHost.close(h) }
+        assert testclients.InputHostTestHost.test_keyboard_layout(h) == 1i32
+        assert WlHost.test_keyboard_raw_keysym(h, 21u32) == 0x7Ai32
+    }
+}
+

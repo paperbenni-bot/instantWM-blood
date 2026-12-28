@@ -15,6 +15,10 @@ SERVICE = ROOT / "instantwm/runtime/backend.blood"
 MATRIX = ROOT / "docs/BACKEND-CONFORMANCE.md"
 
 STACKS = {"X11": "x11", "Nested": "wayland-nested", "DRM": "wayland-drm"}
+MOVED_HOSTS = {
+    "x11": "instantwm/backend/x11/x11.blood",
+    "wayland": "instantwm/backend/wayland/wayland.blood",
+}
 # Common Wayland methods must be identical after removing comments and
 # whitespace. These are the only transport-dependent implementations.
 TRANSPORT = {"fd", "next_event", "flush", "screen_rect", "outputs",
@@ -198,7 +202,7 @@ def event_errors() -> list[str]:
     shared = {}
     for host, (prefix, exceptions) in specific.items():
         header = (ROOT / f"instantwm/{host}_host.h").read_text()
-        blood = (ROOT / f"instantwm/backend/{host}.blood").read_text()
+        blood = (ROOT / MOVED_HOSTS[host]).read_text()
         wire = dict(re.findall(r"^\s*WM_EVENT_(\w+)\s*=\s*(\d+)", header, re.M))
         constants = dict(re.findall(r"^pub const " + prefix + r"(\w+): u32 = (\d+)", blood, re.M))
         if wire != constants:
@@ -208,7 +212,7 @@ def event_errors() -> list[str]:
         shared[host] = {name.removeprefix("XI_"): int(value) for name, value in wire.items()
                         if name not in exceptions}
     if shared["x11"] != shared["wayland"] or sorted(shared["x11"].values()) != list(range(21)):
-        errors.append("update event_parity_tests.blood or classify a host-specific event")
+        errors.append("update backend/common/event_parity_tests.blood or classify a host-specific event")
     return errors
 
 
@@ -267,7 +271,7 @@ def main() -> int:
                 errors.append(f"{method}/{stack} missing {call}")
     sources = {
         path.relative_to(ROOT / "instantwm").as_posix(): path.read_text()
-        for path in (ROOT / "instantwm/backend").glob("*.blood")
+        for path in (ROOT / "instantwm/backend").rglob("*.blood")
         if not path.name.endswith(("_tests.blood", "_test_hooks.blood"))
     }
     errors.extend(host_errors(sources))

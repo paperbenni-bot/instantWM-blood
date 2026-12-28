@@ -1,0 +1,1052 @@
+namespace instantwm
+
+// X11 drawing host: Xft fonts, text measurement/drawing, off-screen draw
+// surface, rectangle/image drawing and graphics teardown, ported from
+// instantwm/old x11_draw.c to direct Xlib/Xft/Fontconfig/libc FFI.
+//
+// State and lifetime rules:
+// - BLOOD_SLOT_X11_DRAW holds one C-heap X11DrawState (libc calloc, zeroed)
+//   with the Xft/Fc font table/cache, nomatch FIFO, scratch pixmap/GC/XftDraw,
+//   surface dimensions/target and XRender draw bookkeeping. The slot pointer
+//   is cleared and the state freed by x11_draw_commit once it has no live
+//   fonts/nomatches or draw resources (release_fonts/release_draw/wm_close).
+// - The C-heap host state returned by wm_x11_host_ptr() stays authoritative for
+//   the Xlib connection (dpy/xscreen/visual/colormap/depth), xcb connection and
+//   cursor list. The shared X11WmHost mirror in backend/x11/x11_host_abi.blood
+//   matches x11_host.h field-for-field; font/draw fields are mirrored back
+//   into it on every commit so C observers/tests keep seeing the same values
+//   as the original C implementation.
+// - XftFont/FcPattern ownership mirrors old x11_draw.c exactly: named base faces
+//   own their FcNameParse pattern (FcPatternDestroy on release); fallback
+//   faces come from XftFontOpenPattern which takes ownership of the matched
+//   pattern (owns_pattern = 0, XftFontClose on release). XftFontMatch's pattern
+//   is destroyed after the call; XftFontOpenPattern consumes the match even
+//   when it returns NULL, so it is never destroyed on that path.
+// - The geometry round-trip in wm_draw_begin goes through the existing C
+//   export wm_get_geometry (same xcb_get_geometry_reply and wm_rt_tick
+//   accounting as old x11_draw.c). Policy hooks (wm_x11_render_color,
+//   wm_x11_text_clip_allows, wm_x11_image_fits, wm_x11_font_*) remain C ABI
+//   exports from backend/x11/x11_host_policy.blood and are called by exact symbol.
+// - Xft/Fc/XRender/XImage records are stack/heap memory owned by this module
+//   or Xlib/Xft; every raw pointer cast, struct load/store and C-string byte
+//   access lives in the documented std.Unsafe helpers below. Display, XGC,
+//   XftDraw, FcPattern, FcCharSet and FcCharSet handles stay opaque u64
+//   addresses owned by Xlib/Xft/Fontconfig and are never dereferenced here.
+//   Layout bounds are pinned by _Static_asserts in x11_host.h and
+//   backend/x11/x11_draw_host_tests.blood.
+
+const X11_DRAW_MAX_FONTS: i32 = 32i32
+const X11_DRAW_NOMATCH: i32 = 64i32
+const X11_DRAW_ZPIXMAP: i32 = 2i32
+const X11_DRAW_ALL_PLANES: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+// ---------------------------------------------------------------------------
+// @repr(C) ABI mirrors
+// ---------------------------------------------------------------------------
+
+// Mirrors WmFont in x11_host.h (40 bytes).
+// Mirrors one anonymous atom entry of WmHost (68 bytes).
+// Mirrors one anonymous cursor entry of WmHost (16 bytes).
+// Mirrors WmHost in x11_host.h (10728 bytes).
+// Mirrors XftFont from X11/Xft/Xft.h (32 bytes).
+@repr(C) @derive(std.Copy)
+pub struct XftFontMirror {
+    pub ascent: i32,
+    pub descent: i32,
+    pub height: i32,
+    pub max_advance_width: i32,
+    pub charset: u64,
+    pub pattern: u64,
+}
+
+// Mirrors XGlyphInfo from X11/extensions/Xrender.h (12 bytes).
+@repr(C) @derive(std.Copy)
+pub struct XGlyphInfoMirror {
+    pub width: u16,
+    pub height: u16,
+    pub x: i16,
+    pub y: i16,
+    pub x_off: i16,
+    pub y_off: i16,
+}
+
+pub fn XGlyphInfoMirror.empty() -> XGlyphInfoMirror {
+    XGlyphInfoMirror {
+        width: 0u16, height: 0u16, x: 0i16, y: 0i16,
+        x_off: 0i16, y_off: 0i16,
+    }
+}
+
+// Mirrors XftColor from X11/Xft/Xft.h (16 bytes).
+@repr(C) @derive(std.Copy)
+pub struct XftColorMirror {
+    pub pixel: u64,
+    pub color: X11RenderColor,
+}
+
+pub fn XftColorMirror.empty() -> XftColorMirror {
+    XftColorMirror {
+        pixel: 0u64,
+        color: X11RenderColor { red: 0u16, green: 0u16, blue: 0u16, alpha: 0u16 },
+    }
+}
+
+// Mirrors XImage from X11/Xlib.h (136 bytes).
+@repr(C) @derive(std.Copy)
+pub struct XImageMirror {
+    pub width: i32,
+    pub height: i32,
+    pub xoffset: i32,
+    pub format: i32,
+    pub data: u64,
+    pub byte_order: i32,
+    pub bitmap_unit: i32,
+    pub bitmap_bit_order: i32,
+    pub bitmap_pad: i32,
+    pub depth: i32,
+    pub bytes_per_line: i32,
+    pub bits_per_pixel: i32,
+    pub pad: i32,
+    pub red_mask: u64,
+    pub green_mask: u64,
+    pub blue_mask: u64,
+    pub obdata: u64,
+    pub create_image: u64,
+    pub destroy_image: u64,
+    pub get_pixel: u64,
+    pub put_pixel: u64,
+    pub sub_image: u64,
+    pub add_pixel: u64,
+}
+
+// XftResult is an FcResult enum (int); XftFontMatch writes through a pointer.
+// C-heap Blood-owned draw/font state stored in BLOOD_SLOT_X11_DRAW.
+@repr(C) @derive(std.Copy)
+pub struct X11DrawState {
+    pub fonts: [X11WmFont; 32],
+    pub font_count: i32,
+    pub nomatches: [u32; 64],
+    pub nomatch_count: i32,
+    pub drawable: u64,
+    pub gc: u64,
+    pub xft_draw: u64,
+    pub draw_w: i32,
+    pub draw_h: i32,
+    pub draw_target: u64,
+}
+
+fn wm_font_zero() -> X11WmFont {
+    X11WmFont {
+        xfont: 0u64, pattern: 0u64, owns_pattern: 0i32, role: 0u32,
+        ascent: 0i32, descent: 0i32, height: 0i32, pad: 0i32,
+    }
+}
+
+fn wm_font_array_zero() -> [X11WmFont; 32] {
+    [
+        wm_font_zero(), wm_font_zero(), wm_font_zero(), wm_font_zero(),
+        wm_font_zero(), wm_font_zero(), wm_font_zero(), wm_font_zero(),
+        wm_font_zero(), wm_font_zero(), wm_font_zero(), wm_font_zero(),
+        wm_font_zero(), wm_font_zero(), wm_font_zero(), wm_font_zero(),
+        wm_font_zero(), wm_font_zero(), wm_font_zero(), wm_font_zero(),
+        wm_font_zero(), wm_font_zero(), wm_font_zero(), wm_font_zero(),
+        wm_font_zero(), wm_font_zero(), wm_font_zero(), wm_font_zero(),
+        wm_font_zero(), wm_font_zero(), wm_font_zero(), wm_font_zero(),
+    ]
+}
+
+pub fn X11DrawState.empty() -> X11DrawState {
+    X11DrawState {
+        fonts: wm_font_array_zero(),
+        font_count: 0i32,
+        nomatches: [0u32; 64],
+        nomatch_count: 0i32,
+        drawable: 0u64,
+        gc: 0u64,
+        xft_draw: 0u64,
+        draw_w: 0i32,
+        draw_h: 0i32,
+        draw_target: 0u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FFI services (exact C symbols)
+// ---------------------------------------------------------------------------
+
+extern service X11DrawCHost {
+    fn host_ptr() -> u64 = "wm_x11_host_ptr"
+    fn host_ready() -> i32 = "host_ready"
+    fn get_geometry(win: u64, mut out: WmGeometry) -> i32 = "wm_get_geometry"
+    fn render_color(argb: u32) -> X11RenderColor = "wm_x11_render_color"
+    fn text_clip_allows(pen_delta: i32, advance: i32, clip_w: i32) -> i32 =
+        "wm_x11_text_clip_allows"
+    fn image_fits(rgba_len: u64, x: i32, y: i32, w: i32, h: i32,
+                  surface_w: i32, surface_h: i32) -> i32 = "wm_x11_image_fits"
+    fn font_capacity_ok(count: i32) -> i32 = "wm_x11_font_capacity_ok"
+    fn font_loaded_match(role_mask: u32, coverage_mask: u32, count: i32) -> i32 =
+        "wm_x11_font_loaded_match"
+    fn font_base_index(role_mask: u32, count: i32) -> i32 = "wm_x11_font_base_index"
+    fn font_anchor_index(role_mask: u32, pattern_mask: u32, count: i32) -> i32 =
+        "wm_x11_font_anchor_index"
+}
+
+extern service X11DrawXlib {
+    fn default_root_window(dpy: u64) -> u64 = "XDefaultRootWindow"
+    fn default_gc(dpy: u64, screen: i32) -> u64 = "XDefaultGC"
+    fn create_pixmap(dpy: u64, drawable: u64, width: u32, height: u32,
+                     depth: u32) -> u64 = "XCreatePixmap"
+    fn free_pixmap(dpy: u64, pixmap: u64) -> i32 = "XFreePixmap"
+    fn create_gc(dpy: u64, drawable: u64, value_mask: u64, values: u64) -> u64 =
+        "XCreateGC"
+    fn free_gc(dpy: u64, gc: u64) -> i32 = "XFreeGC"
+    fn copy_area(dpy: u64, src: u64, dest: u64, gc: u64, src_x: i32, src_y: i32,
+                 width: u32, height: u32, dest_x: i32, dest_y: i32) -> i32 = "XCopyArea"
+    fn flush(dpy: u64) -> i32 = "XFlush"
+    fn free_cursor(dpy: u64, cursor: u64) -> i32 = "XFreeCursor"
+    fn get_image(dpy: u64, drawable: u64, x: i32, y: i32, width: u32, height: u32,
+                 plane_mask: u64, format: i32) -> u64 = "XGetImage"
+    fn destroy_image(img: u64) -> i32 = "XDestroyImage"
+    fn get_pixel(img: u64, x: i32, y: i32) -> u64 = "XGetPixel"
+    fn put_pixel(img: u64, x: i32, y: i32, pixel: u64) -> i32 = "XPutPixel"
+    fn put_image(dpy: u64, drawable: u64, gc: u64, img: u64, src_x: i32, src_y: i32,
+                 dest_x: i32, dest_y: i32, width: u32, height: u32) -> i32 = "XPutImage"
+}
+
+extern service X11DrawXft {
+    fn font_open_name(dpy: u64, screen: i32, name: u64) -> u64 = "XftFontOpenName"
+    fn font_close(dpy: u64, font: u64) = "XftFontClose"
+    fn font_open_pattern(dpy: u64, pattern: u64) -> u64 = "XftFontOpenPattern"
+    fn font_match(dpy: u64, screen: i32, pattern: u64,
+                  mut result: HostI32Box) -> u64 = "XftFontMatch"
+    fn char_exists(dpy: u64, font: u64, cp: u32) -> i32 = "XftCharExists"
+    fn text_extents_utf8(dpy: u64, font: u64, string: u64, len: i32,
+                         mut ext: XGlyphInfoMirror) = "XftTextExtentsUtf8"
+    fn color_alloc_value(dpy: u64, visual: u64, colormap: u64,
+                         color: X11RenderColor,
+                         mut result: XftColorMirror) -> i32 = "XftColorAllocValue"
+    fn color_free(dpy: u64, visual: u64, colormap: u64,
+                  mut color: XftColorMirror) = "XftColorFree"
+    fn draw_create(dpy: u64, drawable: u64, visual: u64, colormap: u64) -> u64 =
+        "XftDrawCreate"
+    fn draw_destroy(draw: u64) = "XftDrawDestroy"
+    fn draw_rect(draw: u64, color: XftColorMirror, x: i32, y: i32,
+                 width: u32, height: u32) = "XftDrawRect"
+    fn draw_string_utf8(draw: u64, color: XftColorMirror, font: u64, x: i32, y: i32,
+                        string: u64, len: i32) = "XftDrawStringUtf8"
+}
+
+extern service X11DrawFontconfig {
+    fn name_parse(name: u64) -> u64 = "FcNameParse"
+    fn pattern_destroy(pattern: u64) = "FcPatternDestroy"
+    fn pattern_duplicate(pattern: u64) -> u64 = "FcPatternDuplicate"
+    fn pattern_add_charset(pattern: u64, object: std.ffi.CStr, charset: u64) -> i32 =
+        "FcPatternAddCharSet"
+    fn pattern_add_bool(pattern: u64, object: std.ffi.CStr, value: i32) -> i32 =
+        "FcPatternAddBool"
+    fn config_substitute(config: u64, pattern: u64, kind: i32) -> i32 =
+        "FcConfigSubstitute"
+    fn default_substitute(pattern: u64) = "FcDefaultSubstitute"
+    fn charset_create() -> u64 = "FcCharSetCreate"
+    fn charset_add_char(charset: u64, cp: u32) -> i32 = "FcCharSetAddChar"
+    fn charset_destroy(charset: u64) = "FcCharSetDestroy"
+}
+
+extern service X11DrawXcb {
+    fn flush(conn: u64) -> i32 = "xcb_flush"
+}
+
+extern service X11DrawLibc {
+    fn calloc(count: u64, size: u64) -> u64 = "calloc"
+    fn free(ptr: u64) = "free"
+}
+
+// ---------------------------------------------------------------------------
+// Host / state helpers
+// ---------------------------------------------------------------------------
+
+fn x11_host_load() -> X11WmHost needs { X11DrawCHost, std.Unsafe } {
+    let base = X11DrawCHost.host_ptr()
+    std.ffi.MutPtr.from_raw<X11WmHost>(base).read()
+}
+
+fn x11_host_save(host: X11WmHost) needs { X11DrawCHost, std.Unsafe } {
+    let base = X11DrawCHost.host_ptr()
+    std.ffi.MutPtr.from_raw<X11WmHost>(base).write(host)
+}
+
+fn x11_draw_state_raw() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_X11_DRAW)
+}
+
+fn x11_draw_state_read(raw: u64) -> X11DrawState needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<X11DrawState>(raw).read()
+}
+
+fn x11_draw_state_ensure() -> u64 needs { X11DrawLibc, BloodGlobals, std.Unsafe } {
+    let raw = x11_draw_state_raw()
+    if raw != 0u64 { return raw }
+    let mem = X11DrawLibc.calloc(1u64, std.mem.size_of<X11DrawState>())
+    if mem == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<X11DrawState>(mem).write(X11DrawState.empty())
+    blood_slot_write(BLOOD_SLOT_X11_DRAW, mem)
+    mem
+}
+
+fn x11_sync_host_draw(host: X11WmHost, state: X11DrawState) -> X11WmHost {
+    let out = host
+    out.fonts = state.fonts
+    out.font_count = state.font_count
+    out.nomatches = state.nomatches
+    out.nomatch_count = state.nomatch_count
+    out.drawable = state.drawable
+    out.gc = state.gc
+    out.xft_draw = state.xft_draw
+    out.draw_w = state.draw_w
+    out.draw_h = state.draw_h
+    out.draw_target = state.draw_target
+    out
+}
+
+fn x11_draw_commit(host: X11WmHost, state: X11DrawState, raw: u64) needs {
+    X11DrawCHost, X11DrawLibc, BloodGlobals, std.Unsafe,
+} {
+    if raw == 0u64 { return }
+    std.ffi.MutPtr.from_raw<X11DrawState>(raw).write(state)
+    x11_host_save(x11_sync_host_draw(host, state))
+    if state.font_count == 0i32 && state.nomatch_count == 0i32 &&
+       state.drawable == 0u64 && state.gc == 0u64 && state.xft_draw == 0u64 &&
+       state.draw_w == 0i32 && state.draw_h == 0i32 {
+        X11DrawLibc.free(raw)
+        blood_slot_write(BLOOD_SLOT_X11_DRAW, 0u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text decode / role / nomatch helpers (shared raster policy)
+// ---------------------------------------------------------------------------
+
+fn x11_utf8_next(ptr: u64, len: u64, at: u64) -> (u32, u64) needs { std.Unsafe } {
+    if ptr == 0u64 || at >= len { return (0xFFFDu32, 1u64) }
+    let remaining = len - at
+    let avail = if remaining < 4u64 { remaining } else { 4u64 }
+    let buf: [u8; 4] = [0u8; 4]
+    let src = std.ffi.Ptr.from_raw<u8>(ptr + at)
+    let i = 0u64
+    while i < avail {
+        buf[i] = src.read_at(i)
+        i += 1u64
+    }
+    raster_scalar(buf[0..avail])
+}
+
+fn x11_nomatch_contains(state: X11DrawState, cp: u32) -> bool {
+    let count = state.nomatch_count
+    if count <= 0i32 { return false }
+    let lim = if count > X11_DRAW_NOMATCH { X11_DRAW_NOMATCH } else { count }
+    raster_contains_count(state.nomatches, lim, cp)
+}
+
+fn x11_nomatch_add(mut state: X11DrawState, cp: u32) {
+    let cps = state.nomatches
+    let next = raster_add(mut cps, state.nomatch_count, cp)
+    state.nomatches = cps
+    state.nomatch_count = next
+}
+
+// ---------------------------------------------------------------------------
+// Font table / fallback lookup
+// ---------------------------------------------------------------------------
+
+fn x11_font_append(mut state: X11DrawState, xfont: u64, pattern: u64,
+                   owns_pattern: i32, role: u32) -> i32 needs {
+    X11DrawCHost, std.Unsafe,
+} {
+    if xfont == 0u64 || X11DrawCHost.font_capacity_ok(state.font_count) == 0i32 {
+        return -1i32
+    }
+    let idx = state.font_count
+    state.font_count = idx + 1i32
+    let xf = std.ffi.MutPtr.from_raw<XftFontMirror>(xfont).read()
+    let ascent = xf.ascent
+    let descent = xf.descent
+    state.fonts[idx.to_u64()] = X11WmFont {
+        xfont: xfont,
+        pattern: pattern,
+        owns_pattern: owns_pattern,
+        role: role,
+        ascent: ascent,
+        descent: descent,
+        height: ascent + descent,
+        pad: 0i32,
+    }
+    idx
+}
+
+fn x11_font_role_base(state: X11DrawState, role: u32) -> i32 needs { X11DrawCHost } {
+    let role_mask = 0u32
+    let i = 0i32
+    while i < state.font_count && i < X11_DRAW_MAX_FONTS {
+        if state.fonts[i.to_u64()].role == role {
+            role_mask = role_mask | (1u32 << i.to_u32())
+        }
+        i += 1i32
+    }
+    X11DrawCHost.font_base_index(role_mask, state.font_count)
+}
+
+fn x11_glyph_advance(dpy: u64, font: u64, string_ptr: u64, len: i32) -> u32 needs {
+    X11DrawXft, std.Unsafe,
+} {
+    let ext = XGlyphInfoMirror.empty()
+    X11DrawXft.text_extents_utf8(dpy, font, string_ptr, len, mut ext)
+    ext.x_off.to_i32().to_u32()
+}
+
+fn x11_buf_put(p: std.ffi.MutPtr<u8>, pos: u64, b: u8) -> u64 needs { std.Unsafe } {
+    p.write_at(pos, b)
+    pos + 1u64
+}
+
+fn x11_buf_put_str(p: std.ffi.MutPtr<u8>, pos: u64, text: str) -> u64 needs { std.Unsafe } {
+    let i = 0u64
+    while i < text.len() {
+        p.write_at(pos + i, text.byte(i))
+        i += 1u64
+    }
+    pos + text.len()
+}
+
+fn x11_buf_put_i32_dec(p: std.ffi.MutPtr<u8>, pos: u64, value: i32) -> u64 needs {
+    std.Unsafe,
+} {
+    let at = pos
+    let v = value.to_i64()
+    if v < 0i64 {
+        at = x11_buf_put(p, at, 45u8)
+    }
+    let mag = if v < 0i64 { (-v).to_u64() } else { v.to_u64() }
+    if mag == 0u64 { return x11_buf_put(p, at, 48u8) }
+    let digits: [u8; 20] = [0u8; 20]
+    let n = 0u64
+    let left = mag
+    while left > 0u64 {
+        digits[n] = 48u8 + (left % 10u64).to_u8()
+        n += 1u64
+        left = left / 10u64
+    }
+    let idx = n
+    while idx > 0u64 {
+        idx -= 1u64
+        at = x11_buf_put(p, at, digits[idx])
+    }
+    at
+}
+
+fn x11_font_open_named(host: X11WmHost, mut state: X11DrawState, role: u32,
+                       family_ptr: u64, family_len: u64, size_x10: i32) -> i32 needs {
+    X11DrawCHost, X11DrawXft, X11DrawFontconfig, X11DrawLibc, std.Unsafe,
+} {
+    if host.dpy == 0u64 || family_ptr == 0u64 { return -1i32 }
+    let buf = X11DrawLibc.calloc(1u64, 256u64)
+    if buf == 0u64 { return -1i32 }
+    let p = std.ffi.MutPtr.from_raw<u8>(buf)
+    let pos = 0u64
+    let limit = if family_len < 127u64 { family_len } else { 127u64 }
+    let src = std.ffi.Ptr.from_raw<u8>(family_ptr)
+    let i = 0u64
+    let scanning = true
+    while i < limit && scanning {
+        let b = src.read_at(i)
+        if b == 0u8 {
+            scanning = false
+        } else {
+            pos = x11_buf_put(p, pos, b)
+            i += 1u64
+        }
+    }
+    pos = x11_buf_put_str(p, pos, ":pixelsize=")
+    let whole = size_x10 / 10i32
+    let frac_raw = size_x10 - whole * 10i32
+    let frac = if frac_raw < 0i32 { -frac_raw } else { frac_raw }
+    pos = x11_buf_put_i32_dec(p, pos, whole)
+    pos = x11_buf_put(p, pos, 46u8)
+    pos = x11_buf_put_i32_dec(p, pos, frac)
+    pos = x11_buf_put(p, pos, 0u8)
+    let xfont = X11DrawXft.font_open_name(host.dpy, host.xscreen, buf)
+    if xfont == 0u64 {
+        X11DrawLibc.free(buf)
+        return -1i32
+    }
+    let pat = X11DrawFontconfig.name_parse(buf)
+    if pat == 0u64 {
+        X11DrawXft.font_close(host.dpy, xfont)
+        X11DrawLibc.free(buf)
+        return -1i32
+    }
+    let idx = x11_font_append(mut state, xfont, pat, 1i32, role)
+    X11DrawLibc.free(buf)
+    if idx < 0i32 {
+        X11DrawFontconfig.pattern_destroy(pat)
+        X11DrawXft.font_close(host.dpy, xfont)
+    }
+    idx
+}
+
+fn x11_release_fonts_impl() needs {
+    X11DrawCHost, X11DrawXft, X11DrawFontconfig, X11DrawLibc,
+    BloodGlobals, std.Unsafe,
+} {
+    let raw = x11_draw_state_raw()
+    if raw == 0u64 { return }
+    let host = x11_host_load()
+    let state = x11_draw_state_read(raw)
+    let i = 0i32
+    while i < state.font_count && i < X11_DRAW_MAX_FONTS {
+        let f = state.fonts[i.to_u64()]
+        if f.owns_pattern != 0i32 && f.pattern != 0u64 {
+            X11DrawFontconfig.pattern_destroy(f.pattern)
+        }
+        if f.xfont != 0u64 && host.dpy != 0u64 {
+            X11DrawXft.font_close(host.dpy, f.xfont)
+        }
+        i += 1i32
+    }
+    state.font_count = 0i32
+    state.nomatch_count = 0i32
+    x11_draw_commit(host, state, raw)
+}
+
+fn x11_font_for_cp(host: X11WmHost, mut state: X11DrawState, cp: u32) -> i32 needs {
+    X11DrawCHost, X11DrawXft, X11DrawFontconfig, std.Unsafe,
+} {
+    if state.font_count == 0i32 { return -1i32 }
+    let role = raster_role_for_cp(cp)
+    let role_mask = 0u32
+    let coverage_mask = 0u32
+    let i = 0i32
+    while i < state.font_count && i < X11_DRAW_MAX_FONTS {
+        let font = state.fonts[i.to_u64()]
+        if font.role == role {
+            role_mask = role_mask | (1u32 << i.to_u32())
+            if coverage_mask == 0u32 &&
+               X11DrawXft.char_exists(host.dpy, font.xfont, cp) != 0i32 {
+                coverage_mask = coverage_mask | (1u32 << i.to_u32())
+                break
+            }
+        }
+        i += 1i32
+    }
+    let match_idx = X11DrawCHost.font_loaded_match(
+        role_mask, coverage_mask, state.font_count,
+    )
+    if match_idx >= 0i32 { return match_idx }
+    let base = X11DrawCHost.font_base_index(role_mask, state.font_count)
+    if base < 0i32 { return -1i32 }
+    if x11_nomatch_contains(state, cp) { return base }
+    let pattern_mask = 0u32
+    let p = 0i32
+    while p < state.font_count && p < X11_DRAW_MAX_FONTS {
+        if state.fonts[p.to_u64()].pattern != 0u64 {
+            pattern_mask = pattern_mask | (1u32 << p.to_u32())
+        }
+        p += 1i32
+    }
+    let anchor = X11DrawCHost.font_anchor_index(
+        role_mask, pattern_mask, state.font_count,
+    )
+    if anchor >= 0i32 {
+        let charset = X11DrawFontconfig.charset_create()
+        if charset != 0u64 {
+            let _ = X11DrawFontconfig.charset_add_char(charset, cp)
+            let pat = X11DrawFontconfig.pattern_duplicate(
+                state.fonts[anchor.to_u64()].pattern,
+            )
+            if pat != 0u64 {
+                let _ = X11DrawFontconfig.pattern_add_charset(pat, c"charset", charset)
+                let _ = X11DrawFontconfig.pattern_add_bool(pat, c"scalable", 1i32)
+                let _ = X11DrawFontconfig.config_substitute(0u64, pat, 0i32)
+                X11DrawFontconfig.default_substitute(pat)
+                let result = HostI32Box { value: 0i32 }
+                let match_pat = X11DrawXft.font_match(
+                    host.dpy, host.xscreen, pat, mut result,
+                )
+                X11DrawFontconfig.pattern_destroy(pat)
+                if match_pat != 0u64 {
+                    // XftFontOpenPattern takes ownership of match_pat (also on
+                    // failure); never destroy it separately in this branch.
+                    let xfont = X11DrawXft.font_open_pattern(host.dpy, match_pat)
+                    if xfont != 0u64 {
+                        if X11DrawXft.char_exists(host.dpy, xfont, cp) != 0i32 {
+                            let idx = x11_font_append(
+                                mut state, xfont, match_pat, 0i32, role,
+                            )
+                            if idx >= 0i32 {
+                                X11DrawFontconfig.charset_destroy(charset)
+                                return idx
+                            }
+                        }
+                        X11DrawXft.font_close(host.dpy, xfont)
+                    }
+                }
+            }
+            X11DrawFontconfig.charset_destroy(charset)
+        }
+    }
+    x11_nomatch_add(mut state, cp)
+    base
+}
+
+// ---------------------------------------------------------------------------
+// Off-screen draw surface
+// ---------------------------------------------------------------------------
+
+fn x11_ensure_draw_surface(host: X11WmHost, mut state: X11DrawState,
+                           w: i32, h: i32) -> bool needs {
+    X11DrawXlib, X11DrawXft,
+} {
+    if host.dpy == 0u64 || w <= 0i32 || h <= 0i32 { return false }
+    if state.drawable != 0u64 && state.draw_w == w && state.draw_h == h &&
+       state.xft_draw != 0u64 {
+        return true
+    }
+    if state.xft_draw != 0u64 {
+        X11DrawXft.draw_destroy(state.xft_draw)
+        state.xft_draw = 0u64
+    }
+    if state.drawable != 0u64 {
+        let _ = X11DrawXlib.free_pixmap(host.dpy, state.drawable)
+        state.drawable = 0u64
+    }
+    let root = X11DrawXlib.default_root_window(host.dpy)
+    state.drawable = X11DrawXlib.create_pixmap(
+        host.dpy, root, w.to_u32(), h.to_u32(), host.depth.to_u32(),
+    )
+    if state.drawable == 0u64 { return false }
+    if state.gc == 0u64 {
+        state.gc = X11DrawXlib.create_gc(host.dpy, state.drawable, 0u64, 0u64)
+        if state.gc == 0u64 {
+            let _ = X11DrawXlib.free_pixmap(host.dpy, state.drawable)
+            state.drawable = 0u64
+            return false
+        }
+    }
+    state.xft_draw = X11DrawXft.draw_create(
+        host.dpy, state.drawable, host.visual, host.colormap,
+    )
+    if state.xft_draw == 0u64 {
+        let _ = X11DrawXlib.free_pixmap(host.dpy, state.drawable)
+        state.drawable = 0u64
+        return false
+    }
+    state.draw_w = w
+    state.draw_h = h
+    true
+}
+
+fn x11_channel_shift(mask: u64) -> u32 {
+    let shift = 0u32
+    if mask == 0u64 { return 0u32 }
+    let m = mask
+    while (m & 1u64) == 0u64 {
+        m = m >> 1u64
+        shift += 1u32
+    }
+    shift
+}
+
+// ---------------------------------------------------------------------------
+// C ABI exports
+// ---------------------------------------------------------------------------
+
+@c_fn("release_fonts")
+pub fn release_fonts_host() {
+    provide {
+        X11DrawCHost, X11DrawXft, X11DrawFontconfig, X11DrawLibc,
+        BloodGlobals, std.Unsafe,
+    } {
+        x11_release_fonts_impl()
+    }
+}
+
+@c_fn("release_draw")
+pub fn release_draw_host() {
+    provide {
+        X11DrawCHost, X11DrawXlib, X11DrawXft, X11DrawLibc,
+        BloodGlobals, std.Unsafe,
+    } {
+        let host = x11_host_load()
+        let raw = x11_draw_state_raw()
+        if raw != 0u64 {
+            let state = x11_draw_state_read(raw)
+            if host.dpy != 0u64 {
+                if state.xft_draw != 0u64 {
+                    X11DrawXft.draw_destroy(state.xft_draw)
+                }
+                if state.drawable != 0u64 {
+                    let _ = X11DrawXlib.free_pixmap(host.dpy, state.drawable)
+                }
+                if state.gc != 0u64 {
+                    let _ = X11DrawXlib.free_gc(host.dpy, state.gc)
+                }
+                let i = 0i32
+                while i < host.cursor_count && i < 16i32 {
+                    let c = host.cursors[i.to_u64()].cursor
+                    if c != 0u64 {
+                        let _ = X11DrawXlib.free_cursor(host.dpy, c)
+                    }
+                    i += 1i32
+                }
+            }
+            state.xft_draw = 0u64
+            state.drawable = 0u64
+            state.gc = 0u64
+            state.draw_w = 0i32
+            state.draw_h = 0i32
+            host.cursor_count = 0i32
+            x11_draw_commit(host, state, raw)
+        } else {
+            if host.dpy != 0u64 {
+                let i = 0i32
+                while i < host.cursor_count && i < 16i32 {
+                    let c = host.cursors[i.to_u64()].cursor
+                    if c != 0u64 {
+                        let _ = X11DrawXlib.free_cursor(host.dpy, c)
+                    }
+                    i += 1i32
+                }
+            }
+            host.xft_draw = 0u64
+            host.drawable = 0u64
+            host.gc = 0u64
+            host.draw_w = 0i32
+            host.draw_h = 0i32
+            host.cursor_count = 0i32
+            x11_host_save(host)
+        }
+    }
+}
+
+@c_fn("wm_fonts_load")
+pub fn wm_fonts_load_host(
+    text_family: Option<std.ffi.Ptr<u8>>, text_family_len: u64, text_size_x10: i32,
+    icon_family: Option<std.ffi.Ptr<u8>>, icon_family_len: u64, icon_size_x10: i32,
+) -> i32 {
+    provide {
+        X11DrawCHost, X11DrawXft, X11DrawFontconfig, X11DrawLibc,
+        BloodGlobals, std.Unsafe,
+    } {
+        let host = x11_host_load()
+        if host.dpy == 0u64 { return 0i32 }
+        x11_release_fonts_impl()
+        let current = x11_host_load()
+        let text_ptr = match text_family {
+            .Some(p) => if text_family_len > 0u64 { p.raw() } else { 0u64 },
+            .None => 0u64,
+        }
+        let icon_ptr = match icon_family {
+            .Some(p) => if icon_family_len > 0u64 { p.raw() } else { 0u64 },
+            .None => 0u64,
+        }
+        let raw0 = x11_draw_state_raw()
+        let state = if raw0 != 0u64 {
+            x11_draw_state_read(raw0)
+        } else {
+            X11DrawState.empty()
+        }
+        let raw = raw0
+        if text_ptr != 0u64 || icon_ptr != 0u64 {
+            if raw == 0u64 {
+                raw = x11_draw_state_ensure()
+                if raw == 0u64 { return 0i32 }
+            }
+            if text_ptr != 0u64 {
+                let _ = x11_font_open_named(
+                    current, mut state, 0u32, text_ptr, text_family_len, text_size_x10,
+                )
+            }
+            if icon_ptr != 0u64 {
+                let _ = x11_font_open_named(
+                    current, mut state, 1u32, icon_ptr, icon_family_len, icon_size_x10,
+                )
+            }
+            x11_draw_commit(current, state, raw)
+        }
+        state.font_count
+    }
+}
+
+@c_fn("wm_font_height")
+pub fn wm_font_height_host(role: u32) -> i32 {
+    provide { X11DrawCHost, X11DrawLibc, BloodGlobals, std.Unsafe } {
+        let raw = x11_draw_state_raw()
+        if raw == 0u64 { return 0i32 }
+        let state = x11_draw_state_read(raw)
+        let idx = x11_font_role_base(state, role)
+        if idx >= 0i32 { state.fonts[idx.to_u32().to_u64()].height } else { 0i32 }
+    }
+}
+
+@c_fn("wm_font_ascent")
+pub fn wm_font_ascent_host(role: u32) -> i32 {
+    provide { X11DrawCHost, X11DrawLibc, BloodGlobals, std.Unsafe } {
+        let raw = x11_draw_state_raw()
+        if raw == 0u64 { return 0i32 }
+        let state = x11_draw_state_read(raw)
+        let idx = x11_font_role_base(state, role)
+        if idx >= 0i32 { state.fonts[idx.to_u32().to_u64()].ascent } else { 0i32 }
+    }
+}
+
+@c_fn("wm_text_width")
+pub fn wm_text_width_host(text: Option<std.ffi.Ptr<u8>>, text_len: u64, role: u32) -> i32 {
+    provide {
+        X11DrawCHost, X11DrawXft, X11DrawFontconfig, X11DrawLibc,
+        BloodGlobals, std.Unsafe,
+    } {
+        let _ = role
+        let host = x11_host_load()
+        if host.dpy == 0u64 { return 0i32 }
+        let text_ptr = match text {
+            .Some(p) => p.raw(),
+            .None => 0u64,
+        }
+        if text_ptr == 0u64 || text_len == 0u64 { return 0i32 }
+        let raw = x11_draw_state_raw()
+        if raw == 0u64 { return 0i32 }
+        let state = x11_draw_state_read(raw)
+        let width = 0i32
+        let at = 0u64
+        while at < text_len {
+            let (cp, n) = x11_utf8_next(text_ptr, text_len, at)
+            let fi = x11_font_for_cp(host, mut state, cp)
+            if fi < 0i32 {
+                at += n
+            } else {
+                let font = state.fonts[fi.to_u32().to_u64()]
+                let adv = x11_glyph_advance(
+                    host.dpy, font.xfont, text_ptr + at, n.to_i32(),
+                )
+                width += adv.to_i32()
+                at += n
+            }
+        }
+        x11_draw_commit(host, state, raw)
+        width
+    }
+}
+
+@c_fn("wm_draw_begin")
+pub fn wm_draw_begin_host(win: u64, w: i32, h: i32) -> i32 {
+    provide {
+        X11DrawCHost, X11DrawXlib, X11DrawXft, X11DrawLibc,
+        BloodGlobals, std.Unsafe,
+    } {
+        if X11DrawCHost.host_ready() == 0i32 || win == 0u64 { return 0i32 }
+        let geometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+        if X11DrawCHost.get_geometry(win, mut geometry) != 1i32 { return 0i32 }
+        let host = x11_host_load()
+        let raw0 = x11_draw_state_raw()
+        let state = if raw0 != 0u64 {
+            x11_draw_state_read(raw0)
+        } else {
+            X11DrawState.empty()
+        }
+        let raw = raw0
+        if raw == 0u64 {
+            raw = x11_draw_state_ensure()
+            if raw == 0u64 { return 0i32 }
+        }
+        let ok = x11_ensure_draw_surface(host, mut state, w, h)
+        if ok {
+            state.draw_target = win
+        }
+        x11_draw_commit(host, state, raw)
+        if ok { 1i32 } else { 0i32 }
+    }
+}
+
+@c_fn("wm_draw_rect")
+pub fn wm_draw_rect_host(x: i32, y: i32, w: i32, h: i32, argb: u32) -> i32 {
+    provide {
+        X11DrawCHost, X11DrawXft, X11DrawLibc, BloodGlobals, std.Unsafe,
+    } {
+        let host = x11_host_load()
+        let raw = x11_draw_state_raw()
+        if raw == 0u64 { return 0i32 }
+        let state = x11_draw_state_read(raw)
+        if state.xft_draw == 0u64 || w <= 0i32 || h <= 0i32 { return 0i32 }
+        let rc = X11DrawCHost.render_color(argb)
+        let color = XftColorMirror.empty()
+        if X11DrawXft.color_alloc_value(
+            host.dpy, host.visual, host.colormap, rc, mut color,
+        ) == 0i32 {
+            return 0i32
+        }
+        X11DrawXft.draw_rect(
+            state.xft_draw, color, x, y, w.to_u32(), h.to_u32(),
+        )
+        X11DrawXft.color_free(host.dpy, host.visual, host.colormap, mut color)
+        1i32
+    }
+}
+
+@c_fn("wm_draw_text")
+pub fn wm_draw_text_host(
+    x: i32, baseline: i32, text: Option<std.ffi.Ptr<u8>>, text_len: u64,
+    argb: u32, role: u32, clip_w: i32,
+) -> i32 {
+    provide {
+        X11DrawCHost, X11DrawXft, X11DrawFontconfig, X11DrawLibc,
+        BloodGlobals, std.Unsafe,
+    } {
+        let _ = role
+        let host = x11_host_load()
+        let raw = x11_draw_state_raw()
+        if raw == 0u64 { return 0i32 }
+        let state = x11_draw_state_read(raw)
+        if state.xft_draw == 0u64 { return 0i32 }
+        let text_ptr = match text {
+            .Some(p) => p.raw(),
+            .None => 0u64,
+        }
+        if text_ptr == 0u64 || text_len == 0u64 { return 0i32 }
+        let rc = X11DrawCHost.render_color(argb)
+        let color = XftColorMirror.empty()
+        if X11DrawXft.color_alloc_value(
+            host.dpy, host.visual, host.colormap, rc, mut color,
+        ) == 0i32 {
+            return 0i32
+        }
+        let pen = x
+        let at = 0u64
+        while at < text_len {
+            let (cp, n) = x11_utf8_next(text_ptr, text_len, at)
+            let fi = x11_font_for_cp(host, mut state, cp)
+            if fi < 0i32 { break }
+            let font = state.fonts[fi.to_u32().to_u64()]
+            let adv = x11_glyph_advance(
+                host.dpy, font.xfont, text_ptr + at, n.to_i32(),
+            )
+            if X11DrawCHost.text_clip_allows(pen - x, adv.to_i32(), clip_w) == 0i32 {
+                break
+            }
+            X11DrawXft.draw_string_utf8(
+                state.xft_draw, color, font.xfont, pen, baseline,
+                text_ptr + at, n.to_i32(),
+            )
+            pen += adv.to_i32()
+            at += n
+        }
+        X11DrawXft.color_free(host.dpy, host.visual, host.colormap, mut color)
+        x11_draw_commit(host, state, raw)
+        pen - x
+    }
+}
+
+@c_fn("wm_draw_present")
+pub fn wm_draw_present_host(win: u64) -> i32 {
+    provide {
+        X11DrawCHost, X11DrawXlib, X11DrawXcb, X11DrawLibc, BloodGlobals,
+        std.Unsafe,
+    } {
+        let host = x11_host_load()
+        if host.dpy == 0u64 { return 0i32 }
+        let raw = x11_draw_state_raw()
+        if raw == 0u64 { return 0i32 }
+        let state = x11_draw_state_read(raw)
+        if state.drawable == 0u64 || state.gc == 0u64 { return 0i32 }
+        // The original stores the target in xcb_window_t (uint32) before
+        // widening to Drawable, so the zero check happens after truncation.
+        let target32 = (if win != 0u64 { win } else { state.draw_target }).to_u32()
+        if target32 == 0u32 { return 0i32 }
+        let drawable = target32.to_u64()
+        let _ = X11DrawXlib.copy_area(
+            host.dpy, state.drawable, drawable, state.gc, 0i32, 0i32,
+            state.draw_w.to_u32(), state.draw_h.to_u32(), 0i32, 0i32,
+        )
+        let _ = X11DrawXlib.flush(host.dpy)
+        if host.conn != 0u64 {
+            let _ = X11DrawXcb.flush(host.conn)
+        }
+        1i32
+    }
+}
+
+@c_fn("wm_draw_image")
+pub fn wm_draw_image_host(
+    rgba: Option<std.ffi.Ptr<u8>>, rgba_len: u64,
+    x: i32, y: i32, w: i32, h: i32,
+) -> i32 {
+    provide {
+        X11DrawCHost, X11DrawXlib, X11DrawLibc, BloodGlobals, std.Unsafe,
+    } {
+        let host = x11_host_load()
+        if host.dpy == 0u64 { return 0i32 }
+        let rgba_ptr = match rgba {
+            .Some(p) => p.raw(),
+            .None => 0u64,
+        }
+        if rgba_ptr == 0u64 { return 0i32 }
+        let raw = x11_draw_state_raw()
+        if raw == 0u64 { return 0i32 }
+        let state = x11_draw_state_read(raw)
+        if state.drawable == 0u64 { return 0i32 }
+        if X11DrawCHost.image_fits(
+            rgba_len, x, y, w, h, state.draw_w, state.draw_h,
+        ) == 0i32 {
+            return 0i32
+        }
+        let img = X11DrawXlib.get_image(
+            host.dpy, state.drawable, x, y, w.to_u32(), h.to_u32(),
+            X11_DRAW_ALL_PLANES, X11_DRAW_ZPIXMAP,
+        )
+        if img == 0u64 { return 0i32 }
+        let im = std.ffi.MutPtr.from_raw<XImageMirror>(img).read()
+        let rs = x11_channel_shift(im.red_mask)
+        let gs = x11_channel_shift(im.green_mask)
+        let bs = x11_channel_shift(im.blue_mask)
+        let rm = (im.red_mask >> rs.to_u64()).to_u32()
+        let gm = (im.green_mask >> gs.to_u64()).to_u32()
+        let bm = (im.blue_mask >> bs.to_u64()).to_u32()
+        let row = 0i32
+        while row < h {
+            let col = 0i32
+            while col < w {
+                let off = (row.to_u64() * w.to_u64() + col.to_u64()) * 4u64
+                let p = std.ffi.Ptr.from_raw<u8>(rgba_ptr + off)
+                let dst = X11DrawXlib.get_pixel(img, col, row)
+                let dr0 = ((dst & im.red_mask) >> rs.to_u64()).to_u32()
+                let dg0 = ((dst & im.green_mask) >> gs.to_u64()).to_u32()
+                let db0 = ((dst & im.blue_mask) >> bs.to_u64()).to_u32()
+                let dr = if rm != 0u32 { dr0 * 255u32 / rm } else { dr0 }
+                let dg = if gm != 0u32 { dg0 * 255u32 / gm } else { dg0 }
+                let db = if bm != 0u32 { db0 * 255u32 / bm } else { db0 }
+                let a = p.read_at(3u64).to_u32()
+                let r = (p.read_at(0u64).to_u32() * a + dr * (255u32 - a)) / 255u32
+                let g = (p.read_at(1u64).to_u32() * a + dg * (255u32 - a)) / 255u32
+                let b = (p.read_at(2u64).to_u32() * a + db * (255u32 - a)) / 255u32
+                if rm != 0u32 { r = r * rm / 255u32 }
+                if gm != 0u32 { g = g * gm / 255u32 }
+                if bm != 0u32 { b = b * bm / 255u32 }
+                let pixel = ((r << rs).to_u64() & im.red_mask) |
+                            ((g << gs).to_u64() & im.green_mask) |
+                            ((b << bs).to_u64() & im.blue_mask)
+                let _ = X11DrawXlib.put_pixel(img, col, row, pixel)
+                col += 1i32
+            }
+            row += 1i32
+        }
+        let gc = if state.gc != 0u64 {
+            state.gc
+        } else {
+            X11DrawXlib.default_gc(host.dpy, host.xscreen)
+        }
+        let _ = X11DrawXlib.put_image(
+            host.dpy, state.drawable, gc, img, 0i32, 0i32, x, y,
+            w.to_u32(), h.to_u32(),
+        )
+        let _ = X11DrawXlib.destroy_image(img)
+        1i32
+    }
+}

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Check x11_input_host.blood's raw WmHost offsets against x11_host.h asserts."""
+"""Check backend/x11/x11_input_host.blood's raw WmHost offsets against x11_host.h asserts."""
 import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 HEADER = ROOT / "instantwm/x11_host.h"
-SOURCE = ROOT / "instantwm/backend/x11_input_host.blood"
+SOURCE = ROOT / "instantwm/backend/x11/x11_input_host.blood"
 
 
 def main():

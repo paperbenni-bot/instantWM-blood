@@ -168,8 +168,8 @@ if [ "$NATIVE_TESTS" = 1 ] && command -v xvfb-run > /dev/null; then
   ../scripts/test.sh native > "$LOG/native-settle.out" 2>&1
   bench native-noop none ../scripts/test.sh native
   bench native-leaf edit_blood_leaf ../scripts/test.sh native
-  if [ -f backend/x11_backend.blood ]; then
-    bench native-single none ../scripts/test.sh native backend/x11_backend.blood
+  if [ -f backend/x11/x11_backend.blood ]; then
+    bench native-single none ../scripts/test.sh native backend/x11/x11_backend.blood
   fi
 else
   say "== native tests skipped"

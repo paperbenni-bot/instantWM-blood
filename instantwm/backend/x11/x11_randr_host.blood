@@ -1,0 +1,1111 @@
+namespace instantwm
+
+// X11 RandR host, ported from old x11_randr.c to Blood with direct xcb-randr /
+// libdbus / libc FFI. The pure RandR planning, refresh math and CRTC apply
+// ordering live in backend/x11/x11_randr.blood; this module owns the live XCB
+// request/reply exchange, the UPower lid cache query and the C ABI exports
+// used by backend/x11/x11.blood and the native X11 tests.
+//
+// State and lifetime rules:
+// - BLOOD_SLOT_X11_RANDR holds one C-allocated X11RandrHostState (libc
+//   calloc). It contains the UPower LidIsClosed cache shared by
+//   wm_lid_state; wm_x11_randr_teardown (called from wm_close) frees it and
+//   clears the slot. The former C static cache was process-global.
+// - Per-query output/mode/CRTC cookie and reply-pointer tables are allocated
+//   with libc calloc and released before returning. Every reply returned by
+//   libxcb is freed with libc free; output names are copied from reply-owned
+//   memory before the owning output-info reply is freed. Reply fields are
+//   snapshotted through the header mirrors below while the reply pointer is
+//   live.
+// - XCB cookie wrappers are all `{ unsigned int sequence; }` (4 bytes) and
+//   cross the C ABI by value (`move`). Reply functions take the cookie by
+//   value and receive `xcb_generic_error_t **` as an 8-byte pointer box; the
+//   NULL out-parameter paths pass a null pointer.
+// - Every awaited libxcb reply calls wm_rt_tick() first, preserving the
+//   round-trip accounting that x11_host.h's reply/check macros provided.
+// - Legacy WmHost and the xcb_randr/libdbus structs are read/written through
+//   @repr(C) mirrors. All raw pointer casts, array indexing and struct
+//   loads/stores are confined to the documented std.Unsafe helpers below.
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+const X11_RANDR_CONNECTION_CONNECTED: u8 = 0u8
+const X11_RANDR_SET_CONFIG_SUCCESS: u8 = 0u8
+const X11_RANDR_ATOM_INTEGER: u32 = 19u32
+const X11_RANDR_CURRENT_TIME: u32 = 0u32
+const X11_RANDR_XCB_NONE: u32 = 0u32
+const X11_RANDR_CLOCK_MONOTONIC: i32 = 1i32
+const X11_RANDR_DBUS_BUS_SYSTEM: i32 = 1i32
+const X11_RANDR_DBUS_TYPE_STRING: i32 = 115i32 // 's'
+const X11_RANDR_DBUS_TYPE_VARIANT: i32 = 118i32 // 'v'
+const X11_RANDR_DBUS_TYPE_BOOLEAN: i32 = 98i32 // 'b'
+
+// ---------------------------------------------------------------------------
+// ABI mirrors (layouts checked by backend/x11/x11_randr_host_tests.blood)
+// ---------------------------------------------------------------------------
+
+// Every xcb_randr_*_cookie_t and xcb_void_cookie_t is a single unsigned int
+// sequence (4 bytes). Cookies are opaque request handles passed by value.
+// Minimal 4-byte scalar box whose address can be passed to C for a `uint32_t*`
+// (SetCrtcConfig output list) or `const uint32_t*` (output property value).
+// `xcb_generic_error_t *` out-parameter for xcb_*_reply(..., &err). libxcb
+// writes the error pointer; the caller frees non-zero values with libc free.
+// struct timespec on 64-bit Linux (time_t i64, long i64 = 16 bytes).
+@repr(C) @derive(std.Copy)
+pub struct X11RandrTimespec {
+    pub tv_sec: i64,
+    pub tv_nsec: i64,
+}
+
+pub fn X11RandrTimespec.empty() -> X11RandrTimespec {
+    X11RandrTimespec { tv_sec: 0i64, tv_nsec: 0i64 }
+}
+
+// xcb_randr_mode_info_t from /usr/include/xcb/randr.h (32 bytes).
+@repr(C) @derive(std.Copy)
+pub struct X11RandrModeInfo {
+    pub id: u32,
+    pub width: u16,
+    pub height: u16,
+    pub dot_clock: u32,
+    pub hsync_start: u16,
+    pub hsync_end: u16,
+    pub htotal: u16,
+    pub hskew: u16,
+    pub vsync_start: u16,
+    pub vsync_end: u16,
+    pub vtotal: u16,
+    pub name_len: u16,
+    pub mode_flags: u32,
+}
+
+// xcb_randr_get_screen_resources_current_reply_t header (32 bytes). Trailing
+// crtcs/outputs/modes/names arrays follow this header and are accessed through
+// the exported libxcb accessor functions.
+@repr(C) @derive(std.Copy)
+pub struct X11RandrScreenResourcesReply {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub timestamp: u32,
+    pub config_timestamp: u32,
+    pub num_crtcs: u16,
+    pub num_outputs: u16,
+    pub num_modes: u16,
+    pub names_len: u16,
+    pub pad1: [u8; 8],
+}
+
+// xcb_randr_get_output_info_reply_t header (36 bytes). Name, crtcs, modes and
+// clones arrays trail the fixed header in libxcb-owned reply memory.
+@repr(C) @derive(std.Copy)
+pub struct X11RandrOutputInfoReply {
+    pub response_type: u8,
+    pub status: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub timestamp: u32,
+    pub crtc: u32,
+    pub mm_width: u32,
+    pub mm_height: u32,
+    pub connection: u8,
+    pub subpixel_order: u8,
+    pub num_crtcs: u16,
+    pub num_modes: u16,
+    pub num_preferred: u16,
+    pub num_clones: u16,
+    pub name_len: u16,
+}
+
+// xcb_randr_get_crtc_info_reply_t header (32 bytes).
+@repr(C) @derive(std.Copy)
+pub struct X11RandrCrtcInfoReply {
+    pub response_type: u8,
+    pub status: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub timestamp: u32,
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+    pub mode: u32,
+    pub rotation: u16,
+    pub rotations: u16,
+    pub num_outputs: u16,
+    pub num_possible_outputs: u16,
+}
+
+// xcb_randr_get_output_primary_reply_t (12 bytes).
+@repr(C) @derive(std.Copy)
+pub struct X11RandrOutputPrimaryReply {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub output: u32,
+}
+
+// xcb_randr_set_crtc_config_reply_t (32 bytes).
+@repr(C) @derive(std.Copy)
+pub struct X11RandrSetCrtcConfigReply {
+    pub response_type: u8,
+    pub status: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub timestamp: u32,
+    pub pad0: [u8; 20],
+}
+
+// Host records use the shared X11WmHostHead mirror from backend/x11/x11_host_abi.blood.
+// Live per-host state in BLOOD_SLOT_X11_RANDR: the UPower lid cache mirrored
+// by X11LidCacheC from backend/x11/x11_host_policy.blood (16 bytes). Kept first so the
+// raw state pointer is also the X11LidCacheC* passed to the policy hooks.
+@repr(C) @derive(std.Copy)
+pub struct X11RandrHostState {
+    pub lid_cache: X11LidCacheC,
+}
+
+fn randr_dbus_error_empty() -> DbusError {
+    DbusError {
+        name: 0u64, message: 0u64, bits: 0u32, pad: 0u32, padding1: 0u64,
+    }
+}
+
+fn randr_dbus_iter_empty() -> DbusMessageIter {
+    DbusMessageIter {
+        dummy1: 0u64, dummy2: 0u64, dummy3: 0u32,
+        dummy4: 0i32, dummy5: 0i32, dummy6: 0i32, dummy7: 0i32,
+        dummy8: 0i32, dummy9: 0i32, dummy10: 0i32, dummy11: 0i32,
+        pad1: 0i32, pad2: 0u64, pad3: 0u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct FFI services
+// ---------------------------------------------------------------------------
+
+extern service X11RandrXcb {
+    fn get_screen_resources_current(conn: u64, root: u32) -> XcbCookie =
+        "xcb_randr_get_screen_resources_current"
+    fn get_screen_resources_current_reply(
+        conn: u64, move cookie: XcbCookie, err_ptr: u64,
+    ) -> u64 = "xcb_randr_get_screen_resources_current_reply"
+    fn get_screen_resources_current_outputs(reply: u64) -> u64 =
+        "xcb_randr_get_screen_resources_current_outputs"
+    fn get_screen_resources_current_crtcs(reply: u64) -> u64 =
+        "xcb_randr_get_screen_resources_current_crtcs"
+    fn get_screen_resources_current_modes(reply: u64) -> u64 =
+        "xcb_randr_get_screen_resources_current_modes"
+
+    fn get_output_info(conn: u64, output: u32, config_timestamp: u32) -> XcbCookie =
+        "xcb_randr_get_output_info"
+    fn get_output_info_reply(
+        conn: u64, move cookie: XcbCookie, err_ptr: u64,
+    ) -> u64 = "xcb_randr_get_output_info_reply"
+    fn get_output_info_name(reply: u64) -> u64 = "xcb_randr_get_output_info_name"
+    fn get_output_info_modes(reply: u64) -> u64 = "xcb_randr_get_output_info_modes"
+
+    fn get_crtc_info(conn: u64, crtc: u32, config_timestamp: u32) -> XcbCookie =
+        "xcb_randr_get_crtc_info"
+    fn get_crtc_info_reply(
+        conn: u64, move cookie: XcbCookie, err_ptr: u64,
+    ) -> u64 = "xcb_randr_get_crtc_info_reply"
+
+    fn get_output_primary(conn: u64, root: u32) -> XcbCookie =
+        "xcb_randr_get_output_primary"
+    fn get_output_primary_reply(
+        conn: u64, move cookie: XcbCookie, err_ptr: u64,
+    ) -> u64 = "xcb_randr_get_output_primary_reply"
+
+    fn set_crtc_config(
+        conn: u64, crtc: u32, timestamp: u32, config_timestamp: u32,
+        x: i16, y: i16, mode: u32, rotation: u16, outputs_len: u32,
+        mut outputs: HostU32Box,
+    ) -> XcbCookie = "xcb_randr_set_crtc_config"
+    fn set_crtc_config_reply(
+        conn: u64, move cookie: XcbCookie, mut err: HostU64Box,
+    ) -> u64 = "xcb_randr_set_crtc_config_reply"
+
+    fn set_screen_size_checked(
+        conn: u64, root: u32, width: u16, height: u16,
+        mm_width: u32, mm_height: u32,
+    ) -> XcbCookie = "xcb_randr_set_screen_size_checked"
+    fn change_output_property_checked(
+        conn: u64, output: u32, property: u32, type_atom: u32,
+        format: u8, mode: u8, num_units: u32, mut data: HostU32Box,
+    ) -> XcbCookie = "xcb_randr_change_output_property_checked"
+    fn request_check(conn: u64, move cookie: XcbCookie) -> u64 = "xcb_request_check"
+}
+
+// Existing Blood-owned policy hooks (backend/x11/x11_host_policy.blood and
+// backend/x11/x11_randr.blood) called through their stable C ABI symbols.
+extern service X11RandrHooks {
+    fn mode_refresh(dot_clock: u32, htotal: u32, vtotal: u32, flags: u32) -> u32 =
+        "wm_mode_refresh"
+    fn build_output(
+        name: [u8], connected: i32, has_crtc: i32,
+        x: i32, y: i32, w: i32, h: i32,
+        rotation: u32, refresh_milli: u32, primary: i32,
+    ) -> WmOutput = "wm_x11_build_output"
+    fn build_randr_output(
+        name: [u8], output: u32, connected: i32, crtc: u32, has_crtc: i32,
+        x: i32, y: i32, w: u32, h: u32, mode: u32,
+        rotation: u32, rotations: u32, refresh_milli: u32,
+    ) -> WmRandrOutput = "wm_x11_build_randr_output"
+    fn free_crtc(used_ptr: u64, used_len: u64, crtcs_ptr: u64, crtcs_len: u64) -> i64 =
+        "wm_x11_free_crtc"
+    fn lid_cache_prepare(cache_ptr: u64, now: u64) -> i32 = "wm_x11_lid_cache_prepare"
+    fn lid_cache_store(cache_ptr: u64, value: i32) = "wm_x11_lid_cache_store"
+}
+
+extern service X11RandrCHost {
+    fn host_ready() -> i32 = "host_ready"
+    fn rt_tick() = "wm_rt_tick"
+    fn atom_intern_cached(name: std.ffi.CStr) -> u32 = "atom_intern_cached"
+    fn host_ptr() -> u64 = "wm_x11_host_ptr"
+}
+
+extern service X11RandrLibc {
+    fn calloc(count: u64, size: u64) -> Option<std.ffi.MutPtr<u8>> = "calloc"
+    fn free(ptr: u64) = "free"
+    fn clock_gettime(clock_id: i32, mut ts: X11RandrTimespec) -> i32 = "clock_gettime"
+}
+
+extern service X11RandrDbus {
+    fn error_init(mut err: DbusError) = "dbus_error_init"
+    fn error_free(mut err: DbusError) = "dbus_error_free"
+    fn bus_get_private(bus_type: i32, mut err: DbusError) -> u64 =
+        "dbus_bus_get_private"
+    fn connection_set_exit_on_disconnect(conn: u64, exit_on_disconnect: u32) =
+        "dbus_connection_set_exit_on_disconnect"
+    fn message_new_method_call(
+        dest: std.ffi.CStr, path: std.ffi.CStr, iface: std.ffi.CStr,
+        method: std.ffi.CStr,
+    ) -> u64 = "dbus_message_new_method_call"
+    fn message_iter_init_append(msg: u64, mut iter: DbusMessageIter) =
+        "dbus_message_iter_init_append"
+    fn message_iter_append_basic(
+        mut iter: DbusMessageIter, kind: i32,
+        mut value: DbusValueBox,
+    ) -> u32 = "dbus_message_iter_append_basic"
+    fn connection_send_with_reply_and_block(
+        conn: u64, msg: u64, timeout_ms: i32, mut err: DbusError,
+    ) -> u64 = "dbus_connection_send_with_reply_and_block"
+    fn message_iter_init(msg: u64, mut iter: DbusMessageIter) -> u32 =
+        "dbus_message_iter_init"
+    fn message_iter_get_arg_type(mut iter: DbusMessageIter) -> i32 =
+        "dbus_message_iter_get_arg_type"
+    fn message_iter_recurse(
+        mut iter: DbusMessageIter, mut sub: DbusMessageIter,
+    ) = "dbus_message_iter_recurse"
+    fn message_iter_get_basic(
+        mut iter: DbusMessageIter, mut value: DbusValueBox,
+    ) = "dbus_message_iter_get_basic"
+    fn message_unref(msg: u64) = "dbus_message_unref"
+    fn connection_close(conn: u64) = "dbus_connection_close"
+    fn connection_unref(conn: u64) = "dbus_connection_unref"
+}
+
+// ---------------------------------------------------------------------------
+// Raw-memory helpers (documented std.Unsafe confinement)
+// ---------------------------------------------------------------------------
+
+// The helpers below are the only places raw libxcb pointers, libc-callocated
+// tables and mirrored reply/array memory are dereferenced:
+// - libxcb reply pointers are non-null and valid until the matching free().
+// - Accessor-returned arrays (outputs/crtcs/modes/names/modes ids) belong to
+//   the live reply pointer and index within the reply's advertised count.
+// - Local cookie/reply/u32 tables are allocated for exactly `count` elements
+//   and indexed only below that count.
+// - Output pointers (`out_ptr`) were validated non-null by the caller, and
+//   writes occur only below min(total, out_len).
+// No pointer is retained past the synchronous call that produced it.
+
+fn randr_read_u32(base: u64, index: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(base).read_at(index)
+}
+
+fn randr_read_u64(base: u64, index: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(base).read_at(index)
+}
+
+fn randr_read_cookie(base: u64, index: u64) -> XcbCookie needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<XcbCookie>(base).read_at(index)
+}
+
+fn randr_read_mode(base: u64, index: u64) -> X11RandrModeInfo needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<X11RandrModeInfo>(base).read_at(index)
+}
+
+fn randr_write_u8(base: u64, index: u64, value: u8) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(base).write_at(index, value)
+}
+
+fn randr_write_u64(base: u64, index: u64, value: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(base).write_at(index, value)
+}
+
+fn randr_write_cookie(base: u64, index: u64, value: XcbCookie) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<XcbCookie>(base).write_at(index, value)
+}
+
+fn randr_write_output(base: u64, index: u64, value: WmOutput) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<WmOutput>(base).write_at(index, value)
+}
+
+fn randr_write_randr_output(
+    base: u64, index: u64, value: WmRandrOutput,
+) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<WmRandrOutput>(base).write_at(index, value)
+}
+
+fn randr_write_mode_info(base: u64, index: u64, value: WmModeInfo) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<WmModeInfo>(base).write_at(index, value)
+}
+
+fn randr_read_resources_reply(ptr: u64) -> X11RandrScreenResourcesReply
+    needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<X11RandrScreenResourcesReply>(ptr).read()
+}
+
+fn randr_read_output_info_reply(ptr: u64) -> X11RandrOutputInfoReply
+    needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<X11RandrOutputInfoReply>(ptr).read()
+}
+
+fn randr_read_crtc_info_reply(ptr: u64) -> X11RandrCrtcInfoReply
+    needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<X11RandrCrtcInfoReply>(ptr).read()
+}
+
+fn randr_read_primary_reply(ptr: u64) -> X11RandrOutputPrimaryReply
+    needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<X11RandrOutputPrimaryReply>(ptr).read()
+}
+
+fn randr_read_set_crtc_reply(ptr: u64) -> X11RandrSetCrtcConfigReply
+    needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<X11RandrSetCrtcConfigReply>(ptr).read()
+}
+
+fn randr_read_crtc_request(ptr: u64) -> WmRandrCrtc needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<WmRandrCrtc>(ptr).read()
+}
+
+// Copy at most 31 name bytes (x11_output_name_bytes keeps a trailing NUL in
+// the 32-byte field) out of a live output-info reply's trailing name buffer.
+fn randr_read_name(ptr: u64, len: u16) -> [u8; 32] needs { std.Unsafe } {
+    let out: [u8; 32] = [0u8; 32]
+    let limit = if len > 31u16 { 31u64 } else { len.to_u64() }
+    let src = std.ffi.Ptr.from_raw<u8>(ptr)
+    let i: u64 = 0u64
+    while i < limit {
+        out[i] = src.read_at(i)
+        i += 1u64
+    }
+    out
+}
+
+// Read the two live WmHost fields used by RandR requests through
+// wm_x11_host_ptr() (never null); host_ready() gates every use.
+fn randr_host_fields() -> (u64, u32) needs { X11RandrCHost, std.Unsafe } {
+    let raw = X11RandrCHost.host_ptr()
+    let host = std.ffi.MutPtr.from_raw<X11WmHostHead>(raw).read()
+    (host.conn, host.root)
+}
+
+fn randr_state_raw() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_X11_RANDR)
+}
+
+fn randr_state_ensure() -> u64
+    needs { X11RandrLibc, BloodGlobals, std.Unsafe } {
+    let raw = randr_state_raw()
+    if raw != 0u64 { return raw }
+    let base = match X11RandrLibc.calloc(1u64, std.mem.size_of<X11RandrHostState>()) {
+        .None => return 0u64,
+        .Some(p) => p,
+    }
+    let ptr = std.ffi.MutPtr.from_raw<X11RandrHostState>(base.raw())
+    ptr.write(X11RandrHostState { lid_cache: X11LidCacheC.empty() })
+    blood_slot_write(BLOOD_SLOT_X11_RANDR, base.raw())
+    base.raw()
+}
+
+fn randr_state_read(raw: u64) -> X11RandrHostState needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<X11RandrHostState>(raw).read()
+}
+
+fn randr_calloc(count: u64, size: u64) -> u64 needs { X11RandrLibc } {
+    match X11RandrLibc.calloc(count, size) {
+        .None => 0u64,
+        .Some(p) => p.raw(),
+    }
+}
+
+fn randr_free(ptr: u64) needs { X11RandrLibc } {
+    if ptr != 0u64 { X11RandrLibc.free(ptr) }
+}
+
+fn randr_mode_refresh(mode: X11RandrModeInfo) -> u32 needs { X11RandrHooks } {
+    X11RandrHooks.mode_refresh(
+        mode.dot_clock, mode.htotal.to_u32(), mode.vtotal.to_u32(), mode.mode_flags,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// RandR outputs/modes queries
+// ---------------------------------------------------------------------------
+
+fn randr_outputs_impl(out_ptr: u64, out_len: u64) -> u32
+    needs {
+        X11RandrXcb, X11RandrHooks, X11RandrCHost, X11RandrLibc, std.Unsafe,
+    } {
+    if X11RandrCHost.host_ready() == 0i32 || out_ptr == 0u64 || out_len == 0u64 {
+        return 0u32
+    }
+    let (conn, root) = randr_host_fields()
+    let res_cookie = X11RandrXcb.get_screen_resources_current(conn, root)
+    X11RandrCHost.rt_tick()
+    let res_ptr = X11RandrXcb.get_screen_resources_current_reply(
+        conn, move res_cookie, 0u64,
+    )
+    if res_ptr == 0u64 { return 0u32 }
+    let res = randr_read_resources_reply(res_ptr)
+    let total = res.num_outputs.to_u32()
+    if total == 0u32 {
+        randr_free(res_ptr)
+        return 0u32
+    }
+    let outputs_ptr = X11RandrXcb.get_screen_resources_current_outputs(res_ptr)
+    let modes_ptr = X11RandrXcb.get_screen_resources_current_modes(res_ptr)
+    let mode_count = res.num_modes.to_i32()
+    let count = total.to_u64()
+
+    let info_cookies = randr_calloc(count, 4u64)
+    let infos = randr_calloc(count, 8u64)
+    let crtc_cookies = randr_calloc(count, 4u64)
+    let crtc_replies = randr_calloc(count, 8u64)
+    if info_cookies == 0u64 || infos == 0u64 ||
+        crtc_cookies == 0u64 || crtc_replies == 0u64 {
+        randr_free(info_cookies)
+        randr_free(infos)
+        randr_free(crtc_cookies)
+        randr_free(crtc_replies)
+        randr_free(res_ptr)
+        return 0u32
+    }
+
+    let config_ts = res.config_timestamp
+    // Batch every output query first ...
+    let i: u64 = 0u64
+    while i < count {
+        let output = randr_read_u32(outputs_ptr, i)
+        let cookie = X11RandrXcb.get_output_info(conn, output, config_ts)
+        randr_write_cookie(info_cookies, i, cookie)
+        i += 1u64
+    }
+    i = 0u64
+    while i < count {
+        let cookie = randr_read_cookie(info_cookies, i)
+        X11RandrCHost.rt_tick()
+        let reply = X11RandrXcb.get_output_info_reply(conn, move cookie, 0u64)
+        randr_write_u64(infos, i, reply)
+        i += 1u64
+    }
+    // ... then every CRTC query (an output without a CRTC has none).
+    i = 0u64
+    while i < count {
+        let info_ptr = randr_read_u64(infos, i)
+        if info_ptr != 0u64 {
+            let info = randr_read_output_info_reply(info_ptr)
+            if info.crtc != X11_RANDR_XCB_NONE {
+                let cookie = X11RandrXcb.get_crtc_info(conn, info.crtc, config_ts)
+                randr_write_cookie(crtc_cookies, i, cookie)
+            }
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < count {
+        let info_ptr = randr_read_u64(infos, i)
+        if info_ptr != 0u64 {
+            let info = randr_read_output_info_reply(info_ptr)
+            if info.crtc != X11_RANDR_XCB_NONE {
+                let cookie = randr_read_cookie(crtc_cookies, i)
+                X11RandrCHost.rt_tick()
+                let reply = X11RandrXcb.get_crtc_info_reply(conn, move cookie, 0u64)
+                randr_write_u64(crtc_replies, i, reply)
+            }
+        }
+        i += 1u64
+    }
+
+    let primary_cookie = X11RandrXcb.get_output_primary(conn, root)
+    X11RandrCHost.rt_tick()
+    let primary_ptr = X11RandrXcb.get_output_primary_reply(
+        conn, move primary_cookie, 0u64,
+    )
+    let primary_ok = primary_ptr != 0u64
+    let primary_output = if primary_ok {
+        randr_read_primary_reply(primary_ptr).output
+    } else { 0u32 }
+
+    let limit = if total.to_u64() < out_len { total.to_u64() } else { out_len }
+    let filled: u64 = 0u64
+    i = 0u64
+    while i < limit {
+        let info_ptr = randr_read_u64(infos, i)
+        if info_ptr != 0u64 {
+            let info = randr_read_output_info_reply(info_ptr)
+            let crtc_ptr = randr_read_u64(crtc_replies, i)
+            let has_crtc = crtc_ptr != 0u64
+            let ox = 0i32
+            let oy = 0i32
+            let ow = 0i32
+            let oh = 0i32
+            let rotation = 0u32
+            let refresh = 0u32
+            if has_crtc {
+                let crtc = randr_read_crtc_info_reply(crtc_ptr)
+                ox = crtc.x.to_i32()
+                oy = crtc.y.to_i32()
+                ow = crtc.width.to_u32().to_i32()
+                oh = crtc.height.to_u32().to_i32()
+                rotation = crtc.rotation.to_u32()
+                let mi: i32 = 0i32
+                while mi < mode_count {
+                    let mode = randr_read_mode(modes_ptr, mi.to_u64())
+                    if mode.id == crtc.mode {
+                        refresh = randr_mode_refresh(mode)
+                        break
+                    }
+                    mi += 1i32
+                }
+            }
+            let connected = info.connection == X11_RANDR_CONNECTION_CONNECTED
+            let output = randr_read_u32(outputs_ptr, i)
+            let primary_match = primary_ok && primary_output == output
+            let name_len = info.name_len
+            let name = randr_read_name(
+                X11RandrXcb.get_output_info_name(info_ptr), name_len,
+            )
+            let n = if name_len > 31u16 { 31u64 } else { name_len.to_u64() }
+            let built = X11RandrHooks.build_output(
+                name[0..n],
+                if connected { 1i32 } else { 0i32 },
+                if has_crtc { 1i32 } else { 0i32 },
+                ox, oy, ow, oh, rotation, refresh,
+                if primary_match { 1i32 } else { 0i32 },
+            )
+            randr_write_output(out_ptr, filled, built)
+            filled += 1u64
+        }
+        i += 1u64
+    }
+
+    randr_free(primary_ptr)
+    i = 0u64
+    while i < count {
+        let info_ptr = randr_read_u64(infos, i)
+        randr_free(info_ptr)
+        let crtc_ptr = randr_read_u64(crtc_replies, i)
+        randr_free(crtc_ptr)
+        i += 1u64
+    }
+    randr_free(info_cookies)
+    randr_free(infos)
+    randr_free(crtc_cookies)
+    randr_free(crtc_replies)
+    randr_free(res_ptr)
+    total
+}
+
+fn randr_config_outputs_impl(out_ptr: u64, out_len: u64) -> u32
+    needs {
+        X11RandrXcb, X11RandrHooks, X11RandrCHost, X11RandrLibc, std.Unsafe,
+    } {
+    if X11RandrCHost.host_ready() == 0i32 || out_ptr == 0u64 || out_len == 0u64 {
+        return 0u32
+    }
+    let (conn, root) = randr_host_fields()
+    let res_cookie = X11RandrXcb.get_screen_resources_current(conn, root)
+    X11RandrCHost.rt_tick()
+    let res_ptr = X11RandrXcb.get_screen_resources_current_reply(
+        conn, move res_cookie, 0u64,
+    )
+    if res_ptr == 0u64 { return 0u32 }
+    let res = randr_read_resources_reply(res_ptr)
+    let total = res.num_outputs.to_u32()
+    if total == 0u32 {
+        randr_free(res_ptr)
+        return 0u32
+    }
+    let outputs_ptr = X11RandrXcb.get_screen_resources_current_outputs(res_ptr)
+    let crtcs_ptr = X11RandrXcb.get_screen_resources_current_crtcs(res_ptr)
+    let crtc_count = res.num_crtcs.to_i32()
+    let modes_ptr = X11RandrXcb.get_screen_resources_current_modes(res_ptr)
+    let mode_count = res.num_modes.to_i32()
+    let count = total.to_u64()
+    let crtc_used_size = if crtc_count > 0i32 {
+        crtc_count.to_u64()
+    } else { 1u64 }
+
+    let info_cookies = randr_calloc(count, 4u64)
+    let infos = randr_calloc(count, 8u64)
+    let crtc_cookies = randr_calloc(count, 4u64)
+    let crtc_replies = randr_calloc(count, 8u64)
+    let crtc_used = randr_calloc(crtc_used_size, 1u64)
+    if info_cookies == 0u64 || infos == 0u64 ||
+        crtc_cookies == 0u64 || crtc_replies == 0u64 ||
+        crtc_used == 0u64 {
+        randr_free(info_cookies)
+        randr_free(infos)
+        randr_free(crtc_cookies)
+        randr_free(crtc_replies)
+        randr_free(crtc_used)
+        randr_free(res_ptr)
+        return 0u32
+    }
+
+    let config_ts = res.config_timestamp
+    let i: u64 = 0u64
+    while i < count {
+        let output = randr_read_u32(outputs_ptr, i)
+        let cookie = X11RandrXcb.get_output_info(conn, output, config_ts)
+        randr_write_cookie(info_cookies, i, cookie)
+        i += 1u64
+    }
+    i = 0u64
+    while i < count {
+        let cookie = randr_read_cookie(info_cookies, i)
+        X11RandrCHost.rt_tick()
+        let reply = X11RandrXcb.get_output_info_reply(conn, move cookie, 0u64)
+        randr_write_u64(infos, i, reply)
+        if reply != 0u64 {
+            let info = randr_read_output_info_reply(reply)
+            // Mark CRTCs already used so free ones can be offered below.
+            if info.crtc != X11_RANDR_XCB_NONE {
+                let c: i32 = 0i32
+                while c < crtc_count {
+                    if randr_read_u32(crtcs_ptr, c.to_u64()) == info.crtc {
+                        randr_write_u8(crtc_used, c.to_u64(), 1u8)
+                    }
+                    c += 1i32
+                }
+            }
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < count {
+        let info_ptr = randr_read_u64(infos, i)
+        if info_ptr != 0u64 {
+            let info = randr_read_output_info_reply(info_ptr)
+            if info.crtc != X11_RANDR_XCB_NONE {
+                let cookie = X11RandrXcb.get_crtc_info(conn, info.crtc, config_ts)
+                randr_write_cookie(crtc_cookies, i, cookie)
+            }
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < count {
+        let info_ptr = randr_read_u64(infos, i)
+        if info_ptr != 0u64 {
+            let info = randr_read_output_info_reply(info_ptr)
+            if info.crtc != X11_RANDR_XCB_NONE {
+                let cookie = randr_read_cookie(crtc_cookies, i)
+                X11RandrCHost.rt_tick()
+                let reply = X11RandrXcb.get_crtc_info_reply(conn, move cookie, 0u64)
+                randr_write_u64(crtc_replies, i, reply)
+            }
+        }
+        i += 1u64
+    }
+
+    let limit = if total.to_u64() < out_len { total.to_u64() } else { out_len }
+    let filled: u64 = 0u64
+    i = 0u64
+    while i < limit {
+        let info_ptr = randr_read_u64(infos, i)
+        if info_ptr != 0u64 {
+            let info = randr_read_output_info_reply(info_ptr)
+            let crtc_ptr = randr_read_u64(crtc_replies, i)
+            let has_crtc = crtc_ptr != 0u64
+            let crtc_id = info.crtc
+            let ox = 0i32
+            let oy = 0i32
+            let ow = 0u32
+            let oh = 0u32
+            let mode_id = 0u32
+            let rotation = 0u32
+            let rotations = 0u32
+            let refresh = 0u32
+            if has_crtc {
+                let crtc = randr_read_crtc_info_reply(crtc_ptr)
+                ox = crtc.x.to_i32()
+                oy = crtc.y.to_i32()
+                ow = crtc.width.to_u32()
+                oh = crtc.height.to_u32()
+                mode_id = crtc.mode
+                rotation = crtc.rotation.to_u32()
+                rotations = crtc.rotations.to_u32()
+                let mi: i32 = 0i32
+                while mi < mode_count {
+                    let mode = randr_read_mode(modes_ptr, mi.to_u64())
+                    if mode.id == crtc.mode {
+                        refresh = randr_mode_refresh(mode)
+                        break
+                    }
+                    mi += 1i32
+                }
+            } else if info.crtc == X11_RANDR_XCB_NONE {
+                // Head without a CRTC: offer a free one so it can be enabled.
+                let idx = X11RandrHooks.free_crtc(
+                    crtc_used, crtc_count.to_u64(), crtcs_ptr, crtc_count.to_u64(),
+                )
+                if idx >= 0i64 && idx < crtc_count.to_i64() {
+                    randr_write_u8(crtc_used, idx.to_u64(), 1u8)
+                    crtc_id = randr_read_u32(crtcs_ptr, idx.to_u64())
+                }
+            }
+            let connected = info.connection == X11_RANDR_CONNECTION_CONNECTED
+            let output_id = randr_read_u32(outputs_ptr, i)
+            let name_len = info.name_len
+            let name = randr_read_name(
+                X11RandrXcb.get_output_info_name(info_ptr), name_len,
+            )
+            let n = if name_len > 31u16 { 31u64 } else { name_len.to_u64() }
+            let built = X11RandrHooks.build_randr_output(
+                name[0..n], output_id,
+                if connected { 1i32 } else { 0i32 },
+                crtc_id,
+                if has_crtc { 1i32 } else { 0i32 },
+                ox, oy, ow, oh, mode_id, rotation, rotations, refresh,
+            )
+            randr_write_randr_output(out_ptr, filled, built)
+            filled += 1u64
+        }
+        i += 1u64
+    }
+
+    i = 0u64
+    while i < count {
+        let info_ptr = randr_read_u64(infos, i)
+        randr_free(info_ptr)
+        let crtc_ptr = randr_read_u64(crtc_replies, i)
+        randr_free(crtc_ptr)
+        i += 1u64
+    }
+    randr_free(info_cookies)
+    randr_free(infos)
+    randr_free(crtc_cookies)
+    randr_free(crtc_replies)
+    randr_free(crtc_used)
+    randr_free(res_ptr)
+    total
+}
+
+fn randr_output_modes_impl(output: u32, out_ptr: u64, out_len: u64) -> u32
+    needs {
+        X11RandrXcb, X11RandrHooks, X11RandrCHost, X11RandrLibc, std.Unsafe,
+    } {
+    if X11RandrCHost.host_ready() == 0i32 || out_ptr == 0u64 || out_len == 0u64 {
+        return 0u32
+    }
+    let (conn, root) = randr_host_fields()
+    let res_cookie = X11RandrXcb.get_screen_resources_current(conn, root)
+    X11RandrCHost.rt_tick()
+    let res_ptr = X11RandrXcb.get_screen_resources_current_reply(
+        conn, move res_cookie, 0u64,
+    )
+    if res_ptr == 0u64 { return 0u32 }
+    let res = randr_read_resources_reply(res_ptr)
+    let modes_ptr = X11RandrXcb.get_screen_resources_current_modes(res_ptr)
+    let mode_count = res.num_modes.to_i32()
+    let info_cookie = X11RandrXcb.get_output_info(conn, output, res.config_timestamp)
+    X11RandrCHost.rt_tick()
+    let info_ptr = X11RandrXcb.get_output_info_reply(conn, move info_cookie, 0u64)
+    if info_ptr == 0u64 {
+        randr_free(res_ptr)
+        return 0u32
+    }
+    let info = randr_read_output_info_reply(info_ptr)
+    let total = info.num_modes.to_u32()
+    let ids_ptr = X11RandrXcb.get_output_info_modes(info_ptr)
+    let limit = if total.to_u64() < out_len { total.to_u64() } else { out_len }
+    let filled: u64 = 0u64
+    let i: u64 = 0u64
+    while i < limit {
+        let out = WmModeInfo.zero()
+        let id = randr_read_u32(ids_ptr, i)
+        out.id = id
+        let k: i32 = 0i32
+        while k < mode_count {
+            let mode = randr_read_mode(modes_ptr, k.to_u64())
+            if mode.id == id {
+                out.w = mode.width.to_u32()
+                out.h = mode.height.to_u32()
+                out.refresh_milli = randr_mode_refresh(mode)
+                break
+            }
+            k += 1i32
+        }
+        randr_write_mode_info(out_ptr, filled, out)
+        filled += 1u64
+        i += 1u64
+    }
+    randr_free(info_ptr)
+    randr_free(res_ptr)
+    total
+}
+
+// ---------------------------------------------------------------------------
+// RandR screen resize / CRTC configuration / VRR
+// ---------------------------------------------------------------------------
+
+fn randr_set_crtc(
+    crtc: u32, x: i16, y: i16, mode: u32, rotation: u16,
+    output: u32, enable: bool,
+) -> i32 needs { X11RandrXcb, X11RandrCHost, X11RandrLibc, std.Unsafe } {
+    let (conn, _root) = randr_host_fields()
+    let outputs_len = if enable { 1u32 } else { 0u32 }
+    let outputs = HostU32Box { value: if enable { output } else { 0u32 } }
+    let cookie = X11RandrXcb.set_crtc_config(
+        conn, crtc, X11_RANDR_CURRENT_TIME, X11_RANDR_CURRENT_TIME,
+        x, y, mode, rotation, outputs_len, mut outputs,
+    )
+    X11RandrCHost.rt_tick()
+    let err = HostU64Box { value: 0u64 }
+    let reply_ptr = X11RandrXcb.set_crtc_config_reply(conn, move cookie, mut err)
+    let ok = 0i32
+    if reply_ptr != 0u64 {
+        let reply = randr_read_set_crtc_reply(reply_ptr)
+        ok = if reply.status == X11_RANDR_SET_CONFIG_SUCCESS { 1i32 } else { 0i32 }
+        randr_free(reply_ptr)
+    }
+    randr_free(err.value)
+    ok
+}
+
+fn randr_resize_impl(width: u16, height: u16) -> i32
+    needs { X11RandrXcb, X11RandrCHost, X11RandrLibc, std.Unsafe } {
+    if X11RandrCHost.host_ready() == 0i32 { return 0i32 }
+    let (conn, root) = randr_host_fields()
+    let cookie = X11RandrXcb.set_screen_size_checked(
+        conn, root, width, height, 0u32, 0u32,
+    )
+    X11RandrCHost.rt_tick()
+    let err = X11RandrXcb.request_check(conn, move cookie)
+    if err != 0u64 {
+        randr_free(err)
+        return 0i32
+    }
+    1i32
+}
+
+fn randr_configure_impl(r_ptr: u64) -> i32
+    needs { X11RandrXcb, X11RandrCHost, X11RandrLibc, std.Unsafe } {
+    if X11RandrCHost.host_ready() == 0i32 || r_ptr == 0u64 { return 0i32 }
+    let r = randr_read_crtc_request(r_ptr)
+    randr_set_crtc(
+        r.crtc, r.x.to_i16(), r.y.to_i16(), r.mode,
+        r.rotation.to_u16(), r.output, r.mode != X11_RANDR_XCB_NONE,
+    )
+}
+
+fn randr_set_vrr_impl(output: u32, enabled: i32) -> i32
+    needs { X11RandrXcb, X11RandrCHost, X11RandrLibc, std.Unsafe } {
+    if X11RandrCHost.host_ready() == 0i32 || output == X11_RANDR_XCB_NONE {
+        return 0i32
+    }
+    let atom = X11RandrCHost.atom_intern_cached(c"_VARIABLE_REFRESH")
+    if atom == 0u32 { return 0i32 }
+    let (conn, _root) = randr_host_fields()
+    let value = HostU32Box {
+        value: if enabled != 0i32 { 1u32 } else { 0u32 },
+    }
+    let cookie = X11RandrXcb.change_output_property_checked(
+        conn, output, atom, X11_RANDR_ATOM_INTEGER, 32u8, 0u8, 1u32, mut value,
+    )
+    X11RandrCHost.rt_tick()
+    let err = X11RandrXcb.request_check(conn, move cookie)
+    if err != 0u64 {
+        randr_free(err)
+        return 0i32
+    }
+    1i32
+}
+
+// ---------------------------------------------------------------------------
+// UPower LidIsClosed cache query
+// ---------------------------------------------------------------------------
+
+fn randr_lid_monotonic_ms() -> u64 needs { X11RandrLibc } {
+    let ts = X11RandrTimespec.empty()
+    if X11RandrLibc.clock_gettime(X11_RANDR_CLOCK_MONOTONIC, mut ts) != 0i32 {
+        return 0u64
+    }
+    ts.tv_sec.to_u64() * 1000u64 + (ts.tv_nsec / 1_000_000i64).to_u64()
+}
+
+fn randr_dbus_lid_query() -> i32 needs { X11RandrDbus } {
+    let state = -1i32
+    let err = randr_dbus_error_empty()
+    X11RandrDbus.error_init(mut err)
+    let conn = X11RandrDbus.bus_get_private(
+        X11_RANDR_DBUS_BUS_SYSTEM, mut err,
+    )
+    if conn != 0u64 {
+        X11RandrDbus.connection_set_exit_on_disconnect(conn, 0u32)
+        let msg = X11RandrDbus.message_new_method_call(
+            c"org.freedesktop.UPower", c"/org/freedesktop/UPower",
+            c"org.freedesktop.DBus.Properties", c"Get",
+        )
+        if msg != 0u64 {
+            let iter = randr_dbus_iter_empty()
+            X11RandrDbus.message_iter_init_append(msg, mut iter)
+            let iface = DbusValueBox {
+                bits: std.ffi.CStr.as_ptr(c"org.freedesktop.UPower"),
+            }
+            let ok_iface = X11RandrDbus.message_iter_append_basic(
+                mut iter, X11_RANDR_DBUS_TYPE_STRING, mut iface,
+            )
+            if ok_iface != 0u32 {
+                let prop = DbusValueBox {
+                    bits: std.ffi.CStr.as_ptr(c"LidIsClosed"),
+                }
+                let ok_prop = X11RandrDbus.message_iter_append_basic(
+                    mut iter, X11_RANDR_DBUS_TYPE_STRING, mut prop,
+                )
+                if ok_prop != 0u32 {
+                    let reply = X11RandrDbus.connection_send_with_reply_and_block(
+                        conn, msg, 100i32, mut err,
+                    )
+                    if reply != 0u64 {
+                        let it = randr_dbus_iter_empty()
+                        if X11RandrDbus.message_iter_init(reply, mut it) != 0u32 &&
+                            X11RandrDbus.message_iter_get_arg_type(mut it) ==
+                                X11_RANDR_DBUS_TYPE_VARIANT {
+                            let vit = randr_dbus_iter_empty()
+                            X11RandrDbus.message_iter_recurse(mut it, mut vit)
+                            if X11RandrDbus.message_iter_get_arg_type(mut vit) ==
+                                X11_RANDR_DBUS_TYPE_BOOLEAN {
+                                let closed = DbusValueBox { bits: 0u64 }
+                                X11RandrDbus.message_iter_get_basic(mut vit, mut closed)
+                                state = if closed.bits.to_u32() != 0u32 {
+                                    1i32
+                                } else { 0i32 }
+                            }
+                        }
+                        X11RandrDbus.message_unref(reply)
+                    }
+                }
+            }
+            X11RandrDbus.message_unref(msg)
+        }
+        X11RandrDbus.connection_close(conn)
+        X11RandrDbus.connection_unref(conn)
+    }
+    X11RandrDbus.error_free(mut err)
+    state
+}
+
+fn randr_lid_state_impl() -> i32
+    needs {
+        X11RandrLibc, X11RandrDbus, X11RandrHooks, X11RandrCHost,
+        BloodGlobals, std.Unsafe,
+    } {
+    let raw = randr_state_ensure()
+    if raw == 0u64 { return randr_dbus_lid_query() }
+    let now = randr_lid_monotonic_ms()
+    if X11RandrHooks.lid_cache_prepare(raw, now) != 0i32 {
+        return randr_state_read(raw).lid_cache.cached
+    }
+    let state = randr_dbus_lid_query()
+    X11RandrHooks.lid_cache_store(raw, state)
+    state
+}
+
+// ---------------------------------------------------------------------------
+// C ABI exports (exact symbols/prototypes from x11_host.h)
+// ---------------------------------------------------------------------------
+
+@c_fn("wm_outputs")
+pub fn outputs_host(handle: u64, out_ptr: u64, out_len: u64) -> u32 {
+    let _ = handle
+    provide {
+        X11RandrXcb, X11RandrHooks, X11RandrCHost, X11RandrLibc, std.Unsafe,
+    } {
+        randr_outputs_impl(out_ptr, out_len)
+    }
+}
+
+@c_fn("wm_randr_outputs")
+pub fn randr_outputs_host(handle: u64, out_ptr: u64, out_len: u64) -> u32 {
+    let _ = handle
+    provide {
+        X11RandrXcb, X11RandrHooks, X11RandrCHost, X11RandrLibc, std.Unsafe,
+    } {
+        randr_config_outputs_impl(out_ptr, out_len)
+    }
+}
+
+@c_fn("wm_output_modes")
+pub fn output_modes_host(handle: u64, output: u32, out_ptr: u64, out_len: u64) -> u32 {
+    let _ = handle
+    provide {
+        X11RandrXcb, X11RandrHooks, X11RandrCHost, X11RandrLibc, std.Unsafe,
+    } {
+        randr_output_modes_impl(output, out_ptr, out_len)
+    }
+}
+
+@c_fn("wm_randr_resize")
+pub fn randr_resize_host(width: u16, height: u16) -> i32 {
+    provide { X11RandrXcb, X11RandrCHost, X11RandrLibc, std.Unsafe } {
+        randr_resize_impl(width, height)
+    }
+}
+
+@c_fn("wm_randr_configure")
+pub fn randr_configure_host(r_ptr: u64) -> i32 {
+    provide { X11RandrXcb, X11RandrCHost, X11RandrLibc, std.Unsafe } {
+        randr_configure_impl(r_ptr)
+    }
+}
+
+@c_fn("wm_randr_set_vrr")
+pub fn randr_set_vrr_host(handle: u64, output: u32, enabled: i32) -> i32 {
+    let _ = handle
+    provide { X11RandrXcb, X11RandrCHost, X11RandrLibc, std.Unsafe } {
+        randr_set_vrr_impl(output, enabled)
+    }
+}
+
+@c_fn("wm_lid_state")
+pub fn lid_state_host() -> i32 {
+    provide {
+        X11RandrLibc, X11RandrDbus, X11RandrHooks, X11RandrCHost,
+        BloodGlobals, std.Unsafe,
+    } {
+        randr_lid_state_impl()
+    }
+}
+
+// Called from old x11_core.c wm_close: release the slot state and clear it.
+@c_fn("wm_x11_randr_teardown")
+pub fn randr_teardown_host() {
+    provide { X11RandrLibc, BloodGlobals, std.Unsafe } {
+        let raw = randr_state_raw()
+        if raw != 0u64 {
+            blood_slot_write(BLOOD_SLOT_X11_RANDR, 0u64)
+            X11RandrLibc.free(raw)
+        }
+    }
+}

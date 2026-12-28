@@ -1,0 +1,85 @@
+namespace instantwm
+
+// ABI/layout assertions for the Blood X11 window host mirrors
+// (backend/x11/x11_window_host.blood). The sizes match the installed libxcb
+// headers and the legacy x11_host.h WmHost prefix.
+test "x11 window host mirrors match the C ABI" {
+    assert std.mem.size_of<XcbConfigureNotifyEventMirror>() == 28u64
+    assert std.mem.size_of<XcbGetInputFocusReplyMirror>() == 12u64
+    assert std.mem.size_of<X11WBorderEntry>() == 12u64
+    assert std.mem.size_of<X11WState>() == 6148u64
+    assert 512u64 * std.mem.size_of<X11WBorderEntry>() == X11W_BORDER_COUNT_OFFSET
+    assert X11W_BORDER_ENTRY_BYTES == 12u64
+    // Creation mask and backend bar mask must agree, including PointerMotion
+    // for bar hover feedback.
+    assert X11W_BAR_EVENT_MASK == BAR_EVENT_MASK
+    assert (X11W_BAR_EVENT_MASK & 0x40u32) != 0u32
+}
+
+test "x11 window host integer bit conversions" {
+    assert x11w_i32_bits(-1i32) == 0xFFFFFFFFu32
+    assert x11w_i32_bits(-32768i32) == 0xFFFF8000u32
+    assert x11w_u16_bits(0x12345u32) == 0x2345u16
+    assert x11w_i16_bits(-1i32) == 0xFFFFu16
+    assert x11w_i16_bits(32767i32) == 32767u16
+    assert x11w_sign_i16(0xFFFFu16) == -1i32
+    assert x11w_sign_i16(0x8000u16) == -32768i32
+    assert x11w_sign_i16(0x7FFFu16) == 32767i32
+    assert x11w_u64_low_u32(0x1122334455667788u64) == 0x55667788u32
+    assert x11w_i64_low_u32(-1i64) == 0xFFFFFFFFu32
+    assert x11w_i64_low_u32(0x1122334455667788i64) == 0x55667788u32
+}
+
+// Native host regression: property truncation, synthetic messages, teardown
+// and not-ready error paths for the Blood x11_window host.
+@tag("integration")
+test "x11 window host properties messages teardown and not-ready errors" {
+    provide { XcbHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return } // no DISPLAY: run under Xvfb
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        assert XcbHost.screen(h, mut scr) == 1
+        let root = scr.root.to_u64()
+        let prop = XcbHost.intern_atom(h, b"WM_NAME")
+        assert prop != 0u64
+        let atom = XcbHost.intern_atom(h, b"MANAGER")
+        assert atom != 0u64
+
+        // 8-bit property write/read truncation: the requested long_length is
+        // rounded up to whole 32-bit units, so a 5-byte buffer reads 8 bytes
+        // and returns the full byte count while copying only 5 bytes.
+        let data: [u8; 8] = [65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8]
+        assert XcbHost.change_property8(root, prop, prop, data) == 1
+        let buf: [u8; 5] = [0u8; 5]
+        assert XcbHost.get_property8(root, prop, mut buf) == 8u32
+        assert buf[0] == 65u8 && buf[4] == 69u8
+        assert XcbHost.delete_property(root, prop) == 1
+        let gone: [u8; 8] = [0u8; 8]
+        assert XcbHost.get_property8(root, prop, mut gone) == 0u32
+
+        // 32-bit property write/read and deletion.
+        let words: [u32; 3] = [11u32, 22u32, 33u32]
+        assert XcbHost.change_property32(root, prop, prop, words) == 1
+        let readback: [u32; 2] = [0u32; 2]
+        assert XcbHost.get_property32(root, prop, mut readback) == 2u32
+        assert readback[0] == 11u32 && readback[1] == 22u32
+        assert XcbHost.delete_property(root, prop) == 1
+
+        // Synthetic messages and configure notify are accepted requests.
+        let win = XcbHost.create_overlay_window(0i32, 0i32, 40i32, 30i32, 0u32)
+        assert win != 0u64
+        let payload: [i64; 5] = [1i64, 2i64, 3i64, 4i64, 5i64]
+        assert XcbHost.send_client_message_slice(win, atom, payload) == 1
+        assert XcbHost.send_manager_message_slice(win, atom, payload) == 1
+        assert XcbHost.send_configure(win, 1i32, 2i32, 3i32, 4i32, 1i32) == 1
+
+        // Border color cache state is freed on close; while closed the host
+        // is not ready and every entry point takes its error path.
+        assert XcbHost.set_border_color(win, 0x00ABCDEFu32) == 1
+        assert XcbHost.get_border_color(win) == 0xABCDEFu64
+        XcbHost.close(h)
+        assert XcbHost.configure(win, 0i32, 0i32, 10i32, 10i32, 0i32) == 0i32
+        assert XcbHost.get_focus(0u64) == 0u64
+        assert XcbHost.get_border_color(win) == 0xFFFFFFFFFFFFFFFFu64
+    }
+}

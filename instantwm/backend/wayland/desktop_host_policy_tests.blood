@@ -1,0 +1,1412 @@
+namespace instantwm
+
+// Verification models and direct/native tests for
+// backend/wayland/desktop_host_policy.blood and the remaining transient-seat
+// capability policy in backend/wayland/transient_seat.blood.
+//
+// Model bounds:
+// - LayerHostModel: one layer surface's size/anchor/keyboard/configure/ack
+//   state (three size patterns, two anchor and keyboard patterns), fixed
+//   320x240 output; wl_resources, lists, buffers and wire sends stay in C.
+// - LockSurfaceModel: one lock surface serial (7/8) and configured bit; live
+//   lock resources and protocol errors stay in C (ownership/focus covered by
+//   LockPolicyModel).
+// - IdleHostModel: two inhibitor resources with live/unbound surfaces, host
+//   inhibition mirror and timer-delay decisions; timers and wire sends stay C.
+// - ScreencopyHostModel: one frame request kind (full/region/v2) and used bit;
+//   shm reads, GL capture, pixels and wire timestamps stay in C.
+// - ForeignHostModel: ext/wlr manager handles for one mapped toplevel surface,
+//   announce/update/unmap/manager-gone policy; wl_resources and wl_lists stay C.
+// - TransientSeatHostModel: one manager, up to two transient resources/globals,
+//   publish cookies bounded at 2, seat version 1/2 binding and inert requests;
+//   wl_global/wl_resource creation and removal stay host calls.
+
+// ---------------------------------------------------------------------------
+// Layer host model
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct LayerHostModelState {
+    pub sw: i32,
+    pub sh: i32,
+    pub configure_w: i32,
+    pub configure_h: i32,
+    pub anchor: u32,
+    pub kb: u32,
+    pub configured: bool,
+    pub sent: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum LayerHostModelAction {
+    SetSize(u32),
+    SetAnchor(u32),
+    SetKeyboard(u32),
+    Ack,
+    ConfigureSent,
+    Arrange,
+}
+
+@derive(std.Copy)
+pub struct LayerHostModel {}
+
+fn layer_model_size(mode: u32) -> (u32, u32) {
+    if mode == 1u32 { (0xFFFFFFFFu32, 16u32) }
+    else if mode == 2u32 { (0u32, 0u32) }
+    else { (64u32, 32u32) }
+}
+
+fn host_layer_model_prod(state: LayerHostModelState) -> LayerHostState {
+    let prod = LayerHostState.empty()
+    prod.sw = state.sw
+    prod.sh = state.sh
+    prod.configure_w = state.configure_w
+    prod.configure_h = state.configure_h
+    prod.anchor = state.anchor
+    prod.kb_interactivity = state.kb
+    prod.layer = 2u32
+    prod.layer_configured = if state.sent { 1u32 } else { 0u32 }
+    prod.configured = if state.configured { 1u32 } else { 0u32 }
+    prod
+}
+
+impl verify.Model<LayerHostModelState, LayerHostModelAction> for LayerHostModel {
+    fn init(_model: Self, mut out: Vec<LayerHostModelState>) {
+        out.push(LayerHostModelState {
+            sw: 0i32, sh: 0i32, configure_w: 0i32, configure_h: 0i32,
+            anchor: 0u32, kb: 0u32, configured: false, sent: false,
+            invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, state: LayerHostModelState,
+        mut out: Vec<LayerHostModelAction>,
+    ) {
+        for mode in 0u32..3u32 {
+            out.push(LayerHostModelAction.SetSize(mode))
+        }
+        out.push(LayerHostModelAction.SetAnchor(0u32))
+        out.push(LayerHostModelAction.SetAnchor(1u32))
+        out.push(LayerHostModelAction.SetKeyboard(0u32))
+        out.push(LayerHostModelAction.SetKeyboard(1u32))
+        if !state.configured { out.push(LayerHostModelAction.Ack) }
+        out.push(LayerHostModelAction.ConfigureSent)
+        out.push(LayerHostModelAction.Arrange)
+    }
+
+    fn step(
+        _model: Self, state: LayerHostModelState,
+        action: LayerHostModelAction,
+    ) -> Option<LayerHostModelState> {
+        let expected = state
+        let prod = host_layer_model_prod(state)
+        let mismatch = false
+        let actual_action: u32 = LAYER_HOST_ACT_NONE
+        match action {
+            .SetSize(mode) => {
+                let (w, h) = layer_model_size(mode)
+                let want_w = if w > 2147483647u32 { 2147483647i32 } else { w.to_i32() }
+                let want_h = if h > 2147483647u32 { 2147483647i32 } else { h.to_i32() }
+                expected.sw = want_w
+                expected.sh = want_h
+                let next = layer_host_set_size(prod, w, h)
+                if next.sw != want_w || next.sh != want_h { mismatch = true }
+            },
+            .SetAnchor(mode) => {
+                let anchor = if mode == 1u32 { 16u32 } else { 5u32 }
+                let want_error = if mode == 1u32 {
+                    LAYER_HOST_ERR_INVALID_ANCHOR
+                } else {
+                    LAYER_HOST_ERR_NONE
+                }
+                if mode != 1u32 { expected.anchor = anchor }
+                let (next, error) = layer_host_set_anchor(prod, anchor)
+                if error != want_error || next.anchor != expected.anchor {
+                    mismatch = true
+                }
+            },
+            .SetKeyboard(mode) => {
+                let ki = if mode == 1u32 { 3u32 } else { 2u32 }
+                let want_error = if mode == 1u32 {
+                    LAYER_HOST_ERR_INVALID_KEYBOARD
+                } else {
+                    LAYER_HOST_ERR_NONE
+                }
+                if mode != 1u32 { expected.kb = ki }
+                let (next, error) = layer_host_set_keyboard(prod, ki)
+                if error != want_error || next.kb_interactivity != expected.kb {
+                    mismatch = true
+                }
+            },
+            .Ack => {
+                expected.configured = true
+                let next = layer_host_ack(prod)
+                if next.configured != 1u32 { mismatch = true }
+            },
+            .ConfigureSent => {
+                expected.configure_w = state.sw
+                expected.configure_h = state.sh
+                expected.sent = true
+                let next = layer_host_configure_sent(prod)
+                if next.configure_w != state.sw || next.configure_h != state.sh ||
+                    next.layer_configured != 1u32 { mismatch = true }
+            },
+            .Arrange => {
+                let want_action: u32 = LAYER_HOST_ACT_NONE
+                let next_expected = expected
+                if state.sent &&
+                    (state.sw != state.configure_w || state.sh != state.configure_h) {
+                    let w = if state.sw <= 0i32 { 320i32 } else { state.sw }
+                    let h = if state.sh <= 0i32 { 240i32 } else { state.sh }
+                    let resolved_w = if w < 1i32 { 1i32 } else { w }
+                    let resolved_h = if h < 1i32 { 1i32 } else { h }
+                    next_expected.sw = resolved_w
+                    next_expected.sh = resolved_h
+                    if resolved_w != state.configure_w ||
+                        resolved_h != state.configure_h {
+                        next_expected.configure_w = resolved_w
+                        next_expected.configure_h = resolved_h
+                        // production arrange returns CONFIGURE, then the C
+                        // caller runs layer_surface_configure_send.
+                        want_action = LAYER_HOST_ACT_CONFIGURE
+                    }
+                }
+                expected.sw = next_expected.sw
+                expected.sh = next_expected.sh
+                expected.configure_w = next_expected.configure_w
+                expected.configure_h = next_expected.configure_h
+                let (next, actions) = layer_host_arrange(prod, 320i32, 240i32)
+                actual_action = actions
+                let stored = if (actions & LAYER_HOST_ACT_CONFIGURE) != 0u32 {
+                    layer_host_configure_sent(next)
+                } else {
+                    next
+                }
+                if actual_action != want_action ||
+                    stored.sw != expected.sw || stored.sh != expected.sh ||
+                    stored.configure_w != expected.configure_w ||
+                    stored.configure_h != expected.configure_h {
+                    mismatch = true
+                }
+            },
+        }
+        .Some(LayerHostModelState {
+            sw: expected.sw,
+            sh: expected.sh,
+            configure_w: expected.configure_w,
+            configure_h: expected.configure_h,
+            anchor: expected.anchor,
+            kb: expected.kb,
+            configured: expected.configured,
+            sent: expected.sent,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: LayerHostModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.sw < 0i32 || state.sh < 0i32 ||
+            state.anchor > 15u32 || state.kb > 2u32 {
+            broken.push(verify.FailureId.invariant(
+                "layer_host", verify.FailureKind.Custom("layer-config-policy"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lock surface model
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct LockSurfaceModelState {
+    pub serial: u32,
+    pub configured: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum LockSurfaceModelAction {
+    Configure(u32),
+    Ack(u32),
+}
+
+@derive(std.Copy)
+pub struct LockSurfaceModel {}
+
+impl verify.Model<LockSurfaceModelState, LockSurfaceModelAction> for LockSurfaceModel {
+    fn init(_model: Self, mut out: Vec<LockSurfaceModelState>) {
+        out.push(LockSurfaceModelState {
+            serial: 0u32, configured: false, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, _state: LockSurfaceModelState,
+        mut out: Vec<LockSurfaceModelAction>,
+    ) {
+        for serial in [0u32, 7u32, 8u32] {
+            out.push(LockSurfaceModelAction.Configure(serial))
+            out.push(LockSurfaceModelAction.Ack(serial))
+        }
+    }
+
+    fn step(
+        _model: Self, state: LockSurfaceModelState,
+        action: LockSurfaceModelAction,
+    ) -> Option<LockSurfaceModelState> {
+        let expected = state
+        let prod = LockSurfaceState.empty()
+        prod.serial = state.serial
+        prod.configured = if state.configured { 1u32 } else { 0u32 }
+        let mismatch = false
+        match action {
+            .Configure(serial) => {
+                expected.serial = serial
+                expected.configured = false
+                let next = lock_surface_configure(prod, serial)
+                if next.serial != serial || next.configured != 0u32 {
+                    mismatch = true
+                }
+            },
+            .Ack(serial) => {
+                let want_action = if serial == state.serial {
+                    expected.configured = true
+                    LOCK_SURFACE_ACT_CONFIGURED
+                } else {
+                    LOCK_SURFACE_ACT_ERR_INVALID_SERIAL
+                }
+                let (next, actual) = lock_surface_ack(prod, serial)
+                if actual != want_action ||
+                    (next.configured != 0u32) != expected.configured ||
+                    next.serial != state.serial {
+                    mismatch = true
+                }
+            },
+        }
+        .Some(LockSurfaceModelState {
+            serial: expected.serial,
+            configured: expected.configured,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: LockSurfaceModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.serial > 8u32 {
+            broken.push(verify.FailureId.invariant(
+                "lock_surface", verify.FailureKind.Custom("lock-surface-ack"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Idle host model
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct IdleHostModelState {
+    pub present: u32,
+    pub live: u32,
+    pub inhibited: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum IdleHostModelAction {
+    AddLive,
+    AddOrphan,
+    SurfaceGone,
+    DestroyInhibitor,
+    ProbeArmZero,
+    ProbeArmHundred,
+    ProbeDisarm,
+    ProbeNoHook,
+    ProbeTimeoutAllowed,
+}
+
+@derive(std.Copy)
+pub struct IdleHostModel {}
+
+impl verify.Model<IdleHostModelState, IdleHostModelAction> for IdleHostModel {
+    fn init(_model: Self, mut out: Vec<IdleHostModelState>) {
+        out.push(IdleHostModelState {
+            present: 0u32, live: 0u32, inhibited: false, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, state: IdleHostModelState,
+        mut out: Vec<IdleHostModelAction>,
+    ) {
+        if state.present < 2u32 {
+            out.push(IdleHostModelAction.AddLive)
+            out.push(IdleHostModelAction.AddOrphan)
+        }
+        if state.live > 0u32 { out.push(IdleHostModelAction.SurfaceGone) }
+        if state.present > 0u32 { out.push(IdleHostModelAction.DestroyInhibitor) }
+        out.push(IdleHostModelAction.ProbeArmZero)
+        out.push(IdleHostModelAction.ProbeArmHundred)
+        out.push(IdleHostModelAction.ProbeDisarm)
+        out.push(IdleHostModelAction.ProbeNoHook)
+        out.push(IdleHostModelAction.ProbeTimeoutAllowed)
+    }
+
+    fn step(
+        _model: Self, state: IdleHostModelState,
+        action: IdleHostModelAction,
+    ) -> Option<IdleHostModelState> {
+        let expected = state
+        let mismatch = false
+        match action {
+            .AddLive => {
+                expected.present = state.present + 1u32
+                expected.live = state.live + 1u32
+                let active = idle_inhibitor_active(true)
+                if !active { mismatch = true }
+            },
+            .AddOrphan => {
+                expected.present = state.present + 1u32
+                let active = idle_inhibitor_active(false)
+                if active { mismatch = true }
+            },
+            .SurfaceGone => {
+                if state.live > 0u32 { expected.live = state.live - 1u32 }
+            },
+            .DestroyInhibitor => {
+                if state.present > 0u32 {
+                    expected.present = state.present - 1u32
+                    if state.live > 0u32 {
+                        expected.live = state.live - 1u32
+                    }
+                }
+            },
+            .ProbeArmZero => {
+                let delay = idle_timer_update(
+                    IDLE_ACT_ARM_TIMER, state.inhibited, true, 0u64,
+                )
+                let want = if state.inhibited { IDLE_TIMER_NO_UPDATE } else { 1i32 }
+                if delay != want { mismatch = true }
+            },
+            .ProbeArmHundred => {
+                let delay = idle_timer_update(
+                    IDLE_ACT_ARM_TIMER, state.inhibited, true, 100u64,
+                )
+                let want = if state.inhibited { IDLE_TIMER_NO_UPDATE } else { 100i32 }
+                if delay != want { mismatch = true }
+            },
+            .ProbeDisarm => {
+                let delay = idle_timer_update(
+                    IDLE_ACT_DISARM_TIMER, state.inhibited, true, 100u64,
+                )
+                if delay != 0i32 { mismatch = true }
+            },
+            .ProbeNoHook => {
+                let delay = idle_timer_update(
+                    IDLE_ACT_ARM_TIMER, false, false, 100u64,
+                )
+                if delay != IDLE_TIMER_NO_UPDATE { mismatch = true }
+            },
+            .ProbeTimeoutAllowed => {
+                let allowed = idle_timeout_allowed(true, state.inhibited, true)
+                if allowed == state.inhibited { mismatch = true }
+            },
+        }
+        let (now_inhibited, _changed) = idle_inhibit_transition(
+            expected.live, state.inhibited,
+        )
+        let want_inhibited = expected.live > 0u32
+        if now_inhibited != want_inhibited { mismatch = true }
+        let next = expected
+        next.inhibited = want_inhibited
+        .Some(IdleHostModelState {
+            present: next.present,
+            live: next.live,
+            inhibited: next.inhibited,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: IdleHostModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.present > 2u32 || state.live > state.present ||
+            state.inhibited != (state.live > 0u32) {
+            broken.push(verify.FailureId.invariant(
+                "idle_host", verify.FailureKind.Custom("inhibitor-mirror"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Screencopy host model
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ScreencopyHostModelState {
+    pub frame: u32, // 0 none, 1 full output, 2 region
+    pub used: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ScreencopyHostModelAction {
+    RequestFull,
+    RequestRegion,
+    RequestRegionV2,
+    RequestEmpty,
+    CopyValid,
+    CopyBadSize,
+    CopyBadStride,
+    CopyNoBuffer,
+    CopyNoPool,
+    DestroyFrame,
+}
+
+@derive(std.Copy)
+pub struct ScreencopyHostModel {}
+
+impl verify.Model<ScreencopyHostModelState, ScreencopyHostModelAction> for ScreencopyHostModel {
+    fn init(_model: Self, mut out: Vec<ScreencopyHostModelState>) {
+        out.push(ScreencopyHostModelState {
+            frame: 0u32, used: false, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, state: ScreencopyHostModelState,
+        mut out: Vec<ScreencopyHostModelAction>,
+    ) {
+        if state.frame == 0u32 {
+            out.push(ScreencopyHostModelAction.RequestFull)
+            out.push(ScreencopyHostModelAction.RequestRegion)
+            out.push(ScreencopyHostModelAction.RequestRegionV2)
+            out.push(ScreencopyHostModelAction.RequestEmpty)
+        } else {
+            out.push(ScreencopyHostModelAction.CopyValid)
+            out.push(ScreencopyHostModelAction.CopyBadSize)
+            out.push(ScreencopyHostModelAction.CopyBadStride)
+            out.push(ScreencopyHostModelAction.CopyNoBuffer)
+            out.push(ScreencopyHostModelAction.CopyNoPool)
+            out.push(ScreencopyHostModelAction.DestroyFrame)
+        }
+    }
+
+    fn step(
+        _model: Self, state: ScreencopyHostModelState,
+        action: ScreencopyHostModelAction,
+    ) -> Option<ScreencopyHostModelState> {
+        let expected = state
+        let mismatch = false
+        match action {
+            .RequestFull => {
+                match screencopy_request_plan(
+                    320i32, 240i32, 1.0f64, false, 0i32, 0i32, 320i32, 240i32,
+                    3u32, true,
+                ) {
+                    .Some(plan) => {
+                        if plan.x != 0i32 || plan.y != 0i32 ||
+                            plan.w != 320i32 || plan.h != 240i32 ||
+                            plan.stride != 1280u32 || plan.format != 0u32 ||
+                            plan.flags != 0u32 || plan.overlay_cursor != 1u32 ||
+                            plan.buffer_done != 1u32 { mismatch = true }
+                    },
+                    .None => mismatch = true,
+                }
+                expected.frame = 1u32
+                expected.used = false
+            },
+            .RequestRegion => {
+                match screencopy_request_plan(
+                    320i32, 240i32, 1.0f64, true, 10i32, 20i32, 100i32, 50i32,
+                    3u32, false,
+                ) {
+                    .Some(plan) => {
+                        if plan.x != 10i32 || plan.y != 20i32 ||
+                            plan.w != 100i32 || plan.h != 50i32 ||
+                            plan.stride != 400u32 || plan.overlay_cursor != 0u32 ||
+                            plan.buffer_done != 1u32 { mismatch = true }
+                    },
+                    .None => mismatch = true,
+                }
+                expected.frame = 2u32
+                expected.used = false
+            },
+            .RequestRegionV2 => {
+                match screencopy_request_plan(
+                    320i32, 240i32, 1.0f64, true, 10i32, 20i32, 100i32, 50i32,
+                    2u32, true,
+                ) {
+                    .Some(plan) => {
+                        if plan.w != 100i32 || plan.h != 50i32 ||
+                            plan.buffer_done != 0u32 || plan.overlay_cursor != 1u32 {
+                            mismatch = true
+                        }
+                    },
+                    .None => mismatch = true,
+                }
+                expected.frame = 2u32
+                expected.used = false
+            },
+            .RequestEmpty => {
+                match screencopy_request_plan(
+                    320i32, 240i32, 1.0f64, true, 400i32, 0i32, 10i32, 10i32,
+                    3u32, false,
+                ) {
+                    .Some(_) => mismatch = true,
+                    .None => {},
+                }
+            },
+            .DestroyFrame => {
+                expected.frame = 0u32
+                expected.used = false
+            },
+            .CopyValid => {
+                let frame_w = if state.frame == 1u32 { 320i32 } else { 100i32 }
+                let frame_h = if state.frame == 1u32 { 240i32 } else { 50i32 }
+                let prod = ScreencopyFrameState.empty()
+                prod.used = if state.used { 1u32 } else { 0u32 }
+                let (next, actual) = screencopy_copy_request(
+                    prod, true, true, true, frame_w, frame_h, frame_w, frame_h,
+                    frame_w * 4i32, 0u32, 0i32,
+                    (frame_w * frame_h * 4i32).to_i64(),
+                )
+                let want = if state.used {
+                    SCREENCOPY_ACT_ALREADY_USED
+                } else {
+                    SCREENCOPY_ACT_COPY
+                }
+                if actual != want || next.used != 1u32 { mismatch = true }
+                expected.used = true
+            },
+            .CopyBadSize => {
+                let prod = ScreencopyFrameState.empty()
+                prod.used = if state.used { 1u32 } else { 0u32 }
+                let (next, actual) = screencopy_copy_request(
+                    prod, true, true, true, 100i32, 50i32, 16i32, 16i32,
+                    64i32, 0u32, 0i32, 1024i32.to_i64(),
+                )
+                let want = if state.used {
+                    SCREENCOPY_ACT_ALREADY_USED
+                } else {
+                    SCREENCOPY_ACT_FAILED
+                }
+                if actual != want || next.used != 1u32 { mismatch = true }
+                expected.used = true
+            },
+            .CopyBadStride => {
+                let prod = ScreencopyFrameState.empty()
+                prod.used = if state.used { 1u32 } else { 0u32 }
+                let (next, actual) = screencopy_copy_request(
+                    prod, true, true, true, 100i32, 50i32, 100i32, 50i32,
+                    404i32, 0u32, 0i32, 20200i32.to_i64(),
+                )
+                let want = if state.used {
+                    SCREENCOPY_ACT_ALREADY_USED
+                } else {
+                    SCREENCOPY_ACT_FAILED
+                }
+                if actual != want || next.used != 1u32 { mismatch = true }
+                expected.used = true
+            },
+            .CopyNoBuffer => {
+                let prod = ScreencopyFrameState.empty()
+                prod.used = if state.used { 1u32 } else { 0u32 }
+                let (next, actual) = screencopy_copy_request(
+                    prod, false, false, false, 100i32, 50i32, 0i32, 0i32,
+                    0i32, 0u32, 0i32, 0i64,
+                )
+                let want = if state.used {
+                    SCREENCOPY_ACT_ALREADY_USED
+                } else {
+                    SCREENCOPY_ACT_FAILED
+                }
+                if actual != want || next.used != 1u32 { mismatch = true }
+                expected.used = true
+            },
+            .CopyNoPool => {
+                let prod = ScreencopyFrameState.empty()
+                prod.used = if state.used { 1u32 } else { 0u32 }
+                let (next, actual) = screencopy_copy_request(
+                    prod, true, false, false, 100i32, 50i32, 100i32, 50i32,
+                    400i32, 0u32, 0i32, 20000i32.to_i64(),
+                )
+                let want = if state.used {
+                    SCREENCOPY_ACT_ALREADY_USED
+                } else {
+                    SCREENCOPY_ACT_FAILED
+                }
+                if actual != want || next.used != 1u32 { mismatch = true }
+                expected.used = true
+            },
+        }
+        .Some(ScreencopyHostModelState {
+            frame: expected.frame,
+            used: expected.used,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: ScreencopyHostModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.frame > 2u32 {
+            broken.push(verify.FailureId.invariant(
+                "screencopy_host", verify.FailureKind.Custom("frame-copy-policy"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Foreign-toplevel host model
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ForeignHostModelState {
+    pub ext_bound: bool,
+    pub wlr_bound: bool,
+    pub ext_phase: u32,
+    pub wlr_phase: u32,
+    pub mapped: bool,
+    pub minimized: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ForeignHostModelAction {
+    BindExt,
+    BindWlr,
+    Map,
+    Minimize,
+    Props,
+    State,
+    Unmap,
+    ManagerGoneExt,
+    ManagerGoneWlr,
+    DuplicateAnnounce,
+}
+
+@derive(std.Copy)
+pub struct ForeignHostModel {}
+
+fn foreign_model_handle_plan(wlr: bool, initial: bool) -> u32 {
+    let base = FOREIGN_PLAN_ACT_TITLE | FOREIGN_PLAN_ACT_APP_ID |
+        FOREIGN_PLAN_ACT_DONE
+    if wlr {
+        base | FOREIGN_PLAN_ACT_STATE
+    } else if initial {
+        base | FOREIGN_PLAN_ACT_IDENTIFIER
+    } else {
+        base
+    }
+}
+
+impl verify.Model<ForeignHostModelState, ForeignHostModelAction> for ForeignHostModel {
+    fn init(_model: Self, mut out: Vec<ForeignHostModelState>) {
+        out.push(ForeignHostModelState {
+            ext_bound: false, wlr_bound: false,
+            ext_phase: FOREIGN_PHASE_ABSENT, wlr_phase: FOREIGN_PHASE_ABSENT,
+            mapped: false, minimized: false, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, state: ForeignHostModelState,
+        mut out: Vec<ForeignHostModelAction>,
+    ) {
+        if !state.ext_bound { out.push(ForeignHostModelAction.BindExt) }
+        if !state.wlr_bound { out.push(ForeignHostModelAction.BindWlr) }
+        if !state.mapped { out.push(ForeignHostModelAction.Map) }
+        if state.mapped && !state.minimized { out.push(ForeignHostModelAction.Minimize) }
+        if state.mapped {
+            out.push(ForeignHostModelAction.Props)
+            out.push(ForeignHostModelAction.State)
+            out.push(ForeignHostModelAction.Unmap)
+            if state.ext_phase == FOREIGN_PHASE_LIVE ||
+                state.wlr_phase == FOREIGN_PHASE_LIVE {
+                out.push(ForeignHostModelAction.DuplicateAnnounce)
+            }
+        }
+        if state.ext_bound { out.push(ForeignHostModelAction.ManagerGoneExt) }
+        if state.wlr_bound { out.push(ForeignHostModelAction.ManagerGoneWlr) }
+    }
+
+    fn step(
+        _model: Self, state: ForeignHostModelState,
+        action: ForeignHostModelAction,
+    ) -> Option<ForeignHostModelState> {
+        let expected = state
+        let mismatch = false
+        let ext_props = foreign_props_plan(false, true)
+        let wlr_props = foreign_props_plan(true, true)
+        if ext_props != foreign_model_handle_plan(false, true) ||
+            wlr_props != foreign_model_handle_plan(true, true) ||
+            ext_props != (FOREIGN_PLAN_ACT_TITLE | FOREIGN_PLAN_ACT_APP_ID |
+                          FOREIGN_PLAN_ACT_IDENTIFIER | FOREIGN_PLAN_ACT_DONE) ||
+            wlr_props != (FOREIGN_PLAN_ACT_TITLE | FOREIGN_PLAN_ACT_APP_ID |
+                          FOREIGN_PLAN_ACT_STATE | FOREIGN_PLAN_ACT_DONE) ||
+            foreign_props_plan(false, false) != foreign_model_handle_plan(false, false) ||
+            foreign_props_plan(true, false) != foreign_model_handle_plan(true, false) {
+            mismatch = true
+        }
+        match action {
+            .BindExt => {
+                expected.ext_bound = true
+                let announce = foreign_bind_announces(
+                    false, state.minimized, WM_ROLE_TOPLEVEL,
+                )
+                if announce &&
+                    foreign_announce_allowed(expected.ext_phase != FOREIGN_PHASE_ABSENT) {
+                    let (next, actions) = foreign_handle_event(
+                        false, expected.ext_phase, FOREIGN_EV_ANNOUNCE,
+                    )
+                    if next != FOREIGN_PHASE_LIVE ||
+                        actions != (FOREIGN_ACT_CREATE | FOREIGN_ACT_PROPS |
+                                    FOREIGN_ACT_OUTPUT) ||
+                        foreign_announce_output(false, actions) ||
+                        !foreign_announce_output(true, actions) {
+                        mismatch = true
+                    }
+                    expected.ext_phase = next
+                }
+            },
+            .BindWlr => {
+                expected.wlr_bound = true
+                let announce = foreign_bind_announces(
+                    false, state.minimized, WM_ROLE_TOPLEVEL,
+                )
+                if announce &&
+                    foreign_announce_allowed(expected.wlr_phase != FOREIGN_PHASE_ABSENT) {
+                    let (next, actions) = foreign_handle_event(
+                        true, expected.wlr_phase, FOREIGN_EV_ANNOUNCE,
+                    )
+                    if next != FOREIGN_PHASE_LIVE ||
+                        actions != (FOREIGN_ACT_CREATE | FOREIGN_ACT_PROPS |
+                                    FOREIGN_ACT_OUTPUT) ||
+                        !foreign_announce_output(true, actions) {
+                        mismatch = true
+                    }
+                    expected.wlr_phase = next
+                }
+            },
+            .Map => {
+                expected.mapped = true
+                if !foreign_map_announces(WM_ROLE_TOPLEVEL) ||
+                    foreign_map_announces(WM_ROLE_LAYER) {
+                    mismatch = true
+                }
+                if expected.ext_bound &&
+                    foreign_announce_allowed(expected.ext_phase != FOREIGN_PHASE_ABSENT) {
+                    let (next, actions) = foreign_handle_event(
+                        false, expected.ext_phase, FOREIGN_EV_ANNOUNCE,
+                    )
+                    if next != FOREIGN_PHASE_LIVE ||
+                        actions != (FOREIGN_ACT_CREATE | FOREIGN_ACT_PROPS |
+                                    FOREIGN_ACT_OUTPUT) { mismatch = true }
+                    expected.ext_phase = next
+                }
+                if expected.wlr_bound &&
+                    foreign_announce_allowed(expected.wlr_phase != FOREIGN_PHASE_ABSENT) {
+                    let (next, actions) = foreign_handle_event(
+                        true, expected.wlr_phase, FOREIGN_EV_ANNOUNCE,
+                    )
+                    if next != FOREIGN_PHASE_LIVE ||
+                        actions != (FOREIGN_ACT_CREATE | FOREIGN_ACT_PROPS |
+                                    FOREIGN_ACT_OUTPUT) { mismatch = true }
+                    expected.wlr_phase = next
+                }
+            },
+            .Minimize => { expected.minimized = true },
+            .Props => {
+                if expected.ext_phase == FOREIGN_PHASE_LIVE {
+                    let (next, actions) = foreign_handle_event(
+                        false, expected.ext_phase, FOREIGN_EV_PROPS,
+                    )
+                    if next != FOREIGN_PHASE_LIVE ||
+                        actions != FOREIGN_ACT_PROPS { mismatch = true }
+                }
+                if expected.wlr_phase == FOREIGN_PHASE_LIVE {
+                    let (next, actions) = foreign_handle_event(
+                        true, expected.wlr_phase, FOREIGN_EV_PROPS,
+                    )
+                    if next != FOREIGN_PHASE_LIVE ||
+                        actions != FOREIGN_ACT_PROPS { mismatch = true }
+                }
+            },
+            .State => {
+                if expected.ext_phase == FOREIGN_PHASE_LIVE {
+                    let (next, actions) = foreign_handle_event(
+                        false, expected.ext_phase, FOREIGN_EV_STATE,
+                    )
+                    if next != expected.ext_phase || actions != FOREIGN_ACT_NONE {
+                        mismatch = true
+                    }
+                }
+                if expected.wlr_phase == FOREIGN_PHASE_LIVE {
+                    let (next, actions) = foreign_handle_event(
+                        true, expected.wlr_phase, FOREIGN_EV_STATE,
+                    )
+                    if next != FOREIGN_PHASE_LIVE ||
+                        actions != FOREIGN_ACT_STATE { mismatch = true }
+                }
+            },
+            .Unmap => {
+                expected.mapped = false
+                expected.minimized = false
+                if expected.ext_phase == FOREIGN_PHASE_LIVE {
+                    let (next, actions) = foreign_handle_event(
+                        false, expected.ext_phase, FOREIGN_EV_UNMAP,
+                    )
+                    if next != FOREIGN_PHASE_CLOSED ||
+                        actions != (FOREIGN_ACT_CLOSED | FOREIGN_ACT_DESTROY) {
+                        mismatch = true
+                    }
+                    let (gone, destroyed) = foreign_handle_event(
+                        false, FOREIGN_PHASE_CLOSED, FOREIGN_EV_DESTROYED,
+                    )
+                    if gone != FOREIGN_PHASE_ABSENT || destroyed != FOREIGN_ACT_NONE {
+                        mismatch = true
+                    }
+                    expected.ext_phase = FOREIGN_PHASE_ABSENT
+                }
+                if expected.wlr_phase == FOREIGN_PHASE_LIVE {
+                    let (next, actions) = foreign_handle_event(
+                        true, expected.wlr_phase, FOREIGN_EV_UNMAP,
+                    )
+                    if next != FOREIGN_PHASE_CLOSED ||
+                        actions != (FOREIGN_ACT_CLOSED | FOREIGN_ACT_DESTROY) {
+                        mismatch = true
+                    }
+                    let (gone, destroyed) = foreign_handle_event(
+                        true, FOREIGN_PHASE_CLOSED, FOREIGN_EV_DESTROYED,
+                    )
+                    if gone != FOREIGN_PHASE_ABSENT || destroyed != FOREIGN_ACT_NONE {
+                        mismatch = true
+                    }
+                    expected.wlr_phase = FOREIGN_PHASE_ABSENT
+                }
+            },
+            .ManagerGoneExt => {
+                expected.ext_bound = false
+                if expected.ext_phase == FOREIGN_PHASE_LIVE {
+                    let (next, actions) = foreign_handle_event(
+                        false, expected.ext_phase, FOREIGN_EV_MANAGER_GONE,
+                    )
+                    if next != FOREIGN_PHASE_CLOSED ||
+                        actions != FOREIGN_ACT_DESTROY { mismatch = true }
+                    let (gone, destroyed) = foreign_handle_event(
+                        false, FOREIGN_PHASE_CLOSED, FOREIGN_EV_DESTROYED,
+                    )
+                    if gone != FOREIGN_PHASE_ABSENT || destroyed != FOREIGN_ACT_NONE {
+                        mismatch = true
+                    }
+                    expected.ext_phase = FOREIGN_PHASE_ABSENT
+                }
+            },
+            .ManagerGoneWlr => {
+                expected.wlr_bound = false
+                if expected.wlr_phase == FOREIGN_PHASE_LIVE {
+                    let (next, actions) = foreign_handle_event(
+                        true, expected.wlr_phase, FOREIGN_EV_MANAGER_GONE,
+                    )
+                    if next != FOREIGN_PHASE_CLOSED ||
+                        actions != FOREIGN_ACT_DESTROY { mismatch = true }
+                    let (gone, destroyed) = foreign_handle_event(
+                        true, FOREIGN_PHASE_CLOSED, FOREIGN_EV_DESTROYED,
+                    )
+                    if gone != FOREIGN_PHASE_ABSENT || destroyed != FOREIGN_ACT_NONE {
+                        mismatch = true
+                    }
+                    expected.wlr_phase = FOREIGN_PHASE_ABSENT
+                }
+            },
+            .DuplicateAnnounce => {
+                if expected.ext_phase == FOREIGN_PHASE_LIVE {
+                    if foreign_announce_allowed(true) { mismatch = true }
+                    let (next, actions) = foreign_handle_event(
+                        false, expected.ext_phase, FOREIGN_EV_ANNOUNCE,
+                    )
+                    if next != expected.ext_phase || actions != FOREIGN_ACT_NONE {
+                        mismatch = true
+                    }
+                }
+                if expected.wlr_phase == FOREIGN_PHASE_LIVE {
+                    if foreign_announce_allowed(true) { mismatch = true }
+                    let (next, actions) = foreign_handle_event(
+                        true, expected.wlr_phase, FOREIGN_EV_ANNOUNCE,
+                    )
+                    if next != expected.wlr_phase || actions != FOREIGN_ACT_NONE {
+                        mismatch = true
+                    }
+                }
+            },
+        }
+        .Some(ForeignHostModelState {
+            ext_bound: expected.ext_bound,
+            wlr_bound: expected.wlr_bound,
+            ext_phase: expected.ext_phase,
+            wlr_phase: expected.wlr_phase,
+            mapped: expected.mapped,
+            minimized: expected.minimized,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: ForeignHostModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid ||
+            (state.ext_phase != FOREIGN_PHASE_ABSENT &&
+             state.ext_phase != FOREIGN_PHASE_LIVE) ||
+            (state.wlr_phase != FOREIGN_PHASE_ABSENT &&
+             state.wlr_phase != FOREIGN_PHASE_LIVE) ||
+            (!state.mapped && state.minimized) {
+            broken.push(verify.FailureId.invariant(
+                "foreign_host", verify.FailureKind.Custom("foreign-announce-state"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transient-seat host model
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct TransientSeatModelState {
+    pub manager: bool,
+    pub resources: u32,
+    pub globals: u32,
+    pub counter: u32,
+    pub bound: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum TransientSeatModelAction {
+    BindManager,
+    DestroyManager,
+    CreateAllowed,
+    CreateDenied,
+    DestroyGlobal,
+    DestroyDenied,
+    BindSeatV1,
+    BindSeatV2,
+    ReleaseSeat,
+    InertRequest(u32),
+}
+
+@derive(std.Copy)
+pub struct TransientSeatModel {}
+
+impl verify.Model<TransientSeatModelState, TransientSeatModelAction> for TransientSeatModel {
+    fn init(_model: Self, mut out: Vec<TransientSeatModelState>) {
+        out.push(TransientSeatModelState {
+            manager: false, resources: 0u32, globals: 0u32, counter: 0u32,
+            bound: false, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, state: TransientSeatModelState,
+        mut out: Vec<TransientSeatModelAction>,
+    ) {
+        if !state.manager { out.push(TransientSeatModelAction.BindManager) }
+        else { out.push(TransientSeatModelAction.DestroyManager) }
+        if state.manager && state.resources < 2u32 && state.counter < 2u32 {
+            out.push(TransientSeatModelAction.CreateAllowed)
+            out.push(TransientSeatModelAction.CreateDenied)
+        }
+        if state.globals > 0u32 { out.push(TransientSeatModelAction.DestroyGlobal) }
+        if state.resources > state.globals {
+            out.push(TransientSeatModelAction.DestroyDenied)
+        }
+        if !state.bound && state.globals > 0u32 {
+            out.push(TransientSeatModelAction.BindSeatV1)
+            out.push(TransientSeatModelAction.BindSeatV2)
+        }
+        if state.bound { out.push(TransientSeatModelAction.ReleaseSeat) }
+        for request in 1u32..5u32 {
+            out.push(TransientSeatModelAction.InertRequest(request))
+        }
+    }
+
+    fn step(
+        _model: Self, state: TransientSeatModelState,
+        action: TransientSeatModelAction,
+    ) -> Option<TransientSeatModelState> {
+        let expected = state
+        let mismatch = false
+        let create_cookie = transient_seat_publish_cookie(state.counter)
+        let want_cookie = if state.counter == 0xFFFFFFFFu32 { 0u32 } else { state.counter + 1u32 }
+        if create_cookie != want_cookie { mismatch = true }
+        match action {
+            .BindManager => { expected.manager = true },
+            .DestroyManager => { expected.manager = false },
+            .CreateAllowed => {
+                if expected.resources < 2u32 && expected.counter < 2u32 {
+                    expected.resources = expected.resources + 1u32
+                    expected.globals = expected.globals + 1u32
+                    expected.counter = create_cookie
+                }
+            },
+            .CreateDenied => {
+                if expected.resources < 2u32 && expected.counter < 2u32 {
+                    expected.resources = expected.resources + 1u32
+                    expected.counter = create_cookie
+                }
+            },
+            .DestroyGlobal => {
+                if expected.globals > 0u32 {
+                    expected.globals = expected.globals - 1u32
+                    expected.resources = expected.resources - 1u32
+                }
+            },
+            .DestroyDenied => {
+                if expected.resources > expected.globals {
+                    expected.resources = expected.resources - 1u32
+                }
+            },
+            .BindSeatV1 => {
+                let (caps, send_name) = transient_seat_bind_plan(1u32)
+                if caps != 0u32 || send_name { mismatch = true }
+                expected.bound = true
+            },
+            .BindSeatV2 => {
+                let (caps, send_name) = transient_seat_bind_plan(2u32)
+                if caps != 0u32 || !send_name { mismatch = true }
+                expected.bound = true
+            },
+            .ReleaseSeat => { expected.bound = false },
+            .InertRequest(request) => {
+                let step = transient_seat_inert_step(request)
+                let want = if request == TRANSIENT_SEAT_REQUEST_RELEASE {
+                    TRANSIENT_SEAT_INERT_ACT_OK_RELEASE
+                } else if request >= TRANSIENT_SEAT_REQUEST_POINTER &&
+                    request <= TRANSIENT_SEAT_REQUEST_TOUCH {
+                    TRANSIENT_SEAT_INERT_ACT_MISSING_CAPABILITY
+                } else {
+                    TRANSIENT_SEAT_INERT_ACT_NONE
+                }
+                if step != want { mismatch = true }
+            },
+        }
+        .Some(TransientSeatModelState {
+            manager: expected.manager,
+            resources: expected.resources,
+            globals: expected.globals,
+            counter: expected.counter,
+            bound: expected.bound,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: TransientSeatModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.resources > 2u32 || state.globals > state.resources ||
+            state.counter > 2u32 {
+            broken.push(verify.FailureId.invariant(
+                "transient_seat", verify.FailureKind.Custom("seat-global-ownership"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exploration tests
+
+test "desktop host layer configure ack request model matches transitions" {
+    let spec = verify.spec<LayerHostModel, LayerHostModelState, LayerHostModelAction>(
+        LayerHostModel {},
+    )
+    let space = spec.explore(.{ name: "desktop_host_layer" })
+    assert space.is_exhausted() && space.states_len() > 0u64
+
+    let s0 = LayerHostState.empty()
+    let s1 = layer_host_set_size(s0, 0xFFFFFFFFu32, 64u32)
+    assert s1.sw == 2147483647i32 && s1.sh == 64i32
+    let (s2, e2) = layer_host_set_anchor(s1, 16u32)
+    assert e2 == LAYER_HOST_ERR_INVALID_ANCHOR && s2 == s1
+    let (s3, e3) = layer_host_set_anchor(s1, 5u32)
+    assert e3 == LAYER_HOST_ERR_NONE && s3.anchor == 5u32
+    let (s4, e4) = layer_host_set_keyboard(s3, 3u32)
+    assert e4 == LAYER_HOST_ERR_INVALID_KEYBOARD && s4 == s3
+    let (s5, e5) = layer_host_set_keyboard(s3, 2u32)
+    assert e5 == LAYER_HOST_ERR_NONE && s5.kb_interactivity == 2u32
+    let s6 = layer_host_set_margin(s5, 12i32, 0i32, 0i32, 3i32)
+    assert s6.margin_top == 12i32 && s6.margin_left == 3i32
+    let s7 = layer_host_set_exclusive(s6, 20i32)
+    assert s7.exclusive == 20i32
+    let s8 = layer_host_ack(s7)
+    assert s8.configured == 1u32
+    let s9 = layer_host_configure_sent(s8)
+    assert s9.configure_w == 2147483647i32 && s9.configure_h == 64i32
+    assert s9.layer_configured == 1u32
+    assert layer_configure_needed(0u32, 1i32, 2i32, 3i32, 4i32) == false
+    assert layer_configure_needed(1u32, 1i32, 2i32, 3i32, 4i32) == true
+    assert layer_configure_needed(1u32, 3i32, 4i32, 3i32, 4i32) == false
+    assert layer_popup_attach_role_ok(WM_ROLE_POPUP)
+    assert !layer_popup_attach_role_ok(WM_ROLE_TOPLEVEL)
+}
+
+test "desktop host layer placement avoids top bar and clamps coordinates" {
+    let base = LayerHostState.empty()
+    let s0 = layer_host_set_size(base, 64u32, 32u32)
+    let s1 = layer_host_set_anchor(s0, 1u32 | 4u32).0
+    let s2 = layer_host_set_layer(s1, 3u32)
+    let placed = layer_host_place(s2, 320i32, 240i32, 10i32)
+    assert placed.sx == 0i32 && placed.sy == 10i32
+    // Lower layers are not moved below the bar.
+    let lower = layer_host_set_layer(s2, 1u32)
+    let placed_lower = layer_host_place(lower, 320i32, 240i32, 10i32)
+    assert placed_lower.sy == 0i32
+    // Full-height surfaces anchored top+bottom are not moved either.
+    let full = layer_host_set_anchor(s2, 1u32 | 2u32 | 4u32).0
+    let placed_full = layer_host_place(full, 320i32, 240i32, 10i32)
+    assert placed_full.sy == 0i32
+    // Margins win when they already push the surface below the bar.
+    let margined = layer_host_set_margin(s2, 20i32, 0i32, 0i32, 5i32)
+    let placed_margined = layer_host_place(margined, 320i32, 240i32, 10i32)
+    assert placed_margined.sx == 5i32 && placed_margined.sy == 20i32
+    // One bar candidate only counts positive top-edge bars.
+    assert layer_bar_bottom_candidate(320i32, 10i32, 0i32, 0i32) == 10i32
+    assert layer_bar_bottom_candidate(320i32, 10i32, 5i32, 0i32) == 0i32
+    assert layer_bar_bottom_candidate(0i32, 10i32, 0i32, 4i32) == 4i32
+    assert layer_bar_bottom_candidate(320i32, 0i32, 0i32, 4i32) == 4i32
+    // Arrange resolves zero sizes and reports a configure when it changes.
+    let zero = LayerHostState.empty()
+    zero.layer_configured = 1u32
+    zero.configure_w = 64i32
+    zero.configure_h = 32i32
+    let zero_res = layer_host_set_anchor(zero, 1u32 | 4u32).0
+    let (arranged, actions) = layer_host_arrange(zero_res, 320i32, 240i32)
+    assert arranged.sw == 320i32 && arranged.sh == 240i32
+    assert actions == LAYER_HOST_ACT_CONFIGURE
+    let sent = layer_host_configure_sent(arranged)
+    let (_, repeat) = layer_host_arrange(sent, 320i32, 240i32)
+    assert repeat == LAYER_HOST_ACT_NONE
+}
+
+test "desktop host lock surface configure serial and ack model" {
+    let spec = verify.spec<LockSurfaceModel, LockSurfaceModelState, LockSurfaceModelAction>(
+        LockSurfaceModel {},
+    )
+    let space = spec.explore(.{ name: "desktop_host_lock_surface" })
+    assert space.is_exhausted() && space.states_len() > 0u64
+
+    let l0 = LockSurfaceState.empty()
+    let l1 = lock_surface_configure(l0, 7u32)
+    assert l1.serial == 7u32 && l1.configured == 0u32
+    let (l2, a2) = lock_surface_ack(l1, 8u32)
+    assert a2 == LOCK_SURFACE_ACT_ERR_INVALID_SERIAL && l2 == l1
+    let (l3, a3) = lock_surface_ack(l1, 7u32)
+    assert a3 == LOCK_SURFACE_ACT_CONFIGURED && l3.configured == 1u32
+    let (l4, a4) = lock_surface_ack(l3, 7u32)
+    assert a4 == LOCK_SURFACE_ACT_CONFIGURED && l4 == l3
+    assert lock_surface_usable(true, true)
+    assert !lock_surface_usable(true, false)
+    assert !lock_surface_usable(false, true)
+}
+
+test "desktop host idle inhibitor surface and timer model" {
+    let spec = verify.spec<IdleHostModel, IdleHostModelState, IdleHostModelAction>(
+        IdleHostModel {},
+    )
+    let space = spec.explore(.{ name: "desktop_host_idle" })
+    assert space.is_exhausted() && space.states_len() > 0u64
+
+    assert idle_inhibitor_active(true)
+    assert !idle_inhibitor_active(false)
+    assert idle_timer_update(IDLE_ACT_ARM_TIMER, false, true, 0u64) == 1i32
+    assert idle_timer_update(IDLE_ACT_ARM_TIMER, false, true, 100u64) == 100i32
+    assert idle_timer_update(IDLE_ACT_ARM_TIMER, false, true, 0xFFFFFFFFFFFFFFFFu64) ==
+        2147483647i32
+    assert idle_timer_update(IDLE_ACT_ARM_TIMER, true, true, 100u64) ==
+        IDLE_TIMER_NO_UPDATE
+    assert idle_timer_update(IDLE_ACT_ARM_TIMER, false, false, 100u64) ==
+        IDLE_TIMER_NO_UPDATE
+    assert idle_timer_update(IDLE_ACT_DISARM_TIMER, true, false, 100u64) == 0i32
+    assert idle_timer_update(IDLE_ACT_NONE, false, true, 100u64) ==
+        IDLE_TIMER_NO_UPDATE
+    assert idle_timeout_allowed(true, false, true)
+    assert !idle_timeout_allowed(false, false, true)
+    assert !idle_timeout_allowed(true, true, true)
+    assert !idle_timeout_allowed(true, false, false)
+}
+
+test "desktop host screencopy request and copy model" {
+    let spec = verify.spec<ScreencopyHostModel, ScreencopyHostModelState, ScreencopyHostModelAction>(
+        ScreencopyHostModel {},
+    )
+    let space = spec.explore(.{ name: "desktop_host_screencopy" })
+    assert space.is_exhausted() && space.states_len() > 0u64
+
+    match screencopy_request_plan(
+        320i32, 240i32, 1.0f64, false, 0i32, 0i32, 320i32, 240i32, 3u32, true,
+    ) {
+        .Some(p) => {
+            assert p.x == 0i32 && p.y == 0i32 && p.w == 320i32 && p.h == 240i32
+            assert p.stride == 1280u32 && p.format == 0u32 && p.flags == 0u32
+            assert p.overlay_cursor == 1u32 && p.buffer_done == 1u32
+        },
+        .None => assert false,
+    }
+    match screencopy_request_plan(
+        320i32, 240i32, 2.0f64, true, 10i32, 5i32, 20i32, 15i32, 2u32, false,
+    ) {
+        .Some(p) => {
+            assert p.x == 20i32 && p.y == 10i32 && p.w == 40i32 && p.h == 30i32
+            assert p.stride == 160u32 && p.buffer_done == 0u32
+        },
+        .None => assert false,
+    }
+    match screencopy_request_plan(
+        320i32, 240i32, 1.0f64, true, 400i32, 0i32, 10i32, 10i32, 3u32, false,
+    ) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    let f0 = ScreencopyFrameState.empty()
+    let (f1, a1) = screencopy_copy_request(
+        f0, false, false, false, 64i32, 32i32, 0i32, 0i32, 0i32, 0u32, 0i32, 0i64,
+    )
+    assert a1 == SCREENCOPY_ACT_FAILED && f1.used == 1u32
+    let (f2, a2) = screencopy_copy_request(
+        f1, true, true, true, 64i32, 32i32, 64i32, 32i32,
+        256i32, 0u32, 0i32, 8192i64,
+    )
+    assert a2 == SCREENCOPY_ACT_ALREADY_USED && f2 == f1
+}
+
+test "desktop host foreign-toplevel announcement and state model" {
+    let spec = verify.spec<ForeignHostModel, ForeignHostModelState, ForeignHostModelAction>(
+        ForeignHostModel {},
+    )
+    let space = spec.explore(.{ name: "desktop_host_foreign" })
+    assert space.is_exhausted() && space.states_len() > 0u64
+
+    assert foreign_props_plan(true, true) ==
+        (FOREIGN_PLAN_ACT_TITLE | FOREIGN_PLAN_ACT_APP_ID |
+         FOREIGN_PLAN_ACT_STATE | FOREIGN_PLAN_ACT_DONE)
+    assert foreign_props_plan(true, false) ==
+        (FOREIGN_PLAN_ACT_TITLE | FOREIGN_PLAN_ACT_APP_ID |
+         FOREIGN_PLAN_ACT_STATE | FOREIGN_PLAN_ACT_DONE)
+    assert foreign_props_plan(false, true) ==
+        (FOREIGN_PLAN_ACT_TITLE | FOREIGN_PLAN_ACT_APP_ID |
+         FOREIGN_PLAN_ACT_IDENTIFIER | FOREIGN_PLAN_ACT_DONE)
+    assert foreign_props_plan(false, false) ==
+        (FOREIGN_PLAN_ACT_TITLE | FOREIGN_PLAN_ACT_APP_ID |
+         FOREIGN_PLAN_ACT_DONE)
+    assert foreign_announce_allowed(false)
+    assert !foreign_announce_allowed(true)
+    assert foreign_map_announces(WM_ROLE_TOPLEVEL)
+    assert !foreign_map_announces(WM_ROLE_LAYER)
+    assert foreign_bind_announces(true, false, WM_ROLE_NONE)
+    assert foreign_bind_announces(false, true, WM_ROLE_TOPLEVEL)
+    assert !foreign_bind_announces(false, true, WM_ROLE_LAYER)
+    assert !foreign_bind_announces(false, false, WM_ROLE_TOPLEVEL)
+    let (p0, a0) = foreign_handle_event(true, FOREIGN_PHASE_LIVE, FOREIGN_EV_STATE)
+    assert p0 == FOREIGN_PHASE_LIVE && a0 == FOREIGN_ACT_STATE
+    let (p1, a1) = foreign_handle_event(false, FOREIGN_PHASE_LIVE, FOREIGN_EV_STATE)
+    assert p1 == FOREIGN_PHASE_LIVE && a1 == FOREIGN_ACT_NONE
+    let (p2, a2) = foreign_handle_event(false, FOREIGN_PHASE_LIVE, FOREIGN_EV_UNMAP)
+    assert p2 == FOREIGN_PHASE_CLOSED &&
+        a2 == (FOREIGN_ACT_CLOSED | FOREIGN_ACT_DESTROY)
+    assert foreign_announce_output(true, FOREIGN_ACT_OUTPUT)
+    assert !foreign_announce_output(false, FOREIGN_ACT_OUTPUT)
+    assert foreign_identifier_next(0u32) == 1u32
+    assert foreign_identifier_next(41u32) == 42u32
+    assert foreign_identifier_next(0xFFFFFFFFu32) == 0u32
+}
+
+test "desktop host transient-seat capability and ownership model" {
+    let spec = verify.spec<TransientSeatModel, TransientSeatModelState, TransientSeatModelAction>(
+        TransientSeatModel {},
+    )
+    let space = spec.explore(.{ name: "desktop_host_transient_seat" })
+    assert space.is_exhausted() && space.states_len() > 0u64
+
+    let (c1, n1) = transient_seat_bind_plan(1u32)
+    assert c1 == 0u32 && !n1
+    let (c2, n2) = transient_seat_bind_plan(2u32)
+    assert c2 == 0u32 && n2
+    let (c5, n5) = transient_seat_bind_plan(5u32)
+    assert c5 == TRANSIENT_SEAT_CAPABILITIES && n5
+    assert TRANSIENT_SEAT_ERROR_MISSING_CAPABILITY == 0u32
+    assert TRANSIENT_SEAT_SEAT_VERSION == 5u32
+    assert TRANSIENT_SEAT_HANDLE_VERSION == 1u32
+    assert TRANSIENT_SEAT_MANAGER_VERSION == 1u32
+    assert transient_seat_inert_step(TRANSIENT_SEAT_REQUEST_POINTER) ==
+        TRANSIENT_SEAT_INERT_ACT_MISSING_CAPABILITY
+    assert transient_seat_inert_step(TRANSIENT_SEAT_REQUEST_KEYBOARD) ==
+        TRANSIENT_SEAT_INERT_ACT_MISSING_CAPABILITY
+    assert transient_seat_inert_step(TRANSIENT_SEAT_REQUEST_TOUCH) ==
+        TRANSIENT_SEAT_INERT_ACT_MISSING_CAPABILITY
+    assert transient_seat_inert_step(TRANSIENT_SEAT_REQUEST_RELEASE) ==
+        TRANSIENT_SEAT_INERT_ACT_OK_RELEASE
+    assert transient_seat_inert_step(99u32) == TRANSIENT_SEAT_INERT_ACT_NONE
+    assert transient_seat_publish_cookie(0u32) == 1u32
+    assert transient_seat_publish_cookie(41u32) == 42u32
+    assert transient_seat_publish_cookie(0xFFFFFFFFu32) == 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Native protocol regressions
+
+
+
+@tag("integration")
+test "wayland desktop host layer clamps participates and places below the bar" {
+    provide { WlHost, testclients.DesktopHostIntegrationHost } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        assert h != 0u64
+        defer { WlHost.close(h) }
+        let _ = host_hooks_install()
+        assert testclients.DesktopHostIntegrationHost.test_layer(h) == 1i32
+    }
+}
+
+@tag("integration")
+test "wayland desktop host lock surface rejects a stale ack serial" {
+    provide { WlHost, testclients.DesktopHostIntegrationHost } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        assert h != 0u64
+        defer { WlHost.close(h) }
+        let _ = host_hooks_install()
+        assert testclients.DesktopHostIntegrationHost.test_lock(h) == 1i32
+    }
+}
+
+@tag("integration")
+test "wayland desktop host idle inhibitors follow live surfaces and timers" {
+    provide { WlHost, testclients.DesktopHostIntegrationHost } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        assert h != 0u64
+        defer { WlHost.close(h) }
+        let _ = host_hooks_install()
+        assert testclients.DesktopHostIntegrationHost.test_idle(h) == 1i32
+    }
+}
+
+@tag("integration")
+test "wayland desktop host screencopy gates v2 buffer_done and copy reuse" {
+    provide { WlHost, testclients.DesktopHostIntegrationHost } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        assert h != 0u64
+        defer { WlHost.close(h) }
+        let _ = host_hooks_install()
+        assert testclients.DesktopHostIntegrationHost.test_screencopy(h) == 1i32
+    }
+}
+
+@tag("integration")
+test "wayland desktop host foreign-toplevel props state output and close" {
+    provide { WlHost, testclients.DesktopHostIntegrationHost } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        assert h != 0u64
+        defer { WlHost.close(h) }
+        let _ = host_hooks_install()
+        assert testclients.DesktopHostIntegrationHost.test_foreign(h) == 1i32
+    }
+}
+
+@tag("integration")
+test "wayland desktop host transient seat versions capabilities and removal" {
+    provide { WlHost, testclients.DesktopHostIntegrationHost } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        assert h != 0u64
+        defer { WlHost.close(h) }
+        let _ = host_hooks_install()
+        assert testclients.DesktopHostIntegrationHost.test_transient(h) == 1i32
+    }
+}

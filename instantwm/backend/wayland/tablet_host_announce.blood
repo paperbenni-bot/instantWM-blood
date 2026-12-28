@@ -1,0 +1,854 @@
+namespace instantwm
+
+// Ownership: tablet-v2 link/resource helpers plus device, tool and pad
+// announcements and broadcasts split from backend/wayland/tablet_host.blood.
+
+// --- link / resource helpers ----------------------------------------------
+
+fn tablet_host_link_new(
+    state_raw: u64, client: WireClient, version: u32, iface_raw: u64,
+    impl_raw: u64, idx: i32, kind: i32,
+) -> u64 needs { WlServerDirect, WlHeap, TabletHostSymbols, std.Unsafe } {
+        let res = WlServerDirect.resource_create(
+            client, iface_raw, version.to_i32(), 0u32,
+        )
+        if res == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return 0u64
+        }
+        let lk_raw = tablet_host_alloc_bytes(std.mem.size_of<TabletHostLink>())
+        if lk_raw == 0u64 {
+            WlServerDirect.resource_destroy(wire_resource_of(res))
+            WlServerDirect.client_post_no_memory(client)
+            return 0u64
+        }
+        let state = tablet_host_state_load(state_raw)
+        let head_idx = tablet_host_head_index(kind, idx)
+        if head_idx < 0i32 {
+            wl_free_raw(lk_raw)
+            WlServerDirect.resource_destroy(wire_resource_of(res))
+            WlServerDirect.client_post_no_memory(client)
+            return 0u64
+        }
+        let rec = TabletHostLink {
+            link_prev: 0u64,
+            link_next: 0u64,
+            resource: res,
+            client: wire_client_identity(client),
+            idx: idx,
+            kind: kind,
+        }
+        tablet_host_link_store(lk_raw, rec)
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(res), impl_raw, lk_raw,
+            TabletHostSymbols.link_destroy().raw(),
+        )
+        tablet_host_list_insert(state, head_idx, lk_raw)
+        res
+    }
+
+fn tablet_host_device_res_for(
+    state: TabletHostState, idx: i32, client_raw: u64,
+) -> u64 needs { std.Unsafe } {
+    let head_idx = tablet_host_head_index(TABLET_LINK_DEVICE, idx)
+    if head_idx < 0i32 { return 0u64 }
+    let node = tablet_host_head_get(state, head_idx)
+    while node != 0u64 {
+        let lk = tablet_host_link_load(node)
+        if lk.client == client_raw { return lk.resource }
+        node = lk.link_next
+    }
+    0u64
+}
+
+fn tablet_host_pad_tablet_res(
+    state: TabletHostState, pad_idx: i32, client_raw: u64,
+) -> u64 needs { std.Unsafe } {
+    let ti = if pad_idx >= 0i32 && pad_idx < TABLET_MAX_PADS.to_i32() {
+        let pad = tablet_host_pad_load(state, pad_idx)
+        let idx = pad.state.tablet_idx
+        if idx >= 0i32 && idx < TABLET_MAX_DEVICES.to_i32() { idx } else { 0i32 }
+    } else {
+        0i32
+    }
+    tablet_host_device_res_for(state, ti, client_raw)
+}
+
+fn tablet_host_client_bound(
+    state: TabletHostState, head_idx: i32, client_raw: u64,
+) -> bool needs { std.Unsafe } {
+    if head_idx < 0i32 { return false }
+    let node = tablet_host_head_get(state, head_idx)
+    while node != 0u64 {
+        let lk = tablet_host_link_load(node)
+        if lk.client == client_raw { return true }
+        node = lk.link_next
+    }
+    false
+}
+
+fn tablet_host_link_destroy_impl(resource: WireResource) needs { WlServerDirect, WlHeap, BloodGlobals, TabletHostSymbols, std.Unsafe, } {
+        let lk_raw = WlServerDirect.resource_get_user_data(resource)
+        if lk_raw == 0u64 { return }
+        let lk = tablet_host_link_load(lk_raw)
+        let state_raw = tablet_host_state_raw()
+        if state_raw != 0u64 {
+            let state = tablet_host_state_load(state_raw)
+            let head_idx = tablet_host_head_index(lk.kind, lk.idx)
+            if state.ready != 0u32 {
+                let remaining: i32 = 0i32
+                if lk.kind == TABLET_LINK_TOOL &&
+                    lk.idx >= 0i32 &&
+                    lk.idx < TABLET_MAX_TOOLS.to_i32() {
+                    let node = tablet_host_head_get(
+                        state,
+                        tablet_host_head_index(TABLET_LINK_TOOL, lk.idx),
+                    )
+                    while node != 0u64 {
+                        let it = tablet_host_link_load(node)
+                        if node != lk_raw && it.client == lk.client {
+                            remaining += 1i32
+                        }
+                        node = it.link_next
+                    }
+                } else if lk.kind == TABLET_LINK_PAD &&
+                    lk.idx >= 0i32 &&
+                    lk.idx < TABLET_MAX_PADS.to_i32() {
+                    let node = tablet_host_head_get(
+                        state,
+                        tablet_host_head_index(TABLET_LINK_PAD, lk.idx),
+                    )
+                    while node != 0u64 {
+                        let it = tablet_host_link_load(node)
+                        if node != lk_raw && it.client == lk.client {
+                            remaining += 1i32
+                        }
+                        node = it.link_next
+                    }
+                }
+                tablet_host_list_remove(state, head_idx, lk_raw)
+                if lk.kind == TABLET_LINK_TOOL &&
+                    lk.idx >= 0i32 && lk.idx < state.tool_count {
+                    let tool = tablet_host_tool_load(state, lk.idx)
+                    let (next_state, _) = tablet_tool_transition(
+                        tool.state, TABLET_TOOL_EV_RESOURCE_GONE, 0u32, 0u32,
+                        lk.client,
+                        if remaining > 0i32 { 1u32 } else { 0u32 },
+                    )
+                    tool.state = next_state
+                    tablet_host_tool_store(state, lk.idx, tool)
+                } else if lk.kind == TABLET_LINK_PAD &&
+                    lk.idx >= 0i32 && lk.idx < state.pad_count {
+                    let pad = tablet_host_pad_load(state, lk.idx)
+                    let (next_state, _) = tablet_pad_transition(
+                        pad.state, TABLET_PAD_EV_RESOURCE_GONE, 0u32, 0u32,
+                        lk.client,
+                        if remaining > 0i32 { 1u32 } else { 0u32 },
+                    )
+                    pad.state = next_state
+                    tablet_host_pad_store(state, lk.idx, pad)
+                }
+                wl_free_raw(lk_raw)
+                return
+            }
+            if head_idx >= 0i32 {
+                tablet_host_list_remove(state, head_idx, lk_raw)
+            }
+        }
+        wl_free_raw(lk_raw)
+    }
+
+@c_fn("wmwl_tablet_link_destroy")
+pub fn tablet_host_link_destroy(resource: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, TabletHostSymbols, std.Unsafe,
+    } {
+        tablet_host_link_destroy_impl(resource)
+    }
+}
+
+@c_fn("wmwl_tablet_seat_destroy")
+pub fn tablet_host_seat_destroy(resource: WireResource) {
+    provide { WlServerDirect, WlHeap, BloodGlobals, std.Unsafe } {
+        let ts_raw = WlServerDirect.resource_get_user_data(resource)
+        if ts_raw == 0u64 { return }
+        let state_raw = tablet_host_state_raw()
+        if state_raw != 0u64 {
+            tablet_host_seat_list_remove(state_raw, ts_raw)
+        }
+        wl_free_raw(ts_raw)
+    }
+}
+
+// --- device announcements --------------------------------------------------
+
+fn tablet_host_device_send_descriptor(
+    state: TabletHostState, idx: i32, res_raw: u64,
+) needs { WlServerDirect, HostFieldAccessors, std.Unsafe, } {
+        if res_raw == 0u64 { return }
+        let dev = tablet_host_device_load(state, idx)
+        let version = WlServerDirect.resource_get_version(
+            wire_resource_of(res_raw),
+        ).to_u32()
+        let plan = tablet_device_descriptor_plan(dev.state, version)
+        let dev_raw = tablet_host_device_ptr(state, idx)
+        if (plan & TABLET_DEV_DESC_NAME) != 0u32 {
+            tablet_host_post_string(res_raw, TABLET_WIRE_DEVICE_EV_NAME, dev_raw)
+        }
+        if (plan & TABLET_DEV_DESC_ID) != 0u32 {
+            tablet_host_post_pair(
+                res_raw, TABLET_WIRE_DEVICE_EV_ID,
+                dev.vid.to_u64(), dev.pid.to_u64(),
+            )
+        }
+        if (plan & TABLET_DEV_DESC_PATH) != 0u32 {
+            tablet_host_post_string(
+                res_raw, TABLET_WIRE_DEVICE_EV_PATH,
+                dev_raw + TABLET_HOST_DEVICE_PATH_OFFSET,
+            )
+        }
+        if (plan & TABLET_DEV_DESC_BUSTYPE) != 0u32 {
+            tablet_host_post_uint(res_raw, TABLET_WIRE_DEVICE_EV_BUSTYPE, dev.bustype)
+        }
+        if (plan & TABLET_DEV_DESC_DONE) != 0u32 {
+            tablet_host_post_empty(res_raw, TABLET_WIRE_DEVICE_EV_DONE)
+        }
+    }
+
+fn tablet_host_device_add_to_seat(
+    state_raw: u64, idx: i32, ts_raw: u64, added_only: bool,
+) needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TabletHostSymbols, std.Unsafe, } {
+        let ts = tablet_host_seat_load(ts_raw)
+        let state = tablet_host_state_load(state_raw)
+        let dev = tablet_host_device_load(state, idx)
+        let bound = tablet_host_device_res_for(state, idx, ts.client) != 0u64
+        let actions = tablet_seat_bind(dev.state.obj, bound, added_only)
+        if (actions & TABLET_BIND_ACT_CREATE) == 0u32 { return }
+        let ver = tablet_child_version(ts.version)
+        let res = tablet_host_link_new(
+            state_raw, wire_client_of(ts.client), ver,
+            WlServerDirect.zwp_tablet_v2_interface().raw(),
+            state.device_impl, idx, TABLET_LINK_DEVICE,
+        )
+        if res == 0u64 { return }
+        if (actions & TABLET_BIND_ACT_ADDED) != 0u32 {
+            tablet_host_post_object(
+                ts.resource, TABLET_WIRE_SEAT_EV_TABLET_ADDED, res,
+            )
+        }
+        if (actions & TABLET_BIND_ACT_DESCRIPTOR) != 0u32 {
+            tablet_host_device_send_descriptor(state, idx, res)
+        }
+    }
+
+fn tablet_host_device_announce_seats(
+    state_raw: u64, idx: i32, added_only: bool,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+    TabletHostSymbols, std.Unsafe,
+} {
+        let state = tablet_host_state_load(state_raw)
+        let ts_raw = state.seats_head
+        while ts_raw != 0u64 {
+            let ts = tablet_host_seat_load(ts_raw)
+            let next = ts.link_next
+            tablet_host_device_add_to_seat(state_raw, idx, ts_raw, added_only)
+            ts_raw = next
+        }
+    }
+
+fn tablet_host_device_announce(state_raw: u64, idx: i32, added_only: bool) needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TabletHostSymbols, std.Unsafe, } {
+        let state = tablet_host_state_load(state_raw)
+        let dev = tablet_host_device_load(state, idx)
+        let (next_obj, actions) = tablet_lifecycle_transition(
+            dev.state.obj, TABLET_OBJ_EV_ANNOUNCE, added_only,
+        )
+        dev.state.obj = next_obj
+        tablet_host_device_store(state, idx, dev)
+        if (actions & TABLET_OBJ_ACT_LIST) != 0u32 {
+            tablet_host_device_announce_seats(state_raw, idx, added_only)
+        }
+    }
+
+fn tablet_host_device_broadcast_name(
+    state_raw: u64, idx: i32, name: Option<std.ffi.CStr>,
+) needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TabletHostSymbols, std.Unsafe, } {
+        let state = tablet_host_state_load(state_raw)
+        let dev = tablet_host_device_load(state, idx)
+        let (next_state, ok) = tablet_device_set_attr(dev.state, TABLET_DEV_ATTR_NAME)
+        dev.state = next_state
+        if ok == 0u32 { return }
+        tablet_host_device_store(state, idx, dev)
+        let dev_raw = tablet_host_device_ptr(state, idx)
+        tablet_host_copy_cstr(dev_raw, TABLET_HOST_NAME_CAP, name)
+        let node = tablet_host_head_get(
+            state, tablet_host_head_index(TABLET_LINK_DEVICE, idx),
+        )
+        while node != 0u64 {
+            let lk = tablet_host_link_load(node)
+            tablet_host_post_string(lk.resource, TABLET_WIRE_DEVICE_EV_NAME, dev_raw)
+            node = lk.link_next
+        }
+    }
+
+fn tablet_host_device_broadcast_id(
+    state_raw: u64, idx: i32, vid: u32, pid: u32,
+) needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TabletHostSymbols, std.Unsafe, } {
+        let state = tablet_host_state_load(state_raw)
+        let dev = tablet_host_device_load(state, idx)
+        let (next_state, ok) = tablet_device_set_attr(dev.state, TABLET_DEV_ATTR_ID)
+        dev.state = next_state
+        if ok == 0u32 { return }
+        dev.vid = vid
+        dev.pid = pid
+        tablet_host_device_store(state, idx, dev)
+        let node = tablet_host_head_get(
+            state, tablet_host_head_index(TABLET_LINK_DEVICE, idx),
+        )
+        while node != 0u64 {
+            let lk = tablet_host_link_load(node)
+            tablet_host_post_pair(
+                lk.resource, TABLET_WIRE_DEVICE_EV_ID, vid.to_u64(), pid.to_u64(),
+            )
+            node = lk.link_next
+        }
+    }
+
+fn tablet_host_device_broadcast_path(
+    state_raw: u64, idx: i32, path: Option<std.ffi.CStr>,
+) needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TabletHostSymbols, std.Unsafe, } {
+        let state = tablet_host_state_load(state_raw)
+        let dev = tablet_host_device_load(state, idx)
+        let (next_state, ok) = tablet_device_set_attr(dev.state, TABLET_DEV_ATTR_PATH)
+        dev.state = next_state
+        if ok == 0u32 { return }
+        tablet_host_device_store(state, idx, dev)
+        let path_ptr = tablet_host_device_ptr(state, idx) +
+            TABLET_HOST_DEVICE_PATH_OFFSET
+        tablet_host_copy_cstr(path_ptr, TABLET_HOST_PATH_CAP, path)
+        let node = tablet_host_head_get(
+            state, tablet_host_head_index(TABLET_LINK_DEVICE, idx),
+        )
+        while node != 0u64 {
+            let lk = tablet_host_link_load(node)
+            tablet_host_post_string(lk.resource, TABLET_WIRE_DEVICE_EV_PATH, path_ptr)
+            node = lk.link_next
+        }
+    }
+
+fn tablet_host_device_broadcast_bustype(
+    state_raw: u64, idx: i32, bustype: u32,
+) needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TabletHostSymbols, std.Unsafe, } {
+        let state = tablet_host_state_load(state_raw)
+        let dev = tablet_host_device_load(state, idx)
+        let (next_state, ok) = tablet_device_set_attr(dev.state, TABLET_DEV_ATTR_BUSTYPE)
+        dev.state = next_state
+        if ok == 0u32 { return }
+        dev.bustype = bustype
+        tablet_host_device_store(state, idx, dev)
+        let node = tablet_host_head_get(
+            state, tablet_host_head_index(TABLET_LINK_DEVICE, idx),
+        )
+        while node != 0u64 {
+            let lk = tablet_host_link_load(node)
+            let version = WlServerDirect.resource_get_version(
+                wire_resource_of(lk.resource),
+            ).to_u32()
+            if tablet_bustype_visible(version) {
+                tablet_host_post_uint(
+                    lk.resource, TABLET_WIRE_DEVICE_EV_BUSTYPE, bustype,
+                )
+            }
+            node = lk.link_next
+        }
+    }
+
+fn tablet_host_device_broadcast_done(state_raw: u64, idx: i32) needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TabletHostSymbols, std.Unsafe, } {
+        let state = tablet_host_state_load(state_raw)
+        let dev = tablet_host_device_load(state, idx)
+        let (next_obj, actions) = tablet_lifecycle_transition(
+            dev.state.obj, TABLET_OBJ_EV_DONE, false,
+        )
+        dev.state.obj = next_obj
+        tablet_host_device_store(state, idx, dev)
+        if (actions & TABLET_OBJ_ACT_SEND_DONE) != 0u32 {
+            let node = tablet_host_head_get(
+                state, tablet_host_head_index(TABLET_LINK_DEVICE, idx),
+            )
+            while node != 0u64 {
+                let lk = tablet_host_link_load(node)
+                tablet_host_post_empty(lk.resource, TABLET_WIRE_DEVICE_EV_DONE)
+                node = lk.link_next
+            }
+        }
+        if (actions & TABLET_OBJ_ACT_LIST) != 0u32 {
+            tablet_host_device_announce_seats(state_raw, idx, false)
+        }
+    }
+
+fn tablet_host_device_broadcast_removed(state_raw: u64, idx: i32) needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TabletHostSymbols, std.Unsafe, } {
+        let state = tablet_host_state_load(state_raw)
+        let dev = tablet_host_device_load(state, idx)
+        let (next_obj, actions) = tablet_lifecycle_transition(
+            dev.state.obj, TABLET_OBJ_EV_REMOVE, false,
+        )
+        dev.state.obj = next_obj
+        tablet_host_device_store(state, idx, dev)
+        if (actions & TABLET_OBJ_ACT_SEND_REMOVED) == 0u32 { return }
+        let node = tablet_host_head_get(
+            state, tablet_host_head_index(TABLET_LINK_DEVICE, idx),
+        )
+        while node != 0u64 {
+            let lk = tablet_host_link_load(node)
+            tablet_host_post_empty(lk.resource, TABLET_WIRE_DEVICE_EV_REMOVED)
+            node = lk.link_next
+        }
+    }
+
+// --- tool announcements ----------------------------------------------------
+
+fn tablet_host_tool_send_proximity_out_client(
+    state: TabletHostState, tool_idx: i32, client_token: u64,
+) needs { WlServerDirect, HostFieldAccessors, std.Unsafe, } {
+        let node = tablet_host_head_get(
+            state, tablet_host_head_index(TABLET_LINK_TOOL, tool_idx),
+        )
+        while node != 0u64 {
+            let lk = tablet_host_link_load(node)
+            if client_token == 0u64 || lk.client == client_token {
+                tablet_host_post_empty(lk.resource, TABLET_WIRE_TOOL_EV_PROXIMITY_OUT)
+            }
+            node = lk.link_next
+        }
+    }
+
+fn tablet_host_tool_send_descriptor(
+    state: TabletHostState, idx: i32, res_raw: u64,
+) needs { WlServerDirect, HostFieldAccessors, std.Unsafe, } {
+        if res_raw == 0u64 { return }
+        let tool = tablet_host_tool_load(state, idx)
+        let plan = tablet_tool_descriptor_plan(tool.state)
+        if (plan & TABLET_TOOL_DESC_TYPE) != 0u32 {
+            tablet_host_post_uint(res_raw, TABLET_WIRE_TOOL_EV_TYPE, tool.tool_type)
+        }
+        if (plan & TABLET_TOOL_DESC_SERIAL) != 0u32 {
+            let hi = (tool.serial >> 32u64).to_u32()
+            let lo = (tool.serial & 0xFFFFFFFFu64).to_u32()
+            tablet_host_post_pair(
+                res_raw, TABLET_WIRE_TOOL_EV_HARDWARE_SERIAL,
+                hi.to_u64(), lo.to_u64(),
+            )
+        }
+        if (plan & TABLET_TOOL_DESC_WACOM) != 0u32 {
+            let hi = (tool.wacom_id >> 32u64).to_u32()
+            let lo = (tool.wacom_id & 0xFFFFFFFFu64).to_u32()
+            tablet_host_post_pair(
+                res_raw, TABLET_WIRE_TOOL_EV_HARDWARE_ID_WACOM,
+                hi.to_u64(), lo.to_u64(),
+            )
+        }
+        let cap: u32 = 1u32
+        while cap <= TABLET_MAX_TOOL_CAPS {
+            if (plan & (1u32 << (TABLET_TOOL_DESC_CAP_SHIFT + cap))) != 0u32 {
+                tablet_host_post_uint(res_raw, TABLET_WIRE_TOOL_EV_CAPABILITY, cap)
+            }
+            cap += 1u32
+        }
+        if (plan & TABLET_TOOL_DESC_DONE) != 0u32 {
+            tablet_host_post_empty(res_raw, TABLET_WIRE_TOOL_EV_DONE)
+        }
+    }
+
+fn tablet_host_tool_add_to_seat(
+    state_raw: u64, idx: i32, ts_raw: u64, added_only: bool,
+) needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TabletHostSymbols, std.Unsafe, } {
+        let ts = tablet_host_seat_load(ts_raw)
+        let state = tablet_host_state_load(state_raw)
+        let tool = tablet_host_tool_load(state, idx)
+        let head_idx = tablet_host_head_index(TABLET_LINK_TOOL, idx)
+        let bound = tablet_host_client_bound(state, head_idx, ts.client)
+        let actions = tablet_seat_bind(tool.state.obj, bound, added_only)
+        if (actions & TABLET_BIND_ACT_CREATE) == 0u32 { return }
+        let ver = tablet_child_version(ts.version)
+        let res = tablet_host_link_new(
+            state_raw, wire_client_of(ts.client), ver,
+            WlServerDirect.zwp_tablet_tool_v2_interface().raw(),
+            state.tool_impl, idx, TABLET_LINK_TOOL,
+        )
+        if res == 0u64 { return }
+        if (actions & TABLET_BIND_ACT_ADDED) != 0u32 {
+            tablet_host_post_object(
+                ts.resource, TABLET_WIRE_SEAT_EV_TOOL_ADDED, res,
+            )
+        }
+        if (actions & TABLET_BIND_ACT_DESCRIPTOR) != 0u32 {
+            tablet_host_tool_send_descriptor(state, idx, res)
+        }
+    }
+
+fn tablet_host_tool_announce_seats(
+    state_raw: u64, idx: i32, added_only: bool,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+    TabletHostSymbols, std.Unsafe,
+} {
+        let state = tablet_host_state_load(state_raw)
+        let ts_raw = state.seats_head
+        while ts_raw != 0u64 {
+            let ts = tablet_host_seat_load(ts_raw)
+            let next = ts.link_next
+            tablet_host_tool_add_to_seat(state_raw, idx, ts_raw, added_only)
+            ts_raw = next
+        }
+    }
+
+fn tablet_host_tool_announce(state_raw: u64, idx: i32, added_only: bool) needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TabletHostSymbols, std.Unsafe, } {
+        let state = tablet_host_state_load(state_raw)
+        let tool = tablet_host_tool_load(state, idx)
+        let (next_state, actions) = tablet_tool_transition(
+            tool.state, TABLET_TOOL_EV_ANNOUNCE, 0u32, 0u32, 0u64,
+            if added_only { 1u32 } else { 0u32 },
+        )
+        tool.state = next_state
+        tablet_host_tool_store(state, idx, tool)
+        if (actions & TABLET_TOOL_ACT_LIST) != 0u32 {
+            tablet_host_tool_announce_seats(state_raw, idx, added_only)
+        }
+    }
+
+fn tablet_host_tool_broadcast_type(
+    state_raw: u64, idx: i32, tool_type: u32,
+) needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TabletHostSymbols, std.Unsafe, } {
+        let state = tablet_host_state_load(state_raw)
+        let tool = tablet_host_tool_load(state, idx)
+        let (next_state, actions) = tablet_tool_transition(
+            tool.state, TABLET_TOOL_EV_SET_ATTR, TABLET_TOOL_ATTR_TYPE,
+            0u32, 0u64, 0u32,
+        )
+        tool.state = next_state
+        if (actions & TABLET_TOOL_ACT_SEND_ATTR) == 0u32 {
+            tablet_host_tool_store(state, idx, tool)
+            return
+        }
+        tool.tool_type = tool_type
+        tablet_host_tool_store(state, idx, tool)
+        let node = tablet_host_head_get(
+            state, tablet_host_head_index(TABLET_LINK_TOOL, idx),
+        )
+        while node != 0u64 {
+            let lk = tablet_host_link_load(node)
+            tablet_host_post_uint(lk.resource, TABLET_WIRE_TOOL_EV_TYPE, tool_type)
+            node = lk.link_next
+        }
+    }
+
+fn tablet_host_tool_broadcast_serial(
+    state_raw: u64, idx: i32, serial: u64,
+) needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TabletHostSymbols, std.Unsafe, } {
+        let state = tablet_host_state_load(state_raw)
+        let tool = tablet_host_tool_load(state, idx)
+        let (next_state, actions) = tablet_tool_transition(
+            tool.state, TABLET_TOOL_EV_SET_ATTR, TABLET_TOOL_ATTR_SERIAL,
+            0u32, 0u64, 0u32,
+        )
+        tool.state = next_state
+        if (actions & TABLET_TOOL_ACT_SEND_ATTR) == 0u32 {
+            tablet_host_tool_store(state, idx, tool)
+            return
+        }
+        tool.serial = serial
+        tablet_host_tool_store(state, idx, tool)
+        let hi = (serial >> 32u64).to_u32()
+        let lo = (serial & 0xFFFFFFFFu64).to_u32()
+        let node = tablet_host_head_get(
+            state, tablet_host_head_index(TABLET_LINK_TOOL, idx),
+        )
+        while node != 0u64 {
+            let lk = tablet_host_link_load(node)
+            tablet_host_post_pair(
+                lk.resource, TABLET_WIRE_TOOL_EV_HARDWARE_SERIAL,
+                hi.to_u64(), lo.to_u64(),
+            )
+            node = lk.link_next
+        }
+    }
+
+fn tablet_host_tool_broadcast_wacom(
+    state_raw: u64, idx: i32, wacom_id: u64,
+) needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TabletHostSymbols, std.Unsafe, } {
+        let state = tablet_host_state_load(state_raw)
+        let tool = tablet_host_tool_load(state, idx)
+        let (next_state, actions) = tablet_tool_transition(
+            tool.state, TABLET_TOOL_EV_SET_ATTR, TABLET_TOOL_ATTR_WACOM,
+            0u32, 0u64, 0u32,
+        )
+        tool.state = next_state
+        if (actions & TABLET_TOOL_ACT_SEND_ATTR) == 0u32 {
+            tablet_host_tool_store(state, idx, tool)
+            return
+        }
+        tool.wacom_id = wacom_id
+        tablet_host_tool_store(state, idx, tool)
+        let hi = (wacom_id >> 32u64).to_u32()
+        let lo = (wacom_id & 0xFFFFFFFFu64).to_u32()
+        let node = tablet_host_head_get(
+            state, tablet_host_head_index(TABLET_LINK_TOOL, idx),
+        )
+        while node != 0u64 {
+            let lk = tablet_host_link_load(node)
+            tablet_host_post_pair(
+                lk.resource, TABLET_WIRE_TOOL_EV_HARDWARE_ID_WACOM,
+                hi.to_u64(), lo.to_u64(),
+            )
+            node = lk.link_next
+        }
+    }
+
+fn tablet_host_tool_broadcast_cap(state_raw: u64, idx: i32, cap: u32) needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TabletHostSymbols, std.Unsafe, } {
+        let state = tablet_host_state_load(state_raw)
+        let tool = tablet_host_tool_load(state, idx)
+        let (next_state, actions) = tablet_tool_transition(
+            tool.state, TABLET_TOOL_EV_ADD_CAP, cap, 0u32, 0u64, 0u32,
+        )
+        tool.state = next_state
+        tablet_host_tool_store(state, idx, tool)
+        if (actions & TABLET_TOOL_ACT_SEND_CAP) == 0u32 { return }
+        let node = tablet_host_head_get(
+            state, tablet_host_head_index(TABLET_LINK_TOOL, idx),
+        )
+        while node != 0u64 {
+            let lk = tablet_host_link_load(node)
+            tablet_host_post_uint(lk.resource, TABLET_WIRE_TOOL_EV_CAPABILITY, cap)
+            node = lk.link_next
+        }
+    }
+
+fn tablet_host_tool_broadcast_done(state_raw: u64, idx: i32) needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TabletHostSymbols, std.Unsafe, } {
+        let state = tablet_host_state_load(state_raw)
+        let tool = tablet_host_tool_load(state, idx)
+        let (next_state, actions) = tablet_tool_transition(
+            tool.state, TABLET_TOOL_EV_DONE, 0u32, 0u32, 0u64, 0u32,
+        )
+        tool.state = next_state
+        tablet_host_tool_store(state, idx, tool)
+        if (actions & TABLET_TOOL_ACT_SEND_DONE) != 0u32 {
+            let node = tablet_host_head_get(
+                state, tablet_host_head_index(TABLET_LINK_TOOL, idx),
+            )
+            while node != 0u64 {
+                let lk = tablet_host_link_load(node)
+                tablet_host_post_empty(lk.resource, TABLET_WIRE_TOOL_EV_DONE)
+                node = lk.link_next
+            }
+        }
+        if (actions & TABLET_TOOL_ACT_LIST) != 0u32 {
+            tablet_host_tool_announce_seats(state_raw, idx, false)
+        }
+    }
+
+fn tablet_host_tool_broadcast_removed(state_raw: u64, idx: i32) needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TabletHostSymbols, std.Unsafe, } {
+        let state = tablet_host_state_load(state_raw)
+        let tool = tablet_host_tool_load(state, idx)
+        let old_focus = tool.state.focus_client
+        let (next_state, actions) = tablet_tool_transition(
+            tool.state, TABLET_TOOL_EV_REMOVE, 0u32, 0u32, 0u64, 0u32,
+        )
+        tool.state = next_state
+        tablet_host_tool_store(state, idx, tool)
+        if actions == TABLET_TOOL_ACT_NONE { return }
+        if (actions & TABLET_TOOL_ACT_SEND_PROX_OUT) != 0u32 {
+            tablet_host_tool_send_proximity_out_client(state, idx, old_focus)
+        }
+        if (actions & TABLET_TOOL_ACT_SEND_REMOVED) != 0u32 {
+            let node = tablet_host_head_get(
+                state, tablet_host_head_index(TABLET_LINK_TOOL, idx),
+            )
+            while node != 0u64 {
+                let lk = tablet_host_link_load(node)
+                tablet_host_post_empty(lk.resource, TABLET_WIRE_TOOL_EV_REMOVED)
+                node = lk.link_next
+            }
+        }
+    }
+
+// --- pad announcements -----------------------------------------------------
+
+fn tablet_host_pad_send_full(state: TabletHostState, idx: i32, pad_res: u64) needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TabletHostSymbols, std.Unsafe, } {
+        if pad_res == 0u64 { return }
+        let pad = tablet_host_pad_load(state, idx)
+        let pad_raw = tablet_host_pad_ptr(state, idx)
+        let ver = tablet_child_version(
+            WlServerDirect.resource_get_version(
+                wire_resource_of(pad_res),
+            ).to_u32(),
+        )
+        let plan = tablet_pad_descriptor_plan(pad.state, ver)
+        if (plan & TABLET_PAD_DESC_PATH) != 0u32 {
+            tablet_host_post_string(pad_res, TABLET_WIRE_PAD_EV_PATH, pad_raw)
+        }
+        if (plan & TABLET_PAD_DESC_BUTTONS) != 0u32 {
+            tablet_host_post_uint(
+                pad_res, TABLET_WIRE_PAD_EV_BUTTONS, pad.state.buttons,
+            )
+        }
+        let client_raw = WlServerDirect.resource_get_client(
+            wire_resource_of(pad_res),
+        )
+        if (plan & TABLET_PAD_DESC_GROUP) != 0u32 {
+            let state_raw = tablet_host_state_raw()
+            let group_res = tablet_host_link_new(
+                state_raw, wire_client_of(client_raw), ver,
+                WlServerDirect.zwp_tablet_pad_group_v2_interface().raw(),
+                state.pad_group_impl, idx, TABLET_LINK_PAD_GROUP,
+            )
+            if group_res != 0u64 {
+                tablet_host_post_object(
+                    pad_res, TABLET_WIRE_PAD_EV_GROUP, group_res,
+                )
+                let array_raw = tablet_host_alloc_bytes(
+                    std.mem.size_of<WlArray>(),
+                )
+                if array_raw != 0u64 {
+                    std.ffi.MutPtr.from_raw<WlArray>(array_raw).write(WlArray {
+                        size: 0u64, alloc: 0u64, data: 0u64,
+                    })
+                    if pad.state.group_button_count > 0u32 {
+                        let i: u32 = 0u32
+                        while i < pad.state.group_button_count {
+                            let elem = WlServerDirect.array_add(array_raw, 4u64)
+                            if elem != 0u64 {
+                                std.ffi.MutPtr.from_raw<u32>(elem).write(
+                                    pad.group_buttons[i.to_u64()],
+                                )
+                            }
+                            i += 1u32
+                        }
+                    } else {
+                        let i: u32 = 0u32
+                        while i < pad.state.buttons {
+                            let elem = WlServerDirect.array_add(array_raw, 4u64)
+                            if elem != 0u64 {
+                                std.ffi.MutPtr.from_raw<u32>(elem).write(i)
+                            }
+                            i += 1u32
+                        }
+                    }
+                    tablet_host_post_array(
+                        group_res, TABLET_WIRE_GROUP_EV_BUTTONS, array_raw,
+                    )
+                    WlServerDirect.array_release(array_raw)
+                    wl_free_raw(array_raw)
+                }
+                let modes = if pad.state.modes_count > 0u32 {
+                    pad.state.modes_count
+                } else {
+                    1u32
+                }
+                tablet_host_post_uint(group_res, TABLET_WIRE_GROUP_EV_MODES, modes)
+                if (plan & TABLET_PAD_DESC_RING) != 0u32 {
+                    let ring_res = tablet_host_link_new(
+                        state_raw, wire_client_of(client_raw), ver,
+                        WlServerDirect.zwp_tablet_pad_ring_v2_interface().raw(),
+                        state.pad_ring_impl, idx, TABLET_LINK_PAD_RING,
+                    )
+                    if ring_res != 0u64 {
+                        tablet_host_post_object(
+                            group_res, TABLET_WIRE_GROUP_EV_RING, ring_res,
+                        )
+                    }
+                }
+                if (plan & TABLET_PAD_DESC_STRIP) != 0u32 {
+                    let strip_res = tablet_host_link_new(
+                        state_raw, wire_client_of(client_raw), ver,
+                        WlServerDirect.zwp_tablet_pad_strip_v2_interface().raw(),
+                        state.pad_strip_impl, idx, TABLET_LINK_PAD_STRIP,
+                    )
+                    if strip_res != 0u64 {
+                        tablet_host_post_object(
+                            group_res, TABLET_WIRE_GROUP_EV_STRIP, strip_res,
+                        )
+                    }
+                }
+                if (plan & TABLET_PAD_DESC_DIAL) != 0u32 {
+                    let dial_res = tablet_host_link_new(
+                        state_raw, wire_client_of(client_raw), ver,
+                        WlServerDirect.zwp_tablet_pad_dial_v2_interface().raw(),
+                        state.pad_dial_impl, idx, TABLET_LINK_PAD_DIAL,
+                    )
+                    if dial_res != 0u64 {
+                        tablet_host_post_object(
+                            group_res, TABLET_WIRE_GROUP_EV_DIAL, dial_res,
+                        )
+                    }
+                }
+                if (plan & TABLET_PAD_DESC_GROUP_DONE) != 0u32 {
+                    tablet_host_post_empty(group_res, TABLET_WIRE_GROUP_EV_DONE)
+                }
+            }
+        }
+        if (plan & TABLET_PAD_DESC_PAD_DONE) != 0u32 {
+            tablet_host_post_empty(pad_res, TABLET_WIRE_PAD_EV_DONE)
+        }
+    }
+
+fn tablet_host_pad_add_to_seat(
+    state_raw: u64, idx: i32, ts_raw: u64,
+) needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TabletHostSymbols, std.Unsafe, } {
+        let ts = tablet_host_seat_load(ts_raw)
+        let state = tablet_host_state_load(state_raw)
+        let pad = tablet_host_pad_load(state, idx)
+        let head_idx = tablet_host_head_index(TABLET_LINK_PAD, idx)
+        let bound = tablet_host_client_bound(state, head_idx, ts.client)
+        let actions = tablet_seat_bind(pad.state.obj, bound, false)
+        if (actions & TABLET_BIND_ACT_CREATE) == 0u32 { return }
+        let ver = tablet_child_version(ts.version)
+        let res = tablet_host_link_new(
+            state_raw, wire_client_of(ts.client), ver,
+            WlServerDirect.zwp_tablet_pad_v2_interface().raw(),
+            state.pad_impl, idx, TABLET_LINK_PAD,
+        )
+        if res == 0u64 { return }
+        if (actions & TABLET_BIND_ACT_ADDED) != 0u32 {
+            tablet_host_post_object(ts.resource, TABLET_WIRE_SEAT_EV_PAD_ADDED, res)
+        }
+        if (actions & TABLET_BIND_ACT_DESCRIPTOR) != 0u32 {
+            tablet_host_pad_send_full(state, idx, res)
+        }
+    }
+
+fn tablet_host_pad_announce(state_raw: u64, idx: i32) needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TabletHostSymbols, std.Unsafe, } {
+        let state = tablet_host_state_load(state_raw)
+        let pad = tablet_host_pad_load(state, idx)
+        let (next_state, actions) = tablet_pad_transition(
+            pad.state, TABLET_PAD_EV_ANNOUNCE, 0u32, 0u32, 0u64, 0u32,
+        )
+        pad.state = next_state
+        tablet_host_pad_store(state, idx, pad)
+        if (actions & TABLET_PAD_ACT_LIST) == 0u32 { return }
+        let ts_raw = state.seats_head
+        while ts_raw != 0u64 {
+            let ts = tablet_host_seat_load(ts_raw)
+            let next = ts.link_next
+            tablet_host_pad_add_to_seat(state_raw, idx, ts_raw)
+            ts_raw = next
+        }
+    }
+
+fn tablet_host_pad_broadcast_removed(state_raw: u64, idx: i32) needs { WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, TabletHostSymbols, std.Unsafe, } {
+        let state = tablet_host_state_load(state_raw)
+        let pad = tablet_host_pad_load(state, idx)
+        let (next_state, actions) = tablet_pad_transition(
+            pad.state, TABLET_PAD_EV_REMOVE, 0u32, 0u32, 0u64, 0u32,
+        )
+        pad.state = next_state
+        tablet_host_pad_store(state, idx, pad)
+        if (actions & TABLET_PAD_ACT_SEND_REMOVED) == 0u32 { return }
+        let node = tablet_host_head_get(
+            state, tablet_host_head_index(TABLET_LINK_PAD, idx),
+        )
+        while node != 0u64 {
+            let lk = tablet_host_link_load(node)
+            tablet_host_post_empty(lk.resource, TABLET_WIRE_PAD_EV_REMOVED)
+            node = lk.link_next
+        }
+    }

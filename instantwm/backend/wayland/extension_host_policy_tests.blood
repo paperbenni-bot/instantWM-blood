@@ -1,0 +1,1696 @@
+namespace instantwm
+
+// Shared host policy models and direct regression tests for the extension
+// hosts (backend/wayland/workspace_host.blood, backend/wayland/security_context.blood, backend/wayland/gamma_host.blood,
+// backend/drm/drm_lease_host.blood, old wayland_toplevel_icon.c, old wayland_image_capture.c and
+// old wayland_drm_lease.c). Models cover host-side decisions and finite counters;
+// live wl_resource/wl_client pointers, wl_lists, timers, file descriptors,
+// string/pixel/GL buffers and kernel DRM leases stay in the C/FFI hosts and
+// are exercised by the native protocol tests declared at the bottom of this file.
+
+// ---------------------------------------------------------------------------
+// Protocol bind version and sandbox capability filter
+// ---------------------------------------------------------------------------
+
+fn extension_model_protocol_supported(protocol: u32) -> u32 {
+    if protocol >= 1u32 && protocol <= 8u32 { 1u32 } else { 0u32 }
+}
+
+fn extension_model_bind_expected(requested: u32, supported: u32) -> u32 {
+    if supported == 0u32 { return 0u32 }
+    if requested == 0u32 { return 1u32 }
+    if requested > supported { supported } else { requested }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ProtocolBindModelState {
+    pub kind: u32,
+    pub requested: u32,
+    pub bound: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ProtocolBindAction {
+    Bind(u32, u32),
+}
+
+@derive(std.Copy)
+pub struct ProtocolBindModel {}
+
+impl verify.Model<ProtocolBindModelState, ProtocolBindAction> for ProtocolBindModel {
+    fn init(_model: Self, mut out: Vec<ProtocolBindModelState>) {
+        out.push(ProtocolBindModelState {
+            kind: 0u32, requested: 0u32, bound: 0u32, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, _state: ProtocolBindModelState, mut out: Vec<ProtocolBindAction>,
+    ) {
+        let kind: u32 = 0u32
+        while kind <= 9u32 {
+            let requested: u32 = 0u32
+            while requested <= 3u32 {
+                out.push(ProtocolBindAction.Bind(kind, requested))
+                requested += 1u32
+            }
+            kind += 1u32
+        }
+    }
+
+    fn step(
+        _model: Self, state: ProtocolBindModelState, action: ProtocolBindAction,
+    ) -> Option<ProtocolBindModelState> {
+        match action {
+            .Bind(kind, requested) => {
+                let want_supported = extension_model_protocol_supported(kind)
+                let want_bound = extension_model_bind_expected(requested, want_supported)
+                let actual_supported = extension_protocol_version(kind)
+                let actual_bound = extension_bind_version(requested, actual_supported)
+                let bad = actual_supported != want_supported || actual_bound != want_bound
+                .Some(ProtocolBindModelState {
+                    kind: kind,
+                    requested: requested,
+                    bound: actual_bound,
+                    invalid: state.invalid || bad,
+                })
+            },
+        }
+    }
+
+    fn check(
+        _model: Self, state: ProtocolBindModelState, mut broken: Vec<verify.FailureId>,
+    ) {
+        let supported = extension_model_protocol_supported(state.kind)
+        let valid = !state.invalid && state.bound <= supported
+            && (supported == 0u32 || state.bound >= 1u32)
+        if !valid {
+            broken.push(verify.FailureId.invariant(
+                "protocol_bind", verify.FailureKind.Custom("version-clamp"),
+            ))
+        }
+    }
+}
+
+fn extension_model_restricted_name(index: u32) -> str {
+    let names: [str; 28] = [
+        "wp_security_context_manager_v1",
+        "ext_transient_seat_manager_v1",
+        "ext_data_control_manager_v1",
+        "zwlr_data_control_manager_v1",
+        "zwlr_screencopy_manager_v1",
+        "ext_image_copy_capture_manager_v1",
+        "ext_output_image_capture_source_manager_v1",
+        "ext_foreign_toplevel_image_capture_source_manager_v1",
+        "zwlr_output_manager_v1",
+        "zxdg_output_manager_v1",
+        "zwlr_output_power_manager_v1",
+        "zwp_input_method_manager_v2",
+        "zwp_virtual_keyboard_manager_v1",
+        "zwlr_virtual_pointer_manager_v1",
+        "zwp_keyboard_shortcuts_inhibit_manager_v1",
+        "ext_session_lock_manager_v1",
+        "xwayland_shell_v1",
+        "zwlr_gamma_control_manager_v1",
+        "wp_drm_lease_device_v1",
+        "ext_workspace_manager_v1",
+        "zwlr_foreign_toplevel_manager_v1",
+        "ext_foreign_toplevel_list_v1",
+        "zwlr_layer_shell_v1",
+        "ext_idle_notifier_v1",
+        "zxdg_exporter_v1",
+        "zxdg_importer_v1",
+        "zxdg_exporter_v2",
+        "zxdg_importer_v2",
+    ]
+    names[index].clone()
+}
+
+fn extension_model_allowed_name(index: u32) -> str {
+    let names: [str; 10] = [
+        "wl_compositor",
+        "wl_shm",
+        "wl_seat",
+        "wl_output",
+        "xdg_wm_base",
+        "wl_data_device_manager",
+        "wp_cursor_shape_manager_v1",
+        "zxdg_decoration_manager_v1",
+        "wp_viewporter",
+        "xdg_activation_v1",
+    ]
+    names[index].clone()
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct SecurityGlobalFilterModelState {
+    pub sandboxed: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum SecurityGlobalFilterAction {
+    ToggleSandbox,
+    Check(u32),
+}
+
+@derive(std.Copy)
+pub struct SecurityGlobalFilterModel {}
+
+impl verify.Model<SecurityGlobalFilterModelState, SecurityGlobalFilterAction>
+    for SecurityGlobalFilterModel {
+    fn init(_model: Self, mut out: Vec<SecurityGlobalFilterModelState>) {
+        out.push(SecurityGlobalFilterModelState { sandboxed: false, invalid: false })
+    }
+
+    fn actions(
+        _model: Self, _state: SecurityGlobalFilterModelState,
+        mut out: Vec<SecurityGlobalFilterAction>,
+    ) {
+        out.push(SecurityGlobalFilterAction.ToggleSandbox)
+        let i: u32 = 0u32
+        while i < 38u32 {
+            out.push(SecurityGlobalFilterAction.Check(i))
+            i += 1u32
+        }
+    }
+
+    fn step(
+        _model: Self, state: SecurityGlobalFilterModelState,
+        action: SecurityGlobalFilterAction,
+    ) -> Option<SecurityGlobalFilterModelState> {
+        match action {
+            .ToggleSandbox => .Some(SecurityGlobalFilterModelState {
+                sandboxed: !state.sandboxed,
+                invalid: state.invalid,
+            }),
+            .Check(index) => {
+                let name = if index < 28u32 {
+                    extension_model_restricted_name(index)
+                } else {
+                    extension_model_allowed_name(index - 28u32)
+                }
+                let restricted = index < 28u32
+                let want = !(state.sandboxed && restricted)
+                let bytes = std.bytes.of_str(name)
+                let got = extension_global_allowed(state.sandboxed, bytes)
+                .Some(SecurityGlobalFilterModelState {
+                    sandboxed: state.sandboxed,
+                    invalid: state.invalid || got != want,
+                })
+            },
+        }
+    }
+
+    fn check(
+        _model: Self, state: SecurityGlobalFilterModelState,
+        mut broken: Vec<verify.FailureId>,
+    ) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "security_global_filter", verify.FailureKind.Custom("sandbox-capability"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workspace custom-name slot cache
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct WorkspaceNameModelState {
+    pub slot0: u32,
+    pub slot1: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum WorkspaceNameAction {
+    Set(u32),
+    Clear(u32),
+}
+
+@derive(std.Copy)
+pub struct WorkspaceNameModel {}
+
+fn workspace_name_model_prod(state: WorkspaceNameModelState) -> WorkspaceNameSlots {
+    let prod = WorkspaceNameSlots.empty()
+    prod.seqs[0] = state.slot0
+    prod.seqs[1] = state.slot1
+    prod
+}
+
+impl verify.Model<WorkspaceNameModelState, WorkspaceNameAction> for WorkspaceNameModel {
+    fn init(_model: Self, mut out: Vec<WorkspaceNameModelState>) {
+        out.push(WorkspaceNameModelState { slot0: 0u32, slot1: 0u32, invalid: false })
+    }
+
+    fn actions(
+        _model: Self, _state: WorkspaceNameModelState, mut out: Vec<WorkspaceNameAction>,
+    ) {
+        let seq: u32 = 0u32
+        while seq <= 3u32 {
+            out.push(WorkspaceNameAction.Set(seq))
+            out.push(WorkspaceNameAction.Clear(seq))
+            seq += 1u32
+        }
+    }
+
+    fn step(
+        _model: Self, state: WorkspaceNameModelState, action: WorkspaceNameAction,
+    ) -> Option<WorkspaceNameModelState> {
+        let prod = workspace_name_model_prod(state)
+        let want0 = state.slot0
+        let want1 = state.slot1
+        let want_ret = -1i32
+        let (got_next, got_ret) = match action {
+            .Set(seq) => {
+                if seq == 0u32 {
+                    want_ret = -1i32
+                } else if state.slot0 == seq {
+                    want_ret = 0i32
+                } else if state.slot1 == seq {
+                    want_ret = 1i32
+                } else if state.slot0 == 0u32 {
+                    want0 = seq
+                    want_ret = 0i32
+                } else if state.slot1 == 0u32 {
+                    want1 = seq
+                    want_ret = 1i32
+                } else {
+                    want0 = seq
+                    want_ret = 0i32
+                }
+                workspace_name_set(prod, 2u32, seq)
+            },
+            .Clear(seq) => {
+                if seq != 0u32 && state.slot0 == seq {
+                    want0 = 0u32
+                    want_ret = 0i32
+                } else if seq != 0u32 && state.slot1 == seq {
+                    want1 = 0u32
+                    want_ret = 1i32
+                } else {
+                    want_ret = -1i32
+                }
+                workspace_name_clear(prod, 2u32, seq)
+            },
+        }
+        let mismatch = got_ret != want_ret
+            || got_next.seqs[0] != want0 || got_next.seqs[1] != want1
+        .Some(WorkspaceNameModelState {
+            slot0: got_next.seqs[0],
+            slot1: got_next.seqs[1],
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: WorkspaceNameModelState, mut broken: Vec<verify.FailureId>) {
+        let unique = state.slot0 == 0u32 || state.slot1 == 0u32 || state.slot0 != state.slot1
+        if state.invalid || !unique || state.slot0 > 3u32 || state.slot1 > 3u32 {
+            broken.push(verify.FailureId.invariant(
+                "workspace_name", verify.FailureKind.Custom("slot-cache"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workspace/icon text policy
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ExtensionTextModelState {
+    pub case_id: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ExtensionTextAction {
+    Case(u32),
+}
+
+@derive(std.Copy)
+pub struct ExtensionTextModel {}
+
+fn extension_text_model_cases() -> u32 { 20u32 }
+
+fn extension_text_model_check(case_id: u32) -> bool {
+    let bytes_abc = std.bytes.of_str("abc")
+    let bytes_ab_nul = [97u8, 98u8, 0u8, 99u8, 100u8]
+    let bytes_a_nul = [97u8, 0u8, 98u8]
+    let bytes_nul_abc = [0u8, 97u8, 98u8, 99u8]
+    match case_id {
+        0u32 => workspace_item_id_text(0u32, 7u32, 0u32) == "tag-1",
+        1u32 => workspace_item_id_text(1u32, 21u32, 0u32) == "ws-21",
+        2u32 => workspace_item_id_text(0u32, 7u32, 31u32) == "tag-32",
+        3u32 => workspace_item_id_text(0u32, 7u32, 0xFFFFFFFFu32) == "tag-0",
+        4u32 => workspace_item_id_text(1u32, 0xFFFFFFFFu32, 3u32) == "ws-4294967295",
+        5u32 => workspace_item_number_text(0u32) == "0",
+        6u32 => workspace_item_number_text(20u32) == "20",
+        7u32 => workspace_item_number_text(0xFFFFFFFFu32) == "4294967295",
+        8u32 => extension_text_copy_len(bytes_abc, 64u32) == 3u32,
+        9u32 => extension_text_copy_len(bytes_abc, 3u32) == 2u32,
+        10u32 => extension_text_copy_len(bytes_abc, 1u32) == 0u32,
+        11u32 => extension_text_copy_len(bytes_abc, 0u32) == 0u32,
+        12u32 => extension_text_copy_len(bytes_ab_nul, 64u32) == 2u32,
+        13u32 => extension_text_copy_len(bytes_ab_nul, 3u32) == 2u32,
+        14u32 => extension_text_copy_len(bytes_a_nul, 2u32) == 1u32,
+        15u32 => {
+            let long: [u8; 70] = [120u8; 70]
+            extension_text_copy_len(long, 64u32) == 63u32
+        },
+        16u32 => {
+            let long: [u8; 200] = [121u8; 200]
+            extension_text_copy_len(long, 128u32) == 127u32
+        },
+        17u32 => extension_text_copy_len(b"", 128u32) == 0u32,
+        18u32 => extension_text_copy_len(b"", 0u32) == 0u32,
+        19u32 => extension_text_copy_len(bytes_nul_abc, 64u32) == 0u32,
+        _ => false,
+    }
+}
+
+impl verify.Model<ExtensionTextModelState, ExtensionTextAction> for ExtensionTextModel {
+    fn init(_model: Self, mut out: Vec<ExtensionTextModelState>) {
+        out.push(ExtensionTextModelState { case_id: 0u32, invalid: false })
+    }
+
+    fn actions(
+        _model: Self, _state: ExtensionTextModelState, mut out: Vec<ExtensionTextAction>,
+    ) {
+        let i: u32 = 0u32
+        while i < extension_text_model_cases() {
+            out.push(ExtensionTextAction.Case(i))
+            i += 1u32
+        }
+    }
+
+    fn step(
+        _model: Self, state: ExtensionTextModelState, action: ExtensionTextAction,
+    ) -> Option<ExtensionTextModelState> {
+        match action {
+            .Case(case_id) => {
+                let ok = extension_text_model_check(case_id)
+                .Some(ExtensionTextModelState {
+                    case_id: case_id + 1u32,
+                    invalid: state.invalid || !ok,
+                })
+            },
+        }
+    }
+
+    fn check(_model: Self, state: ExtensionTextModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.case_id > extension_text_model_cases() + 1u32 {
+            broken.push(verify.FailureId.invariant(
+                "extension_text", verify.FailureKind.Custom("text-policy"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// xdg-toplevel-icon manager sizes and applied-buffer selection
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ToplevelIconHostModelState {
+    pub pattern: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ToplevelIconHostAction {
+    Pick(u32),
+    ManagerSizes(u32),
+}
+
+@derive(std.Copy)
+pub struct ToplevelIconHostModel {}
+
+fn toplevel_icon_host_pick_check(pattern: u32) -> bool {
+    match pattern {
+        0u32 => {
+            let s: [i32; 0] = []
+            toplevel_icon_pick_buffer(s) == -1i32
+        },
+        1u32 => toplevel_icon_pick_buffer([2i32, 1i32][0u64..1u64]) == 0i32,
+        2u32 => toplevel_icon_pick_buffer([1i32, 2i32][0u64..1u64]) == 0i32,
+        3u32 => toplevel_icon_pick_buffer([2i32, 1i32]) == 1i32,
+        4u32 => toplevel_icon_pick_buffer([1i32, 1i32]) == 0i32,
+        5u32 => toplevel_icon_pick_buffer([2i32, 2i32]) == 0i32,
+        6u32 => toplevel_icon_pick_buffer([2i32, 3i32, 1i32]) == 2i32,
+        _ => toplevel_icon_pick_buffer(
+            [2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 1i32],
+        ) == 7i32,
+    }
+}
+
+fn toplevel_icon_host_sizes_check(pattern: u32) -> bool {
+    if pattern == 0u32 {
+        let out: [i32; 2] = [0i32, 0i32]
+        let n = toplevel_icon_manager_sizes(mut out)
+        n == 2u32 && out[0] == 16i32 && out[1] == 32i32
+    } else if pattern == 1u32 {
+        let out: [i32; 1] = [0i32]
+        let n = toplevel_icon_manager_sizes(mut out)
+        n == 1u32 && out[0] == 16i32
+    } else {
+        let out: [i32; 0] = []
+        toplevel_icon_manager_sizes(mut out) == 0u32
+    }
+}
+
+impl verify.Model<ToplevelIconHostModelState, ToplevelIconHostAction>
+    for ToplevelIconHostModel {
+    fn init(_model: Self, mut out: Vec<ToplevelIconHostModelState>) {
+        out.push(ToplevelIconHostModelState { pattern: 0u32, invalid: false })
+    }
+
+    fn actions(
+        _model: Self, _state: ToplevelIconHostModelState,
+        mut out: Vec<ToplevelIconHostAction>,
+    ) {
+        let i: u32 = 0u32
+        while i < 8u32 {
+            out.push(ToplevelIconHostAction.Pick(i))
+            i += 1u32
+        }
+        let j: u32 = 0u32
+        while j < 3u32 {
+            out.push(ToplevelIconHostAction.ManagerSizes(j))
+            j += 1u32
+        }
+    }
+
+    fn step(
+        _model: Self, state: ToplevelIconHostModelState, action: ToplevelIconHostAction,
+    ) -> Option<ToplevelIconHostModelState> {
+        match action {
+            .Pick(pattern) => .Some(ToplevelIconHostModelState {
+                pattern: pattern + 1u32,
+                invalid: state.invalid || !toplevel_icon_host_pick_check(pattern),
+            }),
+            .ManagerSizes(pattern) => .Some(ToplevelIconHostModelState {
+                pattern: 16u32 + pattern,
+                invalid: state.invalid || !toplevel_icon_host_sizes_check(pattern),
+            }),
+        }
+    }
+
+    fn check(
+        _model: Self, state: ToplevelIconHostModelState, mut broken: Vec<verify.FailureId>,
+    ) {
+        if state.invalid || state.pattern > 20u32 {
+            broken.push(verify.FailureId.invariant(
+                "toplevel_icon_host", verify.FailureKind.Custom("sizes-and-pick"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Image-capture target/cursor/dmabuf host policy
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ImageCaptureHostModelState {
+    pub tag: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ImageCaptureHostAction {
+    Target(u32),
+    Scale(u32),
+    Position(u32),
+    DmabufProbe(u32),
+    DmabufFormat(u32),
+}
+
+@derive(std.Copy)
+pub struct ImageCaptureHostModel {}
+
+fn image_capture_model_input(code: u32) -> ImageCaptureTargetInput {
+    let inp = ImageCaptureTargetInput.empty()
+    inp.kind = IMAGE_CAPTURE_SRC_OUTPUT
+    inp.alive = 1u32
+    inp.output_enabled = 1u32
+    inp.output_w = 320i32
+    inp.output_h = 240i32
+    if code == 1u32 {
+        inp.output_enabled = 0u32
+    } else if code == 2u32 {
+        inp.output_w = 0i32
+    } else if code == 3u32 {
+        inp.alive = 0u32
+    } else if code == 4u32 {
+        inp.cursor_mode = 1u32
+        inp.snapshot_ok = 1u32
+        inp.snapshot_w = 8i32
+        inp.snapshot_h = 6i32
+    } else if code == 5u32 {
+        inp.kind = IMAGE_CAPTURE_SRC_TOPLEVEL
+        inp.cursor_mode = 1u32
+        inp.alive = 1u32
+        inp.snapshot_ok = 0u32
+    } else if code == 6u32 {
+        inp.kind = IMAGE_CAPTURE_SRC_TOPLEVEL
+        inp.cursor_mode = 1u32
+        inp.alive = 0u32
+        inp.snapshot_ok = 1u32
+        inp.snapshot_w = 8i32
+        inp.snapshot_h = 8i32
+    } else if code == 7u32 {
+        inp.kind = IMAGE_CAPTURE_SRC_TOPLEVEL
+        inp.surface_found = 1u32
+        inp.surface_toplevel = 1u32
+        inp.surface_mapped = 1u32
+        inp.surface_sw = 80i32
+        inp.surface_sh = 60i32
+        inp.surface_x = 12i32
+        inp.surface_y = 14i32
+    } else if code == 8u32 {
+        inp.kind = IMAGE_CAPTURE_SRC_TOPLEVEL
+        inp.surface_found = 1u32
+        inp.surface_toplevel = 1u32
+        inp.surface_mapped = 1u32
+        inp.surface_has_buffer = 1u32
+        inp.surface_logical_w = 64i32
+        inp.surface_logical_h = 48i32
+        inp.surface_x = 5i32
+        inp.surface_y = 6i32
+    } else if code == 9u32 {
+        inp.kind = IMAGE_CAPTURE_SRC_TOPLEVEL
+        inp.surface_found = 1u32
+        inp.surface_toplevel = 1u32
+        inp.surface_mapped = 1u32
+    } else if code == 10u32 {
+        inp.kind = IMAGE_CAPTURE_SRC_TOPLEVEL
+        inp.surface_found = 1u32
+        inp.surface_toplevel = 1u32
+        inp.surface_mapped = 0u32
+        inp.surface_sw = 80i32
+        inp.surface_sh = 60i32
+    } else if code == 11u32 {
+        inp.kind = IMAGE_CAPTURE_SRC_TOPLEVEL
+        inp.surface_found = 1u32
+        inp.surface_toplevel = 0u32
+        inp.surface_mapped = 1u32
+        inp.surface_sw = 80i32
+        inp.surface_sh = 60i32
+    } else if code == 12u32 {
+        inp.kind = IMAGE_CAPTURE_SRC_TOPLEVEL
+        inp.alive = 0u32
+        inp.surface_found = 1u32
+        inp.surface_toplevel = 1u32
+        inp.surface_mapped = 1u32
+        inp.surface_sw = 80i32
+        inp.surface_sh = 60i32
+        inp.surface_x = 9i32
+        inp.surface_y = 11i32
+    }
+    inp
+}
+
+fn image_capture_model_target_expected(code: u32) -> ImageCaptureTargetResult {
+    let r = ImageCaptureTargetResult.empty()
+    if code == 0u32 {
+        r.available = 1u32; r.w = 320i32; r.h = 240i32
+    } else if code == 1u32 {
+        r.w = 320i32; r.h = 240i32
+    } else if code == 2u32 {
+        r.w = 0i32; r.h = 240i32
+    } else if code == 3u32 {
+        r.w = 320i32; r.h = 240i32
+    } else if code == 4u32 {
+        r.available = 1u32; r.w = 8i32; r.h = 6i32
+    } else if code == 5u32 {
+        r.available = 1u32; r.w = 16i32; r.h = 16i32
+    } else if code == 6u32 {
+        r.w = 8i32; r.h = 8i32
+    } else if code == 7u32 {
+        r.available = 1u32; r.w = 80i32; r.h = 60i32
+    } else if code == 8u32 {
+        r.available = 1u32; r.w = 64i32; r.h = 48i32
+    } else if code == 12u32 {
+        r.w = 80i32; r.h = 60i32
+    }
+    r
+}
+
+fn image_capture_model_rect_expected(code: u32) -> ImageCaptureTargetResult {
+    let r = ImageCaptureTargetResult.empty()
+    if code == 0u32 || code == 3u32 {
+        r.available = 1u32; r.w = 320i32; r.h = 240i32
+    } else if code == 4u32 {
+        r.available = 1u32; r.w = 320i32; r.h = 240i32
+    } else if code == 5u32 || code == 6u32 {
+        r.w = 0i32; r.h = 0i32
+    } else if code == 7u32 {
+        r.available = 1u32; r.x = 12i32; r.y = 14i32; r.w = 80i32; r.h = 60i32
+    } else if code == 8u32 {
+        r.available = 1u32; r.x = 5i32; r.y = 6i32; r.w = 64i32; r.h = 48i32
+    } else if code == 12u32 {
+        r.available = 1u32; r.x = 9i32; r.y = 11i32; r.w = 80i32; r.h = 60i32
+    }
+    r
+}
+
+fn image_capture_model_scale_check(code: u32) -> bool {
+    if code == 0u32 {
+        let p = image_capture_cursor_scale_plan(1.5f64, 8i32, 8i32, 2i32, 3i32)
+        p.valid == 1u32 && p.width == 12i32 && p.height == 12i32
+            && p.hot_x == 3i32 && p.hot_y == 5i32
+    } else if code == 1u32 {
+        let p = image_capture_cursor_scale_plan(2.0f64, 16i32, 8i32, 8i32, 4i32)
+        p.valid == 1u32 && p.width == 32i32 && p.height == 16i32
+            && p.hot_x == 16i32 && p.hot_y == 8i32
+    } else if code == 2u32 {
+        let p = image_capture_cursor_scale_plan(0.5f64, 9i32, 9i32, 4i32, 4i32)
+        p.valid == 1u32 && p.width == 5i32 && p.height == 5i32
+            && p.hot_x == 2i32 && p.hot_y == 2i32
+    } else if code == 3u32 {
+        let p = image_capture_cursor_scale_plan(1.0f64, 8i32, 8i32, 10i32, 4i32)
+        p.valid == 1u32 && p.width == 8i32 && p.height == 8i32
+            && p.hot_x == 7i32 && p.hot_y == 4i32
+    } else if code == 4u32 {
+        let p = image_capture_cursor_scale_plan(1.5f64, 0i32, 8i32, 0i32, 0i32)
+        p.valid == 0u32
+    } else if code == 5u32 {
+        let p = image_capture_cursor_scale_plan(1.5f64, 11000i32, 11000i32, 0i32, 0i32)
+        p.valid == 0u32
+    } else if code == 6u32 {
+        let p = image_capture_cursor_scale_plan(2.0f64, 8192i32, 1i32, -1i32, 9i32)
+        p.valid == 1u32 && p.width == 16384i32 && p.height == 2i32
+            && p.hot_x == 0i32 && p.hot_y == 1i32
+    } else {
+        let p = image_capture_cursor_scale_plan(0.0f64, 8i32, 8i32, 0i32, 0i32)
+        p.valid == 0u32
+    }
+}
+
+fn image_capture_model_position_check(code: u32) -> bool {
+    if code == 0u32 {
+        let p = image_capture_cursor_position(
+            IMAGE_CAPTURE_SRC_OUTPUT, 100.5f64, 60.25f64, 10.0f64, 20.0f64, 2.0f64,
+        )
+        p.x == 181i32 && p.y == 80i32
+    } else if code == 1u32 {
+        let p = image_capture_cursor_position(
+            IMAGE_CAPTURE_SRC_TOPLEVEL, 80.9f64, 90.1f64, 10.0f64, 20.0f64, 2.0f64,
+        )
+        p.x == 80i32 && p.y == 90i32
+    } else if code == 2u32 {
+        let p = image_capture_cursor_position(
+            IMAGE_CAPTURE_SRC_OUTPUT, 5.0f64, 5.0f64, 10.0f64, 20.0f64, 1.5f64,
+        )
+        p.x == -7i32 && p.y == -22i32
+    } else {
+        let p = image_capture_cursor_position(
+            IMAGE_CAPTURE_SRC_OUTPUT, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64,
+        )
+        p.x == 0i32 && p.y == 0i32
+    }
+}
+
+fn image_capture_model_probe_check(code: u32) -> bool {
+    let main = (code & 1u32) != 0u32
+    let import_ok = (code & 2u32) != 0u32
+    let count = if (code & 4u32) != 0u32 { 1u32 } else { 0u32 }
+    let want = main && import_ok && count > 0u32
+    image_capture_dmabuf_probe_ready(main, import_ok, count) == want
+}
+
+fn image_capture_model_format_check(code: u32) -> bool {
+    let cursor_mode = (code & 1u32) != 0u32
+    let mod_count = if (code & 2u32) != 0u32 { 1i32 } else { 0i32 }
+    let argb = (code & 4u32) != 0u32
+    let format = if argb {
+        IMAGE_CAPTURE_DRM_FORMAT_ARGB8888
+    } else {
+        IMAGE_CAPTURE_DRM_FORMAT_XRGB8888
+    }
+    let want = mod_count > 0i32 && (!cursor_mode || argb)
+    image_capture_dmabuf_format_emit(format, mod_count, cursor_mode) == want
+}
+
+impl verify.Model<ImageCaptureHostModelState, ImageCaptureHostAction>
+    for ImageCaptureHostModel {
+    fn init(_model: Self, mut out: Vec<ImageCaptureHostModelState>) {
+        out.push(ImageCaptureHostModelState { tag: 0u32, invalid: false })
+    }
+
+    fn actions(
+        _model: Self, _state: ImageCaptureHostModelState,
+        mut out: Vec<ImageCaptureHostAction>,
+    ) {
+        let i: u32 = 0u32
+        while i < 13u32 {
+            out.push(ImageCaptureHostAction.Target(i))
+            i += 1u32
+        }
+        let s: u32 = 0u32
+        while s < 8u32 {
+            out.push(ImageCaptureHostAction.Scale(s))
+            s += 1u32
+        }
+        let p: u32 = 0u32
+        while p < 4u32 {
+            out.push(ImageCaptureHostAction.Position(p))
+            p += 1u32
+        }
+        let d: u32 = 0u32
+        while d < 8u32 {
+            out.push(ImageCaptureHostAction.DmabufProbe(d))
+            out.push(ImageCaptureHostAction.DmabufFormat(d))
+            d += 1u32
+        }
+    }
+
+    fn step(
+        _model: Self, state: ImageCaptureHostModelState, action: ImageCaptureHostAction,
+    ) -> Option<ImageCaptureHostModelState> {
+        match action {
+            .Target(code) => {
+                let inp = image_capture_model_input(code)
+                let got_size = image_capture_target_size(inp)
+                let want_size = image_capture_model_target_expected(code)
+                let got_rect = image_capture_cursor_rect(inp)
+                let want_rect = image_capture_model_rect_expected(code)
+                let ok = got_size == want_size && got_rect == want_rect
+                .Some(ImageCaptureHostModelState {
+                    tag: 1u32 + code,
+                    invalid: state.invalid || !ok,
+                })
+            },
+            .Scale(code) => .Some(ImageCaptureHostModelState {
+                tag: 20u32 + code,
+                invalid: state.invalid || !image_capture_model_scale_check(code),
+            }),
+            .Position(code) => .Some(ImageCaptureHostModelState {
+                tag: 40u32 + code,
+                invalid: state.invalid || !image_capture_model_position_check(code),
+            }),
+            .DmabufProbe(code) => .Some(ImageCaptureHostModelState {
+                tag: 50u32 + code,
+                invalid: state.invalid || !image_capture_model_probe_check(code),
+            }),
+            .DmabufFormat(code) => .Some(ImageCaptureHostModelState {
+                tag: 60u32 + code,
+                invalid: state.invalid || !image_capture_model_format_check(code),
+            }),
+        }
+    }
+
+    fn check(_model: Self, state: ImageCaptureHostModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.tag > 68u32 {
+            broken.push(verify.FailureId.invariant(
+                "image_capture_host", verify.FailureKind.Custom("target-cursor-dmabuf"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Security-context listener/client host lifecycle and fd validation
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct SecurityHostModelState {
+    pub uncommitted: u32,
+    pub committed: u32,
+    pub listeners: u32,
+    pub clients: u32,
+    pub accepted: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum SecurityHostAction {
+    CreateContext,
+    CommitContext,
+    DestroyUncommitted,
+    DestroyCommitted,
+    ListenerClose,
+    AcceptClient,
+    ClientGone,
+    Teardown,
+    ListenerValid(u32),
+}
+
+@derive(std.Copy)
+pub struct SecurityHostModel {}
+
+fn security_host_model_prod(state: SecurityHostModelState) -> SecurityHostState {
+    SecurityHostState {
+        contexts: state.uncommitted + state.committed,
+        listeners: state.listeners,
+        clients: state.clients,
+        accepted: state.accepted,
+    }
+}
+
+fn security_host_model_same(actual: SecurityHostState, expected: SecurityHostState) -> bool {
+    actual.contexts == expected.contexts
+        && actual.listeners == expected.listeners
+        && actual.clients == expected.clients
+        && actual.accepted == expected.accepted
+}
+
+impl verify.Model<SecurityHostModelState, SecurityHostAction> for SecurityHostModel {
+    fn init(_model: Self, mut out: Vec<SecurityHostModelState>) {
+        out.push(SecurityHostModelState {
+            uncommitted: 0u32, committed: 0u32, listeners: 0u32,
+            clients: 0u32, accepted: 0u32, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, state: SecurityHostModelState, mut out: Vec<SecurityHostAction>,
+    ) {
+        if state.uncommitted + state.committed < 2u32 {
+            out.push(SecurityHostAction.CreateContext)
+        }
+        if state.uncommitted > 0u32 {
+            if state.listeners < 2u32 {
+                out.push(SecurityHostAction.CommitContext)
+            }
+            out.push(SecurityHostAction.DestroyUncommitted)
+        }
+        if state.committed > 0u32 {
+            out.push(SecurityHostAction.DestroyCommitted)
+        }
+        if state.listeners > 0u32 {
+            out.push(SecurityHostAction.ListenerClose)
+            if state.clients < 2u32 && state.accepted < 4u32 {
+                out.push(SecurityHostAction.AcceptClient)
+            }
+        }
+        if state.clients > 0u32 {
+            out.push(SecurityHostAction.ClientGone)
+        }
+        out.push(SecurityHostAction.Teardown)
+        let pattern: u32 = 0u32
+        while pattern < 32u32 {
+            out.push(SecurityHostAction.ListenerValid(pattern))
+            pattern += 1u32
+        }
+    }
+
+    fn step(
+        _model: Self, state: SecurityHostModelState, action: SecurityHostAction,
+    ) -> Option<SecurityHostModelState> {
+        match action {
+            .CreateContext => {
+                let prod = security_host_model_prod(state)
+                let (actual, act) = security_host_transition(
+                    prod, SEC_HOST_EV_CONTEXT_CREATED, false,
+                )
+                let want = SecurityHostModelState {
+                    uncommitted: state.uncommitted + 1u32,
+                    committed: state.committed,
+                    listeners: state.listeners,
+                    clients: state.clients,
+                    accepted: state.accepted,
+                    invalid: state.invalid
+                        || !security_host_model_same(actual, security_host_model_prod(
+                            SecurityHostModelState {
+                                uncommitted: state.uncommitted + 1u32,
+                                committed: state.committed, listeners: state.listeners,
+                                clients: state.clients, accepted: state.accepted,
+                                invalid: false,
+                            },
+                        )) || act != SEC_HOST_ACT_NONE,
+                }
+                .Some(want)
+            },
+            .CommitContext => {
+                let prod = security_host_model_prod(state)
+                let (actual, act) = security_host_transition(
+                    prod, SEC_HOST_EV_LISTENER_CREATED, false,
+                )
+                let expected = SecurityHostModelState {
+                    uncommitted: state.uncommitted - 1u32,
+                    committed: state.committed + 1u32,
+                    listeners: state.listeners + 1u32,
+                    clients: state.clients,
+                    accepted: state.accepted,
+                    invalid: state.invalid,
+                }
+                let bad = act != SEC_HOST_ACT_NONE
+                    || !security_host_model_same(actual, security_host_model_prod(expected))
+                expected.invalid = expected.invalid || bad
+                .Some(expected)
+            },
+            .DestroyUncommitted => {
+                let prod = security_host_model_prod(state)
+                let (actual, act) = security_host_transition(
+                    prod, SEC_HOST_EV_CONTEXT_DESTROYED, false,
+                )
+                let expected = SecurityHostModelState {
+                    uncommitted: state.uncommitted - 1u32,
+                    committed: state.committed,
+                    listeners: state.listeners,
+                    clients: state.clients,
+                    accepted: state.accepted,
+                    invalid: state.invalid,
+                }
+                let bad = act != SEC_HOST_ACT_CLOSE_FDS
+                    || !security_host_model_same(actual, security_host_model_prod(expected))
+                expected.invalid = expected.invalid || bad
+                .Some(expected)
+            },
+            .DestroyCommitted => {
+                let prod = security_host_model_prod(state)
+                let (actual, act) = security_host_transition(
+                    prod, SEC_HOST_EV_CONTEXT_DESTROYED, true,
+                )
+                let expected = SecurityHostModelState {
+                    uncommitted: state.uncommitted,
+                    committed: state.committed - 1u32,
+                    listeners: state.listeners,
+                    clients: state.clients,
+                    accepted: state.accepted,
+                    invalid: state.invalid,
+                }
+                let bad = act != SEC_HOST_ACT_NONE
+                    || !security_host_model_same(actual, security_host_model_prod(expected))
+                expected.invalid = expected.invalid || bad
+                .Some(expected)
+            },
+            .ListenerClose => {
+                let prod = security_host_model_prod(state)
+                let (actual, act) = security_host_transition(
+                    prod, SEC_HOST_EV_LISTENER_DESTROYED, false,
+                )
+                let expected = SecurityHostModelState {
+                    uncommitted: state.uncommitted,
+                    committed: state.committed,
+                    listeners: state.listeners - 1u32,
+                    clients: state.clients,
+                    accepted: state.accepted,
+                    invalid: state.invalid,
+                }
+                let bad = act != SEC_HOST_ACT_NONE
+                    || !security_host_model_same(actual, security_host_model_prod(expected))
+                expected.invalid = expected.invalid || bad
+                .Some(expected)
+            },
+            .AcceptClient => {
+                let prod = security_host_model_prod(state)
+                let (actual, act) = security_host_transition(
+                    prod, SEC_HOST_EV_CLIENT_ACCEPTED, false,
+                )
+                let expected = SecurityHostModelState {
+                    uncommitted: state.uncommitted,
+                    committed: state.committed,
+                    listeners: state.listeners,
+                    clients: state.clients + 1u32,
+                    accepted: state.accepted + 1u32,
+                    invalid: state.invalid,
+                }
+                let bad = act != SEC_HOST_ACT_NONE
+                    || !security_host_model_same(actual, security_host_model_prod(expected))
+                expected.invalid = expected.invalid || bad
+                .Some(expected)
+            },
+            .ClientGone => {
+                let prod = security_host_model_prod(state)
+                let (actual, act) = security_host_transition(
+                    prod, SEC_HOST_EV_CLIENT_DESTROYED, false,
+                )
+                let expected = SecurityHostModelState {
+                    uncommitted: state.uncommitted,
+                    committed: state.committed,
+                    listeners: state.listeners,
+                    clients: state.clients - 1u32,
+                    accepted: state.accepted,
+                    invalid: state.invalid,
+                }
+                let bad = act != SEC_HOST_ACT_NONE
+                    || !security_host_model_same(actual, security_host_model_prod(expected))
+                expected.invalid = expected.invalid || bad
+                .Some(expected)
+            },
+            .Teardown => {
+                let prod = security_host_model_prod(state)
+                let (actual, act) = security_host_transition(
+                    prod, SEC_HOST_EV_TEARDOWN, false,
+                )
+                let expected = SecurityHostModelState {
+                    uncommitted: 0u32,
+                    committed: 0u32,
+                    listeners: 0u32,
+                    clients: 0u32,
+                    accepted: state.accepted,
+                    invalid: state.invalid,
+                }
+                let bad = act != SEC_HOST_ACT_NONE
+                    || !security_host_model_same(actual, security_host_model_prod(expected))
+                expected.invalid = expected.invalid || bad
+                .Some(expected)
+            },
+            .ListenerValid(pattern) => {
+                let listen_present = (pattern & 1u32) != 0u32
+                let is_socket = (pattern & 2u32) != 0u32
+                let accepting = (pattern & 4u32) != 0u32
+                let close_present = (pattern & 8u32) != 0u32
+                let close_valid = (pattern & 16u32) != 0u32
+                let want = listen_present && is_socket && accepting
+                    && close_present && close_valid
+                let got = security_context_listener_valid(
+                    listen_present, is_socket, accepting,
+                    close_present, close_valid,
+                )
+                .Some(SecurityHostModelState {
+                    uncommitted: state.uncommitted,
+                    committed: state.committed,
+                    listeners: state.listeners,
+                    clients: state.clients,
+                    accepted: state.accepted,
+                    invalid: state.invalid || got != want,
+                })
+            },
+        }
+    }
+
+    fn check(
+        _model: Self, state: SecurityHostModelState, mut broken: Vec<verify.FailureId>,
+    ) {
+        let active = state.uncommitted + state.committed
+        let bad = state.invalid || active > 2u32 || state.listeners > 2u32
+            || state.clients > 2u32 || state.accepted > 4u32
+            || state.clients > state.accepted
+        if bad {
+            broken.push(verify.FailureId.invariant(
+                "security_host", verify.FailureKind.Custom("listener-client-lifecycle"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gamma ramp generation/identity publication
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct GammaRampModelState {
+    pub generation: u32,
+    pub identity: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum GammaRampAction {
+    Init,
+    Publish(u32),
+    Restore,
+}
+
+@derive(std.Copy)
+pub struct GammaRampModel {}
+
+impl verify.Model<GammaRampModelState, GammaRampAction> for GammaRampModel {
+    fn init(_model: Self, mut out: Vec<GammaRampModelState>) {
+        out.push(GammaRampModelState {
+            generation: 0u32, identity: false, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, _state: GammaRampModelState, mut out: Vec<GammaRampAction>,
+    ) {
+        out.push(GammaRampAction.Init)
+        out.push(GammaRampAction.Publish(0u32))
+        out.push(GammaRampAction.Publish(1536u32))
+        out.push(GammaRampAction.Publish(1537u32))
+        out.push(GammaRampAction.Restore)
+    }
+
+    fn step(
+        _model: Self, state: GammaRampModelState, action: GammaRampAction,
+    ) -> Option<GammaRampModelState> {
+        let prod = GammaRampState { generation: state.generation, pad: 0u32 }
+        let want_gen = state.generation
+        let want_identity = state.identity
+        let want_action: u32 = GAMMA_RAMP_ACT_NONE
+        let (actual, actual_action) = match action {
+            .Init => {
+                want_gen = state.generation + 1u32
+                want_identity = true
+                want_action = GAMMA_RAMP_ACT_FILL_IDENTITY
+                gamma_ramp_transition(prod, GAMMA_RAMP_EV_INIT, 0u64)
+            },
+            .Publish(len) => {
+                if len == 1536u32 {
+                    want_gen = state.generation + 1u32
+                    want_identity = false
+                    want_action = GAMMA_RAMP_ACT_COPY_TABLE | GAMMA_RAMP_ACT_MARK_DIRTY
+                }
+                gamma_ramp_transition(prod, GAMMA_RAMP_EV_PUBLISH, len.to_u64())
+            },
+            .Restore => {
+                want_gen = state.generation + 1u32
+                want_identity = true
+                want_action = GAMMA_RAMP_ACT_FILL_IDENTITY | GAMMA_RAMP_ACT_MARK_DIRTY
+                gamma_ramp_transition(prod, GAMMA_RAMP_EV_RESTORE, 0u64)
+            },
+        }
+        let mismatch = actual.generation != want_gen || actual.pad != 0u32
+            || actual_action != want_action
+        let bounded = if want_gen > 2u32 { 2u32 } else { want_gen }
+        .Some(GammaRampModelState {
+            generation: bounded,
+            identity: want_identity,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: GammaRampModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.generation > 2u32 {
+            broken.push(verify.FailureId.invariant(
+                "gamma_ramp", verify.FailureKind.Custom("publication-generation"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DRM lease device/connector/uid/test-offer host policy
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct LeaseDeviceModelState {
+    pub sent_fd: u32,
+    pub test_count: u32,
+    pub conn0: u32,
+    pub conn1: u32,
+    pub uid_cap: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum LeaseDeviceAction {
+    Handshake(bool, bool),
+    TestOffer,
+    RefreshConnector(u32),
+    DeviceUid,
+}
+
+@derive(std.Copy)
+pub struct LeaseDeviceModel {}
+
+impl verify.Model<LeaseDeviceModelState, LeaseDeviceAction> for LeaseDeviceModel {
+    fn init(_model: Self, mut out: Vec<LeaseDeviceModelState>) {
+        out.push(LeaseDeviceModelState {
+            sent_fd: 0u32, test_count: 0u32, conn0: 0u32, conn1: 0u32,
+            uid_cap: 0u32, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, _state: LeaseDeviceModelState, mut out: Vec<LeaseDeviceAction>,
+    ) {
+        out.push(LeaseDeviceAction.Handshake(false, false))
+        out.push(LeaseDeviceAction.Handshake(false, true))
+        out.push(LeaseDeviceAction.Handshake(true, false))
+        out.push(LeaseDeviceAction.Handshake(true, true))
+        out.push(LeaseDeviceAction.TestOffer)
+        out.push(LeaseDeviceAction.RefreshConnector(0u32))
+        out.push(LeaseDeviceAction.RefreshConnector(1u32))
+        out.push(LeaseDeviceAction.DeviceUid)
+    }
+
+    fn step(
+        _model: Self, state: LeaseDeviceModelState, action: LeaseDeviceAction,
+    ) -> Option<LeaseDeviceModelState> {
+        match action {
+            .Handshake(card, fd_ok) => {
+                let prod = LeaseDevicePolicy { sent_fd: state.sent_fd }
+                let want_needs = state.sent_fd == 0u32 && card
+                let got_needs = lease_device_needs_fd(prod, card)
+                let want_sent = state.sent_fd
+                let want_action: u32 = LEASE_DEV_ACT_NONE
+                if want_needs {
+                    if fd_ok {
+                        want_sent = 1u32
+                        want_action = LEASE_DEV_ACT_SEND_FD
+                    } else {
+                        want_action = LEASE_DEV_ACT_DEFER
+                    }
+                }
+                let (actual, actual_action) = lease_device_handshake(prod, card, fd_ok)
+                let mismatch = got_needs != want_needs || actual.sent_fd != want_sent
+                    || actual_action != want_action
+                .Some(LeaseDeviceModelState {
+                    sent_fd: actual.sent_fd,
+                    test_count: state.test_count,
+                    conn0: state.conn0,
+                    conn1: state.conn1,
+                    uid_cap: state.uid_cap,
+                    invalid: state.invalid || mismatch,
+                })
+            },
+            .TestOffer => {
+                let prod = LeaseHostPolicy {
+                    next_uid: 0u64, test_count: state.test_count, pad: 0u32,
+                }
+                let want_slot: i32 = if state.test_count < 2u32 {
+                    state.test_count.to_i32()
+                } else {
+                    -1i32
+                }
+                let want_count = if state.test_count < 2u32 {
+                    state.test_count + 1u32
+                } else {
+                    state.test_count
+                }
+                let (actual, slot) = lease_host_test_offer(prod, 2u32)
+                let mismatch = slot != want_slot || actual.test_count != want_count
+                .Some(LeaseDeviceModelState {
+                    sent_fd: state.sent_fd,
+                    test_count: actual.test_count,
+                    conn0: state.conn0,
+                    conn1: state.conn1,
+                    uid_cap: state.uid_cap,
+                    invalid: state.invalid || mismatch,
+                })
+            },
+            .RefreshConnector(index) => {
+                let before = if index == 0u32 { state.conn0 } else { state.conn1 }
+                let prod = LeaseConnectorPolicy { withdrawn: before }
+                let want_action: u32 = if before == 0u32 {
+                    LEASE_CONN_ACT_WITHDRAW
+                } else {
+                    LEASE_CONN_ACT_NONE
+                }
+                let (actual, actual_action) = lease_connector_refresh(prod)
+                let want_withdrawn: u32 = if before == 0u32 { 1u32 } else { before }
+                let mismatch = actual.withdrawn != want_withdrawn
+                    || actual_action != want_action
+                let next = state
+                if index == 0u32 {
+                    next.conn0 = actual.withdrawn
+                } else {
+                    next.conn1 = actual.withdrawn
+                }
+                next.invalid = state.invalid || mismatch
+                .Some(next)
+            },
+            .DeviceUid => {
+                let prod = LeaseHostPolicy {
+                    next_uid: state.uid_cap.to_u64(), test_count: 0u32, pad: 0u32,
+                }
+                let want_uid = state.uid_cap.to_u64() + 1u64
+                let (actual, uid) = lease_host_next_device_uid(prod)
+                let mismatch = uid != want_uid || actual.next_uid != want_uid
+                let next_cap = if want_uid > 2u64 { 2u32 } else { want_uid.to_u32() }
+                .Some(LeaseDeviceModelState {
+                    sent_fd: state.sent_fd,
+                    test_count: state.test_count,
+                    conn0: state.conn0,
+                    conn1: state.conn1,
+                    uid_cap: next_cap,
+                    invalid: state.invalid || mismatch,
+                })
+            },
+        }
+    }
+
+    fn check(_model: Self, state: LeaseDeviceModelState, mut broken: Vec<verify.FailureId>) {
+        let bad = state.invalid || state.sent_fd > 1u32 || state.test_count > 2u32
+            || state.conn0 > 1u32 || state.conn1 > 1u32 || state.uid_cap > 2u32
+        if bad {
+            broken.push(verify.FailureId.invariant(
+                "lease_device", verify.FailureKind.Custom("handshake-connector-capacity"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct regression tests
+// ---------------------------------------------------------------------------
+
+test "extension protocol versions clamp bind requests and unknown protocols fail closed" {
+    let spec = verify.spec<ProtocolBindModel, ProtocolBindModelState, ProtocolBindAction>(
+        ProtocolBindModel {},
+    )
+    let space = spec.explore(.{ name: "protocol_bind" })
+    assert space.is_exhausted() && space.states_len() == 40u64
+
+    assert extension_protocol_version(EXT_PROTO_UNKNOWN) == 0u32
+    let kind: u32 = 1u32
+    while kind <= 8u32 {
+        assert extension_protocol_version(kind) == 1u32
+        assert extension_bind_version(0u32, 1u32) == 1u32
+        assert extension_bind_version(1u32, 1u32) == 1u32
+        assert extension_bind_version(9u32, 1u32) == 1u32
+        kind += 1u32
+    }
+    assert extension_bind_version(9u32, 0u32) == 0u32
+    assert extension_bind_version(1u32, 2u32) == 1u32
+    assert extension_bind_version(2u32, 2u32) == 2u32
+    assert extension_bind_version(3u32, 2u32) == 2u32
+}
+
+test "security global filter hides only documented privileged globals from sandboxes" {
+    let spec = verify.spec<SecurityGlobalFilterModel, SecurityGlobalFilterModelState,
+        SecurityGlobalFilterAction>(SecurityGlobalFilterModel {})
+    let space = spec.explore(.{ name: "security_global_filter" })
+    assert space.is_exhausted() && space.states_len() == 2u64
+
+    assert extension_global_allowed(false, b"wp_security_context_manager_v1")
+    assert !extension_global_allowed(true, b"wp_security_context_manager_v1")
+    assert !extension_global_allowed(true, b"zwlr_layer_shell_v1")
+    assert !extension_global_allowed(true, b"ext_workspace_manager_v1")
+    assert !extension_global_allowed(true, b"wp_drm_lease_device_v1")
+    assert extension_global_allowed(true, b"wl_compositor")
+    assert extension_global_allowed(true, b"wl_data_device_manager")
+    assert extension_global_allowed(true, b"wp_cursor_shape_manager_v1")
+    assert extension_global_allowed(true, b"")
+    // Prefix/suffix near-misses are not restricted.
+    assert extension_global_allowed(true, b"wp_security_context_manager_v1_x")
+    assert extension_global_allowed(true, b"wl_compositor")
+}
+
+test "workspace name slots reuse clear and fall back to slot zero at capacity" {
+    let spec = verify.spec<WorkspaceNameModel, WorkspaceNameModelState, WorkspaceNameAction>(
+        WorkspaceNameModel {},
+    )
+    let space = spec.explore(.{ name: "workspace_name" })
+    assert space.is_exhausted() && space.states_len() == 13u64
+
+    let full = WorkspaceNameSlots.empty()
+    let i: u32 = 1u32
+    while i <= 32u32 {
+        let (next, slot) = workspace_name_set(full, 32u32, i)
+        assert slot == (i - 1u32).to_i32()
+        full = next
+        i += 1u32
+    }
+    assert workspace_name_find(full, 32u32, 1u32) == 0i32
+    assert workspace_name_find(full, 32u32, 32u32) == 31i32
+    assert workspace_name_find(full, 32u32, 0u32) == -1i32
+    assert workspace_name_find(full, 32u32, 33u32) == -1i32
+    let (same, same_slot) = workspace_name_set(full, 32u32, 17u32)
+    assert same_slot == 16i32 && same == full
+    let (evicted, slot0) = workspace_name_set(full, 32u32, 33u32)
+    assert slot0 == 0i32 && evicted.seqs[0] == 33u32
+    assert evicted.seqs[16] == 17u32
+    let (cleared, cleared_slot) = workspace_name_clear(evicted, 32u32, 17u32)
+    assert cleared_slot == 16i32 && cleared.seqs[16] == 0u32
+    let (same_clear, bad_slot) = workspace_name_clear(cleared, 32u32, 17u32)
+    assert bad_slot == -1i32 && same_clear == cleared
+    let (zero_set, zero_slot) = workspace_name_set(cleared, 32u32, 0u32)
+    assert zero_slot == -1i32 && zero_set == cleared
+    let (zero_clear, zero_clear_slot) = workspace_name_clear(cleared, 32u32, 0u32)
+    assert zero_clear_slot == -1i32 && zero_clear == cleared
+    let (small, small_slot) = workspace_name_set(cleared, 1u32, 5u32)
+    assert small_slot == 0i32 && small.seqs[0] == 5u32
+    let (full_small, full_slot) = workspace_name_set(small, 1u32, 6u32)
+    assert full_slot == 0i32 && full_small.seqs[0] == 6u32
+    assert workspace_name_find(full_small, 1u32, 5u32) == -1i32
+}
+
+test "extension text sanitizing truncates embedded NUL and formats ids and numbers" {
+    let spec = verify.spec<ExtensionTextModel, ExtensionTextModelState, ExtensionTextAction>(
+        ExtensionTextModel {},
+    )
+    let space = spec.explore(.{ name: "extension_text" })
+    assert space.is_exhausted() && space.states_len() == 21u64
+
+    assert workspace_item_id_text(0u32, 1u32, 0u32) == "tag-1"
+    assert workspace_item_id_text(1u32, 21u32, 0u32) == "ws-21"
+    assert workspace_item_number_text(21u32) == "21"
+    assert extension_text_copy_len(b"ab\0cd", 64u32) == 2u32
+    assert extension_text_copy_len(b"long", 4u32) == 3u32
+    assert extension_text_copy_len(b"", 64u32) == 0u32
+    assert extension_text_copy_len(b"abc", 0u32) == 0u32
+}
+
+test "toplevel icon manager advertises preferred sizes and picks scale one first" {
+    let spec = verify.spec<ToplevelIconHostModel, ToplevelIconHostModelState,
+        ToplevelIconHostAction>(ToplevelIconHostModel {})
+    let space = spec.explore(.{ name: "toplevel_icon_host" })
+    assert space.is_exhausted() && space.states_len() == 12u64
+
+    let zero: [i32; 0] = []
+    assert toplevel_icon_manager_sizes(mut zero) == 0u32
+    let one: [i32; 1] = [0i32]
+    assert toplevel_icon_manager_sizes(mut one) == 1u32 && one[0] == 16i32
+    let two: [i32; 2] = [0i32, 0i32]
+    assert toplevel_icon_manager_sizes(mut two) == 2u32
+    assert two[0] == 16i32 && two[1] == 32i32
+    assert toplevel_icon_pick_buffer(zero) == -1i32
+    assert toplevel_icon_pick_buffer([2i32, 3i32, 1i32, 1i32]) == 2i32
+    assert toplevel_icon_pick_buffer([2i32, 3i32]) == 0i32
+    let many = [2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 1i32, 1i32]
+    assert toplevel_icon_pick_buffer(many) == 7i32
+}
+
+test "image capture target cursor scale position and dmabuf policy" {
+    let spec = verify.spec<ImageCaptureHostModel, ImageCaptureHostModelState,
+        ImageCaptureHostAction>(ImageCaptureHostModel {})
+    let space = spec.explore(.{ name: "image_capture_host" })
+    assert space.is_exhausted() && space.states_len() == 42u64
+
+    let output = ImageCaptureTargetInput.empty()
+    output.kind = IMAGE_CAPTURE_SRC_OUTPUT
+    output.alive = 1u32
+    output.output_enabled = 1u32
+    output.output_w = 320i32
+    output.output_h = 240i32
+    let size = image_capture_target_size(output)
+    assert size.available == 1u32 && size.w == 320i32 && size.h == 240i32
+    let rect = image_capture_cursor_rect(output)
+    assert rect.available == 1u32 && rect.x == 0i32 && rect.w == 320i32
+    output.output_enabled = 0u32
+    assert image_capture_target_size(output).available == 0u32
+    assert image_capture_cursor_rect(output).available == 0u32
+
+    let cursor = ImageCaptureTargetInput.empty()
+    cursor.kind = IMAGE_CAPTURE_SRC_TOPLEVEL
+    cursor.cursor_mode = 1u32
+    cursor.alive = 1u32
+    let fallback = image_capture_target_size(cursor)
+    assert fallback.available == 1u32 && fallback.w == 16i32 && fallback.h == 16i32
+    cursor.snapshot_ok = 1u32
+    cursor.snapshot_w = 12i32
+    cursor.snapshot_h = 10i32
+    let scaled = image_capture_target_size(cursor)
+    assert scaled.w == 12i32 && scaled.h == 10i32
+    cursor.alive = 0u32
+    assert image_capture_target_size(cursor).available == 0u32
+
+    let plan = image_capture_cursor_scale_plan(1.5f64, 8i32, 8i32, 3i32, 3i32)
+    assert plan.valid == 1u32 && plan.width == 12i32 && plan.height == 12i32
+    assert plan.hot_x == 5i32 && plan.hot_y == 5i32
+    let too_big = image_capture_cursor_scale_plan(1.5f64, 12000i32, 1i32, 0i32, 0i32)
+    assert too_big.valid == 0u32
+
+    let point = image_capture_cursor_position(
+        IMAGE_CAPTURE_SRC_OUTPUT, 100.5f64, 60.25f64, 10.0f64, 20.0f64, 2.0f64,
+    )
+    assert point.x == 181i32 && point.y == 80i32
+    let top_point = image_capture_cursor_position(
+        IMAGE_CAPTURE_SRC_TOPLEVEL, 80.9f64, 90.1f64, 10.0f64, 20.0f64, 2.0f64,
+    )
+    assert top_point.x == 80i32 && top_point.y == 90i32
+
+    assert image_capture_dmabuf_probe_ready(true, true, 2u32)
+    assert !image_capture_dmabuf_probe_ready(false, true, 2u32)
+    assert !image_capture_dmabuf_probe_ready(true, false, 2u32)
+    assert !image_capture_dmabuf_probe_ready(true, true, 0u32)
+    assert image_capture_dmabuf_format_emit(
+        IMAGE_CAPTURE_DRM_FORMAT_XRGB8888, 1i32, false,
+    )
+    assert !image_capture_dmabuf_format_emit(
+        IMAGE_CAPTURE_DRM_FORMAT_XRGB8888, 1i32, true,
+    )
+    assert image_capture_dmabuf_format_emit(
+        IMAGE_CAPTURE_DRM_FORMAT_ARGB8888, 1i32, true,
+    )
+    assert !image_capture_dmabuf_format_emit(
+        IMAGE_CAPTURE_DRM_FORMAT_ARGB8888, 0i32, true,
+    )
+}
+
+test "security context host lifecycle closes uncommitted fds and tracks accepted clients" {
+    let spec = verify.spec<SecurityHostModel, SecurityHostModelState, SecurityHostAction>(
+        SecurityHostModel {},
+    )
+    let space = spec.explore(.{ name: "security_host" })
+    assert space.is_exhausted() && space.states_len() == 216u64
+
+    let s0 = SecurityHostState.empty()
+    let (s1, a1) = security_host_transition(s0, SEC_HOST_EV_CONTEXT_CREATED, false)
+    assert s1.contexts == 1u32 && a1 == SEC_HOST_ACT_NONE
+    let (s2, a2) = security_host_transition(
+        s1, SEC_HOST_EV_CONTEXT_DESTROYED, false,
+    )
+    assert s2.contexts == 0u32 && a2 == SEC_HOST_ACT_CLOSE_FDS
+    let (s3, a3) = security_host_transition(
+        s1, SEC_HOST_EV_CONTEXT_DESTROYED, true,
+    )
+    assert s3.contexts == 0u32 && a3 == SEC_HOST_ACT_NONE
+    let (s4, _) = security_host_transition(s1, SEC_HOST_EV_LISTENER_CREATED, false)
+    assert s4.contexts == 1u32 && s4.listeners == 1u32
+    let (s5, _) = security_host_transition(s4, SEC_HOST_EV_CLIENT_ACCEPTED, false)
+    assert s5.clients == 1u32 && s5.accepted == 1u32
+    let (s6, _) = security_host_transition(s5, SEC_HOST_EV_CLIENT_ACCEPTED, false)
+    assert s6.clients == 2u32 && s6.accepted == 2u32
+    let (s7, _) = security_host_transition(s5, SEC_HOST_EV_CLIENT_DESTROYED, false)
+    assert s7.clients == 0u32 && s7.accepted == 1u32
+    let (s8, _) = security_host_transition(s7, SEC_HOST_EV_LISTENER_DESTROYED, false)
+    assert s8.listeners == 0u32
+    let (s9, _) = security_host_transition(s5, SEC_HOST_EV_TEARDOWN, false)
+    assert s9.contexts == 0u32 && s9.listeners == 0u32 && s9.clients == 0u32
+    assert s9.accepted == 1u32
+
+    assert security_context_listener_valid(true, true, true, true, true)
+    assert !security_context_listener_valid(false, true, true, true, true)
+    assert !security_context_listener_valid(true, false, true, true, true)
+    assert !security_context_listener_valid(true, true, false, true, true)
+    assert !security_context_listener_valid(true, true, true, false, true)
+    assert !security_context_listener_valid(true, true, true, true, false)
+}
+
+test "gamma ramp state bumps generation only on accepted publication and restore" {
+    let spec = verify.spec<GammaRampModel, GammaRampModelState, GammaRampAction>(
+        GammaRampModel {},
+    )
+    let space = spec.explore(.{ name: "gamma_ramp" })
+    assert space.is_exhausted() && space.states_len() == 5u64
+
+    let r0 = GammaRampState.empty()
+    let (r1, a1) = gamma_ramp_transition(r0, GAMMA_RAMP_EV_INIT, 0u64)
+    assert r1.generation == 1u32 && a1 == GAMMA_RAMP_ACT_FILL_IDENTITY
+    let (r2, a2) = gamma_ramp_transition(r1, GAMMA_RAMP_EV_PUBLISH, 1536u64)
+    assert r2.generation == 2u32
+    assert a2 == (GAMMA_RAMP_ACT_COPY_TABLE | GAMMA_RAMP_ACT_MARK_DIRTY)
+    let (r3, a3) = gamma_ramp_transition(r2, GAMMA_RAMP_EV_PUBLISH, 1535u64)
+    assert r3 == r2 && a3 == GAMMA_RAMP_ACT_NONE
+    let (r4, a4) = gamma_ramp_transition(r2, GAMMA_RAMP_EV_PUBLISH, 0u64)
+    assert r4 == r2 && a4 == GAMMA_RAMP_ACT_NONE
+    let (r5, a5) = gamma_ramp_transition(r2, GAMMA_RAMP_EV_RESTORE, 0u64)
+    assert r5.generation == 3u32
+    assert a5 == (GAMMA_RAMP_ACT_FILL_IDENTITY | GAMMA_RAMP_ACT_MARK_DIRTY)
+}
+
+test "drm lease device handshake connector withdraw capacity and uid policy" {
+    let spec = verify.spec<LeaseDeviceModel, LeaseDeviceModelState, LeaseDeviceAction>(
+        LeaseDeviceModel {},
+    )
+    let space = spec.explore(.{ name: "lease_device" })
+    assert space.is_exhausted() && space.states_len() == 72u64
+
+    let d0 = LeaseDevicePolicy.empty()
+    assert !lease_device_needs_fd(d0, false)
+    assert lease_device_needs_fd(d0, true)
+    let (d1, a1) = lease_device_handshake(d0, true, false)
+    assert d1 == d0 && a1 == LEASE_DEV_ACT_DEFER
+    let (d2, a2) = lease_device_handshake(d0, true, true)
+    assert d2.sent_fd == 1u32 && a2 == LEASE_DEV_ACT_SEND_FD
+    assert !lease_device_needs_fd(d2, true)
+    let (d3, a3) = lease_device_handshake(d2, true, false)
+    assert d3 == d2 && a3 == LEASE_DEV_ACT_NONE
+    let (d4, a4) = lease_device_handshake(d0, false, false)
+    assert d4 == d0 && a4 == LEASE_DEV_ACT_NONE
+
+    let c0 = LeaseConnectorPolicy.empty()
+    let (c1, ac1) = lease_connector_refresh(c0)
+    assert c1.withdrawn == 1u32 && ac1 == LEASE_CONN_ACT_WITHDRAW
+    let (c2, ac2) = lease_connector_refresh(c1)
+    assert c2 == c1 && ac2 == LEASE_CONN_ACT_NONE
+
+    let h0 = LeaseHostPolicy.empty()
+    let (h1, slot1) = lease_host_test_offer(h0, EXTENSION_LEASE_TEST_MAX)
+    assert slot1 == 0i32 && h1.test_count == 1u32
+    let (h2, slot2) = lease_host_test_offer(h1, EXTENSION_LEASE_TEST_MAX)
+    assert slot2 == 1i32 && h2.test_count == 2u32
+    let (h3, slot3) = lease_host_test_offer(h2, EXTENSION_LEASE_TEST_MAX)
+    assert slot3 == 2i32 && h3.test_count == 3u32
+    let (h4, slot4) = lease_host_test_offer(h3, EXTENSION_LEASE_TEST_MAX)
+    assert slot4 == 3i32 && h4.test_count == 4u32
+    let (h5, slot5) = lease_host_test_offer(h4, EXTENSION_LEASE_TEST_MAX)
+    assert slot5 == -1i32 && h5 == h4
+    let (u1, uid1) = lease_host_next_device_uid(h0)
+    assert uid1 == 1u64 && u1.next_uid == 1u64
+    let (u2, uid2) = lease_host_next_device_uid(u1)
+    assert uid2 == 2u64 && u2.next_uid == 2u64
+}
+
+// ---------------------------------------------------------------------------
+// Native protocol regression hooks and strict integration tests
+// ---------------------------------------------------------------------------
+
+
+
+@tag("integration")
+// libwayland-server rejects registry.bind version > advertised global version
+// before the host bind handler runs, so the native hook binds each extension
+// global at v1 and verifies its initial events. ProtocolBindModel and the
+// direct tests pin the defensive clamp used by the bind wrappers.
+@tag("integration")
+test "wayland extension hosts bind extension globals and keep v1 events" {
+    provide { WlHost, testclients.ExtensionHostNative } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        assert h != 0u64
+        defer { WlHost.close(h) }
+        assert testclients.ExtensionHostNative.test_bind_events(h) == 1i32
+    }
+}
+
+@tag("integration")
+test "wayland ext-workspace host sanitizes renames and formats dynamic ids" {
+    provide { WlHost, testclients.ExtensionHostNative } {
+        let h = WlHost.open_headless(b"", 320i32, 200i32)
+        assert h != 0u64
+        defer { WlHost.close(h) }
+        assert testclients.ExtensionHostNative.test_workspace_policy(h) == 1i32
+    }
+}
+
+@tag("integration")
+test "wayland xdg-toplevel-icon prefers scale one buffers and clamps names" {
+    provide { WlHost, testclients.ExtensionHostNative } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        assert h != 0u64
+        defer { WlHost.close(h) }
+        assert testclients.ExtensionHostNative.test_icon_policy(h) == 1i32
+    }
+}
+
+@tag("integration")
+test "wayland image capture output disable constraints follow target policy" {
+    provide { WlHost, testclients.ExtensionHostNative } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        assert h != 0u64
+        defer { WlHost.close(h) }
+        assert testclients.ExtensionHostNative.test_image_capture_policy(h) == 1i32
+    }
+}
+
+@tag("integration")
+test "wayland security context host lifecycle filters globals and keeps listener alive" {
+    provide { WlHost, testclients.ExtensionHostNative } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        assert h != 0u64
+        defer { WlHost.close(h) }
+        assert testclients.ExtensionHostNative.test_security_policy(h) == 1i32
+    }
+}
+
+@tag("integration")
+test "wayland drm lease host offers test connectors up to capacity and refreshes" {
+    provide { WlHost, testclients.ExtensionHostNative } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        assert h != 0u64
+        defer { WlHost.close(h) }
+        assert testclients.ExtensionHostNative.test_lease_policy(h) == 1i32
+    }
+}

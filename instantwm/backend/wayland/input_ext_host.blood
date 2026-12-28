@@ -1,0 +1,2870 @@
+namespace instantwm
+
+// Input protocol extension hosts, owned entirely by Blood through direct
+// libwayland-server/libwayland-client/libc FFI:
+//   - zwp_pointer_constraints_v1 (lock/confine manager + objects)
+//   - zwp_relative_pointer_manager_v1 / zwp_relative_pointer_v1
+//   - wp_pointer_warp_v1
+//   - zwp_keyboard_shortcuts_inhibit_manager_v1 / inhibitor
+//   - zwp_virtual_keyboard_manager_v1 / zwp_virtual_keyboard_v1
+//   - zwlr_virtual_pointer_manager_v1 / zwlr_virtual_pointer_v1
+// plus batched pointer axis forwarding and scroll-factor storage.
+//
+// Policy (constraint lifecycle/activation/region latch/clamping, relative
+// pointer eligibility, warp plan, inhibitor counts, virtual key/button/axis
+// and scroll factor) is shared with backend/wayland/pointer_constraints.blood and
+// backend/wayland/input_host_policy.blood. This module owns the live wl_resources,
+// records, intrusive lists, xkb/mmap keymap import, wire event arguments and
+// legacy C host field updates through generated field accessors.
+//
+// State and lifetime rules:
+// - BLOOD_SLOT_INPUT_EXT holds one C-heap InputExtState pointer allocated
+//   zeroed through WlHeap. It owns the constraint/inhibitor record lists, the
+//   single host/display pair and all twelve static dispatch tables. All of
+//   them are C-allocated through WlHeap, freed and cleared by
+//   input_ext_teardown after wl_display_destroy_clients/wl_display_destroy.
+// - ConstraintRecord/Pointer `surface`/`resource`/`host` pointers and
+//   WmwlPtr pointers are borrowed from the legacy C host for the duration of
+//   one call. `constraint_surface_gone` detaches the surface pointer while
+//   keeping the client resource alive and inert, matching the protocol.
+// - Relative pointer records are linked into the legacy WmwlHost
+//   `relative_pointers` wl_list via its generated address accessor; their
+//   first two words are the wl_list link so record address == link address.
+//   Inhibitor records are linked from InputExtState and hold a surface id
+//   rather than a surface pointer (the surface may die first).
+// - WmwlHost/WmwlSurface/WmwlPtr scalar and pointer fields are read/written
+//   through generated field accessors. Embedded axis batches are accessed
+//   through hostfield_addr_WmwlHost_{host,vptr}_axis and a MutPtr<AxisBatch>
+//   (layout matched by AxisBatch in backend/wayland/input_host_policy.blood). Arrays such as
+//   WmwlSurface.confine_rects use hostfield_addr_WmwlSurface_confine_rects
+//   and element access through MutPtr<ConstraintRect>.
+// - Every raw cast, record read/write, list pointer read/write, array copy
+//   and manual struct allocation is confined to a documented std.Unsafe
+//   helper or block below. Wire argument blocks are stack copies passed
+//   synchronously to wl_resource_post_event_array.
+//
+// Layout checks live in backend/wayland/input_ext_host_tests.blood.
+
+const IE_POINTER_AXIS_OPCODE: u32 = 4u32
+const IE_POINTER_AXIS_FRAME_OPCODE: u32 = 5u32
+const IE_POINTER_AXIS_SOURCE_OPCODE: u32 = 6u32
+const IE_POINTER_AXIS_STOP_OPCODE: u32 = 7u32
+const IE_POINTER_AXIS_DISCRETE_OPCODE: u32 = 8u32
+const IE_POINTER_AXIS_VALUE120_OPCODE: u32 = 9u32
+const IE_POINTER_AXIS_RELATIVE_OPCODE: u32 = 10u32
+
+const IE_RELATIVE_MOTION_OPCODE: u32 = 0u32
+const IE_LOCKED_POINTER_UNLOCKED_OPCODE: u32 = 1u32
+const IE_CONFINED_POINTER_UNCONFINED_OPCODE: u32 = 1u32
+const IE_INHIBITOR_ACTIVE_OPCODE: u32 = 0u32
+
+const IE_ERROR_ALREADY_CONSTRAINED: u32 = 1u32
+const IE_ERROR_ALREADY_INHIBITED: u32 = 0u32
+
+const IE_MMAP_FAILED: u64 = 0xFFFFFFFFFFFFFFFFu64
+const IE_PROT_READ: i32 = 1i32
+const IE_MAP_PRIVATE: i32 = 2i32
+const IE_XKB_KEYMAP_FORMAT_TEXT_V1: i32 = 1i32
+const IE_XKB_KEYMAP_COMPILE_NO_FLAGS: i32 = 0i32
+
+const IE_CONSTRAINT_RECT_CAP: i32 = 16i32
+const IE_WL_POINTER_SET_CURSOR: u32 = 0u32
+
+@repr(C) @derive(std.Copy)
+pub struct InputExtState {
+    pub host: u64,
+    pub display: u64,
+    pub constraint_head: u64,
+    pub constraint_tail: u64,
+    pub inhibitor_head: u64,
+    pub inhibitor_tail: u64,
+    pub constraints_impl: u64,
+    pub locked_impl: u64,
+    pub confined_impl: u64,
+    pub relative_manager_impl: u64,
+    pub relative_pointer_impl: u64,
+    pub warp_impl: u64,
+    pub inhibit_manager_impl: u64,
+    pub inhibitor_impl: u64,
+    pub vkbd_manager_impl: u64,
+    pub vkbd_impl: u64,
+    pub vptr_manager_impl: u64,
+    pub vptr_impl: u64,
+    pub ready: u32,
+    pub pad: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ConstraintRecord {
+    pub prev: u64,
+    pub next: u64,
+    pub host: u64,
+    pub surface: u64,
+    pub resource: u64,
+    pub locked: i32,
+    pub lifetime: u32,
+    pub phase: u32,
+    pub hint_x: i32,
+    pub hint_y: i32,
+    pub has_region: i32,
+    pub confine_count: i32,
+    pub region_pending: i32,
+    pub pending_has_region: i32,
+    pub pending_count: i32,
+    pub confine_rects: [ConstraintRect; 16],
+    pub pending_rects: [ConstraintRect; 16],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct RelativePointerRecord {
+    pub link_prev: u64,
+    pub link_next: u64,
+    pub resource: u64,
+    pub ptr: u64,
+    pub last_x: f64,
+    pub last_y: f64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ShortcutInhibitorRecord {
+    pub prev: u64,
+    pub next: u64,
+    pub surface_id: u32,
+    pub active: i32,
+}
+
+// Mirror of WmwlRegion in wayland_host.h: int count, cap; WmwlRegionRect *rects.
+@repr(C) @derive(std.Copy)
+pub struct RegionRecord {
+    pub count: i32,
+    pub cap: i32,
+    pub rects: u64,
+}
+
+// Mirror of WmwlKbd in wayland_host.h:
+//   resource, wl_list link (prev/next), focused.
+@repr(C) @derive(std.Copy)
+pub struct WmwlKbdMirror {
+    pub resource: u64,
+    pub link_prev: u64,
+    pub link_next: u64,
+    pub focused: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct InputArgs2 {
+    pub w0: WlArgumentWord,
+    pub w1: WlArgumentWord,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct InputArgs3 {
+    pub w0: WlArgumentWord,
+    pub w1: WlArgumentWord,
+    pub w2: WlArgumentWord,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct InputArgs6 {
+    pub w0: WlArgumentWord,
+    pub w1: WlArgumentWord,
+    pub w2: WlArgumentWord,
+    pub w3: WlArgumentWord,
+    pub w4: WlArgumentWord,
+    pub w5: WlArgumentWord,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct InputProxyArgs4 {
+    pub w0: WlArgumentWord,
+    pub w1: WlArgumentWord,
+    pub w2: WlArgumentWord,
+    pub w3: WlArgumentWord,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct PointerConstraintsImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub lock_pointer: std.ffi.CFn<fn(WireClient, WireResource, u32, u64, u64, u64, u32)>,
+    pub confine_pointer: std.ffi.CFn<fn(WireClient, WireResource, u32, u64, u64, u64, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct LockedPointerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_cursor_position_hint: std.ffi.CFn<fn(WireClient, WireResource, i32, i32)>,
+    pub set_region: std.ffi.CFn<fn(WireClient, WireResource, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ConfinedPointerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_region: std.ffi.CFn<fn(WireClient, WireResource, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct RelativeManagerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub get_relative_pointer: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct RelativePointerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct WarpImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub warp_pointer: std.ffi.CFn<fn(WireClient, WireResource, u64, u64, i32, i32, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct InhibitManagerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub inhibit_shortcuts: std.ffi.CFn<fn(WireClient, WireResource, u32, u64, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct InhibitorImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct VirtualKeyboardManagerImpl {
+    pub create_virtual_keyboard: std.ffi.CFn<fn(WireClient, WireResource, u64, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct VirtualKeyboardImpl {
+    pub keymap: std.ffi.CFn<fn(WireClient, WireResource, u32, i32, u32)>,
+    pub key: std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32)>,
+    pub modifiers: std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32, u32)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct VirtualPointerManagerImpl {
+    pub create_virtual_pointer: std.ffi.CFn<fn(WireClient, WireResource, u64, u32)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub create_virtual_pointer_with_output: std.ffi.CFn<fn(WireClient, WireResource, u64, u64, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct VirtualPointerImpl {
+    pub motion: std.ffi.CFn<fn(WireClient, WireResource, u32, i32, i32)>,
+    pub motion_absolute: std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32, u32, u32)>,
+    pub button: std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32)>,
+    pub axis: std.ffi.CFn<fn(WireClient, WireResource, u32, u32, i32)>,
+    pub frame: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub axis_source: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub axis_stop: std.ffi.CFn<fn(WireClient, WireResource, u32, u32)>,
+    pub axis_discrete: std.ffi.CFn<fn(WireClient, WireResource, u32, u32, i32, i32)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+extern service InputExtEvents {
+    fn post_pair(resource: WireResource, opcode: u32,
+                 args: InputArgs2) = "wl_resource_post_event_array"
+    fn post_triple(resource: WireResource, opcode: u32,
+                   args: InputArgs3) = "wl_resource_post_event_array"
+    fn post_six(resource: WireResource, opcode: u32,
+                args: InputArgs6) = "wl_resource_post_event_array"
+}
+
+extern service InputExtClient {
+    fn proxy_marshal_array_flags(
+        proxy: u64, opcode: u32, interface: u64, version: u32, flags: u32,
+        mut args: InputProxyArgs4,
+    ) -> u64 = "wl_proxy_marshal_array_flags"
+    fn proxy_get_version(proxy: u64) -> u32 = "wl_proxy_get_version"
+}
+
+extern service InputExtLibc {
+    fn mmap(addr: u64, length: u64, prot: i32, flags: i32, fd: i32,
+            offset: i64) -> u64 = "mmap"
+    fn munmap(addr: u64, length: u64) -> i32 = "munmap"
+}
+
+extern service InputExtXkb {
+    fn keymap_new_from_string(ctx: u64, text: u64, format: i32,
+                              flags: i32) -> u64 = "xkb_keymap_new_from_string"
+    fn state_update_mask(state: u64, depressed: u32, latched: u32, locked: u32,
+                         depressed_layout: u32, latched_layout: u32,
+                         locked_layout: u32) -> i32 = "xkb_state_update_mask"
+}
+
+extern service InputExtCHost {
+    fn host_of(handle: u64) -> u64 = "host_of"
+    fn mark_dirty(host: u64) = "mark_dirty"
+    fn now_ms() -> u32 = "now_ms"
+    fn now_ns() -> u64 = "now_ns"
+    fn idle_activity(host: u64) = "idle_activity"
+    fn surface_by_id(host: u64, id: u32) -> u64 = "surface_by_id"
+    fn surface_at(host: u64, x: i32, y: i32) -> u64 = "surface_at"
+    fn window_at(host: u64, x: i32, y: i32) -> u32 = "window_at"
+    fn surface_geo_x(surface: u64) -> i32 = "surface_geo_x"
+    fn surface_geo_y(surface: u64) -> i32 = "surface_geo_y"
+    fn host_ensure_cursor(host: u64) = "host_ensure_cursor"
+    fn host_pointer_motion(host: u64, x: f64, y: f64) = "host_pointer_motion"
+    fn host_pointer_motion_full(host: u64, x: f64, y: f64, dx: f64, dy: f64,
+                                dx_unaccel: f64, dy_unaccel: f64,
+                                time: u64) = "host_pointer_motion_full"
+    fn host_pointer_button(host: u64, button: u32, pressed: i32) = "host_pointer_button"
+    fn host_key(host: u64, evdev: u32, pressed: i32) = "host_key"
+    fn pointer_focus_update(host: u64, motion: i32) = "pointer_focus_update"
+    fn modifiers_send(host: u64) = "modifiers_send"
+    fn keymap_set(host: u64, keymap: u64) = "keymap_set"
+    fn send_keymap_to(host: u64, kbd: u64) = "send_keymap_to"
+    fn im_keyboard_grab_keymap(host: u64) = "im_keyboard_grab_keymap"
+    fn x11_mods_of(state: u64) -> u16 = "x11_mods_of"
+    fn push_event_activation(host: u64, move ev: WmwlEvent) = "wmwl_push_event_activation"
+}
+
+extern service InputExtSymbols {
+    @c_symbol("wmwl_resource_release")
+    fn release() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_ie_constraint_destroyed")
+    fn constraint_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_ie_relative_destroyed")
+    fn relative_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_ie_inhibitor_destroyed")
+    fn inhibitor_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_ie_constraints_lock")
+    fn constraints_lock() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64, u64, u64, u32)>
+    @c_symbol("wmwl_ie_constraints_confine")
+    fn constraints_confine() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64, u64, u64, u32)>
+    @c_symbol("wmwl_ie_constraint_hint")
+    fn constraint_hint() -> std.ffi.CFn<fn(WireClient, WireResource, i32, i32)>
+    @c_symbol("wmwl_ie_constraint_set_region")
+    fn constraint_set_region() -> std.ffi.CFn<fn(WireClient, WireResource, u64)>
+    @c_symbol("wmwl_ie_relative_get")
+    fn relative_get() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+    @c_symbol("wmwl_ie_warp_pointer")
+    fn warp_pointer() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u64, i32, i32, u32)>
+    @c_symbol("wmwl_ie_inhibit_shortcuts")
+    fn inhibit_shortcuts() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64, u64)>
+    @c_symbol("wmwl_ie_vkbd_create")
+    fn vkbd_create() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u32)>
+    @c_symbol("wmwl_ie_vkbd_keymap")
+    fn vkbd_keymap() -> std.ffi.CFn<fn(WireClient, WireResource, u32, i32, u32)>
+    @c_symbol("wmwl_ie_vkbd_key")
+    fn vkbd_key() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32)>
+    @c_symbol("wmwl_ie_vkbd_modifiers")
+    fn vkbd_modifiers() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32, u32)>
+    @c_symbol("wmwl_ie_vptr_create")
+    fn vptr_create() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u32)>
+    @c_symbol("wmwl_ie_vptr_create_output")
+    fn vptr_create_output() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u64, u32)>
+    @c_symbol("wmwl_ie_vptr_motion")
+    fn vptr_motion() -> std.ffi.CFn<fn(WireClient, WireResource, u32, i32, i32)>
+    @c_symbol("wmwl_ie_vptr_motion_absolute")
+    fn vptr_motion_absolute() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32, u32, u32)>
+    @c_symbol("wmwl_ie_vptr_button")
+    fn vptr_button() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32)>
+    @c_symbol("wmwl_ie_vptr_axis")
+    fn vptr_axis() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u32, i32)>
+    @c_symbol("wmwl_ie_vptr_frame")
+    fn vptr_frame() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_ie_vptr_axis_source")
+    fn vptr_axis_source() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_ie_vptr_axis_stop")
+    fn vptr_axis_stop() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u32)>
+    @c_symbol("wmwl_ie_vptr_axis_discrete")
+    fn vptr_axis_discrete() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u32, i32, i32)>
+    @c_symbol("wmwl_ie_bind_constraints")
+    fn bind_constraints() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_ie_bind_relative")
+    fn bind_relative() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_ie_bind_warp")
+    fn bind_warp() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_ie_bind_inhibit")
+    fn bind_inhibit() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_ie_bind_vkbd")
+    fn bind_vkbd() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_ie_bind_vptr")
+    fn bind_vptr() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+}
+
+// --- allocation, state, list and raw memory helpers -------------------------
+
+fn input_alloc<T: std.Copy>(size: u64) -> u64 needs { WlHeap, std.Unsafe } {
+    match wl_alloc_zeroed<T>(size) {
+        .None => 0u64,
+        .Some(p) => p.raw(),
+    }
+}
+
+fn input_ext_state_raw() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_INPUT_EXT)
+}
+
+fn input_ext_state_at(raw: u64) -> InputExtState needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<InputExtState>(raw).read()
+}
+
+fn input_ext_state_put(raw: u64, state: InputExtState) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<InputExtState>(raw).write(state)
+}
+
+fn input_ext_host() -> u64 needs { BloodGlobals, std.Unsafe } {
+    let raw = input_ext_state_raw()
+    if raw == 0u64 { return 0u64 }
+    input_ext_state_at(raw).host
+}
+
+fn input_list_read(link_raw: u64, index: u64) -> u64 needs { std.Unsafe } { ffi_list_read(link_raw, index) }
+
+fn input_list_write(link_raw: u64, index: u64, value: u64) needs { std.Unsafe } { ffi_list_write(link_raw, index, value) }
+
+// Equivalent to wl_list_insert(list, elm): prev at 0, next at 8.
+fn input_list_insert(list_raw: u64, elm_raw: u64) needs { std.Unsafe } { ffi_list_insert(list_raw, elm_raw) }
+
+fn input_list_remove(elm_raw: u64) needs { std.Unsafe } { ffi_list_remove(elm_raw) }
+
+fn input_f64_read(addr: u64) -> f64 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<f64>(addr).read()
+}
+
+fn input_f64_write(addr: u64, value: f64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<f64>(addr).write(value)
+}
+
+fn input_wl_fixed_to_int(f: i32) -> i32 {
+    f / 256i32
+}
+
+fn input_args2(first: u64, second: u64) -> InputArgs2 {
+    InputArgs2 { w0: WlArgumentWord { word: first }, w1: WlArgumentWord { word: second } }
+}
+
+fn input_args3(first: u64, second: u64, third: u64) -> InputArgs3 {
+    InputArgs3 {
+        w0: WlArgumentWord { word: first },
+        w1: WlArgumentWord { word: second },
+        w2: WlArgumentWord { word: third },
+    }
+}
+
+fn input_args6(
+    w0: u64, w1: u64, w2: u64, w3: u64, w4: u64, w5: u64,
+) -> InputArgs6 {
+    InputArgs6 {
+        w0: WlArgumentWord { word: w0 },
+        w1: WlArgumentWord { word: w1 },
+        w2: WlArgumentWord { word: w2 },
+        w3: WlArgumentWord { word: w3 },
+        w4: WlArgumentWord { word: w4 },
+        w5: WlArgumentWord { word: w5 },
+    }
+}
+
+fn input_post_pair(
+    res_raw: u64, opcode: u32, first: u64, second: u64,
+) needs { WlServerDirect, InputExtEvents } {
+    if res_raw == 0u64 { return }
+    InputExtEvents.post_pair(wire_resource_of(res_raw), opcode, input_args2(first, second))
+}
+
+fn input_post_triple(
+    res_raw: u64, opcode: u32, first: u64, second: u64, third: u64,
+) needs { WlServerDirect, InputExtEvents } {
+    if res_raw == 0u64 { return }
+    InputExtEvents.post_triple(
+        wire_resource_of(res_raw), opcode, input_args3(first, second, third),
+    )
+}
+
+fn input_post_six(
+    res_raw: u64, opcode: u32, w0: u64, w1: u64, w2: u64,
+    w3: u64, w4: u64, w5: u64,
+) needs { WlServerDirect, InputExtEvents } {
+    if res_raw == 0u64 { return }
+    InputExtEvents.post_six(
+        wire_resource_of(res_raw), opcode,
+        input_args6(w0, w1, w2, w3, w4, w5),
+    )
+}
+
+fn input_post_empty(res_raw: u64, opcode: u32) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    wl_post_event_empty(wire_resource_of(res_raw), opcode)
+}
+
+fn input_post_uint(res_raw: u64, opcode: u32, value: u32) needs { WlServerDirect } {
+    if res_raw == 0u64 { return }
+    wl_event_uint(wire_resource_of(res_raw), opcode, value)
+}
+
+fn input_hide_parent_cursor(host_pointer: u64, serial: u32)
+    needs { InputExtClient } {
+    if host_pointer == 0u64 { return }
+    let version = InputExtClient.proxy_get_version(host_pointer)
+    let args = InputProxyArgs4 {
+        w0: WlArgumentWord { word: serial.to_u64() },
+        w1: WlArgumentWord { word: 0u64 },
+        w2: WlArgumentWord { word: 0u64 },
+        w3: WlArgumentWord { word: 0u64 },
+    }
+    let _ = InputExtClient.proxy_marshal_array_flags(
+        host_pointer, IE_WL_POINTER_SET_CURSOR, 0u64, version, 0u32, mut args,
+    )
+}
+
+// --- host field conversion helpers -----------------------------------------
+
+fn input_host_display(host: u64) -> u64 needs { HostFieldAccessors } {
+    hostfield_get_WmwlHost_display(host)
+}
+
+fn input_host_width(host: u64) -> i32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlHost_width(host).to_u32().to_i32()
+}
+
+fn input_host_height(host: u64) -> i32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlHost_height(host).to_u32().to_i32()
+}
+
+fn input_host_pointer_x(host: u64) -> f64 needs { HostFieldAccessors, std.Unsafe } {
+    input_f64_read(hostfield_addr_WmwlHost_pointer_x(host))
+}
+
+fn input_host_pointer_y(host: u64) -> f64 needs { HostFieldAccessors, std.Unsafe } {
+    input_f64_read(hostfield_addr_WmwlHost_pointer_y(host))
+}
+
+fn input_host_pointer_x_set(host: u64, value: f64)
+    needs { HostFieldAccessors, std.Unsafe } {
+    input_f64_write(hostfield_addr_WmwlHost_pointer_x(host), value)
+}
+
+fn input_host_pointer_y_set(host: u64, value: f64)
+    needs { HostFieldAccessors, std.Unsafe } {
+    input_f64_write(hostfield_addr_WmwlHost_pointer_y(host), value)
+}
+
+fn input_host_scroll_factor(host: u64) -> f64
+    needs { HostFieldAccessors, std.Unsafe } {
+    input_f64_read(hostfield_addr_WmwlHost_scroll_factor(host))
+}
+
+fn input_surface_id(surface: u64) -> u32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlSurface_id(surface).to_u32()
+}
+
+fn input_surface_sx(surface: u64) -> i32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlSurface_sx(surface).to_u32().to_i32()
+}
+
+fn input_surface_sy(surface: u64) -> i32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlSurface_sy(surface).to_u32().to_i32()
+}
+
+fn input_surface_shortcuts(surface: u64) -> i32 needs { HostFieldAccessors } {
+    hostfield_get_WmwlSurface_shortcuts_inhibited(surface).to_u32().to_i32()
+}
+
+fn input_surface_shortcuts_set(surface: u64, value: i32) needs { HostFieldAccessors } {
+    hostfield_set_WmwlSurface_shortcuts_inhibited(surface, host_i32_bits(value))
+}
+
+fn input_surface_confine_count_set(surface: u64, value: i32) needs { HostFieldAccessors } {
+    hostfield_set_WmwlSurface_confine_count(surface, host_i32_bits(value))
+}
+
+fn input_ptr_link_offset() -> u64 needs { HostFieldAccessors } {
+    hostfield_offset_WmwlPtr_link()
+}
+
+fn input_ptr_list_head(host: u64) -> u64 needs { HostFieldAccessors } {
+    hostfield_addr_WmwlHost_pointer_resources(host)
+}
+
+fn input_surface_origin(surface: u64) -> (i32, i32)
+    needs { HostFieldAccessors, InputExtCHost } {
+    let sx = input_surface_sx(surface) - InputExtCHost.surface_geo_x(surface)
+    let sy = input_surface_sy(surface) - InputExtCHost.surface_geo_y(surface)
+    (sx, sy)
+}
+
+fn input_region_of(res_raw: u64) -> u64 needs { WlServerDirect } {
+    if res_raw == 0u64 { return 0u64 }
+    WlServerDirect.resource_get_user_data(wire_resource_of(res_raw))
+}
+
+@c_fn("region_of")
+pub fn region_of_host(res_raw: u64) -> u64 {
+    provide { WlServerDirect } {
+        input_region_of(res_raw)
+    }
+}
+
+// --- constraints -----------------------------------------------------------
+
+fn constraint_rect_zero() -> ConstraintRect {
+    ConstraintRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+}
+
+fn constraint_rects_zero() -> [ConstraintRect; 16] {
+    let r = constraint_rect_zero()
+    let out: [ConstraintRect; 16] = [r; 16]
+    out
+}
+
+fn constraint_record_empty() -> ConstraintRecord {
+    ConstraintRecord {
+        prev: 0u64,
+        next: 0u64,
+        host: 0u64,
+        surface: 0u64,
+        resource: 0u64,
+        locked: 0i32,
+        lifetime: 0u32,
+        phase: 0u32,
+        hint_x: 0i32,
+        hint_y: 0i32,
+        has_region: 0i32,
+        confine_count: 0i32,
+        region_pending: 0i32,
+        pending_has_region: 0i32,
+        pending_count: 0i32,
+        confine_rects: constraint_rects_zero(),
+        pending_rects: constraint_rects_zero(),
+    }
+}
+
+fn constraint_at(raw: u64) -> ConstraintRecord needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ConstraintRecord>(raw).read()
+}
+
+fn constraint_put(raw: u64, rec: ConstraintRecord) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ConstraintRecord>(raw).write(rec)
+}
+
+fn relative_at(raw: u64) -> RelativePointerRecord needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<RelativePointerRecord>(raw).read()
+}
+
+fn relative_put(raw: u64, rec: RelativePointerRecord) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<RelativePointerRecord>(raw).write(rec)
+}
+
+fn inhibitor_at(raw: u64) -> ShortcutInhibitorRecord needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ShortcutInhibitorRecord>(raw).read()
+}
+
+fn inhibitor_put(raw: u64, rec: ShortcutInhibitorRecord) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<ShortcutInhibitorRecord>(raw).write(rec)
+}
+
+fn constraint_list_insert(c_raw: u64) needs { BloodGlobals, std.Unsafe } {
+    let state_raw = input_ext_state_raw()
+    if state_raw == 0u64 { return }
+    let state = input_ext_state_at(state_raw)
+    let rec = constraint_at(c_raw)
+    rec.prev = 0u64
+    rec.next = state.constraint_head
+    constraint_put(c_raw, rec)
+    if state.constraint_head != 0u64 {
+        let head = constraint_at(state.constraint_head)
+        head.prev = c_raw
+        constraint_put(state.constraint_head, head)
+    } else {
+        let next_state = InputExtState {
+            host: state.host,
+            display: state.display,
+            constraint_head: state.constraint_head,
+            constraint_tail: c_raw,
+            inhibitor_head: state.inhibitor_head,
+            inhibitor_tail: state.inhibitor_tail,
+            constraints_impl: state.constraints_impl,
+            locked_impl: state.locked_impl,
+            confined_impl: state.confined_impl,
+            relative_manager_impl: state.relative_manager_impl,
+            relative_pointer_impl: state.relative_pointer_impl,
+            warp_impl: state.warp_impl,
+            inhibit_manager_impl: state.inhibit_manager_impl,
+            inhibitor_impl: state.inhibitor_impl,
+            vkbd_manager_impl: state.vkbd_manager_impl,
+            vkbd_impl: state.vkbd_impl,
+            vptr_manager_impl: state.vptr_manager_impl,
+            vptr_impl: state.vptr_impl,
+            ready: state.ready,
+            pad: state.pad,
+        }
+        input_ext_state_put(state_raw, next_state)
+    }
+    let cur = input_ext_state_at(state_raw)
+    let updated = cur
+    updated.constraint_head = c_raw
+    if cur.constraint_tail == 0u64 { updated.constraint_tail = c_raw }
+    input_ext_state_put(state_raw, updated)
+}
+
+fn constraint_list_remove(c_raw: u64) needs { BloodGlobals, std.Unsafe } {
+    let state_raw = input_ext_state_raw()
+    if state_raw == 0u64 { return }
+    let rec = constraint_at(c_raw)
+    if rec.prev != 0u64 {
+        let prev = constraint_at(rec.prev)
+        prev.next = rec.next
+        constraint_put(rec.prev, prev)
+    }
+    if rec.next != 0u64 {
+        let next = constraint_at(rec.next)
+        next.prev = rec.prev
+        constraint_put(rec.next, next)
+    }
+    let state = input_ext_state_at(state_raw)
+    if state.constraint_head == c_raw {
+        state.constraint_head = rec.next
+    }
+    if state.constraint_tail == c_raw {
+        state.constraint_tail = rec.prev
+    }
+    input_ext_state_put(state_raw, state)
+}
+
+fn inhibitor_list_insert(i_raw: u64) needs { BloodGlobals, std.Unsafe } {
+    let state_raw = input_ext_state_raw()
+    if state_raw == 0u64 { return }
+    let rec = inhibitor_at(i_raw)
+    let state = input_ext_state_at(state_raw)
+    rec.prev = 0u64
+    rec.next = state.inhibitor_head
+    if state.inhibitor_head != 0u64 {
+        let old = inhibitor_at(state.inhibitor_head)
+        old.prev = i_raw
+        inhibitor_put(state.inhibitor_head, old)
+    } else {
+        state.inhibitor_tail = i_raw
+    }
+    state.inhibitor_head = i_raw
+    inhibitor_put(i_raw, rec)
+    input_ext_state_put(state_raw, state)
+}
+
+fn inhibitor_list_remove(i_raw: u64) needs { BloodGlobals, std.Unsafe } {
+    let state_raw = input_ext_state_raw()
+    if state_raw == 0u64 { return }
+    let rec = inhibitor_at(i_raw)
+    if rec.prev != 0u64 {
+        let prev = inhibitor_at(rec.prev)
+        prev.next = rec.next
+        inhibitor_put(rec.prev, prev)
+    }
+    if rec.next != 0u64 {
+        let next = inhibitor_at(rec.next)
+        next.prev = rec.prev
+        inhibitor_put(rec.next, next)
+    }
+    let state = input_ext_state_at(state_raw)
+    if state.inhibitor_head == i_raw { state.inhibitor_head = rec.next }
+    if state.inhibitor_tail == i_raw { state.inhibitor_tail = rec.prev }
+    input_ext_state_put(state_raw, state)
+}
+
+fn constraint_rect_in_rect(x: i32, y: i32, rect: ConstraintRect) -> bool {
+    let px = x.to_i64()
+    let py = y.to_i64()
+    let rx = rect.x.to_i64()
+    let ry = rect.y.to_i64()
+    px >= rx && px < rx + rect.w.to_i64() &&
+        py >= ry && py < ry + rect.h.to_i64()
+}
+
+fn region_copy_to_rects(
+    r_raw: u64, mut out: [ConstraintRect; 16], cap: i32,
+) -> i32 needs { std.Unsafe } {
+    if r_raw == 0u64 || cap <= 0i32 { return 0i32 }
+    let region_rec = std.ffi.MutPtr.from_raw<RegionRecord>(r_raw).read()
+    let n = if region_rec.count < cap { region_rec.count } else { cap }
+    if n <= 0i32 { return 0i32 }
+    if region_rec.rects == 0u64 { return 0i32 }
+    let src = std.ffi.Ptr.from_raw<ConstraintRect>(region_rec.rects)
+    let i: i32 = 0i32
+    while i < n {
+        out[i.to_u64()] = src.read_at(i.to_u64())
+        i += 1i32
+    }
+    n
+}
+
+fn constraint_region_copy_storage(
+    r_raw: u64, rec: ConstraintRecord, pending: bool,
+) -> (ConstraintRecord, i32) needs { std.Unsafe } {
+    let next = rec
+    let copied = if r_raw != 0u64 {
+        if pending {
+            let tmp = next.pending_rects
+            let n = region_copy_to_rects(r_raw, mut tmp, IE_CONSTRAINT_RECT_CAP)
+            next.pending_rects = tmp
+            n
+        } else {
+            let tmp = next.confine_rects
+            let n = region_copy_to_rects(r_raw, mut tmp, IE_CONSTRAINT_RECT_CAP)
+            next.confine_rects = tmp
+            n
+        }
+    } else {
+        0i32
+    }
+    let i = copied
+    while i < 16i32 {
+        if pending {
+            next.pending_rects[i.to_u64()] = constraint_rect_zero()
+        } else {
+            next.confine_rects[i.to_u64()] = constraint_rect_zero()
+        }
+        i += 1i32
+    }
+    (next, copied)
+}
+
+fn constraint_record_clamp(
+    rec: ConstraintRecord, x: i32, y: i32,
+) -> (i32, i32, bool) {
+    if rec.confine_count <= 0i32 {
+        return (x, y, false)
+    }
+    let n = if rec.confine_count > 16i32 { 16u64 } else { rec.confine_count.to_u64() }
+    let (pt, clamped) = constraint_region_clamp(
+        rec.confine_rects[0..n], ConstraintPoint { x: x, y: y },
+    )
+    (pt.x, pt.y, clamped)
+}
+
+fn constraint_region_load(rec: ConstraintRecord) -> ConstraintRegionState {
+    ConstraintRegionState {
+        has_region: rec.has_region,
+        confine_count: rec.confine_count,
+        region_pending: rec.region_pending,
+        pending_has_region: rec.pending_has_region,
+        pending_count: rec.pending_count,
+    }
+}
+
+fn constraint_region_store(
+    rec: ConstraintRecord, state: ConstraintRegionState,
+) -> ConstraintRecord {
+    let next = rec
+    next.has_region = state.has_region
+    next.confine_count = state.confine_count
+    next.region_pending = state.region_pending
+    next.pending_has_region = state.pending_has_region
+    next.pending_count = state.pending_count
+    next
+}
+
+fn constraint_target(h: u64) -> u64 needs { HostFieldAccessors } {
+    let locked = hostfield_get_WmwlHost_session_lock(h) != 0u64
+    let popup = hostfield_get_WmwlHost_popup_grab(h) != 0u64
+    let route = constraint_target_route(locked, popup)
+    if route == INPUT_CONSTRAINT_TARGET_LOCK {
+        return hostfield_get_WmwlHost_lock_focus(h)
+    }
+    if route == INPUT_CONSTRAINT_TARGET_POPUP {
+        return hostfield_get_WmwlHost_popup_grab(h)
+    }
+    hostfield_get_WmwlHost_focused(h)
+}
+
+fn constraint_pointer_focused(
+    h: u64, surface: u64,
+) -> bool needs { HostFieldAccessors, std.Unsafe } {
+    if h == 0u64 || surface == 0u64 { return false }
+    let head = input_ptr_list_head(h)
+    let offset = input_ptr_link_offset()
+    let link = input_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let ptr_raw = link - offset
+        if hostfield_get_WmwlPtr_focused(ptr_raw) == surface {
+            return true
+        }
+        link = input_list_read(link, 1u64)
+    }
+    false
+}
+
+fn constraint_surface_origin(surface: u64) -> (f64, f64)
+    needs { HostFieldAccessors, InputExtCHost } {
+    let (ox, oy) = input_surface_origin(surface)
+    (ox.to_f64(), oy.to_f64())
+}
+
+fn constraint_point_in_any_rect(
+    rec: ConstraintRecord, px: f64, py: f64,
+) -> bool needs { HostFieldAccessors, InputExtCHost } {
+    if rec.surface == 0u64 || rec.confine_count <= 0i32 { return false }
+    let (ox, oy) = constraint_surface_origin(rec.surface)
+    let lx = (px - ox).to_i32()
+    let ly = (py - oy).to_i32()
+    let limit = if rec.confine_count > 16i32 { 16i32 } else { rec.confine_count }
+    let i: i32 = 0i32
+    while i < limit {
+        if constraint_rect_in_rect(lx, ly, rec.confine_rects[i.to_u64()]) {
+            return true
+        }
+        i += 1i32
+    }
+    false
+}
+
+fn constraint_point_in_region(
+    rec: ConstraintRecord, px: f64, py: f64,
+) -> bool needs { HostFieldAccessors, InputExtCHost } {
+    if rec.surface == 0u64 { return false }
+    let in_any = constraint_point_in_any_rect(rec, px, py)
+    constraint_region_contains(
+        rec.has_region != 0i32, rec.confine_count, in_any,
+    )
+}
+
+fn constraint_apply_actions(
+    h: u64, c_raw: u64, actions: u32,
+) needs {
+    HostFieldAccessors, WlServerDirect, InputExtCHost, std.Unsafe,
+} {
+    let rec = constraint_at(c_raw)
+    if (actions & CONSTRAINT_ACT_SEND_EVENT) != 0u32 && rec.resource != 0u64 {
+        if rec.locked != 0i32 {
+            input_post_empty(rec.resource, IE_LOCKED_POINTER_UNLOCKED_OPCODE)
+        } else {
+            input_post_empty(rec.resource, IE_CONFINED_POINTER_UNCONFINED_OPCODE)
+        }
+    }
+    if (actions & CONSTRAINT_ACT_DETACH) != 0u32 {
+        if rec.surface != 0u64 {
+            if rec.locked != 0i32 &&
+                hostfield_get_WmwlSurface_lock_res(rec.surface) == rec.resource {
+                hostfield_set_WmwlSurface_lock_res(rec.surface, 0u64)
+            }
+            if rec.locked == 0i32 &&
+                hostfield_get_WmwlSurface_confine_res(rec.surface) == rec.resource {
+                hostfield_set_WmwlSurface_confine_res(rec.surface, 0u64)
+                input_surface_confine_count_set(rec.surface, 0i32)
+            }
+        }
+        rec.surface = 0u64
+    }
+    constraint_put(c_raw, rec)
+    if h != 0u64 { InputExtCHost.mark_dirty(h) }
+}
+
+fn constraint_deactivate(
+    h: u64, c_raw: u64, emit_event: bool,
+) needs {
+    HostFieldAccessors, WlServerDirect, InputExtCHost, BloodGlobals, std.Unsafe,
+} {
+    if c_raw == 0u64 { return }
+    let rec = constraint_at(c_raw)
+    let (next_phase, actions) = constraint_transition(
+        rec.phase, rec.lifetime, CONSTRAINT_EV_DEACTIVATE,
+    )
+    if actions == 0u32 { return }
+    let rec2 = rec
+    rec2.phase = next_phase
+    constraint_put(c_raw, rec2)
+    if emit_event {
+        constraint_apply_actions(h, c_raw, actions)
+    } else {
+        constraint_apply_actions(h, c_raw, actions & (0xFFFFFFFFu32 ^ CONSTRAINT_ACT_SEND_EVENT))
+    }
+    if rec.locked != 0i32 && h != 0u64 &&
+        hostfield_get_WmwlHost_host_pointer(h) != 0u64 {
+        InputExtCHost.host_ensure_cursor(h)
+    }
+}
+
+fn constraint_activate_at(
+    h: u64, c_raw: u64, px_in: f64, py_in: f64, allow_warp: bool,
+) -> bool needs {
+    HostFieldAccessors, WlServerDirect, InputExtClient, InputExtEvents,
+    InputExtCHost, BloodGlobals, std.Unsafe,
+} {
+    if h == 0u64 || c_raw == 0u64 { return false }
+    let rec = constraint_at(c_raw)
+    let point_in_region = constraint_point_in_region(rec, px_in, py_in)
+    let target_matches = rec.surface != 0u64 &&
+        constraint_target(h) == rec.surface
+    let pointer_focused = rec.surface != 0u64 &&
+        constraint_pointer_focused(h, rec.surface)
+    let gate = constraint_activation_gate(
+        rec.phase,
+        rec.surface != 0u64,
+        target_matches,
+        pointer_focused,
+        rec.has_region != 0i32,
+        rec.confine_count,
+        point_in_region,
+        allow_warp,
+    )
+    if gate == INPUT_CONSTRAINT_GATE_DENY { return false }
+    let px = px_in
+    let py = py_in
+    if gate == INPUT_CONSTRAINT_GATE_WARP {
+        if rec.has_region == 0i32 || rec.confine_count <= 0i32 {
+            return false
+        }
+        if rec.surface == 0u64 { return false }
+        let (ox, oy) = constraint_surface_origin(rec.surface)
+        let lx0 = (px - ox).to_i32()
+        let ly0 = (py - oy).to_i32()
+        let (lx, ly, clamped) = constraint_record_clamp(rec, lx0, ly0)
+        if !clamped { return false }
+        px = lx.to_f64() + ox
+        py = ly.to_f64() + oy
+    }
+    let (next_phase, actions) = constraint_transition(
+        rec.phase, rec.lifetime, CONSTRAINT_EV_ACTIVATE,
+    )
+    let updated = rec
+    updated.phase = next_phase
+    constraint_put(c_raw, updated)
+    if (actions & CONSTRAINT_ACT_SEND_EVENT) == 0u32 { return false }
+    input_host_pointer_x_set(h, px)
+    input_host_pointer_y_set(h, py)
+    if rec.locked != 0i32 {
+        input_post_empty(rec.resource, 0u32)
+        let host_pointer = hostfield_get_WmwlHost_host_pointer(h)
+        let enter_serial =
+            hostfield_get_WmwlHost_host_pointer_enter_serial(h).to_u32()
+        if host_pointer != 0u64 && enter_serial != 0u32 {
+            input_hide_parent_cursor(host_pointer, enter_serial)
+        }
+    } else {
+        input_post_empty(rec.resource, 0u32)
+    }
+    InputExtCHost.mark_dirty(h)
+    true
+}
+
+fn constraint_try_activate(
+    h: u64, c_raw: u64,
+) -> bool needs {
+    HostFieldAccessors, WlServerDirect, InputExtClient, InputExtEvents,
+    InputExtCHost, BloodGlobals, std.Unsafe,
+} {
+    if h == 0u64 || c_raw == 0u64 { return false }
+    let rec = constraint_at(c_raw)
+    constraint_activate_at(
+        h, c_raw, input_host_pointer_x(h), input_host_pointer_y(h),
+        rec.locked == 0i32,
+    )
+}
+
+fn constraints_sync(h: u64) needs {
+    HostFieldAccessors, WlServerDirect, InputExtClient, InputExtEvents,
+    InputExtCHost, BloodGlobals, std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let state_raw = input_ext_state_raw()
+    if state_raw == 0u64 { return }
+    let cur = input_ext_state_at(state_raw).constraint_head
+    while cur != 0u64 {
+        let rec = constraint_at(cur)
+        let next = rec.next
+        if rec.host == h && rec.surface != 0u64 {
+            if rec.phase == CONSTRAINT_ACTIVE {
+                let in_any = constraint_point_in_any_rect(
+                    rec, input_host_pointer_x(h), input_host_pointer_y(h),
+                )
+                let still = constraint_still_active(
+                    constraint_target(h) == rec.surface,
+                    constraint_pointer_focused(h, rec.surface),
+                    rec.has_region != 0i32,
+                    rec.confine_count,
+                    in_any,
+                )
+                if !still { constraint_deactivate(h, cur, true) }
+            }
+            let rec2 = constraint_at(cur)
+            if rec2.phase == CONSTRAINT_INACTIVE {
+                constraint_try_activate(h, cur)
+            }
+        }
+        cur = next
+    }
+}
+
+@c_fn("pointer_constraint_focus_changed")
+pub fn pointer_constraint_focus_changed_host(h: u64) {
+    provide {
+        HostFieldAccessors, WlServerDirect, InputExtClient, InputExtEvents,
+        InputExtCHost, BloodGlobals, std.Unsafe,
+    } {
+        constraints_sync(h)
+    }
+}
+
+fn constraint_region_commit_impl(s: u64) needs {
+    HostFieldAccessors, WlServerDirect, InputExtClient, InputExtEvents,
+    InputExtCHost, BloodGlobals, InputExtSymbols, std.Unsafe,
+} {
+    if s == 0u64 { return }
+    let state_raw = input_ext_state_raw()
+    if state_raw != 0u64 {
+        let host = hostfield_get_WmwlSurface_host(s)
+        let cur = input_ext_state_at(state_raw).constraint_head
+        while cur != 0u64 {
+            let rec = constraint_at(cur)
+            let next = rec.next
+            if rec.host == host && rec.surface == s && rec.region_pending != 0i32 {
+                let region_state = constraint_region_load(rec)
+                let action = constraint_region_commit(mut region_state)
+                let updated = constraint_region_store(rec, region_state)
+                if action == INPUT_CONSTRAINT_REGION_ACT_LATCHED {
+                    let i: u64 = 0u64
+                    while i < 16u64 {
+                        updated.confine_rects[i] = updated.pending_rects[i]
+                        i += 1u64
+                    }
+                    if updated.locked == 0i32 {
+                        input_surface_confine_count_set(s, updated.confine_count)
+                        let dst = std.ffi.MutPtr.from_raw<ConstraintRect>(
+                            hostfield_addr_WmwlSurface_confine_rects(s),
+                        )
+                        let j: u64 = 0u64
+                        while j < 16u64 {
+                            dst.write_at(j, updated.confine_rects[j])
+                            j += 1u64
+                        }
+                    }
+                }
+                constraint_put(cur, updated)
+            }
+            cur = next
+        }
+    }
+    constraints_sync(hostfield_get_WmwlSurface_host(s))
+}
+
+@c_fn("pointer_constraint_commit")
+pub fn pointer_constraint_commit_host(s: u64) {
+    provide {
+        HostFieldAccessors, WlServerDirect, InputExtClient, InputExtEvents,
+        InputExtCHost, BloodGlobals, InputExtSymbols, std.Unsafe,
+    } {
+        constraint_region_commit_impl(s)
+    }
+}
+
+fn constraint_resource_destroyed(resource: WireResource) needs {
+    WlServerDirect, WlHeap, HostFieldAccessors, InputExtCHost, BloodGlobals,
+    InputExtSymbols, std.Unsafe,
+} {
+    let res_raw = wire_resource_identity(resource)
+    let c_raw = WlServerDirect.resource_get_user_data(resource)
+    if c_raw == 0u64 { return }
+    let rec = constraint_at(c_raw)
+    let s = rec.surface
+    if s != 0u64 {
+        if rec.locked != 0i32 &&
+            hostfield_get_WmwlSurface_lock_res(s) == res_raw {
+            hostfield_set_WmwlSurface_lock_res(s, 0u64)
+        }
+        if rec.locked == 0i32 &&
+            hostfield_get_WmwlSurface_confine_res(s) == res_raw {
+            hostfield_set_WmwlSurface_confine_res(s, 0u64)
+            input_surface_confine_count_set(s, 0i32)
+        }
+    }
+    if rec.locked != 0i32 && rec.host != 0u64 &&
+        hostfield_get_WmwlHost_host_pointer(rec.host) != 0u64 {
+        InputExtCHost.host_ensure_cursor(rec.host)
+    }
+    if rec.host != 0u64 { InputExtCHost.mark_dirty(rec.host) }
+    constraint_list_remove(c_raw)
+    wl_free_raw(c_raw)
+}
+
+@c_fn("wmwl_ie_constraint_destroyed")
+pub fn constraint_destroyed_host(resource: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, InputExtCHost, BloodGlobals,
+        InputExtSymbols, std.Unsafe,
+    } {
+        constraint_resource_destroyed(resource)
+    }
+}
+
+fn constraint_set_cursor_hint_impl(
+    _client: WireClient, resource: WireResource, sx: i32, sy: i32,
+) needs { WlServerDirect, std.Unsafe } {
+    let c_raw = WlServerDirect.resource_get_user_data(resource)
+    if c_raw == 0u64 { return }
+    let rec = constraint_at(c_raw)
+    if rec.surface == 0u64 { return }
+    rec.hint_x = input_wl_fixed_to_int(sx)
+    rec.hint_y = input_wl_fixed_to_int(sy)
+    constraint_put(c_raw, rec)
+}
+
+@c_fn("wmwl_ie_constraint_hint")
+pub fn constraint_hint_host(
+    client: WireClient, resource: WireResource, sx: i32, sy: i32,
+) {
+    provide { WlServerDirect, std.Unsafe } {
+        constraint_set_cursor_hint_impl(client, resource, sx, sy)
+    }
+}
+
+fn constraint_set_region_impl(
+    _client: WireClient, resource: WireResource, region_raw: u64,
+) needs {
+    WlServerDirect, HostFieldAccessors, InputExtCHost, BloodGlobals, std.Unsafe,
+} {
+    let c_raw = WlServerDirect.resource_get_user_data(resource)
+    if c_raw == 0u64 { return }
+    let rec = constraint_at(c_raw)
+    if rec.surface == 0u64 { return }
+    let r_raw = input_region_of(region_raw)
+    let pending_rec = rec
+    let copied = 0i32
+    if region_raw != 0u64 {
+        let (next, n) = constraint_region_copy_storage(r_raw, pending_rec, true)
+        pending_rec = next
+        copied = n
+    }
+    let region_state = constraint_region_load(pending_rec)
+    let action = constraint_region_set(
+        mut region_state, region_raw != 0u64, copied,
+    )
+    let updated = constraint_region_store(pending_rec, region_state)
+    constraint_put(c_raw, updated)
+    if action == INPUT_CONSTRAINT_REGION_ACT_CLEAR {
+        if updated.locked == 0i32 {
+            input_surface_confine_count_set(updated.surface, 0i32)
+        }
+        if updated.host != 0u64 {
+            InputExtCHost.mark_dirty(updated.host)
+        }
+    }
+}
+
+@c_fn("wmwl_ie_constraint_set_region")
+pub fn constraint_set_region_host(
+    client: WireClient, resource: WireResource, region_raw: u64,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, InputExtCHost, BloodGlobals,
+        InputExtSymbols, std.Unsafe,
+    } {
+        constraint_set_region_impl(client, resource, region_raw)
+    }
+}
+
+fn constraint_common(
+    client: WireClient, manager: WireResource, id: u32, surface_raw: u64,
+    pointer_raw: u64, region_raw: u64, lifetime: u32, locked: bool,
+) needs {
+    WlServerDirect, WlHeap, HostFieldAccessors, InputExtClient, InputExtEvents,
+    InputExtCHost, BloodGlobals, InputExtSymbols, std.Unsafe,
+} {
+    let _ = pointer_raw
+    let h = WlServerDirect.resource_get_user_data(manager)
+    let s = if surface_raw != 0u64 {
+        WlServerDirect.resource_get_user_data(wire_resource_of(surface_raw))
+    } else {
+        0u64
+    }
+    if h == 0u64 || s == 0u64 { return }
+    if hostfield_get_WmwlSurface_lock_res(s) != 0u64 ||
+        hostfield_get_WmwlSurface_confine_res(s) != 0u64 {
+        WlServerDirect.resource_post_error(
+            manager, IE_ERROR_ALREADY_CONSTRAINED, c"surface already constrained",
+        )
+        return
+    }
+    let state_raw = input_ext_state_raw()
+    if state_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let state = input_ext_state_at(state_raw)
+    let iface = if locked {
+        WlServerDirect.zwp_locked_pointer_v1_interface().raw()
+    } else {
+        WlServerDirect.zwp_confined_pointer_v1_interface().raw()
+    }
+    let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+    if r_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let c_raw = input_alloc<ConstraintRecord>(std.mem.size_of<ConstraintRecord>())
+    if c_raw == 0u64 {
+        WlServerDirect.resource_destroy(wire_resource_of(r_raw))
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let rec = constraint_record_empty()
+    rec.host = h
+    rec.surface = s
+    rec.resource = r_raw
+    rec.locked = if locked { 1i32 } else { 0i32 }
+    rec.lifetime = lifetime
+    rec.has_region = if region_raw != 0u64 { 1i32 } else { 0i32 }
+    let r_region = input_region_of(region_raw)
+    let (next, copied) = constraint_region_copy_storage(r_region, rec, false)
+    rec = next
+    rec.confine_count = copied
+    constraint_put(c_raw, rec)
+    constraint_list_insert(c_raw)
+    let impl = if locked {
+        state.locked_impl
+    } else {
+        state.confined_impl
+    }
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(r_raw), impl, c_raw,
+        InputExtSymbols.constraint_destroyed().raw(),
+    )
+    if locked {
+        hostfield_set_WmwlSurface_lock_res(s, r_raw)
+    } else {
+        hostfield_set_WmwlSurface_confine_res(s, r_raw)
+        input_surface_confine_count_set(s, rec.confine_count)
+        let dst = std.ffi.MutPtr.from_raw<ConstraintRect>(
+            hostfield_addr_WmwlSurface_confine_rects(s),
+        )
+        let i: u64 = 0u64
+        while i < 16u64 {
+            dst.write_at(i, rec.confine_rects[i])
+            i += 1u64
+        }
+    }
+    constraints_sync(h)
+}
+
+@c_fn("wmwl_ie_constraints_lock")
+pub fn constraints_lock_host(
+    client: WireClient, manager: WireResource, id: u32, surface_raw: u64,
+    pointer_raw: u64, region_raw: u64, lifetime: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, InputExtClient,
+        InputExtEvents, InputExtCHost, BloodGlobals, InputExtSymbols,
+        std.Unsafe,
+    } {
+        constraint_common(
+            client, manager, id, surface_raw, pointer_raw, region_raw,
+            lifetime, true,
+        )
+    }
+}
+
+@c_fn("wmwl_ie_constraints_confine")
+pub fn constraints_confine_host(
+    client: WireClient, manager: WireResource, id: u32, surface_raw: u64,
+    pointer_raw: u64, region_raw: u64, lifetime: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, InputExtClient,
+        InputExtEvents, InputExtCHost, BloodGlobals, InputExtSymbols,
+        std.Unsafe,
+    } {
+        constraint_common(
+            client, manager, id, surface_raw, pointer_raw, region_raw,
+            lifetime, false,
+        )
+    }
+}
+
+fn constraint_surface_gone_impl(s: u64) needs {
+    HostFieldAccessors, WlServerDirect, InputExtCHost, BloodGlobals, std.Unsafe,
+} {
+    if s == 0u64 { return }
+    let state_raw = input_ext_state_raw()
+    if state_raw != 0u64 {
+        let cur = input_ext_state_at(state_raw).constraint_head
+        while cur != 0u64 {
+            let rec = constraint_at(cur)
+            let next = rec.next
+            if rec.surface == s {
+                let (next_phase, actions) = constraint_transition(
+                    rec.phase, rec.lifetime, CONSTRAINT_EV_SURFACE_GONE,
+                )
+                let updated = rec
+                updated.phase = next_phase
+                constraint_put(cur, updated)
+                constraint_apply_actions(rec.host, cur, actions)
+                let rec2 = constraint_at(cur)
+                let region_state = constraint_region_load(rec2)
+                constraint_region_surface_gone(mut region_state)
+                let rec3 = constraint_region_store(rec2, region_state)
+                rec3.surface = 0u64
+                constraint_put(cur, rec3)
+            }
+            cur = next
+        }
+    }
+    hostfield_set_WmwlSurface_lock_res(s, 0u64)
+    hostfield_set_WmwlSurface_confine_res(s, 0u64)
+    input_surface_confine_count_set(s, 0i32)
+    let host = hostfield_get_WmwlSurface_host(s)
+    if host != 0u64 && hostfield_get_WmwlHost_host_pointer(host) != 0u64 {
+        InputExtCHost.host_ensure_cursor(host)
+    }
+}
+
+@c_fn("pointer_constraint_surface_gone")
+pub fn pointer_constraint_surface_gone_host(s: u64) {
+    provide {
+        HostFieldAccessors, WlServerDirect, InputExtCHost, BloodGlobals,
+        std.Unsafe,
+    } {
+        constraint_surface_gone_impl(s)
+    }
+}
+
+fn pointer_lock_surface_impl(h: u64) -> u64 needs {
+    HostFieldAccessors, WlServerDirect, InputExtClient, InputExtEvents,
+    InputExtCHost, BloodGlobals, std.Unsafe,
+} {
+    if h == 0u64 { return 0u64 }
+    constraints_sync(h)
+    let target = constraint_target(h)
+    if target == 0u64 { return 0u64 }
+    let state_raw = input_ext_state_raw()
+    if state_raw == 0u64 { return 0u64 }
+    let cur = input_ext_state_at(state_raw).constraint_head
+    while cur != 0u64 {
+        let rec = constraint_at(cur)
+        if rec.host == h && rec.locked != 0i32 &&
+            rec.phase == CONSTRAINT_ACTIVE && rec.surface == target {
+            return target
+        }
+        cur = rec.next
+    }
+    0u64
+}
+
+@c_fn("pointer_lock_surface")
+pub fn pointer_lock_surface_host(h: u64) -> u64 {
+    provide {
+        HostFieldAccessors, WlServerDirect, InputExtClient, InputExtEvents,
+        InputExtCHost, BloodGlobals, std.Unsafe,
+    } {
+        pointer_lock_surface_impl(h)
+    }
+}
+
+fn pointer_constraints_filter_impl(
+    h: u64, x_ptr: u64, y_ptr: u64, locked_ptr: u64,
+) needs {
+    HostFieldAccessors, WlServerDirect, InputExtClient, InputExtEvents,
+    InputExtCHost, BloodGlobals, std.Unsafe,
+} {
+    if locked_ptr != 0u64 {
+        std.ffi.MutPtr.from_raw<i32>(locked_ptr).write(0i32)
+    }
+    if h == 0u64 { return }
+    let x = if x_ptr != 0u64 {
+        std.ffi.MutPtr.from_raw<f64>(x_ptr).read()
+    } else {
+        0.0f64
+    }
+    let y = if y_ptr != 0u64 {
+        std.ffi.MutPtr.from_raw<f64>(y_ptr).read()
+    } else {
+        0.0f64
+    }
+    constraints_sync(h)
+    let target = constraint_target(h)
+    if target == 0u64 {
+        if x_ptr != 0u64 { std.ffi.MutPtr.from_raw<f64>(x_ptr).write(x) }
+        if y_ptr != 0u64 { std.ffi.MutPtr.from_raw<f64>(y_ptr).write(y) }
+        return
+    }
+    let state_raw = input_ext_state_raw()
+    if state_raw != 0u64 {
+        let cur = input_ext_state_at(state_raw).constraint_head
+        while cur != 0u64 {
+            let rec = constraint_at(cur)
+            let next = rec.next
+            if rec.host == h && rec.surface == target &&
+                rec.phase == CONSTRAINT_INACTIVE {
+                let allow_warp = constraint_filter_allow_warp(rec.locked != 0i32)
+                let _ = constraint_activate_at(h, cur, x, y, allow_warp)
+            }
+            cur = next
+        }
+        cur = input_ext_state_at(state_raw).constraint_head
+        while cur != 0u64 {
+            let rec = constraint_at(cur)
+            let next = rec.next
+            if rec.host == h && rec.surface == target &&
+                rec.phase == CONSTRAINT_ACTIVE {
+                if rec.locked != 0i32 {
+                    if locked_ptr != 0u64 {
+                        std.ffi.MutPtr.from_raw<i32>(locked_ptr).write(1i32)
+                    }
+                    return
+                }
+                if rec.has_region == 0i32 || rec.confine_count <= 0i32 {
+                    cur = next
+                    continue
+                }
+                if rec.surface == 0u64 { cur = next; continue }
+                let (ox, oy) = constraint_surface_origin(rec.surface)
+                let sx = (x - ox).to_i32()
+                let sy = (y - oy).to_i32()
+                let (cx, cy, clamped) = constraint_record_clamp(rec, sx, sy)
+                if clamped {
+                    x = cx.to_f64() + ox
+                    y = cy.to_f64() + oy
+                }
+            }
+            cur = next
+        }
+    }
+    if x_ptr != 0u64 { std.ffi.MutPtr.from_raw<f64>(x_ptr).write(x) }
+    if y_ptr != 0u64 { std.ffi.MutPtr.from_raw<f64>(y_ptr).write(y) }
+}
+
+@c_fn("pointer_constraints_filter")
+pub fn pointer_constraints_filter_host(
+    h: u64, x_ptr: u64, y_ptr: u64, locked_ptr: u64,
+) {
+    provide {
+        HostFieldAccessors, WlServerDirect, InputExtClient, InputExtEvents,
+        InputExtCHost, BloodGlobals, std.Unsafe,
+    } {
+        pointer_constraints_filter_impl(h, x_ptr, y_ptr, locked_ptr)
+    }
+}
+
+// --- relative pointer ------------------------------------------------------
+
+fn relative_manager_get_impl(
+    client: WireClient, _manager: WireResource, id: u32, pointer_raw: u64,
+) needs {
+    WlServerDirect, WlHeap, HostFieldAccessors, BloodGlobals, InputExtSymbols,
+    std.Unsafe,
+} {
+    let host = input_ext_host()
+    if host == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let iface = WlServerDirect.zwp_relative_pointer_v1_interface().raw()
+    let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+    if r_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let rp_raw = input_alloc<RelativePointerRecord>(
+        std.mem.size_of<RelativePointerRecord>(),
+    )
+    if rp_raw == 0u64 {
+        WlServerDirect.resource_destroy(wire_resource_of(r_raw))
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let ptr_raw = if pointer_raw != 0u64 {
+        WlServerDirect.resource_get_user_data(wire_resource_of(pointer_raw))
+    } else {
+        0u64
+    }
+    let rp = RelativePointerRecord {
+        link_prev: 0u64,
+        link_next: 0u64,
+        resource: r_raw,
+        ptr: ptr_raw,
+        last_x: 0.0f64,
+        last_y: 0.0f64,
+    }
+    relative_put(rp_raw, rp)
+    let list_head = hostfield_addr_WmwlHost_relative_pointers(host)
+    input_list_insert(list_head, rp_raw)
+    let state_raw = input_ext_state_raw()
+    let state = input_ext_state_at(state_raw)
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(r_raw), state.relative_pointer_impl, rp_raw,
+        InputExtSymbols.relative_destroyed().raw(),
+    )
+}
+
+@c_fn("wmwl_ie_relative_get")
+pub fn relative_get_host(
+    client: WireClient, manager: WireResource, id: u32, pointer_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, BloodGlobals,
+        InputExtSymbols, std.Unsafe,
+    } {
+        relative_manager_get_impl(client, manager, id, pointer_raw)
+    }
+}
+
+fn relative_resource_destroyed(resource: WireResource) needs {
+    WlServerDirect, WlHeap, std.Unsafe,
+} {
+    let rp_raw = WlServerDirect.resource_get_user_data(resource)
+    if rp_raw == 0u64 { return }
+    input_list_remove(rp_raw)
+    wl_free_raw(rp_raw)
+}
+
+@c_fn("wmwl_ie_relative_destroyed")
+pub fn relative_destroyed_host(resource: WireResource) {
+    provide { WlServerDirect, WlHeap, std.Unsafe } {
+        relative_resource_destroyed(resource)
+    }
+}
+
+fn relative_motion_send_impl(
+    h: u64, dx: f64, dy: f64, dx_unaccel: f64, dy_unaccel: f64, time: u64,
+) needs {
+    HostFieldAccessors, WlServerDirect, InputExtEvents, InputExtCHost,
+    std.Unsafe,
+} {
+    if h == 0u64 { return }
+    let head = hostfield_addr_WmwlHost_relative_pointers(h)
+    let link = input_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = input_list_read(link, 1u64)
+        let rp = relative_at(link)
+        let ptr_alive = rp.ptr != 0u64
+        let focused_live = ptr_alive &&
+            hostfield_get_WmwlPtr_focused(rp.ptr) != 0u64
+        if relative_pointer_eligible(ptr_alive, focused_live) &&
+            rp.resource != 0u64 {
+            let t = if time != 0u64 { time } else { InputExtCHost.now_ns() / 1000u64 }
+            let fdx = host_wl_fixed_from_double(dx)
+            let fdy = host_wl_fixed_from_double(dy)
+            let fdxu = host_wl_fixed_from_double(dx_unaccel)
+            let fdyu = host_wl_fixed_from_double(dy_unaccel)
+            input_post_six(
+                rp.resource, IE_RELATIVE_MOTION_OPCODE,
+                t >> 32u64,
+                t & 0xFFFFFFFFu64,
+                host_i32_bits(fdx),
+                host_i32_bits(fdy),
+                host_i32_bits(fdxu),
+                host_i32_bits(fdyu),
+            )
+        }
+        link = next
+    }
+}
+
+@c_fn("relative_motion_send")
+pub fn relative_motion_send_host(h: u64, dx: f64, dy: f64) {
+    provide {
+        HostFieldAccessors, WlServerDirect, InputExtEvents, InputExtCHost,
+        std.Unsafe,
+    } {
+        relative_motion_send_impl(h, dx, dy, dx, dy, 0u64)
+    }
+}
+
+@c_fn("relative_motion_send_full")
+pub fn relative_motion_send_full_host(
+    h: u64, dx: f64, dy: f64, dx_unaccel: f64, dy_unaccel: f64, time: u64,
+) {
+    provide {
+        HostFieldAccessors, WlServerDirect, InputExtEvents, InputExtCHost,
+        std.Unsafe,
+    } {
+        relative_motion_send_impl(h, dx, dy, dx_unaccel, dy_unaccel, time)
+    }
+}
+
+fn relative_ptrs_pointer_gone_impl(p: u64) needs {
+    HostFieldAccessors, BloodGlobals, std.Unsafe,
+} {
+    let h = input_ext_host()
+    if h == 0u64 { return }
+    let head = hostfield_addr_WmwlHost_relative_pointers(h)
+    let link = input_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = input_list_read(link, 1u64)
+        let rp = relative_at(link)
+        if rp.ptr == p {
+            rp.ptr = 0u64
+            relative_put(link, rp)
+        }
+        link = next
+    }
+}
+
+@c_fn("relative_ptrs_pointer_gone")
+pub fn relative_ptrs_pointer_gone_host(p: u64) {
+    provide { HostFieldAccessors, BloodGlobals, std.Unsafe } {
+        relative_ptrs_pointer_gone_impl(p)
+    }
+}
+
+// --- pointer warp ----------------------------------------------------------
+
+fn warp_pointer_impl(
+    _client: WireClient, manager: WireResource, surface_raw: u64,
+    pointer_raw: u64, x_fixed: i32, y_fixed: i32, serial: u32,
+) needs {
+    WlServerDirect, HostFieldAccessors, InputExtCHost, BloodGlobals,
+    InputExtClient, InputExtEvents, InputExtSymbols, std.Unsafe,
+} {
+    let h = WlServerDirect.resource_get_user_data(manager)
+    let s = if surface_raw != 0u64 {
+        WlServerDirect.resource_get_user_data(wire_resource_of(surface_raw))
+    } else {
+        0u64
+    }
+    let p = if pointer_raw != 0u64 {
+        WlServerDirect.resource_get_user_data(wire_resource_of(pointer_raw))
+    } else {
+        0u64
+    }
+    if h == 0u64 || s == 0u64 || p == 0u64 { return }
+    if hostfield_get_WmwlPtr_focused(p) != s { return }
+    let last_pointer = hostfield_get_WmwlHost_last_pointer_serial(h).to_u32()
+    let last_key = hostfield_get_WmwlHost_last_key_serial(h).to_u32()
+    if serial != last_pointer && serial != last_key { return }
+    let locked = pointer_lock_surface_impl(h) != 0u64
+    let sx = input_wl_fixed_to_int(x_fixed)
+    let sy = input_wl_fixed_to_int(y_fixed)
+    let (ox, oy) = input_surface_origin(s)
+    let plan = pointer_warp_plan(
+        true, true, locked, sx, sy, ox, oy,
+        input_host_width(h), input_host_height(h),
+    )
+    if plan.allowed == 0u32 { return }
+    input_host_pointer_x_set(h, plan.x.to_f64())
+    input_host_pointer_y_set(h, plan.y.to_f64())
+    let ev = WmwlEvent.zero()
+    ev.kind = WLEV_MOTION
+    ev.win = 0u32
+    ev.x = plan.x
+    ev.y = plan.y
+    InputExtCHost.push_event_activation(h, move ev)
+    InputExtCHost.pointer_focus_update(h, 1i32)
+    InputExtCHost.mark_dirty(h)
+}
+
+@c_fn("wmwl_ie_warp_pointer")
+pub fn warp_pointer_host(
+    client: WireClient, manager: WireResource, surface_raw: u64,
+    pointer_raw: u64, x_fixed: i32, y_fixed: i32, serial: u32,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, InputExtCHost, BloodGlobals,
+        InputExtClient, InputExtEvents, InputExtSymbols, std.Unsafe,
+    } {
+        warp_pointer_impl(
+            client, manager, surface_raw, pointer_raw, x_fixed, y_fixed,
+            serial,
+        )
+    }
+}
+
+// --- keyboard shortcuts inhibit -------------------------------------------
+
+fn inhibitor_resource_destroyed(resource: WireResource) needs {
+    WlServerDirect, WlHeap, HostFieldAccessors, InputExtCHost, BloodGlobals,
+    std.Unsafe,
+} {
+    let i_raw = WlServerDirect.resource_get_user_data(resource)
+    if i_raw == 0u64 { return }
+    let rec = inhibitor_at(i_raw)
+    let host = input_ext_host()
+    if host != 0u64 {
+        let s = InputExtCHost.surface_by_id(host, rec.surface_id)
+        if s != 0u64 {
+            let count = input_surface_shortcuts(s)
+            if inhibitor_destroy_release(true, count) {
+                input_surface_shortcuts_set(s, count - 1i32)
+            }
+        }
+    }
+    inhibitor_list_remove(i_raw)
+    wl_free_raw(i_raw)
+}
+
+@c_fn("wmwl_ie_inhibitor_destroyed")
+pub fn inhibitor_destroyed_host(resource: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, InputExtCHost, BloodGlobals,
+        std.Unsafe,
+    } {
+        inhibitor_resource_destroyed(resource)
+    }
+}
+
+fn inhibit_shortcuts_impl(
+    client: WireClient, manager: WireResource, id: u32, surface_raw: u64,
+    seat_raw: u64,
+) needs {
+    WlServerDirect, WlHeap, HostFieldAccessors, BloodGlobals, InputExtSymbols,
+    std.Unsafe,
+} {
+    let _ = seat_raw
+    let s = if surface_raw != 0u64 {
+        WlServerDirect.resource_get_user_data(wire_resource_of(surface_raw))
+    } else {
+        0u64
+    }
+    let current = if s != 0u64 { input_surface_shortcuts(s) } else { 0i32 }
+    if inhibitor_request_allowed(s != 0u64, current) == INPUT_INHIBIT_ERROR {
+        WlServerDirect.resource_post_error(
+            manager, IE_ERROR_ALREADY_INHIBITED,
+            c"shortcuts already inhibited for this surface",
+        )
+        return
+    }
+    let state_raw = input_ext_state_raw()
+    let state = if state_raw != 0u64 {
+        input_ext_state_at(state_raw)
+    } else {
+        input_ext_state_empty()
+    }
+    let iface = WlServerDirect.zwp_keyboard_shortcuts_inhibitor_v1_interface().raw()
+    let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+    if r_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let i_raw = input_alloc<ShortcutInhibitorRecord>(
+        std.mem.size_of<ShortcutInhibitorRecord>(),
+    )
+    if i_raw == 0u64 {
+        WlServerDirect.resource_destroy(wire_resource_of(r_raw))
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let surface_id = if s != 0u64 { input_surface_id(s) } else { 0u32 }
+    inhibitor_put(i_raw, ShortcutInhibitorRecord {
+        prev: 0u64, next: 0u64, surface_id: surface_id, active: 1i32,
+    })
+    if state_raw != 0u64 { inhibitor_list_insert(i_raw) }
+    if s != 0u64 {
+        input_surface_shortcuts_set(s, current + 1i32)
+    }
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(r_raw), state.inhibitor_impl, i_raw,
+        InputExtSymbols.inhibitor_destroyed().raw(),
+    )
+    input_post_empty(r_raw, IE_INHIBITOR_ACTIVE_OPCODE)
+    let _ = surface_id
+}
+
+@c_fn("wmwl_ie_inhibit_shortcuts")
+pub fn inhibit_shortcuts_host(
+    client: WireClient, manager: WireResource, id: u32, surface_raw: u64,
+    seat_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, BloodGlobals,
+        InputExtSymbols, std.Unsafe,
+    } {
+        inhibit_shortcuts_impl(client, manager, id, surface_raw, seat_raw)
+    }
+}
+
+fn input_ext_state_empty() -> InputExtState {
+    InputExtState {
+        host: 0u64, display: 0u64, constraint_head: 0u64,
+        constraint_tail: 0u64, inhibitor_head: 0u64, inhibitor_tail: 0u64,
+        constraints_impl: 0u64, locked_impl: 0u64, confined_impl: 0u64,
+        relative_manager_impl: 0u64, relative_pointer_impl: 0u64,
+        warp_impl: 0u64, inhibit_manager_impl: 0u64, inhibitor_impl: 0u64,
+        vkbd_manager_impl: 0u64, vkbd_impl: 0u64, vptr_manager_impl: 0u64,
+        vptr_impl: 0u64, ready: 0u32, pad: 0u32,
+    }
+}
+
+// --- virtual keyboard ------------------------------------------------------
+
+fn vkbd_keymap_impl(
+    _client: WireClient, _resource: WireResource, format: u32, fd: i32, size: u32,
+) needs {
+    WlServerDirect, WlPosix, HostFieldAccessors, InputExtLibc, InputExtXkb,
+    InputExtCHost, BloodGlobals, std.Unsafe,
+} {
+    let h = input_ext_host()
+    if h == 0u64 || !virtual_keyboard_keymap_valid(format, size) {
+        let _ = WlPosix.close(fd)
+        return
+    }
+    let map = InputExtLibc.mmap(
+        0u64, size.to_u64(), IE_PROT_READ, IE_MAP_PRIVATE, fd, 0i64,
+    )
+    let _ = WlPosix.close(fd)
+    if map == IE_MMAP_FAILED { return }
+    let ctx = hostfield_get_WmwlHost_xkb_ctx(h)
+    let km = InputExtXkb.keymap_new_from_string(
+        ctx, map, IE_XKB_KEYMAP_FORMAT_TEXT_V1,
+        IE_XKB_KEYMAP_COMPILE_NO_FLAGS,
+    )
+    let _ = InputExtLibc.munmap(map, size.to_u64())
+    if km == 0u64 { return }
+    InputExtCHost.keymap_set(h, km)
+    let head = hostfield_addr_WmwlHost_keyboard_resources(h)
+    let link = input_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = input_list_read(link, 1u64)
+        let kbd = std.ffi.MutPtr.from_raw<WmwlKbdMirror>(
+            link - hostfield_offset_WmwlKbd_link(),
+        ).read()
+        if kbd.resource != 0u64 {
+            InputExtCHost.send_keymap_to(h, kbd.resource)
+        }
+        link = next
+    }
+    InputExtCHost.im_keyboard_grab_keymap(h)
+}
+
+@c_fn("wmwl_ie_vkbd_keymap")
+pub fn vkbd_keymap_host(
+    client: WireClient, resource: WireResource, format: u32, fd: i32, size: u32,
+) {
+    provide {
+        WlServerDirect, WlPosix, HostFieldAccessors, InputExtLibc, InputExtXkb,
+        InputExtCHost, BloodGlobals, std.Unsafe,
+    } {
+        vkbd_keymap_impl(client, resource, format, fd, size)
+    }
+}
+
+fn vkbd_key_impl(
+    _client: WireClient, _resource: WireResource, _time: u32, key: u32,
+    state: u32,
+) needs {
+    InputExtCHost, BloodGlobals, std.Unsafe,
+} {
+    let h = input_ext_host()
+    if h == 0u64 { return }
+    let pressed = if input_key_pressed(state) { 1i32 } else { 0i32 }
+    InputExtCHost.host_key(h, key, pressed)
+}
+
+@c_fn("wmwl_ie_vkbd_key")
+pub fn vkbd_key_host(
+    client: WireClient, resource: WireResource, time: u32, key: u32, state: u32,
+) {
+    provide { InputExtCHost, BloodGlobals, std.Unsafe } {
+        vkbd_key_impl(client, resource, time, key, state)
+    }
+}
+
+fn vkbd_modifiers_impl(
+    _client: WireClient, _resource: WireResource, depressed: u32,
+    latched: u32, locked: u32, group: u32,
+) needs {
+    HostFieldAccessors, InputExtXkb, InputExtCHost, BloodGlobals, std.Unsafe,
+} {
+    let h = input_ext_host()
+    if h == 0u64 { return }
+    hostfield_set_WmwlHost_mods_depressed(h, depressed.to_u64())
+    hostfield_set_WmwlHost_mods_latched(h, latched.to_u64())
+    hostfield_set_WmwlHost_mods_locked(h, locked.to_u64())
+    hostfield_set_WmwlHost_mods_group(h, group.to_u64())
+    let state = hostfield_get_WmwlHost_xkb_state(h)
+    if state != 0u64 {
+        let _ = InputExtXkb.state_update_mask(
+            state, depressed, latched, locked, 0u32, 0u32, group,
+        )
+    }
+    InputExtCHost.modifiers_send(h)
+}
+
+@c_fn("wmwl_ie_vkbd_modifiers")
+pub fn vkbd_modifiers_host(
+    client: WireClient, resource: WireResource, depressed: u32,
+    latched: u32, locked: u32, group: u32,
+) {
+    provide {
+        HostFieldAccessors, InputExtXkb, InputExtCHost, BloodGlobals, std.Unsafe,
+    } {
+        vkbd_modifiers_impl(client, resource, depressed, latched, locked, group)
+    }
+}
+
+fn vkbd_create_impl(
+    client: WireClient, _manager: WireResource, _seat_raw: u64, id: u32,
+) needs { WlServerDirect, BloodGlobals, std.Unsafe } {
+    let state_raw = input_ext_state_raw()
+    if state_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let state = input_ext_state_at(state_raw)
+    let iface = WlServerDirect.zwp_virtual_keyboard_v1_interface().raw()
+    let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+    if r_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(r_raw), state.vkbd_impl, 0u64, 0u64,
+    )
+}
+
+@c_fn("wmwl_ie_vkbd_create")
+pub fn vkbd_create_host(
+    client: WireClient, manager: WireResource, seat_raw: u64, id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        vkbd_create_impl(client, manager, seat_raw, id)
+    }
+}
+
+// --- wlr virtual pointer and batched axis forwarding -----------------------
+
+fn vptr_axis_batch_addr(host: u64, vptr: bool) -> u64
+    needs { HostFieldAccessors } {
+    if vptr {
+        hostfield_addr_WmwlHost_vptr_axis(host)
+    } else {
+        hostfield_addr_WmwlHost_host_axis(host)
+    }
+}
+
+fn axis_batch_load(addr: u64) -> AxisBatch needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<AxisBatch>(addr).read()
+}
+
+fn axis_batch_store(addr: u64, batch: AxisBatch) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<AxisBatch>(addr).write(batch)
+}
+
+fn axis_batch_reset(addr: u64) needs { std.Unsafe } {
+    let b = axis_batch_load(addr)
+    axis_batch_clear(mut b)
+    axis_batch_store(addr, b)
+}
+
+fn axis_wheel_to_wm(
+    h: u64, delta: f64,
+) needs {
+    HostFieldAccessors, WlServerDirect, InputExtCHost, std.Unsafe,
+} {
+    if h == 0u64 || delta == 0.0f64 { return }
+    let locked = hostfield_get_WmwlHost_session_lock(h) != 0u64
+    let popup = hostfield_get_WmwlHost_popup_grab(h) != 0u64
+    let drag = hostfield_get_WmwlHost_drag_active(h) != 0u64
+    let px = input_host_pointer_x(h).to_i32()
+    let py = input_host_pointer_y(h).to_i32()
+    let surface_hit = false
+    if !locked && !popup && !drag &&
+        InputExtCHost.surface_at(h, px, py) != 0u64 {
+        surface_hit = true
+    }
+    let button = axis_wheel_button(delta, locked, popup, drag, surface_hit)
+    if button == 0u32 { return }
+    let win = InputExtCHost.window_at(h, px, py)
+    let xkb_state = hostfield_get_WmwlHost_xkb_state(h)
+    let mods = InputExtCHost.x11_mods_of(xkb_state).to_u32()
+    let display = hostfield_get_WmwlHost_display(h)
+    let serial = WlServerDirect.display_next_serial(display)
+    let press = WmwlEvent.zero()
+    press.kind = WLEV_BUTTON_PRESS
+    press.win = win
+    press.x = px
+    press.y = py
+    press.code = button
+    press.mods = mods
+    press.serial = serial.to_u64()
+    InputExtCHost.push_event_activation(h, move press)
+    let release = WmwlEvent.zero()
+    release.kind = WLEV_BUTTON_RELEASE
+    release.win = win
+    release.x = px
+    release.y = py
+    release.code = button
+    release.mods = mods
+    release.serial = WlServerDirect.display_next_serial(display).to_u64()
+    InputExtCHost.push_event_activation(h, move release)
+    InputExtCHost.mark_dirty(h)
+}
+
+fn pointer_axis_batch_deliver(
+    h: u64, batch_addr: u64,
+) needs {
+    HostFieldAccessors, WlServerDirect, InputExtEvents, InputExtCHost,
+    BloodGlobals, std.Unsafe,
+} {
+    if h == 0u64 || batch_addr == 0u64 { return }
+    let batch = axis_batch_load(batch_addr)
+    if batch.active == 0i32 {
+        axis_batch_reset(batch_addr)
+        return
+    }
+    InputExtCHost.idle_activity(h)
+    let factor = input_host_scroll_factor(h)
+    let base = axis_delivery_plan(batch, 9u32, factor)
+    if base.active == 0u32 {
+        axis_batch_reset(batch_addr)
+        return
+    }
+    if base.wheel_delta != 0.0f64 {
+        axis_wheel_to_wm(h, base.wheel_delta)
+    }
+    let time = if batch.time != 0u32 {
+        batch.time
+    } else {
+        InputExtCHost.now_ms()
+    }
+    let head = input_ptr_list_head(h)
+    let offset = input_ptr_link_offset()
+    let link = input_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = input_list_read(link, 1u64)
+        let ptr_raw = link - offset
+        if hostfield_get_WmwlPtr_focused(ptr_raw) != 0u64 {
+            let res_raw = hostfield_get_WmwlPtr_resource(ptr_raw)
+            let ver = WlServerDirect.resource_get_version(
+                wire_resource_of(res_raw),
+            ).to_u32()
+            let plan = axis_delivery_plan(batch, ver, factor)
+            if plan.send_source != 0u32 {
+                input_post_uint(
+                    res_raw, IE_POINTER_AXIS_SOURCE_OPCODE, plan.source,
+                )
+            }
+            let a: u32 = 0u32
+            while a < 2u32 {
+                let idx = a.to_u64()
+                if plan.send_v120[idx] != 0u32 {
+                    input_post_pair(
+                        res_raw, IE_POINTER_AXIS_VALUE120_OPCODE,
+                        a.to_u64(), host_i32_bits(plan.v120[idx]),
+                    )
+                }
+                if plan.send_discrete[idx] != 0u32 {
+                    input_post_pair(
+                        res_raw, IE_POINTER_AXIS_DISCRETE_OPCODE,
+                        a.to_u64(), host_i32_bits(plan.discrete[idx]),
+                    )
+                }
+                a += 1u32
+            }
+            a = 0u32
+            while a < 2u32 {
+                let idx = a.to_u64()
+                if plan.send_stop[idx] != 0u32 {
+                    let stop_time = if batch.stop_time[idx] != 0u32 {
+                        batch.stop_time[idx]
+                    } else {
+                        time
+                    }
+                    input_post_pair(
+                        res_raw, IE_POINTER_AXIS_STOP_OPCODE,
+                        stop_time.to_u64(), a.to_u64(),
+                    )
+                }
+                a += 1u32
+            }
+            a = 0u32
+            while a < 2u32 {
+                let idx = a.to_u64()
+                if plan.send_axis[idx] != 0u32 {
+                    if plan.send_relative[idx] != 0u32 {
+                        input_post_pair(
+                            res_raw, IE_POINTER_AXIS_RELATIVE_OPCODE,
+                            a.to_u64(), plan.relative[idx].to_u64(),
+                        )
+                    }
+                    input_post_triple(
+                        res_raw, IE_POINTER_AXIS_OPCODE,
+                        time.to_u64(), a.to_u64(),
+                        host_i32_bits(host_wl_fixed_from_double(plan.amount[idx])),
+                    )
+                }
+                a += 1u32
+            }
+            if plan.send_frame != 0u32 {
+                input_post_empty(res_raw, IE_POINTER_AXIS_FRAME_OPCODE)
+            }
+        }
+        link = next
+    }
+    axis_batch_reset(batch_addr)
+}
+
+fn host_axis_batch_mutate_add(
+    h: u64, axis: u32, amount: f64, time: u32,
+) needs { HostFieldAccessors, std.Unsafe } {
+    let addr = vptr_axis_batch_addr(h, false)
+    let batch = axis_batch_load(addr)
+    axis_batch_add_timed(mut batch, axis, amount, time)
+    axis_batch_store(addr, batch)
+}
+
+@c_fn("host_axis_add")
+pub fn host_axis_add_host(h: u64, axis: u32, value: i32) {
+    provide { HostFieldAccessors, std.Unsafe } {
+        if h == 0u64 { return }
+        host_axis_batch_mutate_add(
+            h, axis, host_wl_fixed_to_double(value), 0u32,
+        )
+    }
+}
+
+@c_fn("host_axis_add_time")
+pub fn host_axis_add_time_host(h: u64, axis: u32, value: i32, time: u32) {
+    provide { HostFieldAccessors, std.Unsafe } {
+        if h == 0u64 { return }
+        host_axis_batch_mutate_add(
+            h, axis, host_wl_fixed_to_double(value), time,
+        )
+    }
+}
+
+@c_fn("host_axis_set_source")
+pub fn host_axis_set_source_host(h: u64, source: u32) {
+    provide { HostFieldAccessors, std.Unsafe } {
+        if h == 0u64 { return }
+        let addr = vptr_axis_batch_addr(h, false)
+        let batch = axis_batch_load(addr)
+        axis_batch_set_source(mut batch, source)
+        axis_batch_store(addr, batch)
+    }
+}
+
+@c_fn("host_axis_set_stop")
+pub fn host_axis_set_stop_host(h: u64, axis: u32, time: u32) {
+    provide { HostFieldAccessors, std.Unsafe } {
+        if h == 0u64 { return }
+        let addr = vptr_axis_batch_addr(h, false)
+        let batch = axis_batch_load(addr)
+        axis_batch_set_stop(mut batch, axis, time)
+        axis_batch_store(addr, batch)
+    }
+}
+
+@c_fn("host_axis_set_discrete")
+pub fn host_axis_set_discrete_host(h: u64, axis: u32, discrete: i32) {
+    provide { HostFieldAccessors, std.Unsafe } {
+        if h == 0u64 { return }
+        let addr = vptr_axis_batch_addr(h, false)
+        let batch = axis_batch_load(addr)
+        axis_batch_set_discrete(mut batch, axis, discrete)
+        axis_batch_store(addr, batch)
+    }
+}
+
+@c_fn("host_axis_set_value120")
+pub fn host_axis_set_value120_host(h: u64, axis: u32, value120: i32) {
+    provide { HostFieldAccessors, std.Unsafe } {
+        if h == 0u64 { return }
+        let addr = vptr_axis_batch_addr(h, false)
+        let batch = axis_batch_load(addr)
+        axis_batch_set_value120(mut batch, axis, value120)
+        axis_batch_store(addr, batch)
+    }
+}
+
+@c_fn("host_axis_set_relative")
+pub fn host_axis_set_relative_host(h: u64, axis: u32, direction: u32) {
+    provide { HostFieldAccessors, std.Unsafe } {
+        if h == 0u64 { return }
+        let addr = vptr_axis_batch_addr(h, false)
+        let batch = axis_batch_load(addr)
+        axis_batch_set_relative(mut batch, axis, direction)
+        axis_batch_store(addr, batch)
+    }
+}
+
+@c_fn("host_axis_frame")
+pub fn host_axis_frame_host(h: u64) {
+    provide {
+        HostFieldAccessors, WlServerDirect, InputExtEvents, InputExtCHost,
+        BloodGlobals, std.Unsafe,
+    } {
+        if h == 0u64 { return }
+        pointer_axis_batch_deliver(h, vptr_axis_batch_addr(h, false))
+    }
+}
+
+@c_fn("wmwl_set_scroll_factor")
+pub fn set_scroll_factor_host(handle: u64, factor_x10000: i32) -> i32 {
+    provide { InputExtCHost, HostFieldAccessors, std.Unsafe } {
+        let h = InputExtCHost.host_of(handle)
+        if h == 0u64 { return 0i32 }
+        let factor = scroll_factor_from_x10000(factor_x10000)
+        input_f64_write(hostfield_addr_WmwlHost_scroll_factor(h), factor)
+        1i32
+    }
+}
+
+fn vptr_axis_batch_axis_impl(h: u64, axis: u32, value: i32, time: u32)
+    needs { HostFieldAccessors, std.Unsafe } {
+    let addr = vptr_axis_batch_addr(h, true)
+    let batch = axis_batch_load(addr)
+    axis_vptr_set_axis(mut batch, axis, host_wl_fixed_to_double(value))
+    if axis_valid(axis) && time != 0u32 { batch.time = time }
+    axis_batch_store(addr, batch)
+}
+
+fn vptr_axis_batch_source_impl(h: u64, source: u32)
+    needs { HostFieldAccessors, std.Unsafe } {
+    let addr = vptr_axis_batch_addr(h, true)
+    let batch = axis_batch_load(addr)
+    axis_batch_set_source(mut batch, source)
+    axis_batch_store(addr, batch)
+}
+
+fn vptr_axis_batch_stop_impl(h: u64, axis: u32, time: u32)
+    needs { HostFieldAccessors, std.Unsafe } {
+    let addr = vptr_axis_batch_addr(h, true)
+    let batch = axis_batch_load(addr)
+    axis_batch_set_stop(mut batch, axis, time)
+    axis_batch_store(addr, batch)
+}
+
+fn vptr_axis_batch_discrete_impl(
+    h: u64, axis: u32, value: i32, discrete: i32, time: u32,
+) needs { HostFieldAccessors, std.Unsafe } {
+    let addr = vptr_axis_batch_addr(h, true)
+    let batch = axis_batch_load(addr)
+    axis_vptr_set_discrete(
+        mut batch, axis, host_wl_fixed_to_double(value), discrete,
+    )
+    if axis_valid(axis) && time != 0u32 { batch.time = time }
+    axis_batch_store(addr, batch)
+}
+
+fn vptr_axis_batch_frame_impl(h: u64) needs {
+    HostFieldAccessors, WlServerDirect, InputExtEvents, InputExtCHost,
+    BloodGlobals, std.Unsafe,
+} {
+    pointer_axis_batch_deliver(h, vptr_axis_batch_addr(h, true))
+}
+
+fn vptr_motion_impl(
+    _client: WireClient, _resource: WireResource, time: u32, dx_fixed: i32,
+    dy_fixed: i32,
+) needs {
+    HostFieldAccessors, InputExtCHost, BloodGlobals, std.Unsafe,
+} {
+    let h = input_ext_host()
+    if h == 0u64 { return }
+    let dx = host_wl_fixed_to_double(dx_fixed)
+    let dy = host_wl_fixed_to_double(dy_fixed)
+    let x = input_host_pointer_x(h) + dx
+    let y = input_host_pointer_y(h) + dy
+    InputExtCHost.host_pointer_motion_full(h, x, y, dx, dy, dx, dy, time.to_u64() * 1000u64)
+}
+
+@c_fn("wmwl_ie_vptr_motion")
+pub fn vptr_motion_host(
+    client: WireClient, resource: WireResource, time: u32, dx_fixed: i32,
+    dy_fixed: i32,
+) {
+    provide { HostFieldAccessors, InputExtCHost, BloodGlobals, std.Unsafe } {
+        vptr_motion_impl(client, resource, time, dx_fixed, dy_fixed)
+    }
+}
+
+fn vptr_motion_absolute_impl(
+    _client: WireClient, _resource: WireResource, time: u32, x: u32, y: u32,
+    x_extent: u32, y_extent: u32,
+) needs {
+    HostFieldAccessors, InputExtCHost, BloodGlobals, std.Unsafe,
+} {
+    let h = input_ext_host()
+    if h == 0u64 { return }
+    let point = virtual_pointer_absolute(
+        x, y, x_extent, y_extent, input_host_width(h), input_host_height(h),
+    )
+    if point.allowed == 0u32 { return }
+    let dx = point.x - input_host_pointer_x(h)
+    let dy = point.y - input_host_pointer_y(h)
+    InputExtCHost.host_pointer_motion_full(h, point.x, point.y, dx, dy, dx, dy, time.to_u64() * 1000u64)
+}
+
+@c_fn("wmwl_ie_vptr_motion_absolute")
+pub fn vptr_motion_absolute_host(
+    client: WireClient, resource: WireResource, time: u32, x: u32, y: u32,
+    x_extent: u32, y_extent: u32,
+) {
+    provide { HostFieldAccessors, InputExtCHost, BloodGlobals, std.Unsafe } {
+        vptr_motion_absolute_impl(client, resource, time, x, y, x_extent, y_extent)
+    }
+}
+
+fn vptr_button_impl(
+    _client: WireClient, _resource: WireResource, _time: u32, button: u32,
+    state: u32,
+) needs { InputExtCHost, BloodGlobals, std.Unsafe } {
+    let h = input_ext_host()
+    if h == 0u64 { return }
+    let pressed = if input_button_pressed(state) { 1i32 } else { 0i32 }
+    InputExtCHost.host_pointer_button(h, button, pressed)
+}
+
+@c_fn("wmwl_ie_vptr_button")
+pub fn vptr_button_host(
+    client: WireClient, resource: WireResource, time: u32, button: u32,
+    state: u32,
+) {
+    provide { InputExtCHost, BloodGlobals, std.Unsafe } {
+        vptr_button_impl(client, resource, time, button, state)
+    }
+}
+
+@c_fn("wmwl_ie_vptr_axis")
+pub fn vptr_axis_host(
+    _client: WireClient, _resource: WireResource, time: u32, axis: u32,
+    value: i32,
+) {
+    provide { HostFieldAccessors, BloodGlobals, std.Unsafe } {
+        let h = input_ext_host()
+        if h == 0u64 { return }
+        vptr_axis_batch_axis_impl(h, axis, value, time)
+    }
+}
+
+@c_fn("wmwl_ie_vptr_frame")
+pub fn vptr_frame_host(_client: WireClient, _resource: WireResource) {
+    provide {
+        HostFieldAccessors, WlServerDirect, InputExtEvents, InputExtCHost,
+        BloodGlobals, std.Unsafe,
+    } {
+        let h = input_ext_host()
+        if h == 0u64 { return }
+        vptr_axis_batch_frame_impl(h)
+    }
+}
+
+@c_fn("wmwl_ie_vptr_axis_source")
+pub fn vptr_axis_source_host(
+    _client: WireClient, _resource: WireResource, source: u32,
+) {
+    provide { HostFieldAccessors, BloodGlobals, std.Unsafe } {
+        let h = input_ext_host()
+        if h == 0u64 { return }
+        vptr_axis_batch_source_impl(h, source)
+    }
+}
+
+@c_fn("wmwl_ie_vptr_axis_stop")
+pub fn vptr_axis_stop_host(
+    _client: WireClient, _resource: WireResource, time: u32, axis: u32,
+) {
+    provide { HostFieldAccessors, BloodGlobals, std.Unsafe } {
+        let h = input_ext_host()
+        if h == 0u64 { return }
+        vptr_axis_batch_stop_impl(h, axis, time)
+    }
+}
+
+@c_fn("wmwl_ie_vptr_axis_discrete")
+pub fn vptr_axis_discrete_host(
+    _client: WireClient, _resource: WireResource, time: u32, axis: u32,
+    value: i32, discrete: i32,
+) {
+    provide { HostFieldAccessors, BloodGlobals, std.Unsafe } {
+        let h = input_ext_host()
+        if h == 0u64 { return }
+        vptr_axis_batch_discrete_impl(h, axis, value, discrete, time)
+    }
+}
+
+fn vptr_create_impl(
+    client: WireClient, manager: WireResource, _seat_raw: u64, id: u32,
+) needs {
+    WlServerDirect, BloodGlobals, std.Unsafe,
+} {
+    let state_raw = input_ext_state_raw()
+    if state_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let state = input_ext_state_at(state_raw)
+    let version = WlServerDirect.resource_get_version(manager).to_u32()
+    let iface = WlServerDirect.zwlr_virtual_pointer_v1_interface().raw()
+    let r_raw = WlServerDirect.resource_create(
+        client, iface, version.to_i32(), id,
+    )
+    if r_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(r_raw), state.vptr_impl, 0u64, 0u64,
+    )
+}
+
+@c_fn("wmwl_ie_vptr_create")
+pub fn vptr_create_host(
+    client: WireClient, manager: WireResource, seat_raw: u64, id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        vptr_create_impl(client, manager, seat_raw, id)
+    }
+}
+
+@c_fn("wmwl_ie_vptr_create_output")
+pub fn vptr_create_output_host(
+    client: WireClient, manager: WireResource, seat_raw: u64, _output_raw: u64,
+    id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        vptr_create_impl(client, manager, seat_raw, id)
+    }
+}
+
+// --- globals, register and teardown ---------------------------------------
+
+fn input_ext_bind(
+    client: WireClient, data: u64, version: u32, id: u32, which: u32,
+) needs { WlServerDirect, BloodGlobals, std.Unsafe } {
+    let state_raw = input_ext_state_raw()
+    if state_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let state = input_ext_state_at(state_raw)
+    let iface = match which {
+        0u32 => WlServerDirect.zwp_pointer_constraints_v1_interface().raw(),
+        1u32 => WlServerDirect.zwp_relative_pointer_manager_v1_interface().raw(),
+        2u32 => WlServerDirect.wp_pointer_warp_v1_interface().raw(),
+        3u32 => WlServerDirect.zwp_keyboard_shortcuts_inhibit_manager_v1_interface().raw(),
+        4u32 => WlServerDirect.zwp_virtual_keyboard_manager_v1_interface().raw(),
+        _ => WlServerDirect.zwlr_virtual_pointer_manager_v1_interface().raw(),
+    }
+    let impl = match which {
+        0u32 => state.constraints_impl,
+        1u32 => state.relative_manager_impl,
+        2u32 => state.warp_impl,
+        3u32 => state.inhibit_manager_impl,
+        4u32 => state.vkbd_manager_impl,
+        _ => state.vptr_manager_impl,
+    }
+    let r_raw = WlServerDirect.resource_create(client, iface, version.to_i32(), id)
+    if r_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    WlServerDirect.resource_set_implementation(
+        wire_resource_of(r_raw), impl, data, 0u64,
+    )
+}
+
+fn input_ext_bind_which(client: WireClient, data: u64, version: u32, id: u32, which: u32)
+    needs { WlServerDirect, BloodGlobals, std.Unsafe } {
+    input_ext_bind(client, data, version, id, which)
+}
+
+@c_fn("wmwl_ie_bind_constraints")
+pub fn bind_constraints_host(client: WireClient, data: u64, version: u32, id: u32) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        input_ext_bind_which(client, data, version, id, 0u32)
+    }
+}
+
+@c_fn("wmwl_ie_bind_relative")
+pub fn bind_relative_host(client: WireClient, data: u64, version: u32, id: u32) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        input_ext_bind_which(client, data, version, id, 1u32)
+    }
+}
+
+@c_fn("wmwl_ie_bind_warp")
+pub fn bind_warp_host(client: WireClient, data: u64, version: u32, id: u32) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        input_ext_bind_which(client, data, version, id, 2u32)
+    }
+}
+
+@c_fn("wmwl_ie_bind_inhibit")
+pub fn bind_inhibit_host(client: WireClient, data: u64, version: u32, id: u32) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        input_ext_bind_which(client, data, version, id, 3u32)
+    }
+}
+
+@c_fn("wmwl_ie_bind_vkbd")
+pub fn bind_vkbd_host(client: WireClient, data: u64, version: u32, id: u32) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        input_ext_bind_which(client, data, version, id, 4u32)
+    }
+}
+
+@c_fn("wmwl_ie_bind_vptr")
+pub fn bind_vptr_host(client: WireClient, data: u64, version: u32, id: u32) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        input_ext_bind_which(client, data, version, id, 5u32)
+    }
+}
+
+@c_fn("input_ext_register")
+pub fn input_ext_register_host(h: u64) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, InputExtSymbols,
+        BloodGlobals, std.Unsafe,
+    } {
+        if h == 0u64 { return }
+        let display = hostfield_get_WmwlHost_display(h)
+        if display == 0u64 { return }
+        let existing = input_ext_state_raw()
+        if existing != 0u64 {
+            input_ext_teardown_internal()
+        }
+        let state_raw = input_alloc<InputExtState>(std.mem.size_of<InputExtState>())
+        if state_raw == 0u64 { return }
+        let constraints_ptr = input_alloc<PointerConstraintsImpl>(
+            std.mem.size_of<PointerConstraintsImpl>(),
+        )
+        let locked_ptr = input_alloc<LockedPointerImpl>(
+            std.mem.size_of<LockedPointerImpl>(),
+        )
+        let confined_ptr = input_alloc<ConfinedPointerImpl>(
+            std.mem.size_of<ConfinedPointerImpl>(),
+        )
+        let rel_mgr_ptr = input_alloc<RelativeManagerImpl>(
+            std.mem.size_of<RelativeManagerImpl>(),
+        )
+        let rel_ptr = input_alloc<RelativePointerImpl>(
+            std.mem.size_of<RelativePointerImpl>(),
+        )
+        let warp_ptr = input_alloc<WarpImpl>(std.mem.size_of<WarpImpl>())
+        let inh_mgr_ptr = input_alloc<InhibitManagerImpl>(
+            std.mem.size_of<InhibitManagerImpl>(),
+        )
+        let inh_ptr = input_alloc<InhibitorImpl>(std.mem.size_of<InhibitorImpl>())
+        let vkbd_mgr_ptr = input_alloc<VirtualKeyboardManagerImpl>(
+            std.mem.size_of<VirtualKeyboardManagerImpl>(),
+        )
+        let vkbd_ptr = input_alloc<VirtualKeyboardImpl>(
+            std.mem.size_of<VirtualKeyboardImpl>(),
+        )
+        let vptr_mgr_ptr = input_alloc<VirtualPointerManagerImpl>(
+            std.mem.size_of<VirtualPointerManagerImpl>(),
+        )
+        let vptr_ptr = input_alloc<VirtualPointerImpl>(
+            std.mem.size_of<VirtualPointerImpl>(),
+        )
+        if state_raw == 0u64 || constraints_ptr == 0u64 || locked_ptr == 0u64 ||
+            confined_ptr == 0u64 || rel_mgr_ptr == 0u64 || rel_ptr == 0u64 ||
+            warp_ptr == 0u64 || inh_mgr_ptr == 0u64 || inh_ptr == 0u64 ||
+            vkbd_mgr_ptr == 0u64 || vkbd_ptr == 0u64 || vptr_mgr_ptr == 0u64 ||
+            vptr_ptr == 0u64 {
+            wl_free_raw(state_raw)
+            wl_free_raw(constraints_ptr)
+            wl_free_raw(locked_ptr)
+            wl_free_raw(confined_ptr)
+            wl_free_raw(rel_mgr_ptr)
+            wl_free_raw(rel_ptr)
+            wl_free_raw(warp_ptr)
+            wl_free_raw(inh_mgr_ptr)
+            wl_free_raw(inh_ptr)
+            wl_free_raw(vkbd_mgr_ptr)
+            wl_free_raw(vkbd_ptr)
+            wl_free_raw(vptr_mgr_ptr)
+            wl_free_raw(vptr_ptr)
+            return
+        }
+        let release = InputExtSymbols.release()
+        std.ffi.MutPtr.from_raw<PointerConstraintsImpl>(constraints_ptr).write(
+            PointerConstraintsImpl {
+                destroy: release,
+                lock_pointer: InputExtSymbols.constraints_lock(),
+                confine_pointer: InputExtSymbols.constraints_confine(),
+            },
+        )
+        std.ffi.MutPtr.from_raw<LockedPointerImpl>(locked_ptr).write(
+            LockedPointerImpl {
+                destroy: release,
+                set_cursor_position_hint: InputExtSymbols.constraint_hint(),
+                set_region: InputExtSymbols.constraint_set_region(),
+            },
+        )
+        std.ffi.MutPtr.from_raw<ConfinedPointerImpl>(confined_ptr).write(
+            ConfinedPointerImpl {
+                destroy: release,
+                set_region: InputExtSymbols.constraint_set_region(),
+            },
+        )
+        std.ffi.MutPtr.from_raw<RelativeManagerImpl>(rel_mgr_ptr).write(
+            RelativeManagerImpl {
+                destroy: release,
+                get_relative_pointer: InputExtSymbols.relative_get(),
+            },
+        )
+        std.ffi.MutPtr.from_raw<RelativePointerImpl>(rel_ptr).write(
+            RelativePointerImpl { destroy: release },
+        )
+        std.ffi.MutPtr.from_raw<WarpImpl>(warp_ptr).write(WarpImpl {
+            destroy: release,
+            warp_pointer: InputExtSymbols.warp_pointer(),
+        })
+        std.ffi.MutPtr.from_raw<InhibitManagerImpl>(inh_mgr_ptr).write(
+            InhibitManagerImpl {
+                destroy: release,
+                inhibit_shortcuts: InputExtSymbols.inhibit_shortcuts(),
+            },
+        )
+        std.ffi.MutPtr.from_raw<InhibitorImpl>(inh_ptr).write(
+            InhibitorImpl { destroy: release },
+        )
+        std.ffi.MutPtr.from_raw<VirtualKeyboardManagerImpl>(vkbd_mgr_ptr).write(
+            VirtualKeyboardManagerImpl {
+                create_virtual_keyboard: InputExtSymbols.vkbd_create(),
+            },
+        )
+        std.ffi.MutPtr.from_raw<VirtualKeyboardImpl>(vkbd_ptr).write(
+            VirtualKeyboardImpl {
+                keymap: InputExtSymbols.vkbd_keymap(),
+                key: InputExtSymbols.vkbd_key(),
+                modifiers: InputExtSymbols.vkbd_modifiers(),
+                destroy: release,
+            },
+        )
+        std.ffi.MutPtr.from_raw<VirtualPointerManagerImpl>(vptr_mgr_ptr).write(
+            VirtualPointerManagerImpl {
+                create_virtual_pointer: InputExtSymbols.vptr_create(),
+                destroy: release,
+                create_virtual_pointer_with_output:
+                    InputExtSymbols.vptr_create_output(),
+            },
+        )
+        std.ffi.MutPtr.from_raw<VirtualPointerImpl>(vptr_ptr).write(
+            VirtualPointerImpl {
+                motion: InputExtSymbols.vptr_motion(),
+                motion_absolute: InputExtSymbols.vptr_motion_absolute(),
+                button: InputExtSymbols.vptr_button(),
+                axis: InputExtSymbols.vptr_axis(),
+                frame: InputExtSymbols.vptr_frame(),
+                axis_source: InputExtSymbols.vptr_axis_source(),
+                axis_stop: InputExtSymbols.vptr_axis_stop(),
+                axis_discrete: InputExtSymbols.vptr_axis_discrete(),
+                destroy: release,
+            },
+        )
+        input_ext_state_put(state_raw, InputExtState {
+            host: h,
+            display: display,
+            constraint_head: 0u64,
+            constraint_tail: 0u64,
+            inhibitor_head: 0u64,
+            inhibitor_tail: 0u64,
+            constraints_impl: constraints_ptr,
+            locked_impl: locked_ptr,
+            confined_impl: confined_ptr,
+            relative_manager_impl: rel_mgr_ptr,
+            relative_pointer_impl: rel_ptr,
+            warp_impl: warp_ptr,
+            inhibit_manager_impl: inh_mgr_ptr,
+            inhibitor_impl: inh_ptr,
+            vkbd_manager_impl: vkbd_mgr_ptr,
+            vkbd_impl: vkbd_ptr,
+            vptr_manager_impl: vptr_mgr_ptr,
+            vptr_impl: vptr_ptr,
+            ready: 1u32,
+            pad: 0u32,
+        })
+        blood_slot_write(BLOOD_SLOT_INPUT_EXT, state_raw)
+        let _ = WlServerDirect.global_create(
+            display, WlServerDirect.zwp_pointer_constraints_v1_interface().raw(),
+            1i32, h, InputExtSymbols.bind_constraints().raw(),
+        )
+        let _ = WlServerDirect.global_create(
+            display, WlServerDirect.zwp_relative_pointer_manager_v1_interface().raw(),
+            1i32, h, InputExtSymbols.bind_relative().raw(),
+        )
+        let _ = WlServerDirect.global_create(
+            display, WlServerDirect.wp_pointer_warp_v1_interface().raw(),
+            1i32, h, InputExtSymbols.bind_warp().raw(),
+        )
+        let _ = WlServerDirect.global_create(
+            display,
+            WlServerDirect.zwp_keyboard_shortcuts_inhibit_manager_v1_interface().raw(),
+            1i32, h, InputExtSymbols.bind_inhibit().raw(),
+        )
+        let _ = WlServerDirect.global_create(
+            display, WlServerDirect.zwp_virtual_keyboard_manager_v1_interface().raw(),
+            1i32, h, InputExtSymbols.bind_vkbd().raw(),
+        )
+        let _ = WlServerDirect.global_create(
+            display, WlServerDirect.zwlr_virtual_pointer_manager_v1_interface().raw(),
+            1i32, h, InputExtSymbols.bind_vptr().raw(),
+        )
+    }
+}
+
+fn input_ext_teardown_internal() needs {
+    WlHeap, BloodGlobals, HostFieldAccessors, std.Unsafe,
+} {
+    let state_raw = input_ext_state_raw()
+    if state_raw == 0u64 { return }
+    let state = input_ext_state_at(state_raw)
+    let cur = state.constraint_head
+    while cur != 0u64 {
+        let rec = constraint_at(cur)
+        let next = rec.next
+        wl_free_raw(cur)
+        cur = next
+    }
+    if state.host != 0u64 {
+        let head = hostfield_addr_WmwlHost_relative_pointers(state.host)
+        let link = input_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let next = input_list_read(link, 1u64)
+            input_list_remove(link)
+            wl_free_raw(link)
+            link = next
+        }
+    }
+    let inh = state.inhibitor_head
+    while inh != 0u64 {
+        let rec = inhibitor_at(inh)
+        let next = rec.next
+        wl_free_raw(inh)
+        inh = next
+    }
+    wl_free_raw(state.constraints_impl)
+    wl_free_raw(state.locked_impl)
+    wl_free_raw(state.confined_impl)
+    wl_free_raw(state.relative_manager_impl)
+    wl_free_raw(state.relative_pointer_impl)
+    wl_free_raw(state.warp_impl)
+    wl_free_raw(state.inhibit_manager_impl)
+    wl_free_raw(state.inhibitor_impl)
+    wl_free_raw(state.vkbd_manager_impl)
+    wl_free_raw(state.vkbd_impl)
+    wl_free_raw(state.vptr_manager_impl)
+    wl_free_raw(state.vptr_impl)
+    wl_free_raw(state_raw)
+    blood_slot_write(BLOOD_SLOT_INPUT_EXT, 0u64)
+}
+
+@c_fn("input_ext_teardown")
+pub fn input_ext_teardown_host(_h: u64) {
+    provide { WlHeap, BloodGlobals, HostFieldAccessors, std.Unsafe } {
+        input_ext_teardown_internal()
+    }
+}
+
+// Exported region clamp used by the C ABI surface; the constraint engine uses
+// constraint_region_clamp directly on ConstraintRecord arrays.
+@c_fn("region_clamp")
+pub fn region_clamp_host(
+    rects_raw: u64, count: i32, x_ptr: u64, y_ptr: u64,
+) -> i32 {
+    provide { std.Unsafe } {
+        if rects_raw == 0u64 || count <= 0i32 { return 0i32 }
+        if x_ptr == 0u64 || y_ptr == 0u64 { return 0i32 }
+        let xp = std.ffi.MutPtr.from_raw<i32>(x_ptr)
+        let yp = std.ffi.MutPtr.from_raw<i32>(y_ptr)
+        let x = xp.read()
+        let y = yp.read()
+        let src = std.ffi.Ptr.from_raw<ConstraintRect>(rects_raw)
+        let rects: Vec<ConstraintRect> = Vec.with_capacity(count.to_u64())
+        let i: i32 = 0i32
+        while i < count {
+            rects.push(src.read_at(i.to_u64()))
+            i += 1i32
+        }
+        let (pt, clamped) = constraint_region_clamp(
+            rects.view_of(), ConstraintPoint { x: x, y: y },
+        )
+        if !clamped { return 0i32 }
+        xp.write(pt.x)
+        yp.write(pt.y)
+        1i32
+    }
+}

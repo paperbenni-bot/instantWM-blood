@@ -13,7 +13,7 @@
  * Ownership / lifetime
  * --------------------
  * The backend is single-instance and single-threaded. `WmHost` is allocated on
- * the C heap by backend/x11_core_host.blood in BLOOD_SLOT_X11_CORE and reached
+ * the C heap by backend/x11/x11_core_host.blood in BLOOD_SLOT_X11_CORE and reached
  * through wm_x11_host_ptr() (the `g_host` macro below); wm_open returns its
  * address as the opaque u64 handle. wm_close releases every resource and clears
  * the slot.
@@ -21,22 +21,22 @@
  * Conventions
  * -----------
  * - `[u8]`/`[u32]` arguments arrive as (pointer, length).
- * - Out parameters arrive as pointers to @repr(C) structs declared in x11.blood.
+ * - Out parameters arrive as pointers to @repr(C) structs declared in backend/x11/x11.blood.
  * - Functions returning int32 answer 1/0 (ok/failed) unless documented.
  * - Requests whose failure matters are checked; every reply is freed.
  *
  * Module map
  * ----------
  * Blood FFI hosts own the implementation; this header holds their shared ABI.
- * Shared mirror layouts live in backend/x11_host_abi.blood,
- * backend/xcb_host_abi.blood and backend/host_abi.blood.
+ * Shared mirror layouts live in backend/x11/x11_host_abi.blood,
+ * backend/x11/xcb_host_abi.blood and backend/common/host_abi.blood.
  *
- *   backend/x11_core_host.blood    host state, connection lifecycle, error handling, atom cache, event pump
- *   backend/x11_window_host.blood  window management requests, properties, focus, message sends, cursors, selections
- *   backend/x11_input_host.blood keyboard/modifier mapping, key/button/pointer grabs, server grabs, XInput2
- *   backend/x11_draw_host.blood  Xft fonts, text measurement, drawing surface, rect/text/image drawing, release
- *   backend/x11_randr_host.blood RandR outputs/modes and CRTC configuration
- *   backend/x11_tray_host.blood  XEmbed tray window/selection helpers, live tray bridge and message slice forms
+ *   backend/x11/x11_core_host.blood    host state, connection lifecycle, error handling, atom cache, event pump
+ *   backend/x11/x11_window_host.blood  window management requests, properties, focus, message sends, cursors, selections
+ *   backend/x11/x11_input_host.blood keyboard/modifier mapping, key/button/pointer grabs, server grabs, XInput2
+ *   backend/x11/x11_draw_host.blood  Xft fonts, text measurement, drawing surface, rect/text/image drawing, release
+ *   backend/x11/x11_randr_host.blood RandR outputs/modes and CRTC configuration
+ *   backend/x11/x11_tray_host.blood  XEmbed tray window/selection helpers, live tray bridge and message slice forms
  */
 
 #ifndef INSTANTWM_X11_HOST_H
@@ -59,7 +59,7 @@
 #include <X11/extensions/Xrender.h>
 
 /* ------------------------------------------------------------------------- */
-/* Wire structs shared with x11.blood (keep the two in sync)                   */
+/* Wire structs shared with backend/x11/x11.blood (keep the two in sync)                   */
 /* ------------------------------------------------------------------------- */
 
 typedef struct WmScreen {
@@ -106,7 +106,7 @@ typedef struct WmOutput {
     uint32_t rotation;
 } WmOutput;
 
-/* Event kinds; mirrored by instantwm.EV_* constants in x11.blood. */
+/* Event kinds; mirrored by instantwm.EV_* constants in backend/x11/x11.blood. */
 enum {
     WM_EVENT_NONE = 0,
     WM_EVENT_BUTTON_PRESS = 1,
@@ -160,7 +160,7 @@ typedef struct WmEvent {
     uint8_t pad1[2];
 } WmEvent;
 
-/* Layout contract with the @repr(C) mirrors in x11.blood. */
+/* Layout contract with the @repr(C) mirrors in backend/x11/x11.blood. */
 _Static_assert(sizeof(WmScreen) == 12, "WmScreen layout");
 _Static_assert(sizeof(WmPoint) == 8, "WmPoint layout");
 _Static_assert(sizeof(WmGeometry) == 20, "WmGeometry layout");
@@ -172,7 +172,7 @@ _Static_assert(offsetof(WmEvent, win) == 8, "WmEvent.win offset");
 _Static_assert(offsetof(WmEvent, data) == 48, "WmEvent.data offset");
 _Static_assert(offsetof(WmEvent, mods) == 88, "WmEvent.mods offset");
 
-/* RandR configuration wire structs (shared with x11.blood, moved from the
+/* RandR configuration wire structs (shared with backend/x11/x11.blood, moved from the
  * RandR configuration section). */
 
 typedef struct WmRandrOutput {
@@ -279,7 +279,7 @@ typedef struct WmHost {
     int cursor_count;
 } WmHost;
 
-/* The single host instance is owned by Blood (backend/x11_core_host.blood)
+/* The single host instance is owned by Blood (backend/x11/x11_core_host.blood)
  * and stored in BLOOD_SLOT_X11_CORE. Modules still access its fields through
  * `g_host`; the accessor returns the current C-heap WmHost allocation and
  * must not be cached across wm_open/wm_close. */
@@ -359,10 +359,10 @@ _Static_assert(offsetof(XImage, blue_mask) == 72, "XImage.blue_mask offset");
 /* Cross-module prototypes                                                    */
 /* ------------------------------------------------------------------------- */
 
-/* --- backend/x11_core_host.blood: host state, lifecycle, errors, atoms, event pump --- */
+/* --- backend/x11/x11_core_host.blood: host state, lifecycle, errors, atoms, event pump --- */
 int host_ready(void);
 /* cstr_arg is an inline helper in host_text_util.h (shared with Wayland). */
-/* One-shot stderr warning for a backend table overflow (see backend/x11_core_host.blood). */
+/* One-shot stderr warning for a backend table overflow (see backend/x11/x11_core_host.blood). */
 void wm_warn_once(uint32_t slot);
 uint32_t atom_intern_cached(const char *name);
 int check_void(xcb_void_cookie_t cookie);
@@ -381,7 +381,7 @@ int32_t wm_screen(uint64_t handle, WmScreen *out);
 uint64_t wm_intern_atom(uint64_t handle, const uint8_t *name, size_t name_len);
 int32_t wm_poll_event(uint64_t handle, WmEvent *ev);
 
-/* --- backend/x11_window_host.blood: window management requests, properties, focus, message sends, cursors, selections --- */
+/* --- backend/x11/x11_window_host.blood: window management requests, properties, focus, message sends, cursors, selections --- */
 int32_t wm_configure(uint64_t win, int32_t x, int32_t y, int32_t w, int32_t h, int32_t border);
 int32_t wm_map(uint64_t win);
 int32_t wm_unmap(uint64_t win);
@@ -425,10 +425,10 @@ int32_t wm_change_save_set(uint64_t win, uint32_t insert);
 int32_t wm_set_selection_owner(uint64_t win, uint64_t atom);
 
 /* Release Blood-owned window-host state (border-color cache in
- * backend/x11_window_host.blood). Called from wm_close. */
+ * backend/x11/x11_window_host.blood). Called from wm_close. */
 void wm_x11_window_teardown(void);
 
-/* --- EWMH / visibility transaction helpers (backend/x11_window_host.blood) --- */
+/* --- EWMH / visibility transaction helpers (backend/x11/x11_window_host.blood) --- */
 /* Create the 1x1 _NET_SUPPORTING_WM_CHECK window (unmapped). */
 uint64_t wm_create_wm_check_window(void);
 /* Map/unmap a managed client without generating MapNotify/UnmapNotify for
@@ -440,14 +440,14 @@ int32_t wm_unmap_client(uint64_t win, uint32_t root_mask, uint32_t client_mask);
  * offscreen entries) under one server grab. */
 int32_t wm_apply_visibility(const WmVisEntry *entries, size_t len);
 
-/* --- X11 session environment (backend/x11_core_host.blood; Rust backend/x11/session.rs) --- */
+/* --- X11 session environment (backend/x11/x11_core_host.blood; Rust backend/x11/session.rs) --- */
 int32_t wm_wayland_session_alive(void);
 int32_t wm_env_set(const uint8_t *name, size_t name_len, const uint8_t *value, size_t value_len);
 int32_t wm_env_unset(const uint8_t *name, size_t name_len);
 /* Best-effort systemctl/dbus-update-activation-environment notification. */
 int32_t wm_session_env_notify(void);
 
-/* --- backend/x11_input_host.blood: keyboard/modifier mapping, key/button/pointer grabs, server grabs, XInput2 --- */
+/* --- backend/x11/x11_input_host.blood: keyboard/modifier mapping, key/button/pointer grabs, server grabs, XInput2 --- */
 uint32_t wm_get_keymap(uint32_t *out, size_t out_len);
 uint32_t wm_get_modifier_mapping(uint8_t *out, size_t out_len);
 uint32_t wm_keysym_from_code(uint64_t handle, uint8_t code, uint8_t column);
@@ -471,7 +471,7 @@ int32_t wm_xi_select_window_motion(uint64_t win);
 /* Release Blood-owned input state and free the keysym array (wm_close). */
 void wm_x11_input_teardown(void);
 
-/* --- backend/x11_draw_host.blood: Xft fonts, text measurement, drawing surface, rect/text/image drawing, release --- */
+/* --- backend/x11/x11_draw_host.blood: Xft fonts, text measurement, drawing surface, rect/text/image drawing, release --- */
 void release_draw(void);
 void release_fonts(void);
 int32_t wm_fonts_load(const uint8_t *text_family, size_t text_family_len, int32_t text_size_x10, const uint8_t *icon_family, size_t icon_family_len, int32_t icon_size_x10);
@@ -484,7 +484,7 @@ int32_t wm_draw_text(int32_t x, int32_t baseline, const uint8_t *text, size_t te
 int32_t wm_draw_present(uint64_t win);
 int32_t wm_draw_image(const uint8_t *rgba, size_t rgba_len, int32_t x, int32_t y, int32_t w, int32_t h);
 
-/* --- backend/x11_randr_host.blood: RandR outputs/modes and CRTC configuration --- */
+/* --- backend/x11/x11_randr_host.blood: RandR outputs/modes and CRTC configuration --- */
 uint32_t wm_outputs(uint64_t handle, WmOutput *out, size_t out_len);
 uint32_t wm_randr_outputs(uint64_t handle, WmRandrOutput *out, size_t out_len);
 uint32_t wm_output_modes(uint64_t handle, uint32_t output, WmModeInfo *out, size_t out_len);
@@ -499,7 +499,7 @@ uint32_t wm_test_mode_refresh_milli(uint32_t dot_clock, uint16_t htotal, uint16_
 /* Release the C-allocated RandR host state (called from wm_close). */
 void wm_x11_randr_teardown(void);
 
-/* --- backend/x11_tray_host.blood: XEmbed tray window/selection helpers and message slice forms --- */
+/* --- backend/x11/x11_tray_host.blood: XEmbed tray window/selection helpers and message slice forms --- */
 void wm_tray_host_teardown(void);
 uint64_t wm_create_tray_window(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t background);
 int32_t wm_tray_configure(int32_t show, int32_t spacing);

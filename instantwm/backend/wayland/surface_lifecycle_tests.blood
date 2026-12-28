@@ -1,0 +1,1566 @@
+namespace instantwm
+
+// Verification models and direct tests for backend/wayland/surface_lifecycle.blood.
+//
+// Model bounds:
+// - SurfaceRoleModel: the seven surface roles, the xdg/subsurface/input-popup
+//   presence flags, layer indices 0..4 and popup parent roles; live
+//   wl_resource identity and client ownership stay in C.
+// - SurfacePendingModel: one canonical valid geometry, two input region shapes
+//   and the pending/committed latch for geometry and input region; rectangle
+//   storage and region arrays stay in C.
+// - SurfaceTransformScaleModel: top-level vs subsurface binding, buffer
+//   transforms 0/1/8 and scales clamped to 1/2/65536; rendering stays in C.
+// - SubsurfaceModel: one synchronized child under a main/effectively-synced
+//   parent with a single cache slot, one newer pending geometry, position and
+//   flush ordering; wl_lists, buffer tokens and delegated viewport/fifo state
+//   stay in C.
+// - LayerPlacementModel: fixed 320x240/zero output patterns for anchors,
+//   margins, resolved sizes and int32 clamping; bar avoidance and resources
+//   stay in C.
+// - SurfaceTeardownModel: one surface's cached/staged/buffer/parent/lock/
+//   destroy flags under parent destruction, repeated destroy emission and
+//   final teardown; pointer release and wl_list splicing stay in C.
+// - SurfacePopApplyModel: the finite popup/layer role-apply action bits for
+//   first commit configure, mapped insertion, unmap and input-popup sync.
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct SurfaceRoleModelState {
+    pub role: u32,
+    pub has_xdg_surface: bool,
+    pub has_subsurface: bool,
+    pub input_popup: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum SurfaceRoleAction {
+    XdgSurface,
+    Toplevel,
+    Popup(bool, u32),
+    Subsurface(bool),
+    InputPopup(bool),
+    Cursor,
+    Layer(u32),
+    Lock,
+    DestroyRole,
+}
+
+@derive(std.Copy)
+pub struct SurfaceRoleModel {}
+
+impl verify.Model<SurfaceRoleModelState, SurfaceRoleAction> for SurfaceRoleModel {
+    fn init(_model: Self, mut out: Vec<SurfaceRoleModelState>) {
+        out.push(SurfaceRoleModelState {
+            role: WM_ROLE_NONE, has_xdg_surface: false,
+            has_subsurface: false, input_popup: false, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, _state: SurfaceRoleModelState, mut out: Vec<SurfaceRoleAction>,
+    ) {
+        out.push(SurfaceRoleAction.XdgSurface)
+        out.push(SurfaceRoleAction.Toplevel)
+        for parent_role in [WM_ROLE_NONE, WM_ROLE_TOPLEVEL, WM_ROLE_SUBSURFACE, WM_ROLE_POPUP] {
+            out.push(SurfaceRoleAction.Popup(true, parent_role))
+            out.push(SurfaceRoleAction.Popup(false, parent_role))
+        }
+        out.push(SurfaceRoleAction.Subsurface(false))
+        out.push(SurfaceRoleAction.Subsurface(true))
+        out.push(SurfaceRoleAction.InputPopup(true))
+        out.push(SurfaceRoleAction.InputPopup(false))
+        out.push(SurfaceRoleAction.Cursor)
+        out.push(SurfaceRoleAction.Layer(0u32))
+        out.push(SurfaceRoleAction.Layer(1u32))
+        out.push(SurfaceRoleAction.Layer(4u32))
+        out.push(SurfaceRoleAction.Lock)
+        out.push(SurfaceRoleAction.DestroyRole)
+    }
+
+    fn step(
+        _model: Self, state: SurfaceRoleModelState, action: SurfaceRoleAction,
+    ) -> Option<SurfaceRoleModelState> {
+        let expected = state
+        let expected_action = SURFACE_ROLE_OK
+        let mismatch = false
+        match action {
+            .XdgSurface => {
+                let (actual_role, actual_action) = surface_role_transition(
+                    state.role, state.has_xdg_surface, state.has_subsurface,
+                    state.input_popup, .XdgSurface,
+                )
+                if state.role == WM_ROLE_NONE && !state.has_xdg_surface {
+                    expected.has_xdg_surface = true
+                } else {
+                    expected_action = SURFACE_ROLE_ERR_ALREADY_CONSTRUCTED
+                }
+                if actual_role != expected.role || actual_action != expected_action {
+                    mismatch = true
+                }
+            },
+            .Toplevel => {
+                let (actual_role, actual_action) = surface_role_transition(
+                    state.role, state.has_xdg_surface, state.has_subsurface,
+                    state.input_popup, .Toplevel,
+                )
+                if state.role == WM_ROLE_NONE {
+                    expected.role = WM_ROLE_TOPLEVEL
+                } else {
+                    expected_action = SURFACE_ROLE_ERR_ALREADY_CONSTRUCTED
+                }
+                if actual_role != expected.role || actual_action != expected_action {
+                    mismatch = true
+                }
+            },
+            .Popup(positioner_ok, parent_role) => {
+                let (actual_role, actual_action) = surface_role_transition(
+                    state.role, state.has_xdg_surface, state.has_subsurface,
+                    state.input_popup, .Popup(positioner_ok, parent_role),
+                )
+                if state.role != WM_ROLE_NONE {
+                    expected_action = SURFACE_ROLE_ERR_ALREADY_CONSTRUCTED
+                } else if !positioner_ok {
+                    expected_action = SURFACE_ROLE_ERR_INVALID_POSITIONER
+                } else if parent_role == WM_ROLE_NONE || parent_role == WM_ROLE_SUBSURFACE {
+                    expected_action = SURFACE_ROLE_ERR_INVALID_POPUP_PARENT
+                } else {
+                    expected.role = WM_ROLE_POPUP
+                }
+                if actual_role != expected.role || actual_action != expected_action {
+                    mismatch = true
+                }
+            },
+            .Subsurface(parent_cycle) => {
+                let (actual_role, actual_action) = surface_role_transition(
+                    state.role, state.has_xdg_surface, state.has_subsurface,
+                    state.input_popup, .Subsurface(false, parent_cycle),
+                )
+                if state.role != WM_ROLE_NONE || state.has_subsurface {
+                    expected_action = SURFACE_ROLE_ERR_BAD_SURFACE
+                } else if parent_cycle {
+                    expected_action = SURFACE_ROLE_ERR_BAD_PARENT
+                } else {
+                    expected.role = WM_ROLE_SUBSURFACE
+                    expected.has_subsurface = true
+                }
+                if actual_role != expected.role || actual_action != expected_action {
+                    mismatch = true
+                }
+            },
+            .InputPopup(same_client) => {
+                let (actual_role, actual_action) = surface_role_transition(
+                    state.role, state.has_xdg_surface, state.has_subsurface,
+                    state.input_popup, .InputPopup(false, same_client),
+                )
+                if state.role != WM_ROLE_NONE || state.input_popup || !same_client {
+                    expected_action = SURFACE_ROLE_ERR_ROLE
+                } else {
+                    expected.role = WM_ROLE_POPUP
+                    expected.input_popup = true
+                }
+                if actual_role != expected.role || actual_action != expected_action {
+                    mismatch = true
+                }
+            },
+            .Cursor => {
+                let associated = (if state.has_xdg_surface {
+                    SURFACE_CURSOR_HAS_XDG_SURFACE
+                } else { 0u32 })
+                    | (if state.has_subsurface { SURFACE_CURSOR_HAS_SUBSURFACE } else { 0u32 })
+                    | (if state.input_popup { SURFACE_CURSOR_HAS_INPUT_POPUP } else { 0u32 })
+                let (actual_role, actual_action) = surface_role_transition(
+                    state.role, state.has_xdg_surface, state.has_subsurface,
+                    state.input_popup, .Cursor(associated),
+                )
+                if state.role != WM_ROLE_NONE && state.role != SURFACE_ROLE_CURSOR {
+                    expected_action = SURFACE_ROLE_ERR_ROLE
+                } else if state.role == WM_ROLE_NONE && associated != 0u32 {
+                    expected_action = SURFACE_ROLE_ERR_ROLE
+                } else {
+                    expected.role = SURFACE_ROLE_CURSOR
+                }
+                if actual_role != expected.role || actual_action != expected_action {
+                    mismatch = true
+                }
+            },
+            .Layer(layer) => {
+                let check = layer_surface_create_check(
+                    state.role, state.has_subsurface, layer, false, false,
+                )
+                if state.role != WM_ROLE_NONE || state.has_subsurface {
+                    expected_action = LAYER_CREATE_ERR_ROLE
+                } else if layer >= 4u32 {
+                    expected_action = LAYER_CREATE_ERR_INVALID_LAYER
+                } else {
+                    expected.role = WM_ROLE_LAYER
+                }
+                if check != expected_action {
+                    mismatch = true
+                }
+            },
+            .Lock => {
+                let lock = LockState.empty()
+                lock.active = 1u32
+                lock.token = 1u64
+                let (_, lock_action) = lock_transition(
+                    lock, LOCK_EV_GET_SURFACE, 1u64,
+                    state.role == WM_ROLE_NONE, 9u32, 0u32,
+                )
+                if state.role == WM_ROLE_NONE {
+                    if lock_action != LOCK_ACT_ADD_SURFACE { mismatch = true }
+                    expected.role = WM_ROLE_LOCK
+                } else if lock_action != LOCK_ACT_ERR_ROLE {
+                    mismatch = true
+                }
+            },
+            .DestroyRole => {
+                // xdg/layer/lock resource destruction returns the surface slot.
+                expected.role = WM_ROLE_NONE
+                expected.has_xdg_surface = false
+                expected.has_subsurface = false
+                expected.input_popup = false
+            },
+        }
+        .Some(SurfaceRoleModelState {
+            role: expected.role,
+            has_xdg_surface: expected.has_xdg_surface,
+            has_subsurface: expected.has_subsurface,
+            input_popup: expected.input_popup,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: SurfaceRoleModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.role > SURFACE_ROLE_CURSOR {
+            broken.push(verify.FailureId.invariant(
+                "surface_role", verify.FailureKind.Custom("role-conflict"),
+            ))
+        }
+    }
+}
+
+test "surface role validation assigns one role and reports conflicts" {
+    let spec = verify.spec<SurfaceRoleModel, SurfaceRoleModelState, SurfaceRoleAction>(
+        SurfaceRoleModel {},
+    )
+    let space = spec.explore(.{ name: "surface_role_validation" })
+    assert space.is_exhausted() && space.states_len() > 0u64
+
+    // Layer/lock reuse their existing Blood checks while rejecting conflicts.
+    assert surface_role_transition(
+        WM_ROLE_NONE, false, false, false, .Toplevel,
+    ) == (WM_ROLE_TOPLEVEL, SURFACE_ROLE_OK)
+    assert surface_role_transition(
+        WM_ROLE_TOPLEVEL, false, false, false, .Popup(true, WM_ROLE_TOPLEVEL),
+    ).1 == SURFACE_ROLE_ERR_ALREADY_CONSTRUCTED
+    assert surface_role_transition(
+        WM_ROLE_NONE, false, false, false, .Popup(false, WM_ROLE_TOPLEVEL),
+    ).1 == SURFACE_ROLE_ERR_INVALID_POSITIONER
+    assert surface_role_transition(
+        WM_ROLE_NONE, false, false, false, .Popup(true, WM_ROLE_SUBSURFACE),
+    ).1 == SURFACE_ROLE_ERR_INVALID_POPUP_PARENT
+    assert surface_role_transition(
+        WM_ROLE_NONE, true, false, false, .XdgSurface,
+    ).1 == SURFACE_ROLE_ERR_ALREADY_CONSTRUCTED
+    assert surface_role_transition(
+        WM_ROLE_NONE, false, true, false, .Subsurface(false, false),
+    ).1 == SURFACE_ROLE_ERR_BAD_SURFACE
+    assert surface_role_transition(
+        WM_ROLE_NONE, false, false, false, .Subsurface(false, true),
+    ).1 == SURFACE_ROLE_ERR_BAD_PARENT
+    assert surface_role_transition(
+        WM_ROLE_NONE, false, false, false, .InputPopup(false, false),
+    ).1 == SURFACE_ROLE_ERR_ROLE
+    assert surface_role_transition(
+        WM_ROLE_NONE, false, true, false, .Cursor(SURFACE_CURSOR_HAS_SUBSURFACE),
+    ).1 == SURFACE_ROLE_ERR_ROLE
+    assert layer_surface_create_check(WM_ROLE_TOPLEVEL, false, 0u32, false, false)
+        == LAYER_CREATE_ERR_ROLE
+    assert layer_surface_create_check(WM_ROLE_NONE, false, 4u32, false, false)
+        == LAYER_CREATE_ERR_INVALID_LAYER
+}
+
+// ---------------------------------------------------------------------------
+// Pending geometry/input double buffering
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct SurfacePendingModelState {
+    pub has_geometry: bool,
+    pub geo_x: i32,
+    pub geo_w: i32,
+    pub geo_pending: bool,
+    pub input_set: bool,
+    pub input_count: u32,
+    pub input_pending: u32, // 0 none, 1 unset, 2 empty set, 3 one rect
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum SurfacePendingAction {
+    SetGeometry,
+    SetGeometryInvalid,
+    SetInputUnset,
+    SetInputEmpty,
+    SetInputOne,
+    Commit,
+}
+
+@derive(std.Copy)
+pub struct SurfacePendingModel {}
+
+fn pending_model_state(st: SurfacePendingModelState) -> SurfacePendingState {
+    let s = SurfacePendingState.empty()
+    s.has_geometry = if st.has_geometry { 1u32 } else { 0u32 }
+    s.geo_x = st.geo_x
+    s.geo_w = st.geo_w
+    s.geo_pending_valid = if st.geo_pending { 1u32 } else { 0u32 }
+    if st.geo_pending {
+        s.geo_pending_x = 5i32
+        s.geo_pending_w = 40i32
+        s.geo_pending_h = 30i32
+    }
+    s.input_region_set = if st.input_set { 1u32 } else { 0u32 }
+    s.input_count = st.input_count
+    if st.input_pending != 0u32 {
+        s.input_pending = 1u32
+        s.input_pending_set = if st.input_pending >= 2u32 { 1u32 } else { 0u32 }
+        s.input_pending_count = if st.input_pending == 3u32 { 1u32 } else { 0u32 }
+    }
+    s
+}
+
+impl verify.Model<SurfacePendingModelState, SurfacePendingAction> for SurfacePendingModel {
+    fn init(_model: Self, mut out: Vec<SurfacePendingModelState>) {
+        out.push(SurfacePendingModelState {
+            has_geometry: false, geo_x: 0i32, geo_w: 0i32, geo_pending: false,
+            input_set: false, input_count: 0u32, input_pending: 0u32,
+            invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, _state: SurfacePendingModelState, mut out: Vec<SurfacePendingAction>,
+    ) {
+        out.push(SurfacePendingAction.SetGeometry)
+        out.push(SurfacePendingAction.SetGeometryInvalid)
+        out.push(SurfacePendingAction.SetInputUnset)
+        out.push(SurfacePendingAction.SetInputEmpty)
+        out.push(SurfacePendingAction.SetInputOne)
+        out.push(SurfacePendingAction.Commit)
+    }
+
+    fn step(
+        _model: Self, state: SurfacePendingModelState, action: SurfacePendingAction,
+    ) -> Option<SurfacePendingModelState> {
+        let expected = state
+        let expected_action = SURFACE_PEND_ACT_NONE
+        let prod = pending_model_state(state)
+        let event = SurfacePendingEvent.Commit
+        match action {
+            .SetGeometry => {
+                event = .SetGeometry(5i32, 0i32, 40i32, 30i32)
+                expected.geo_pending = true
+            },
+            .SetGeometryInvalid => {
+                event = .SetGeometry(5i32, 0i32, 0i32, 30i32)
+                expected_action = SURFACE_PEND_ACT_GEOMETRY_INVALID
+            },
+            .SetInputUnset => {
+                event = .SetInputRegion(false, 0u32)
+                expected.input_pending = 1u32
+            },
+            .SetInputEmpty => {
+                event = .SetInputRegion(true, 0u32)
+                expected.input_pending = 2u32
+            },
+            .SetInputOne => {
+                event = .SetInputRegion(true, 1u32)
+                expected.input_pending = 3u32
+            },
+            .Commit => {
+                event = .Commit
+                if state.geo_pending {
+                    expected.has_geometry = true
+                    expected.geo_x = 5i32
+                    expected.geo_w = 40i32
+                    expected.geo_pending = false
+                    expected_action = expected_action | SURFACE_PEND_ACT_GEOMETRY_LATCHED
+                }
+                if state.input_pending != 0u32 {
+                    expected.input_set = state.input_pending >= 2u32
+                    expected.input_count = if state.input_pending == 3u32 { 1u32 } else { 0u32 }
+                    expected.input_pending = 0u32
+                    expected_action = expected_action | SURFACE_PEND_ACT_INPUT_LATCHED
+                }
+            },
+        }
+        let actual_action = surface_pending_transition(mut prod, event)
+        let actual_pending = if prod.input_pending == 0u32 {
+            0u32
+        } else if prod.input_pending_set == 0u32 {
+            1u32
+        } else if prod.input_pending_count == 0u32 {
+            2u32
+        } else {
+            3u32
+        }
+        let mismatch = actual_action != expected_action
+            || (prod.has_geometry != 0u32) != expected.has_geometry
+            || prod.geo_x != expected.geo_x
+            || prod.geo_w != expected.geo_w
+            || (prod.geo_pending_valid != 0u32) != expected.geo_pending
+            || (prod.input_region_set != 0u32) != expected.input_set
+            || prod.input_count != expected.input_count
+            || actual_pending != expected.input_pending
+        .Some(SurfacePendingModelState {
+            has_geometry: expected.has_geometry,
+            geo_x: expected.geo_x,
+            geo_w: expected.geo_w,
+            geo_pending: expected.geo_pending,
+            input_set: expected.input_set,
+            input_count: expected.input_count,
+            input_pending: expected.input_pending,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: SurfacePendingModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "surface_pending", verify.FailureKind.Custom("double-buffer-latch"),
+            ))
+        }
+    }
+}
+
+test "surface geometry and input region commit only after pending latch" {
+    let spec = verify.spec<SurfacePendingModel, SurfacePendingModelState, SurfacePendingAction>(
+        SurfacePendingModel {},
+    )
+    let space = spec.explore(.{ name: "surface_pending_state" })
+    assert space.is_exhausted() && space.states_len() > 0u64
+
+    let s = SurfacePendingState.empty()
+    assert surface_pending_transition(mut s, .SetGeometry(5i32, 0i32, 40i32, 30i32))
+        == SURFACE_PEND_ACT_NONE
+    assert s.has_geometry == 0u32 && s.geo_pending_valid == 1u32
+    assert surface_pending_transition(mut s, .Commit)
+        == SURFACE_PEND_ACT_GEOMETRY_LATCHED
+    assert s.has_geometry == 1u32 && s.geo_x == 5i32 && s.geo_w == 40i32
+    assert s.geo_pending_valid == 0u32
+    assert surface_pending_transition(mut s, .SetGeometry(0i32, 0i32, 0i32, 0i32))
+        == SURFACE_PEND_ACT_GEOMETRY_INVALID
+    assert s.geo_pending_valid == 0u32
+
+    // Input region pending swap: NULL (infinite) and explicit empty differ.
+    assert surface_pending_transition(mut s, .SetInputRegion(true, 0u32))
+        == SURFACE_PEND_ACT_NONE
+    assert s.input_pending == 1u32 && s.input_pending_set == 1u32
+    assert surface_pending_transition(mut s, .Commit)
+        == SURFACE_PEND_ACT_INPUT_LATCHED
+    assert s.input_region_set == 1u32 && s.input_count == 0u32
+    assert s.input_pending == 0u32
+    assert surface_pending_transition(mut s, .SetInputRegion(false, 0u32))
+        == SURFACE_PEND_ACT_NONE
+    assert surface_pending_transition(mut s, .Commit)
+        == SURFACE_PEND_ACT_INPUT_LATCHED
+    assert s.input_region_set == 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Transform/scale double buffering
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct SurfaceTransformModelState {
+    pub role: u32,
+    pub transform: i32,
+    pub transform_pending: u32, // 0 none, 1 value 0, 2 value 1
+    pub scale: i32,
+    pub scale_pending: u32, // 0 none, 1 value 1, 2 value 2, 3 value 65536
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum SurfaceTransformAction {
+    SetTransform(i32),
+    SetScale(i32),
+    Commit,
+}
+
+@derive(std.Copy)
+pub struct SurfaceTransformModel {}
+
+fn transform_pending_code(value: i32) -> u32 {
+    match value {
+        0i32 => 1u32,
+        1i32 => 2u32,
+        65536i32 => 3u32,
+        _ => 0u32,
+    }
+}
+
+fn transform_pending_value(code: u32) -> i32 {
+    match code {
+        1u32 => 0i32,
+        2u32 => 1i32,
+        _ => 65536i32,
+    }
+}
+
+fn scale_pending_value(code: u32) -> i32 {
+    match code {
+        1u32 => 1i32,
+        2u32 => 2i32,
+        _ => 65536i32,
+    }
+}
+
+fn scale_pending_code(value: i32) -> u32 {
+    match value {
+        1i32 => 1u32,
+        2i32 => 2u32,
+        65536i32 => 3u32,
+        _ => 0u32,
+    }
+}
+
+impl verify.Model<SurfaceTransformModelState, SurfaceTransformAction> for SurfaceTransformModel {
+    fn init(_model: Self, mut out: Vec<SurfaceTransformModelState>) {
+        for role in [WM_ROLE_TOPLEVEL, WM_ROLE_SUBSURFACE] {
+            out.push(SurfaceTransformModelState {
+                role: role, transform: 0i32, transform_pending: 0u32,
+                scale: 1i32, scale_pending: 0u32, invalid: false,
+            })
+        }
+    }
+
+    fn actions(
+        _model: Self, _state: SurfaceTransformModelState, mut out: Vec<SurfaceTransformAction>,
+    ) {
+        for t in [0i32, 1i32, 8i32] {
+            out.push(SurfaceTransformAction.SetTransform(t))
+        }
+        for s in [-3i32, 0i32, 1i32, 2i32, 70000i32] {
+            out.push(SurfaceTransformAction.SetScale(s))
+        }
+        out.push(SurfaceTransformAction.Commit)
+    }
+
+    fn step(
+        _model: Self, state: SurfaceTransformModelState, action: SurfaceTransformAction,
+    ) -> Option<SurfaceTransformModelState> {
+        let expected = state
+        let prod = SurfacePendingState.empty()
+        prod.role = state.role
+        prod.buffer_transform = state.transform
+        prod.buffer_transform_pending_valid =
+            if state.transform_pending != 0u32 { 1u32 } else { 0u32 }
+        prod.buffer_transform_pending = transform_pending_value(state.transform_pending)
+        prod.buffer_scale = state.scale
+        prod.buffer_scale_pending_valid = if state.scale_pending != 0u32 { 1u32 } else { 0u32 }
+        prod.buffer_scale_pending = scale_pending_value(state.scale_pending)
+        let event = SurfacePendingEvent.Commit
+        match action {
+            .SetTransform(t) => {
+                event = .SetTransform(t)
+                if t >= 0i32 && t <= 7i32 {
+                    if state.role == WM_ROLE_SUBSURFACE {
+                        expected.transform_pending = transform_pending_code(t)
+                    } else {
+                        expected.transform = t
+                    }
+                }
+            },
+            .SetScale(sc) => {
+                event = .SetScale(sc)
+                let clamped = sc
+                if clamped < 1i32 { clamped = 1i32 }
+                if clamped > 65536i32 { clamped = 65536i32 }
+                if state.role == WM_ROLE_SUBSURFACE {
+                    expected.scale_pending = scale_pending_code(clamped)
+                } else {
+                    expected.scale = clamped
+                }
+            },
+            .Commit => {
+                event = .Commit
+                if state.role == WM_ROLE_SUBSURFACE {
+                    if state.transform_pending != 0u32 {
+                        expected.transform = transform_pending_value(state.transform_pending)
+                        expected.transform_pending = 0u32
+                    }
+                    if state.scale_pending != 0u32 {
+                        expected.scale = scale_pending_value(state.scale_pending)
+                        expected.scale_pending = 0u32
+                    }
+                }
+            },
+        }
+        let _ = surface_pending_transition(mut prod, event)
+        let actual_tp = if prod.buffer_transform_pending_valid == 0u32 {
+            0u32
+        } else {
+            transform_pending_code(prod.buffer_transform_pending)
+        }
+        let actual_sp = if prod.buffer_scale_pending_valid == 0u32 {
+            0u32
+        } else {
+            scale_pending_code(prod.buffer_scale_pending)
+        }
+        let mismatch = prod.buffer_transform != expected.transform
+            || actual_tp != expected.transform_pending
+            || prod.buffer_scale != expected.scale
+            || actual_sp != expected.scale_pending
+        .Some(SurfaceTransformModelState {
+            role: expected.role,
+            transform: expected.transform,
+            transform_pending: expected.transform_pending,
+            scale: expected.scale,
+            scale_pending: expected.scale_pending,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: SurfaceTransformModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "surface_transform", verify.FailureKind.Custom("transform-scale-pending"),
+            ))
+        }
+    }
+}
+
+test "surface buffer transform and scale stage on subsurfaces and clamp scale" {
+    let spec = verify.spec<SurfaceTransformModel, SurfaceTransformModelState, SurfaceTransformAction>(
+        SurfaceTransformModel {},
+    )
+    let space = spec.explore(.{ name: "surface_transform_scale" })
+    assert space.is_exhausted() && space.states_len() > 0u64
+
+    let top = SurfacePendingState.empty()
+    top.role = WM_ROLE_TOPLEVEL
+    assert surface_pending_transition(mut top, .SetTransform(3i32)) == 0u32
+    assert top.buffer_transform == 3i32 && top.buffer_transform_pending_valid == 0u32
+    assert surface_pending_transition(mut top, .SetScale(0i32)) == 0u32
+    assert top.buffer_scale == 1i32
+    assert surface_pending_transition(mut top, .SetScale(70000i32)) == 0u32
+    assert top.buffer_scale == 65536i32
+    assert surface_pending_transition(mut top, .SetTransform(8i32)) == 0u32
+    assert top.buffer_transform == 3i32
+
+    let sub = SurfacePendingState.empty()
+    sub.role = WM_ROLE_SUBSURFACE
+    assert surface_pending_transition(mut sub, .SetTransform(1i32)) == 0u32
+    assert sub.buffer_transform == 0i32 && sub.buffer_transform_pending == 1i32
+    assert surface_pending_transition(mut sub, .SetScale(2i32)) == 0u32
+    assert sub.buffer_scale == 1i32 && sub.buffer_scale_pending == 2i32
+    assert surface_pending_transition(mut sub, .Commit) == 0u32
+    assert sub.buffer_transform == 1i32 && sub.buffer_scale == 2i32
+    assert sub.buffer_transform_pending_valid == 0u32
+    assert sub.buffer_scale_pending_valid == 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Subsurface synchronized cache staging and parent commit ordering
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct SubsurfaceModelState {
+    pub sync_mode: bool,
+    pub parent_sync: bool,
+    pub cached_version: u32, // 0 none, 1 or 2 cached staged content
+    pub shown_version: u32, // 0 none, 1 or 2 applied content
+    pub newer_pending: bool,
+    pub position_pending: bool,
+    pub position: u32, // 0 or 10
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum SubsurfaceModelAction {
+    SetSync(bool),
+    CommitChild,
+    StageNewer,
+    CommitParent,
+}
+
+@derive(std.Copy)
+pub struct SubsurfaceModel {}
+
+fn subsurface_model_geo_x(version: u32) -> i32 {
+    if version == 2u32 { 7i32 } else { 5i32 }
+}
+
+fn subsurface_model_geo_w(version: u32) -> i32 {
+    if version == 2u32 { 20i32 } else { 40i32 }
+}
+
+fn subsurface_model_input_count(version: u32) -> u32 {
+    if version == 2u32 { 1u32 } else { 0u32 }
+}
+
+fn subsurface_model_transform(version: u32) -> i32 {
+    if version == 2u32 { 3i32 } else { 1i32 }
+}
+
+fn subsurface_model_scale(version: u32) -> i32 {
+    if version == 2u32 { 3i32 } else { 2i32 }
+}
+
+fn subsurface_model_offset_x(version: u32) -> i32 {
+    if version == 2u32 { 4i32 } else { 3i32 }
+}
+
+fn subsurface_model_pending(version: u32) -> SurfacePendingState {
+    let p = SurfacePendingState.empty()
+    p.role = WM_ROLE_SUBSURFACE
+    p.geo_pending_valid = 1u32
+    p.geo_pending_x = subsurface_model_geo_x(version)
+    p.geo_pending_y = 1i32
+    p.geo_pending_w = subsurface_model_geo_w(version)
+    p.geo_pending_h = 10i32
+    p.input_pending = 1u32
+    p.input_pending_set = 1u32
+    p.input_pending_count = subsurface_model_input_count(version)
+    p.buffer_transform_pending_valid = 1u32
+    p.buffer_transform_pending = subsurface_model_transform(version)
+    p.buffer_scale_pending_valid = 1u32
+    p.buffer_scale_pending = subsurface_model_scale(version)
+    p.attach_offset_pending = 1u32
+    p.attach_offset_x = subsurface_model_offset_x(version)
+    p.attach_offset_y = 0i32
+    p
+}
+
+fn subsurface_model_version_of_geo(x: i32, w: i32) -> u32 {
+    if x == 7i32 && w == 20i32 { 2u32 } else { 1u32 }
+}
+
+fn subsurface_model_cache(st: SubsurfaceModelState) -> SubsurfaceCacheState {
+    let c = SubsurfaceCacheState.empty()
+    c.pending.role = WM_ROLE_SUBSURFACE
+    if st.cached_version != 0u32 {
+        let v = st.cached_version
+        c.sub_cached_valid = 1u32
+        c.sub_cached_buffer_set = 1u32
+        c.sub_cached_geometry_valid = 1u32
+        c.sub_cached_geo_x = subsurface_model_geo_x(v)
+        c.sub_cached_geo_y = 1i32
+        c.sub_cached_geo_w = subsurface_model_geo_w(v)
+        c.sub_cached_geo_h = 10i32
+        c.sub_cached_input_valid = 1u32
+        c.sub_cached_input_set = 1u32
+        c.sub_cached_input_count = subsurface_model_input_count(v)
+        c.sub_cached_transform_valid = 1u32
+        c.sub_cached_transform = subsurface_model_transform(v)
+        c.sub_cached_scale_valid = 1u32
+        c.sub_cached_scale = subsurface_model_scale(v)
+        c.sub_cached_offset_valid = 1u32
+        c.sub_cached_offset_x = subsurface_model_offset_x(v)
+        c.sub_cached_offset_y = 0i32
+    }
+    c.sub_position_pending = if st.position_pending { 1u32 } else { 0u32 }
+    c.sub_x = 0i32
+    c.sub_y = 0i32
+    c.sub_pending_x = 10i32
+    c.sub_pending_y = 0i32
+    c
+}
+
+// Apply the cached state through the shared load + pending commit
+// transitions. Returns the version observed in the latched geometry.
+fn subsurface_model_apply_cache(st: SubsurfaceModelState) -> bool {
+    let cache = subsurface_model_cache(st)
+    let actions = subsurface_cache_load(mut cache)
+    if actions != (SUBSURFACE_CACHE_ACT_ATTACH | SUBSURFACE_CACHE_ACT_INPUT) {
+        return false
+    }
+    let pending = cache.pending
+    let commit = surface_pending_transition(mut pending, .Commit)
+    let expect_actions = SURFACE_PEND_ACT_GEOMETRY_LATCHED
+        | SURFACE_PEND_ACT_INPUT_LATCHED
+        | SURFACE_PEND_ACT_OFFSET_CONSUMED
+    if commit != expect_actions { return false }
+    if pending.has_geometry == 0u32 ||
+        subsurface_model_version_of_geo(pending.geo_x, pending.geo_w) != st.cached_version {
+        return false
+    }
+    if pending.buffer_transform != subsurface_model_transform(st.cached_version) ||
+        pending.buffer_scale != subsurface_model_scale(st.cached_version) ||
+        pending.input_region_set != 1u32 ||
+        pending.input_count != subsurface_model_input_count(st.cached_version) {
+        return false
+    }
+    true
+}
+
+impl verify.Model<SubsurfaceModelState, SubsurfaceModelAction> for SubsurfaceModel {
+    fn init(_model: Self, mut out: Vec<SubsurfaceModelState>) {
+        out.push(SubsurfaceModelState {
+            sync_mode: true, parent_sync: false, cached_version: 0u32,
+            shown_version: 0u32, newer_pending: false,
+            position_pending: false, position: 0u32, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, _state: SubsurfaceModelState, mut out: Vec<SubsurfaceModelAction>,
+    ) {
+        out.push(SubsurfaceModelAction.SetSync(true))
+        out.push(SubsurfaceModelAction.SetSync(false))
+        out.push(SubsurfaceModelAction.CommitChild)
+        out.push(SubsurfaceModelAction.StageNewer)
+        out.push(SubsurfaceModelAction.CommitParent)
+    }
+
+    fn step(
+        _model: Self, state: SubsurfaceModelState, action: SubsurfaceModelAction,
+    ) -> Option<SubsurfaceModelState> {
+        let expected = state
+        let mismatch = false
+        match action {
+            .SetSync(mode) => {
+                expected.sync_mode = mode
+                let effective = subsurface_effective_sync(
+                    WM_ROLE_SUBSURFACE, mode, state.parent_sync,
+                )
+                if effective != (mode || state.parent_sync) { mismatch = true }
+                if !effective && state.cached_version != 0u32 {
+                    if !subsurface_model_apply_cache(state) { mismatch = true }
+                    expected.shown_version = state.cached_version
+                    expected.cached_version = 0u32
+                    if state.position_pending {
+                        expected.position = 10u32
+                        expected.position_pending = false
+                    }
+                }
+            },
+            .CommitChild => {
+                let version = if state.newer_pending { 2u32 } else { 1u32 }
+                let effective = subsurface_effective_sync(
+                    WM_ROLE_SUBSURFACE, state.sync_mode, state.parent_sync,
+                )
+                if effective != (state.sync_mode || state.parent_sync) { mismatch = true }
+                if effective {
+                    let cache = subsurface_model_cache(state)
+                    cache.pending = subsurface_model_pending(version)
+                    cache.sub_pending_attach_valid = 1u32
+                    cache.fifo_wait_pending = 1u32
+                    let actions = subsurface_cache_record(mut cache)
+                    if actions != (SUBSURFACE_CACHE_ACT_ATTACH | SUBSURFACE_CACHE_ACT_INPUT) {
+                        mismatch = true
+                    }
+                    if cache.sub_cached_valid == 0u32 || cache.sub_cached_buffer_set == 0u32 ||
+                        cache.fifo_wait_pending != 0u32 ||
+                        cache.pending.geo_pending_valid != 0u32 ||
+                        cache.pending.input_pending != 0u32 ||
+                        cache.pending.buffer_transform_pending_valid != 0u32 ||
+                        cache.pending.buffer_scale_pending_valid != 0u32 ||
+                        cache.pending.attach_offset_pending != 0u32 ||
+                        cache.sub_cached_geometry_valid == 0u32 ||
+                        subsurface_model_version_of_geo(
+                            cache.sub_cached_geo_x, cache.sub_cached_geo_w) != version ||
+                        cache.sub_cached_transform != subsurface_model_transform(version) ||
+                        cache.sub_cached_scale != subsurface_model_scale(version) {
+                        mismatch = true
+                    }
+                    let old_offset = if state.cached_version != 0u32 {
+                        subsurface_model_offset_x(state.cached_version)
+                    } else { 0i32 }
+                    if cache.sub_cached_offset_x
+                        != old_offset + subsurface_model_offset_x(version) {
+                        mismatch = true
+                    }
+                    expected.cached_version = version
+                    expected.newer_pending = false
+                } else {
+                    if state.cached_version != 0u32 {
+                        if !subsurface_model_apply_cache(state) { mismatch = true }
+                    }
+                    let pending = subsurface_model_pending(version)
+                    let actions = surface_pending_transition(mut pending, .Commit)
+                    let expect_actions = SURFACE_PEND_ACT_GEOMETRY_LATCHED
+                        | SURFACE_PEND_ACT_INPUT_LATCHED
+                        | SURFACE_PEND_ACT_OFFSET_CONSUMED
+                    if actions != expect_actions ||
+                        pending.buffer_transform != subsurface_model_transform(version) ||
+                        pending.buffer_scale != subsurface_model_scale(version) ||
+                        subsurface_model_version_of_geo(pending.geo_x, pending.geo_w) != version {
+                        mismatch = true
+                    }
+                    expected.shown_version = version
+                    expected.cached_version = 0u32
+                    expected.newer_pending = false
+                    if state.position_pending {
+                        let (_, _, applied) = subsurface_position_apply(
+                            true, 10i32, 0i32, 0i32, 0i32,
+                        )
+                        if !applied { mismatch = true }
+                        expected.position = 10u32
+                        expected.position_pending = false
+                    }
+                }
+            },
+            .StageNewer => {
+                if state.cached_version != 0u32 && !state.newer_pending {
+                    let probe = SurfacePendingState.empty()
+                    let act = surface_pending_transition(
+                        mut probe, .SetGeometry(7i32, 0i32, 20i32, 30i32),
+                    )
+                    if act != SURFACE_PEND_ACT_NONE || probe.geo_pending_valid != 1u32 {
+                        mismatch = true
+                    }
+                    expected.newer_pending = true
+                }
+            },
+            .CommitParent => {
+                let flush = subsurface_child_flushes(state.parent_sync, state.sync_mode)
+                if flush != (state.parent_sync || state.sync_mode) { mismatch = true }
+                if flush && state.cached_version != 0u32 {
+                    if !subsurface_model_apply_cache(state) { mismatch = true }
+                    expected.shown_version = state.cached_version
+                    expected.cached_version = 0u32
+                }
+                // Parent commits apply pending child positions whether or not
+                // the child cache was flushed.
+                if state.position_pending {
+                    let (_, _, applied) = subsurface_position_apply(
+                        true, 10i32, 0i32, 0i32, 0i32,
+                    )
+                    if !applied { mismatch = true }
+                    expected.position = 10u32
+                    expected.position_pending = false
+                }
+            },
+        }
+        .Some(SubsurfaceModelState {
+            sync_mode: expected.sync_mode,
+            parent_sync: expected.parent_sync,
+            cached_version: expected.cached_version,
+            shown_version: expected.shown_version,
+            newer_pending: expected.newer_pending,
+            position_pending: expected.position_pending,
+            position: expected.position,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: SubsurfaceModelState, mut broken: Vec<verify.FailureId>) {
+        let cache_sync_ok = state.cached_version == 0u32
+            || subsurface_effective_sync(WM_ROLE_SUBSURFACE, state.sync_mode, state.parent_sync)
+        if state.invalid || state.cached_version > 2u32 || state.shown_version > 2u32
+            || !cache_sync_ok || state.position > 10u32 {
+            broken.push(verify.FailureId.invariant(
+                "subsurface", verify.FailureKind.Custom("cache-and-parent-order"),
+            ))
+        }
+    }
+}
+
+test "subsurface cache stages pending state and parent commit applies order" {
+    let spec = verify.spec<SubsurfaceModel, SubsurfaceModelState, SubsurfaceModelAction>(
+        SubsurfaceModel {},
+    )
+    let space = spec.explore(.{ name: "subsurface_cache" })
+    assert space.is_exhausted() && space.states_len() > 0u64
+
+    // Direct cache staging: pending fields move to cache, FIFO wait is ignored,
+    // offsets accumulate and the cache load returns them to pending.
+    let cache = SubsurfaceCacheState.empty()
+    cache.pending = subsurface_model_pending(1u32)
+    cache.sub_pending_attach_valid = 1u32
+    cache.fifo_wait_pending = 1u32
+    let actions = subsurface_cache_record(mut cache)
+    assert actions == (SUBSURFACE_CACHE_ACT_ATTACH | SUBSURFACE_CACHE_ACT_INPUT)
+    assert cache.sub_cached_valid == 1u32 && cache.fifo_wait_pending == 0u32
+    assert cache.sub_cached_geo_x == 5i32 && cache.sub_cached_geo_w == 40i32
+    assert cache.pending.geo_pending_valid == 0u32
+    assert cache.pending.input_pending == 0u32
+    assert cache.pending.buffer_transform_pending_valid == 0u32
+    assert cache.pending.attach_offset_pending == 0u32
+    assert cache.sub_cached_offset_x == 3i32
+    let load_actions = subsurface_cache_load(mut cache)
+    assert load_actions == (SUBSURFACE_CACHE_ACT_ATTACH | SUBSURFACE_CACHE_ACT_INPUT)
+    assert cache.sub_cached_valid == 0u32 && cache.pending.geo_pending_valid == 1u32
+    assert cache.pending.geo_pending_x == 5i32
+    assert cache.pending.buffer_transform_pending == 1i32
+    assert cache.pending.attach_offset_pending == 1u32
+    let commit_actions = surface_pending_transition(mut cache.pending, .Commit)
+    assert commit_actions == (SURFACE_PEND_ACT_GEOMETRY_LATCHED
+        | SURFACE_PEND_ACT_INPUT_LATCHED | SURFACE_PEND_ACT_OFFSET_CONSUMED)
+    assert cache.pending.geo_x == 5i32 && cache.pending.buffer_scale == 2i32
+
+    // Nested recursive sync: a desynchronized child of a synchronized parent
+    // still caches, and the parent chain flushes it only when synced.
+    assert subsurface_effective_sync(WM_ROLE_SUBSURFACE, false, true)
+    assert !subsurface_effective_sync(WM_ROLE_SUBSURFACE, false, false)
+    assert !subsurface_effective_sync(WM_ROLE_TOPLEVEL, true, true)
+    assert subsurface_child_flushes(false, true)
+    assert subsurface_child_flushes(true, false)
+    assert !subsurface_child_flushes(false, false)
+    assert subsurface_below_clamp(-3i32, 2i32) == 0i32
+    assert subsurface_below_clamp(5i32, 2i32) == 2i32
+    assert subsurface_below_clamp(1i32, 2i32) == 1i32
+}
+
+// ---------------------------------------------------------------------------
+// Layer anchor/margin placement and resolved size
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct LayerPlacementModelState {
+    pub checked: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum LayerPlacementAction {
+    Place(u32),
+    Resolve(u32),
+}
+
+@derive(std.Copy)
+pub struct LayerPlacementModel {}
+
+fn layer_model_place_case(pattern: u32) -> (i32, i32) {
+    match pattern {
+        0u32 => (110i32, 100i32),
+        1u32 => (7i32, 5i32),
+        2u32 => (210i32, 10i32),
+        3u32 => (4i32, 212i32),
+        4u32 => (254i32, 212i32),
+        5u32 => (10i32, 100i32),
+        6u32 => (135i32, 5i32),
+        7u32 => (0i32, 105i32),
+        8u32 => (-2147483648i32, 2147483647i32),
+        9u32 => (0i32, -2147483648i32),
+        10u32 => (0i32, 0i32),
+        _ => (0i32, 0i32),
+    }
+}
+
+fn layer_model_probe_place(pattern: u32) -> SurfacePoint {
+    match pattern {
+        0u32 => layer_place(320i32, 240i32, 100i32, 40i32, 0u32, 0i32, 0i32, 0i32, 0i32),
+        1u32 => layer_place(320i32, 240i32, 100i32, 40i32, WM_EDGE_TOP | WM_EDGE_LEFT,
+                            5i32, 0i32, 0i32, 7i32),
+        2u32 => layer_place(320i32, 240i32, 100i32, 40i32, WM_EDGE_TOP | WM_EDGE_RIGHT,
+                            10i32, 10i32, 0i32, 0i32),
+        3u32 => layer_place(320i32, 240i32, 60i32, 20i32, WM_EDGE_BOTTOM | WM_EDGE_LEFT,
+                            0i32, 0i32, 8i32, 4i32),
+        4u32 => layer_place(320i32, 240i32, 60i32, 20i32, WM_EDGE_BOTTOM | WM_EDGE_RIGHT,
+                            0i32, 6i32, 8i32, 0i32),
+        5u32 => layer_place(320i32, 240i32, 100i32, 40i32, WM_EDGE_LEFT | WM_EDGE_RIGHT,
+                            0i32, 20i32, 0i32, 10i32),
+        6u32 => layer_place(320i32, 240i32, 50i32, 0i32, WM_EDGE_TOP | WM_EDGE_BOTTOM,
+                            5i32, 0i32, 7i32, 0i32),
+        7u32 => layer_place(320i32, 240i32, 0i32, 30i32, 0u32, 0i32, 0i32, 0i32, 0i32),
+        8u32 => layer_place(320i32, 240i32, 40i32, 20i32, WM_EDGE_TOP | WM_EDGE_BOTTOM
+                            | WM_EDGE_LEFT | WM_EDGE_RIGHT,
+                            2147483647i32, 2147483647i32, 2147483647i32,
+                            -2147483648i32),
+        9u32 => layer_place(1i32, 1i32, 1i32, 2147483647i32, WM_EDGE_BOTTOM,
+                            0i32, 0i32, 2147483647i32, 0i32),
+        10u32 => layer_place(0i32, 0i32, 0i32, 0i32, 0u32, 0i32, 0i32, 0i32, 0i32),
+        _ => layer_place(320i32, 240i32, 0i32, 0i32, WM_EDGE_TOP | WM_EDGE_RIGHT,
+                         0i32, 0i32, 0i32, 0i32),
+    }
+}
+
+fn layer_model_resolve_case(pattern: u32) -> (i32, i32) {
+    match pattern {
+        0u32 => (290i32, 240i32),
+        1u32 => (320i32, 228i32),
+        2u32 => (1i32, 1i32),
+        3u32 => (100i32, 40i32),
+        4u32 => (1i32, 1i32),
+        5u32 => (320i32, 240i32),
+        6u32 => (1i32, 1i32),
+        _ => (320i32, 240i32),
+    }
+}
+
+fn layer_model_probe_resolve(pattern: u32) -> (i32, i32) {
+    match pattern {
+        0u32 => layer_resolve_size(320i32, 240i32, 0i32, 0i32,
+                                   WM_EDGE_LEFT | WM_EDGE_RIGHT, 0i32, 20i32, 0i32, 10i32),
+        1u32 => layer_resolve_size(320i32, 240i32, 0i32, 0i32,
+                                   WM_EDGE_TOP | WM_EDGE_BOTTOM, 5i32, 0i32, 7i32, 0i32),
+        2u32 => layer_resolve_size(320i32, 240i32, 0i32, 0i32,
+                                   WM_EDGE_TOP | WM_EDGE_BOTTOM | WM_EDGE_LEFT | WM_EDGE_RIGHT,
+                                   2147483647i32, 2147483647i32, 2147483647i32,
+                                   2147483647i32),
+        3u32 => layer_resolve_size(320i32, 240i32, 100i32, 40i32,
+                                   WM_EDGE_TOP | WM_EDGE_BOTTOM | WM_EDGE_LEFT | WM_EDGE_RIGHT,
+                                   0i32, 0i32, 0i32, 0i32),
+        4u32 => layer_resolve_size(0i32, 0i32, 0i32, 0i32, 0u32, 0i32, 0i32, 0i32, 0i32),
+        5u32 => layer_resolve_size(320i32, 240i32, 0i32, 0i32,
+                                   WM_EDGE_LEFT, 0i32, 0i32, 0i32, 0i32),
+        6u32 => layer_resolve_size(-5i32, -4i32, 0i32, 0i32, 0u32, 0i32, 0i32, 0i32, 0i32),
+        _ => layer_resolve_size(320i32, 240i32, 0i32, 0i32,
+                                WM_EDGE_TOP, 0i32, 0i32, 0i32, 0i32),
+    }
+}
+
+impl verify.Model<LayerPlacementModelState, LayerPlacementAction> for LayerPlacementModel {
+    fn init(_model: Self, mut out: Vec<LayerPlacementModelState>) {
+        out.push(LayerPlacementModelState { checked: false, invalid: false })
+    }
+
+    fn actions(
+        _model: Self, _state: LayerPlacementModelState, mut out: Vec<LayerPlacementAction>,
+    ) {
+        for pattern in 0u32..11u32 {
+            out.push(LayerPlacementAction.Place(pattern))
+        }
+        for pattern in 0u32..8u32 {
+            out.push(LayerPlacementAction.Resolve(pattern))
+        }
+    }
+
+    fn step(
+        _model: Self, state: LayerPlacementModelState, action: LayerPlacementAction,
+    ) -> Option<LayerPlacementModelState> {
+        let mismatch = false
+        match action {
+            .Place(pattern) => {
+                let p = layer_model_probe_place(pattern)
+                let (ex, ey) = layer_model_place_case(pattern)
+                if p.x != ex || p.y != ey { mismatch = true }
+            },
+            .Resolve(pattern) => {
+                let (aw, ah) = layer_model_probe_resolve(pattern)
+                let (ew, eh) = layer_model_resolve_case(pattern)
+                if aw != ew || ah != eh { mismatch = true }
+            },
+        }
+        .Some(LayerPlacementModelState {
+            checked: true,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: LayerPlacementModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "layer_placement", verify.FailureKind.Custom("anchor-margin-clamp"),
+            ))
+        }
+    }
+}
+
+test "layer anchor and margin placement covers all edges and clamping" {
+    let spec = verify.spec<LayerPlacementModel, LayerPlacementModelState, LayerPlacementAction>(
+        LayerPlacementModel {},
+    )
+    let space = spec.explore(.{ name: "layer_placement" })
+    assert space.is_exhausted() && space.states_len() > 0u64
+
+    let p = layer_place(320i32, 240i32, 100i32, 40i32, 0u32, 0i32, 0i32, 0i32, 0i32)
+    assert p.x == 110i32 && p.y == 100i32
+    let q = layer_place(320i32, 240i32, 100i32, 40i32, WM_EDGE_BOTTOM | WM_EDGE_RIGHT,
+                        0i32, 6i32, 8i32, 0i32)
+    assert q.x == 214i32 && q.y == 192i32
+    assert layer_resolved_size(320i32, 10i32, 20i32) == 290i32
+    assert layer_resolved_size(1i32, 10i32, 20i32) == 1i32
+    assert layer_resolved_size(2147483647i32, -2147483648i32, 0i32) == 2147483647i32
+    assert layer_clamp_coord(2147483648i64) == 2147483647i32
+    assert layer_clamp_coord(-2147483649i64) == -2147483648i32
+}
+
+// ---------------------------------------------------------------------------
+// Popup/layer role application and teardown models
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct SurfaceApplyModelState {
+    pub checked: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum SurfaceApplyAction {
+    Popup(u32),
+    Layer(u32),
+    Lock(bool),
+}
+
+@derive(std.Copy)
+pub struct SurfaceApplyModel {}
+
+impl verify.Model<SurfaceApplyModelState, SurfaceApplyAction> for SurfaceApplyModel {
+    fn init(_model: Self, mut out: Vec<SurfaceApplyModelState>) {
+        out.push(SurfaceApplyModelState { checked: false, invalid: false })
+    }
+
+    fn actions(_model: Self, _state: SurfaceApplyModelState, mut out: Vec<SurfaceApplyAction>) {
+        for pattern in 0u32..128u32 {
+            out.push(SurfaceApplyAction.Popup(pattern))
+        }
+        for pattern in 0u32..8u32 {
+            out.push(SurfaceApplyAction.Layer(pattern))
+        }
+        out.push(SurfaceApplyAction.Lock(false))
+        out.push(SurfaceApplyAction.Lock(true))
+    }
+
+    fn step(
+        _model: Self, state: SurfaceApplyModelState, action: SurfaceApplyAction,
+    ) -> Option<SurfaceApplyModelState> {
+        let mismatch = false
+        match action {
+            .Popup(pattern) => {
+                let input_popup = (pattern & 1u32) != 0u32
+                let ever = (pattern & 2u32) != 0u32
+                let has_popup = (pattern & 4u32) != 0u32
+                let has_xdg = (pattern & 8u32) != 0u32
+                let has_buffer = (pattern & 16u32) != 0u32
+                let configured = (pattern & 32u32) != 0u32
+                let listed = (pattern & 64u32) != 0u32
+                let (next_ever, acts) = popup_apply_plan(
+                    ever, has_popup, has_xdg, has_buffer, configured, listed, input_popup,
+                )
+                let exp_ever = if input_popup { ever } else { true }
+                let exp_acts = if input_popup {
+                    SURFACE_APPLY_ACT_INPUT_SYNC
+                } else {
+                    (if !ever && has_popup && has_xdg {
+                        SURFACE_APPLY_ACT_POPUP_INIT
+                    } else { SURFACE_APPLY_ACT_NONE })
+                        | (if !ever && has_popup && has_xdg &&
+                              has_buffer && !listed && configured {
+                            // first commit configure and insertion can coincide
+                            SURFACE_APPLY_ACT_POPUP_INSERT
+                        } else if has_buffer && !listed && configured {
+                            SURFACE_APPLY_ACT_POPUP_INSERT
+                        } else { SURFACE_APPLY_ACT_NONE })
+                }
+                if next_ever != exp_ever || acts != exp_acts { mismatch = true }
+            },
+            .Layer(pattern) => {
+                let configured = (pattern & 1u32) != 0u32
+                let buffer = (pattern & 2u32) != 0u32
+                let mapped = (pattern & 4u32) != 0u32
+                let acts = layer_apply_plan(configured, buffer, mapped)
+                let exp = (if !configured { SURFACE_APPLY_ACT_LAYER_CONFIGURE }
+                    else { SURFACE_APPLY_ACT_NONE })
+                    | (if buffer && !mapped { SURFACE_APPLY_ACT_LAYER_MAP }
+                       else if !buffer && mapped { SURFACE_APPLY_ACT_LAYER_UNMAP }
+                       else { SURFACE_APPLY_ACT_NONE })
+                if acts != exp { mismatch = true }
+            },
+            .Lock(buffer) => {
+                let acts = lock_apply_plan(buffer)
+                let exp = SURFACE_APPLY_ACT_LOCK_DIRTY
+                    | (if buffer { SURFACE_APPLY_ACT_LOCK_RESIZE } else { 0u32 })
+                if acts != exp { mismatch = true }
+            },
+        }
+        .Some(SurfaceApplyModelState {
+            checked: true,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: SurfaceApplyModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "surface_apply", verify.FailureKind.Custom("popup-layer-apply-plan"),
+            ))
+        }
+    }
+}
+
+test "popup and layer role apply plans follow lifecycle stages" {
+    let spec = verify.spec<SurfaceApplyModel, SurfaceApplyModelState, SurfaceApplyAction>(
+        SurfaceApplyModel {},
+    )
+    let space = spec.explore(.{ name: "surface_apply" })
+    assert space.is_exhausted() && space.states_len() > 0u64
+
+    let (ever, acts) = popup_apply_plan(
+        false, true, true, false, false, false, false,
+    )
+    assert ever && acts == SURFACE_APPLY_ACT_POPUP_INIT
+    let (_, acts2) = popup_apply_plan(
+        true, true, true, true, true, false, false,
+    )
+    assert acts2 == SURFACE_APPLY_ACT_POPUP_INSERT
+    let (_, acts3) = popup_apply_plan(
+        true, true, true, true, true, true, false,
+    )
+    assert acts3 == SURFACE_APPLY_ACT_NONE
+    assert layer_apply_plan(false, true, false)
+        == (SURFACE_APPLY_ACT_LAYER_CONFIGURE | SURFACE_APPLY_ACT_LAYER_MAP)
+    assert layer_apply_plan(true, false, true) == SURFACE_APPLY_ACT_LAYER_UNMAP
+    assert lock_apply_plan(false) == SURFACE_APPLY_ACT_LOCK_DIRTY
+    assert lock_apply_plan(true)
+        == (SURFACE_APPLY_ACT_LOCK_DIRTY | SURFACE_APPLY_ACT_LOCK_RESIZE)
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct SurfaceTeardownModelState {
+    pub alive: bool,
+    pub cached: bool,
+    pub staged: bool,
+    pub buffers: bool,
+    pub parented: bool,
+    pub lock_ref: bool,
+    pub map_requested: bool,
+    pub destroy_emitted: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum SurfaceTeardownAction {
+    DestroyParent,
+    EmitDestroy,
+    FreeSurface,
+}
+
+@derive(std.Copy)
+pub struct SurfaceTeardownModel {}
+
+impl verify.Model<SurfaceTeardownModelState, SurfaceTeardownAction> for SurfaceTeardownModel {
+    fn init(_model: Self, mut out: Vec<SurfaceTeardownModelState>) {
+        out.push(SurfaceTeardownModelState {
+            alive: true, cached: true, staged: true, buffers: true,
+            parented: true, lock_ref: true, map_requested: true,
+            destroy_emitted: false, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, state: SurfaceTeardownModelState, mut out: Vec<SurfaceTeardownAction>,
+    ) {
+        if !state.alive { return }
+        if state.parented { out.push(SurfaceTeardownAction.DestroyParent) }
+        out.push(SurfaceTeardownAction.EmitDestroy)
+        out.push(SurfaceTeardownAction.FreeSurface)
+    }
+
+    fn step(
+        _model: Self, state: SurfaceTeardownModelState, action: SurfaceTeardownAction,
+    ) -> Option<SurfaceTeardownModelState> {
+        let expected = state
+        let mismatch = false
+        match action {
+            .DestroyParent => {
+                let plan = subsurface_unparent_plan(
+                    state.parented, state.cached, state.staged,
+                )
+                let exp = (if state.parented { SURFACE_UNPARENT_ACT_UNLINK } else { 0u32 })
+                    | (if state.cached { SURFACE_UNPARENT_ACT_CLEAR_CACHE } else { 0u32 })
+                    | (if state.staged { SURFACE_UNPARENT_ACT_CLEAR_STAGED } else { 0u32 })
+                if plan != exp { mismatch = true }
+                expected.parented = false
+                expected.cached = false
+                expected.staged = false
+            },
+            .EmitDestroy => {
+                let (next, emit) = surface_destroy_emit_plan(
+                    state.map_requested, state.destroy_emitted,
+                )
+                let exp_emit = state.map_requested && !state.destroy_emitted
+                let exp_next = state.destroy_emitted || state.map_requested
+                if emit != exp_emit || next != exp_next { mismatch = true }
+                expected.destroy_emitted = exp_next
+            },
+            .FreeSurface => {
+                let plan = surface_teardown_plan(
+                    state.cached, state.staged, state.buffers,
+                    false, false, state.parented, state.lock_ref,
+                )
+                let exp = (if state.cached { SURFACE_TEARDOWN_ACT_CLEAR_CACHE } else { 0u32 })
+                    | (if state.staged { SURFACE_TEARDOWN_ACT_CLEAR_STAGED } else { 0u32 })
+                    | (if state.buffers { SURFACE_TEARDOWN_ACT_DETACH_BUFFERS } else { 0u32 })
+                    | (if state.parented { SURFACE_TEARDOWN_ACT_UNLINK_PARENT } else { 0u32 })
+                    | (if state.lock_ref { SURFACE_TEARDOWN_ACT_CLEAR_LOCK_REF } else { 0u32 })
+                if plan != exp { mismatch = true }
+                expected.alive = false
+                expected.cached = false
+                expected.staged = false
+                expected.buffers = false
+                expected.parented = false
+                expected.lock_ref = false
+            },
+        }
+        .Some(SurfaceTeardownModelState {
+            alive: expected.alive,
+            cached: expected.cached,
+            staged: expected.staged,
+            buffers: expected.buffers,
+            parented: expected.parented,
+            lock_ref: expected.lock_ref,
+            map_requested: expected.map_requested,
+            destroy_emitted: expected.destroy_emitted,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: SurfaceTeardownModelState, mut broken: Vec<verify.FailureId>) {
+        let freed_clean = state.alive ||
+            (!state.cached && !state.staged && !state.buffers && !state.parented
+             && !state.lock_ref)
+        let unparented_clean = state.parented || (!state.cached && !state.staged)
+        let emit_ok = !state.destroy_emitted || state.map_requested
+        if state.invalid || !freed_clean || !unparented_clean || !emit_ok {
+            broken.push(verify.FailureId.invariant(
+                "surface_teardown", verify.FailureKind.Custom("stale-state-cleared"),
+            ))
+        }
+    }
+}
+
+test "surface teardown clears stale cache, parent and lock references" {
+    let spec = verify.spec<SurfaceTeardownModel, SurfaceTeardownModelState, SurfaceTeardownAction>(
+        SurfaceTeardownModel {},
+    )
+    let space = spec.explore(.{ name: "surface_teardown" })
+    assert space.is_exhausted() && space.states_len() > 0u64
+
+    let (next, emit) = surface_destroy_emit_plan(true, false)
+    assert next && emit
+    let (next2, emit2) = surface_destroy_emit_plan(true, true)
+    assert next2 && !emit2
+    let (_, emit3) = surface_destroy_emit_plan(false, false)
+    assert !emit3
+    assert surface_teardown_plan(true, true, true, true, true, true, true)
+        == (SURFACE_TEARDOWN_ACT_CLEAR_CACHE | SURFACE_TEARDOWN_ACT_CLEAR_STAGED
+            | SURFACE_TEARDOWN_ACT_DETACH_BUFFERS | SURFACE_TEARDOWN_ACT_SEND_FRAMES
+            | SURFACE_TEARDOWN_ACT_UNPARENT_CHILDREN | SURFACE_TEARDOWN_ACT_UNLINK_PARENT
+            | SURFACE_TEARDOWN_ACT_CLEAR_LOCK_REF)
+    assert subsurface_unparent_plan(true, true, false)
+        == (SURFACE_UNPARENT_ACT_UNLINK | SURFACE_UNPARENT_ACT_CLEAR_CACHE)
+}
+
+// ---------------------------------------------------------------------------
+// Attach/detach hold/release policy
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct SurfaceHoldModelState {
+    pub checked: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum SurfaceHoldAction {
+    HoldPlan(u32),
+    ReleasePlan(u32),
+}
+
+@derive(std.Copy)
+pub struct SurfaceHoldModel {}
+
+impl verify.Model<SurfaceHoldModelState, SurfaceHoldAction> for SurfaceHoldModel {
+    fn init(_model: Self, mut out: Vec<SurfaceHoldModelState>) {
+        out.push(SurfaceHoldModelState { checked: false, invalid: false })
+    }
+
+    fn actions(_model: Self, _state: SurfaceHoldModelState, mut out: Vec<SurfaceHoldAction>) {
+        for pattern in 0u32..32u32 {
+            out.push(SurfaceHoldAction.HoldPlan(pattern))
+        }
+        for pattern in 0u32..16u32 {
+            out.push(SurfaceHoldAction.ReleasePlan(pattern))
+        }
+    }
+
+    fn step(
+        _model: Self, state: SurfaceHoldModelState, action: SurfaceHoldAction,
+    ) -> Option<SurfaceHoldModelState> {
+        let mismatch = false
+        match action {
+            .HoldPlan(pattern) => {
+                let attach_pending = (pattern & 1u32) != 0u32
+                let attach_same = (pattern & 2u32) != 0u32
+                let ext_hold = (pattern & 4u32) != 0u32
+                let has_buffer = (pattern & 8u32) != 0u32
+                let has_held = (pattern & 16u32) != 0u32
+                let actual = surface_commit_hold_plan(
+                    attach_pending, attach_same, ext_hold, has_buffer, has_held,
+                )
+                let exp = if !attach_pending {
+                    0u32
+                } else if ext_hold {
+                    SURFACE_HOLD_ACT_SWAP
+                        | (if !has_buffer { SURFACE_HOLD_ACT_PENDING_DETACH } else { 0u32 })
+                } else {
+                    (if has_held { SURFACE_HOLD_ACT_DROP_HELD } else { 0u32 })
+                        | (if has_buffer { SURFACE_HOLD_ACT_ARM_RELEASE } else { 0u32 })
+                }
+                if actual != exp { mismatch = true }
+            },
+            .ReleasePlan(pattern) => {
+                let pending_detach = (pattern & 1u32) != 0u32
+                let has_pending = (pattern & 2u32) != 0u32
+                let pending_same = (pattern & 4u32) != 0u32
+                let has_buffer = (pattern & 8u32) != 0u32
+                let actual = surface_release_pending_plan(
+                    pending_detach, has_pending, pending_same, has_buffer,
+                )
+                let exp = if pending_detach {
+                    SURFACE_RELEASE_ACT_DETACH
+                } else if !has_pending {
+                    0u32
+                } else if pending_same {
+                    SURFACE_RELEASE_ACT_SAME
+                } else {
+                    SURFACE_RELEASE_ACT_APPLY
+                        | (if has_buffer { SURFACE_RELEASE_ACT_DROP_OLD } else { 0u32 })
+                }
+                if actual != exp { mismatch = true }
+            },
+        }
+        .Some(SurfaceHoldModelState {
+            checked: true,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: SurfaceHoldModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "surface_hold", verify.FailureKind.Custom("attach-hold-release"),
+            ))
+        }
+    }
+}
+
+test "surface attach detach hold and release policy keeps one displayed buffer" {
+    let spec = verify.spec<SurfaceHoldModel, SurfaceHoldModelState, SurfaceHoldAction>(
+        SurfaceHoldModel {},
+    )
+    let space = spec.explore(.{ name: "surface_hold" })
+    assert space.is_exhausted() && space.states_len() > 0u64
+
+    // Independent attach/commit hold/release sequence through the shared
+    // wayland_commit transitions and the new hold/release plans.
+    let s = CommitState.new(WM_ROLE_TOPLEVEL)
+    s = commit_attach(s, 1u32, 64i32, 48i32)
+    assert s.buffer == 1u32 && s.held_prev == 0u32 && s.attach_pending
+    s = commit_commit(s, false)
+    assert s.buffer == 1u32 && !s.attach_pending && s.committed_content
+    s = commit_attach(s, 2u32, 80i32, 40i32)
+    assert s.held_prev == 1u32 && s.buffer == 2u32
+    s = commit_commit(s, true)
+    assert s.buffer == 1u32 && s.pending_buffer == 2u32
+    assert surface_commit_hold_plan(true, false, true, true, true)
+        == SURFACE_HOLD_ACT_SWAP
+    assert surface_release_pending_plan(false, true, false, true)
+        == (SURFACE_RELEASE_ACT_APPLY | SURFACE_RELEASE_ACT_DROP_OLD)
+    // Detach attaches a null buffer; unheld commit withdraws content.
+    s = commit_attach(s, 0u32, 0i32, 0i32)
+    s = commit_commit(s, false)
+    assert s.buffer == 0u32 && !s.committed_content
+    assert surface_commit_hold_plan(true, false, false, false, true)
+        == SURFACE_HOLD_ACT_DROP_HELD
+    assert surface_commit_hold_plan(true, false, true, false, true)
+        == (SURFACE_HOLD_ACT_SWAP | SURFACE_HOLD_ACT_PENDING_DETACH)
+    assert surface_release_pending_plan(true, false, false, true)
+        == SURFACE_RELEASE_ACT_DETACH
+}

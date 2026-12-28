@@ -1,0 +1,675 @@
+namespace instantwm
+
+// Remaining policy/state transitions for the desktop host modules
+// (old wayland_desktop.c, old wayland_toplevel_ext.c, old wayland_transient_seat.c).
+// Reuses backend/wayland/desktop_layers.blood, backend/wayland/surface_lifecycle.blood, backend/wayland/toplevel_ext.blood and
+// backend/wayland/transient_seat.blood. The C host keeps live wl_resource/wl_client pointers,
+// wl_lists, event-loop timers, wire event sends, buffer bytes/GL state and
+// client-owned surface fields. Shared functions are explored by the finite
+// models in backend/wayland/desktop_host_policy_tests.blood.
+
+// ---------------------------------------------------------------------------
+// Layer-shell surface request, configure, ack and placement policy
+// ---------------------------------------------------------------------------
+
+// Mirrors the layer-surface subset of WmwlSurface in wayland_host.h. Pointer
+// fields, lists, buffers and role objects stay in C.
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct LayerHostState {
+    pub sw: i32,
+    pub sh: i32,
+    pub configure_w: i32,
+    pub configure_h: i32,
+    pub anchor: u32,
+    pub kb_interactivity: u32,
+    pub layer: u32,
+    pub layer_configured: u32,
+    pub configured: u32,
+    pub layer_mapped: u32,
+    pub exclusive: i32,
+    pub margin_top: i32,
+    pub margin_right: i32,
+    pub margin_bottom: i32,
+    pub margin_left: i32,
+    pub sx: i32,
+    pub sy: i32,
+    pub pad: u32,
+    pub pad2: u32,
+}
+
+pub fn LayerHostState.empty() -> LayerHostState {
+    LayerHostState {
+        sw: 0i32, sh: 0i32, configure_w: 0i32, configure_h: 0i32,
+        anchor: 0u32, kb_interactivity: 0u32, layer: 0u32,
+        layer_configured: 0u32, configured: 0u32, layer_mapped: 0u32,
+        exclusive: 0i32,
+        margin_top: 0i32, margin_right: 0i32,
+        margin_bottom: 0i32, margin_left: 0i32,
+        sx: 0i32, sy: 0i32, pad: 0u32, pad2: 0u32,
+    }
+}
+
+fn layer_host_store(mut out: LayerHostState, state: LayerHostState) {
+    out.sw = state.sw
+    out.sh = state.sh
+    out.configure_w = state.configure_w
+    out.configure_h = state.configure_h
+    out.anchor = state.anchor
+    out.kb_interactivity = state.kb_interactivity
+    out.layer = state.layer
+    out.layer_configured = state.layer_configured
+    out.configured = state.configured
+    out.layer_mapped = state.layer_mapped
+    out.exclusive = state.exclusive
+    out.margin_top = state.margin_top
+    out.margin_right = state.margin_right
+    out.margin_bottom = state.margin_bottom
+    out.margin_left = state.margin_left
+    out.sx = state.sx
+    out.sy = state.sy
+    out.pad = state.pad
+    out.pad2 = state.pad2
+}
+
+pub const LAYER_HOST_ERR_NONE: u32 = 0u32
+pub const LAYER_HOST_ERR_INVALID_ANCHOR: u32 = 1u32
+pub const LAYER_HOST_ERR_INVALID_KEYBOARD: u32 = 2u32
+
+pub const LAYER_HOST_ACT_NONE: u32 = 0u32
+pub const LAYER_HOST_ACT_CONFIGURE: u32 = 1u32
+pub const LAYER_HOST_ACT_PLACE: u32 = 2u32
+
+// Protocol set_size takes uint32; values beyond int32 must clamp instead of
+// wrapping negative and becoming "compositor decides".
+pub fn layer_size_value(value: u32) -> i32 {
+    if value > 2147483647u32 { 2147483647i32 } else { value.to_i32() }
+}
+
+pub fn layer_anchor_valid(anchor: u32) -> bool {
+    (anchor & 15u32) == anchor
+}
+
+pub fn layer_keyboard_interactivity_valid(ki: u32) -> bool {
+    ki <= 2u32
+}
+
+pub fn layer_configure_needed(
+    layer_configured: u32, sw: i32, sh: i32, configure_w: i32, configure_h: i32,
+) -> bool {
+    layer_configured != 0u32 && (sw != configure_w || sh != configure_h)
+}
+
+pub fn layer_host_set_size(state: LayerHostState, w: u32, h: u32) -> LayerHostState {
+    let next = state
+    next.sw = layer_size_value(w)
+    next.sh = layer_size_value(h)
+    next
+}
+
+pub fn layer_host_set_anchor(state: LayerHostState, anchor: u32) -> (LayerHostState, u32) {
+    if !layer_anchor_valid(anchor) {
+        return (state, LAYER_HOST_ERR_INVALID_ANCHOR)
+    }
+    let next = state
+    next.anchor = anchor
+    (next, LAYER_HOST_ERR_NONE)
+}
+
+pub fn layer_host_set_keyboard(state: LayerHostState, ki: u32) -> (LayerHostState, u32) {
+    if !layer_keyboard_interactivity_valid(ki) {
+        return (state, LAYER_HOST_ERR_INVALID_KEYBOARD)
+    }
+    let next = state
+    next.kb_interactivity = ki
+    (next, LAYER_HOST_ERR_NONE)
+}
+
+pub fn layer_host_set_margin(
+    state: LayerHostState, top: i32, right: i32, bottom: i32, left: i32,
+) -> LayerHostState {
+    let next = state
+    next.margin_top = top
+    next.margin_right = right
+    next.margin_bottom = bottom
+    next.margin_left = left
+    next
+}
+
+pub fn layer_host_set_exclusive(state: LayerHostState, zone: i32) -> LayerHostState {
+    let next = state
+    next.exclusive = zone
+    next
+}
+
+pub fn layer_host_ack(state: LayerHostState) -> LayerHostState {
+    let next = state
+    next.configured = 1u32
+    next
+}
+
+pub fn layer_host_configure_sent(state: LayerHostState) -> LayerHostState {
+    let next = state
+    next.configure_w = state.sw
+    next.configure_h = state.sh
+    next.layer_configured = 1u32
+    next
+}
+
+pub fn layer_host_set_layer(state: LayerHostState, layer: u32) -> LayerHostState {
+    let next = state
+    next.layer = layer
+    next
+}
+
+// Per-tick layer arrangement: resolve a changed requested size to the
+// compositor's concrete size, report whether a fresh configure is needed, and
+// place mapped surfaces. Mirrors layer_arrange in old wayland_desktop.c.
+pub fn layer_host_arrange(
+    state: LayerHostState, output_w: i32, output_h: i32,
+) -> (LayerHostState, u32) {
+    let next = state
+    let actions = LAYER_HOST_ACT_NONE
+    if layer_configure_needed(
+        next.layer_configured, next.sw, next.sh,
+        next.configure_w, next.configure_h,
+    ) {
+        let (w, h) = layer_resolve_size(
+            output_w, output_h, next.sw, next.sh, next.anchor,
+            next.margin_top, next.margin_right,
+            next.margin_bottom, next.margin_left,
+        )
+        next.sw = w
+        next.sh = h
+        if layer_configure_needed(
+            next.layer_configured, next.sw, next.sh,
+            next.configure_w, next.configure_h,
+        ) {
+            actions = actions | LAYER_HOST_ACT_CONFIGURE
+        }
+    }
+    if next.layer_mapped != 0u32 {
+        actions = actions | LAYER_HOST_ACT_PLACE
+    }
+    (next, actions)
+}
+
+// One bar's contribution to the bar overlay bottom used for top-anchored
+// upper-layer placement. Bars only count while live and at the top edge.
+pub fn layer_bar_bottom_candidate(
+    bar_w: i32, bar_h: i32, bar_y: i32, current_bottom: i32,
+) -> i32 {
+    if bar_w <= 0i32 || bar_h <= 0i32 || bar_y > 0i32 {
+        return current_bottom
+    }
+    let bottom = clamp_i64_to_i32(bar_y.to_i64() + bar_h.to_i64())
+    if bottom > current_bottom { bottom } else { current_bottom }
+}
+
+// Upper layers anchored only to the top edge are kept below the compositor's
+// top bar; full-height (top+bottom) surfaces are not moved.
+pub fn layer_bar_avoid_y(layer: u32, anchor: u32, y: i32, bar_bottom: i32) -> i32 {
+    if layer >= 2u32 && (anchor & WM_EDGE_TOP) != 0u32 &&
+        (anchor & WM_EDGE_BOTTOM) == 0u32 && y < bar_bottom {
+        bar_bottom
+    } else {
+        y
+    }
+}
+
+pub fn layer_host_place(
+    state: LayerHostState, output_w: i32, output_h: i32, bar_bottom: i32,
+) -> LayerHostState {
+    let point = layer_place(
+        output_w, output_h, state.sw, state.sh, state.anchor,
+        state.margin_top, state.margin_right,
+        state.margin_bottom, state.margin_left,
+    )
+    let next = state
+    next.sx = point.x
+    next.sy = layer_bar_avoid_y(state.layer, state.anchor, point.y, bar_bottom)
+    next
+}
+
+pub fn layer_popup_attach_role_ok(role: u32) -> bool {
+    role == WM_ROLE_POPUP
+}
+
+@c_fn("wmwl_layer_host_set_size")
+pub fn layer_host_set_size_host(mut state: LayerHostState, w: u32, h: u32) {
+    let next = layer_host_set_size(state, w, h)
+    layer_host_store(mut state, next)
+}
+
+@c_fn("wmwl_layer_host_set_anchor")
+pub fn layer_host_set_anchor_host(mut state: LayerHostState, anchor: u32) -> u32 {
+    let (next, action) = layer_host_set_anchor(state, anchor)
+    layer_host_store(mut state, next)
+    action
+}
+
+@c_fn("wmwl_layer_host_set_keyboard")
+pub fn layer_host_set_keyboard_host(mut state: LayerHostState, ki: u32) -> u32 {
+    let (next, action) = layer_host_set_keyboard(state, ki)
+    layer_host_store(mut state, next)
+    action
+}
+
+@c_fn("wmwl_layer_host_set_margin")
+pub fn layer_host_set_margin_host(
+    mut state: LayerHostState, top: i32, right: i32, bottom: i32, left: i32,
+) {
+    let next = layer_host_set_margin(state, top, right, bottom, left)
+    layer_host_store(mut state, next)
+}
+
+@c_fn("wmwl_layer_host_set_exclusive")
+pub fn layer_host_set_exclusive_host(mut state: LayerHostState, zone: i32) {
+    let next = layer_host_set_exclusive(state, zone)
+    layer_host_store(mut state, next)
+}
+
+@c_fn("wmwl_layer_host_ack")
+pub fn layer_host_ack_host(mut state: LayerHostState) {
+    let next = layer_host_ack(state)
+    layer_host_store(mut state, next)
+}
+
+@c_fn("wmwl_layer_host_configure_sent")
+pub fn layer_host_configure_sent_host(mut state: LayerHostState) {
+    let next = layer_host_configure_sent(state)
+    layer_host_store(mut state, next)
+}
+
+@c_fn("wmwl_layer_host_set_layer")
+pub fn layer_host_set_layer_host(mut state: LayerHostState, layer: u32) {
+    let next = layer_host_set_layer(state, layer)
+    layer_host_store(mut state, next)
+}
+
+@c_fn("wmwl_layer_host_arrange")
+pub fn layer_host_arrange_host(
+    mut state: LayerHostState, output_w: i32, output_h: i32,
+) -> u32 {
+    let (next, actions) = layer_host_arrange(state, output_w, output_h)
+    layer_host_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_layer_host_place")
+pub fn layer_host_place_host(
+    mut state: LayerHostState, output_w: i32, output_h: i32, bar_bottom: i32,
+) {
+    let next = layer_host_place(state, output_w, output_h, bar_bottom)
+    layer_host_store(mut state, next)
+}
+
+@c_fn("wmwl_layer_bar_bottom_candidate")
+pub fn layer_bar_bottom_candidate_host(
+    bar_w: i32, bar_h: i32, bar_y: i32, current_bottom: i32,
+) -> i32 {
+    layer_bar_bottom_candidate(bar_w, bar_h, bar_y, current_bottom)
+}
+
+@c_fn("wmwl_layer_popup_role_ok")
+pub fn layer_popup_attach_role_ok_host(role: u32) -> u32 {
+    if layer_popup_attach_role_ok(role) { 1u32 } else { 0u32 }
+}
+
+// Sync the pending layer's applied mirror with the surface's current layer
+// before a commit consumes pending state.
+@c_fn("wmwl_layer_pending_sync")
+pub fn layer_pending_sync_host(mut state: LayerPendingState, layer: u32) {
+    state.current = layer
+}
+
+// ---------------------------------------------------------------------------
+// Session-lock surface configure serial/ack policy
+// ---------------------------------------------------------------------------
+
+// Mirrors the serial/configured subset of WmwlLockSurface in wayland_host.h.
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct LockSurfaceState {
+    pub serial: u32,
+    pub configured: u32,
+    pub pad: u32,
+    pub pad2: u32,
+}
+
+pub fn LockSurfaceState.empty() -> LockSurfaceState {
+    LockSurfaceState { serial: 0u32, configured: 0u32, pad: 0u32, pad2: 0u32 }
+}
+
+pub const LOCK_SURFACE_ACT_CONFIGURED: u32 = 1u32
+pub const LOCK_SURFACE_ACT_ERR_INVALID_SERIAL: u32 = 2u32
+
+pub fn lock_surface_configure(state: LockSurfaceState, serial: u32) -> LockSurfaceState {
+    let next = state
+    next.serial = serial
+    next.configured = 0u32
+    next
+}
+
+pub fn lock_surface_ack(state: LockSurfaceState, serial: u32) -> (LockSurfaceState, u32) {
+    if serial != state.serial {
+        return (state, LOCK_SURFACE_ACT_ERR_INVALID_SERIAL)
+    }
+    let next = state
+    next.configured = 1u32
+    (next, LOCK_SURFACE_ACT_CONFIGURED)
+}
+
+pub fn lock_surface_usable(surface_present: bool, resource_present: bool) -> bool {
+    surface_present && resource_present
+}
+
+@c_fn("wmwl_lock_surface_configure")
+pub fn lock_surface_configure_host(mut state: LockSurfaceState, serial: u32) {
+    let next = lock_surface_configure(state, serial)
+    state.serial = next.serial
+    state.configured = next.configured
+    state.pad = next.pad
+    state.pad2 = next.pad2
+}
+
+@c_fn("wmwl_lock_surface_ack")
+pub fn lock_surface_ack_host(mut state: LockSurfaceState, serial: u32) -> u32 {
+    let (next, action) = lock_surface_ack(state, serial)
+    state.serial = next.serial
+    state.configured = next.configured
+    state.pad = next.pad
+    state.pad2 = next.pad2
+    action
+}
+
+@c_fn("wmwl_lock_surface_usable")
+pub fn lock_surface_usable_host(surface_present: u32, resource_present: u32) -> u32 {
+    if lock_surface_usable(surface_present != 0u32, resource_present != 0u32) {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Idle inhibit/notifier host timer and inhibitor policy
+// ---------------------------------------------------------------------------
+
+pub const IDLE_TIMER_NO_UPDATE: i32 = -1i32
+
+// An inhibitor only counts while its wl_surface is still alive; the protocol
+// allows the inhibitor resource to outlive the surface.
+pub fn idle_inhibitor_active(surface_bound: bool) -> bool {
+    surface_bound
+}
+
+// Translate a Blood idle action mask into the host timer update: 0 disarms,
+// negative leaves the timer untouched, positive arms with the remaining delay
+// (clamped to at least 1 ms). Arming is suppressed while inhibited or before
+// the idle callback hook is installed.
+pub fn idle_timer_update(
+    actions: u32, inhibited: bool, hook_ready: bool, remaining_ms: u64,
+) -> i32 {
+    if (actions & IDLE_ACT_DISARM_TIMER) != 0u32 {
+        return 0i32
+    }
+    if (actions & IDLE_ACT_ARM_TIMER) != 0u32 && !inhibited && hook_ready {
+        if remaining_ms == 0u64 { return 1i32 }
+        if remaining_ms > 2147483647u64 { return 2147483647i32 }
+        return remaining_ms.to_i32()
+    }
+    IDLE_TIMER_NO_UPDATE
+}
+
+pub fn idle_timeout_allowed(
+    resource_live: bool, inhibited: bool, hook_ready: bool,
+) -> bool {
+    resource_live && !inhibited && hook_ready
+}
+
+@c_fn("wmwl_idle_inhibitor_active")
+pub fn idle_inhibitor_active_host(surface_bound: u32) -> u32 {
+    if idle_inhibitor_active(surface_bound != 0u32) { 1u32 } else { 0u32 }
+}
+
+@c_fn("wmwl_idle_timer_delay")
+pub fn idle_timer_update_host(
+    actions: u32, inhibited: u32, hook_ready: u32, remaining_ms: u64,
+) -> i32 {
+    idle_timer_update(
+        actions, inhibited != 0u32, hook_ready != 0u32, remaining_ms,
+    )
+}
+
+@c_fn("wmwl_idle_timeout_allowed")
+pub fn idle_timeout_allowed_host(
+    resource_live: u32, inhibited: u32, hook_ready: u32,
+) -> u32 {
+    if idle_timeout_allowed(
+        resource_live != 0u32, inhibited != 0u32, hook_ready != 0u32,
+    ) { 1u32 } else { 0u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Screencopy frame request and copy policy
+// ---------------------------------------------------------------------------
+
+pub const SCREENCOPY_BUFFER_DONE_VERSION: u32 = 3u32
+
+// Mirrors ScreencopyRequestPlan in old wayland_desktop.c.
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ScreencopyRequestPlan {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub stride: u32,
+    pub format: u32,
+    pub flags: u32,
+    pub overlay_cursor: u32,
+    pub buffer_done: u32,
+}
+
+pub fn ScreencopyRequestPlan.empty() -> ScreencopyRequestPlan {
+    ScreencopyRequestPlan {
+        x: 0i32, y: 0i32, w: 0i32, h: 0i32,
+        stride: 0u32, format: 0u32, flags: 0u32,
+        overlay_cursor: 0u32, buffer_done: 0u32,
+    }
+}
+
+// Build the wire header for a new screencopy frame. Output captures clamp the
+// requested pixel rectangle; region captures scale output-local logical units
+// outward. Empty/out-of-range requests yield None (host protocol error).
+pub fn screencopy_request_plan(
+    capture_w: i32, capture_h: i32, scale: f64, output_region: bool,
+    x: i32, y: i32, w: i32, h: i32, manager_version: u32, overlay_cursor: bool,
+) -> Option<ScreencopyRequestPlan> {
+    let rect = if output_region {
+        match screencopy_region_plan(
+            capture_w, capture_h, scale, x, y, w, h,
+        ) {
+            .Some(r) => Option<WmwlRect>.Some(r),
+            .None => Option<WmwlRect>.None,
+        }
+    } else {
+        screencopy_clamp_region(capture_w, capture_h, x, y, w, h)
+    }
+    match rect {
+        .None => Option<ScreencopyRequestPlan>.None,
+        .Some(r) => {
+            let stride = clamp_i64_to_i32(
+                r.w.to_i64() * 4i64,
+            ).to_u32()
+            Option<ScreencopyRequestPlan>.Some(ScreencopyRequestPlan {
+                x: r.x,
+                y: r.y,
+                w: r.w,
+                h: r.h,
+                stride: stride,
+                format: SCREENCOPY_FORMAT_ARGB8888,
+                flags: 0u32,
+                overlay_cursor: if overlay_cursor { 1u32 } else { 0u32 },
+                buffer_done: if manager_version >= SCREENCOPY_BUFFER_DONE_VERSION {
+                    1u32
+                } else {
+                    0u32
+                },
+            })
+        },
+    }
+}
+
+// A copy request validates the buffer presence/pool and shm bounds through
+// screencopy_buffer_accept, then consumes the frame even when the buffer is
+// rejected. Pixel copying and capture failure remain host work after COPY.
+pub fn screencopy_copy_request(
+    state: ScreencopyFrameState, has_buffer: bool, has_pool: bool,
+    has_data: bool, frame_w: i32, frame_h: i32, buffer_w: i32,
+    buffer_h: i32, stride: i32, format: u32, offset: i32, pool_size: i64,
+) -> (ScreencopyFrameState, u32) {
+    let buffer_ok = has_buffer && has_pool &&
+        screencopy_buffer_accept(
+            frame_w, frame_h, buffer_w, buffer_h, stride, format,
+            offset, pool_size, has_data,
+        )
+    screencopy_copy_transition(state, buffer_ok)
+}
+
+@c_fn("wmwl_screencopy_request_plan")
+pub fn screencopy_request_plan_host(
+    capture_w: i32, capture_h: i32, scale: f64, output_region: u32,
+    x: i32, y: i32, w: i32, h: i32, manager_version: u32,
+    overlay_cursor: u32, mut out: ScreencopyRequestPlan,
+) -> i32 {
+    match screencopy_request_plan(
+        capture_w, capture_h, scale, output_region != 0u32,
+        x, y, w, h, manager_version, overlay_cursor != 0u32,
+    ) {
+        .Some(plan) => {
+            out.x = plan.x
+            out.y = plan.y
+            out.w = plan.w
+            out.h = plan.h
+            out.stride = plan.stride
+            out.format = plan.format
+            out.flags = plan.flags
+            out.overlay_cursor = plan.overlay_cursor
+            out.buffer_done = plan.buffer_done
+            1i32
+        },
+        .None => 0i32,
+    }
+}
+
+@c_fn("wmwl_screencopy_copy_plan")
+pub fn screencopy_copy_plan_host(
+    mut state: ScreencopyFrameState, has_buffer: u32, has_pool: u32,
+    has_data: u32, frame_w: i32, frame_h: i32, buffer_w: i32,
+    buffer_h: i32, stride: i32, format: u32, offset: i32, pool_size: i64,
+) -> u32 {
+    let (next, action) = screencopy_copy_request(
+        state, has_buffer != 0u32, has_pool != 0u32, has_data != 0u32,
+        frame_w, frame_h, buffer_w, buffer_h, stride, format, offset,
+        pool_size,
+    )
+    state.used = next.used
+    state.pad = next.pad
+    action
+}
+
+// ---------------------------------------------------------------------------
+// Foreign-toplevel announcement/props/state policy
+// ---------------------------------------------------------------------------
+
+pub const FOREIGN_PLAN_ACT_TITLE: u32 = 1u32
+pub const FOREIGN_PLAN_ACT_APP_ID: u32 = 2u32
+pub const FOREIGN_PLAN_ACT_STATE: u32 = 4u32
+pub const FOREIGN_PLAN_ACT_IDENTIFIER: u32 = 8u32
+pub const FOREIGN_PLAN_ACT_DONE: u32 = 16u32
+
+// Which events handle_send_props emits for a handle. wlr handles always carry
+// title, app_id, the state array and done; ext-list handles carry title,
+// app_id, an identifier only on the initial announcement, and done.
+pub fn foreign_props_plan(wlr: bool, initial: bool) -> u32 {
+    let actions = FOREIGN_PLAN_ACT_TITLE | FOREIGN_PLAN_ACT_APP_ID |
+        FOREIGN_PLAN_ACT_DONE
+    if wlr {
+        actions = actions | FOREIGN_PLAN_ACT_STATE
+    } else if initial {
+        actions = actions | FOREIGN_PLAN_ACT_IDENTIFIER
+    }
+    actions
+}
+
+pub fn foreign_announce_allowed(existing: bool) -> bool {
+    !existing
+}
+
+pub fn foreign_map_announces(role: u32) -> bool {
+    role == WM_ROLE_TOPLEVEL
+}
+
+// A newly bound manager announces surfaces currently on the toplevel stack
+// and minimized toplevels; both loops share this predicate.
+pub fn foreign_bind_announces(in_stack: bool, minimized: bool, role: u32) -> bool {
+    in_stack || (minimized && role == WM_ROLE_TOPLEVEL)
+}
+
+pub fn foreign_announce_output(wlr: bool, actions: u32) -> bool {
+    wlr && (actions & FOREIGN_ACT_OUTPUT) != 0u32
+}
+
+// State updates belong to wlr handles only; ext-list handles ignore the
+// event without consuming their phase or emitting anything.
+pub fn foreign_handle_event(wlr: bool, phase: u32, event: u32) -> (u32, u32) {
+    if event == FOREIGN_EV_STATE && !wlr {
+        return (phase, FOREIGN_ACT_NONE)
+    }
+    foreign_handle_transition(phase, event)
+}
+
+pub fn foreign_identifier_next(counter: u32) -> u32 {
+    if counter == 0xFFFFFFFFu32 { 0u32 } else { counter + 1u32 }
+}
+
+@c_fn("wmwl_foreign_props_plan")
+pub fn foreign_props_plan_host(wlr: u32, initial: u32) -> u32 {
+    foreign_props_plan(wlr != 0u32, initial != 0u32)
+}
+
+@c_fn("wmwl_foreign_announce_allowed")
+pub fn foreign_announce_allowed_host(existing: u32) -> u32 {
+    if foreign_announce_allowed(existing != 0u32) { 1u32 } else { 0u32 }
+}
+
+@c_fn("wmwl_foreign_map_announces")
+pub fn foreign_map_announces_host(role: u32) -> u32 {
+    if foreign_map_announces(role) { 1u32 } else { 0u32 }
+}
+
+@c_fn("wmwl_foreign_bind_announces")
+pub fn foreign_bind_announces_host(
+    in_stack: u32, minimized: u32, role: u32,
+) -> u32 {
+    if foreign_bind_announces(in_stack != 0u32, minimized != 0u32, role) {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+@c_fn("wmwl_foreign_announce_output")
+pub fn foreign_announce_output_host(wlr: u32, actions: u32) -> u32 {
+    if foreign_announce_output(wlr != 0u32, actions) { 1u32 } else { 0u32 }
+}
+
+@c_fn("wmwl_foreign_handle_step_kind")
+pub fn foreign_handle_step_kind_host(phase: u32, wlr: u32, event: u32) -> u64 {
+    let (next, actions) = foreign_handle_event(wlr != 0u32, phase, event)
+    next.to_u64() | (actions.to_u64() << 32u64)
+}
+
+@c_fn("wmwl_foreign_identifier_next")
+pub fn foreign_identifier_next_host(counter: u32) -> u32 {
+    foreign_identifier_next(counter)
+}

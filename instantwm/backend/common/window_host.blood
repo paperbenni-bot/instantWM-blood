@@ -1,0 +1,934 @@
+namespace instantwm
+
+// Flat per-window ABI shared by Wayland surfaces, bars and XWayland windows.
+// This is the Blood replacement for the handwritten old wayland_window.c module.
+// It preserves the existing C export symbols (`wmwl_configure`, `wmwl_map`,
+// `wmwl_unmap`, `wmwl_set_presented`, `wmwl_raise`, `wmwl_focus`,
+// `wmwl_kill`, `wmwl_close_win`, `wmwl_set_fullscreen`, `wmwl_set_maximized`,
+// `wmwl_set_tiled`, `wmwl_set_border`, `wmwl_read_props` and
+// `wmwl_window_launch_meta`) while using the policy transitions in
+// backend/common/window_policy.blood and backend/wayland/bar_policy.blood.
+//
+// State lifetime and pointer boundaries:
+// - There is no module-global state or Blood-owned slot: every operation is a
+//   synchronous transition over legacy C host records. BLOOD_SLOT_WINDOW stays
+//   unused. The borrowed pointers (WmwlHost*, WmwlSurface*, WmwlBar*,
+//   XwlWindow*) come from C lookup exports (host_of, surface_by_id,
+//   xwl_win_by_id) or generated field addresses and never outlive the call.
+// - Legacy C scalar/pointer fields are read and written through the generated
+//   HostFieldAccessors (scripts/generate_host_fields.py). Getters return the
+//   low eight bytes in native order; signed i32 fields are converted with
+//   to_u32().to_i32() and written back as low-word i32 bits. WmwlHost.bars is
+//   addressed through hostfield_addr_WmwlHost_bars plus the pinned 64-byte
+//   WmwlBar stride (static-asserted in wayland_host.h).
+// - XwlWindow and the Xwl host prefix are not in the generated Wmwl* set.
+//   XwlWindowMirror and XwlHostPrefixMirror below mirror only the fields this
+//   module reads or writes; wayland_host.h static asserts pin the layout and
+//   backend/common/window_host_tests.blood pins the Blood sizes. They are borrowed per call
+//   and never retained.
+// - Event emission constructs the Blood WmwlEvent mirror (same 88-byte layout
+//   as C WmwlEvent) and forwards it through wmwl_push_event_activation, which
+//   is exactly what the old C `push_event` macro expanded to in
+//   old wayland_window.c (wayland_host.h's WM_WAYLAND_HOST_IMPL was not defined
+//   there). wmwl_configure itself still emits no configure-request events, as
+//   before; only the expose transitions push WM_EVENT_EXPOSE.
+// - wl_surface_send_enter and xdg_toplevel_send_close are static inline
+//   protocol helpers in the generated headers, not exported libwayland
+//   symbols. We call wl_resource_post_event_array with the exact wire opcodes
+//   and arguments (wl_surface.enter = 0 with the output resource;
+//   xdg_toplevel.close = 1 with no arguments). wl_list_* and client
+//   destruction/credentials use direct libwayland-server FFI.
+// - Credentials for launch metadata use stack HostI32Box/HostU32Box
+//   out-parameters; no heap scratch is allocated.
+
+const WINDOW_BAR_STRIDE: u64 = 64u64
+
+const WINDOW_WL_SURFACE_ENTER_OPCODE: u32 = 0u32
+const WINDOW_XDG_TOPLEVEL_CLOSE_OPCODE: u32 = 1u32
+const WINDOW_XCB_NONE: u32 = 0u32
+
+// Documented @repr(C) mirror of XwlWindow in wayland_host.h (632 bytes).
+// The static asserts in wayland_host.h pin surface/policy/pid/startup offsets.
+@repr(C) @derive(std.Copy)
+pub struct XwlWindowMirror {
+    pub id: u32,
+    pub xid: u32,
+    pub surface: u64,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub policy: XwlWindowPolicy,
+    pub parent_xid: u32,
+    pub min_w: i32,
+    pub min_h: i32,
+    pub max_w: i32,
+    pub max_h: i32,
+    pub pid: u32,
+    pub title: [u8; 256],
+    pub app_id: [u8; 128],
+    pub startup_id: [u8; 128],
+}
+
+// Documented @repr(C) prefix mirror of Xwl through `ready` (offset 116).
+// Only `ready` is read by wmwl_focus to decide whether to clear X input
+// focus before focusing a non-XWayland target.
+@repr(C) @derive(std.Copy)
+pub struct XwlHostPrefixMirror {
+    pub inited: i32,
+    pub available: i32,
+    pub display_number: i32,
+    pub lock_path: [u8; 64],
+    pub lock_fd: i32,
+    pub listen_fd: [i32; 2],
+    pub listen_count: i32,
+    pub listen_src: [u64; 2],
+    pub started: i32,
+    pub ready: i32,
+}
+
+extern service WindowCHost {
+    fn host_of(handle: u64) -> u64 = "host_of"
+    fn mark_dirty(host: u64) = "mark_dirty"
+    fn surface_by_id(host: u64, id: u32) -> u64 = "surface_by_id"
+    fn surface_client(surface: u64) -> u64 = "surface_client"
+    fn surface_logical_w(surface: u64) -> i32 = "surface_logical_w"
+    fn surface_logical_h(surface: u64) -> i32 = "surface_logical_h"
+    fn stack_remove(surface: u64) = "stack_remove"
+    fn focus_clear_if(host: u64, surface: u64) = "focus_clear_if"
+    fn toplevel_configure_send(surface: u64) = "toplevel_configure_send"
+    fn layer_surface_configure_send(surface: u64) = "layer_surface_configure_send"
+    fn toplevel_ext_map(surface: u64) = "toplevel_ext_map"
+    fn toplevel_ext_state(surface: u64) = "toplevel_ext_state"
+    fn toplevel_drag_surface_unmapped(surface: u64) = "toplevel_drag_surface_unmapped"
+    fn image_capture_toplevel_gone(host: u64, surface_id: u32) = "image_capture_toplevel_gone"
+    fn output_res_for_client(host: u64, client: u64) -> u64 = "output_res_for_client"
+    fn text_input_popups_reposition(host: u64) = "text_input_popups_reposition"
+    fn keyboard_focus_update(host: u64) = "keyboard_focus_update"
+    fn push_event_activation(host: u64, move ev: WmwlEvent) = "wmwl_push_event_activation"
+    fn xwl_win_by_id(host: u64, win: u32) -> u64 = "xwl_win_by_id"
+    fn xwl_configure_win(host: u64, win: u64, x: i32, y: i32, w: i32, h: i32) -> i32 = "xwl_configure_win"
+    fn xwl_map_win(host: u64, win: u64) -> i32 = "xwl_map_win"
+    fn xwl_unmap_win(host: u64, win: u64) -> i32 = "xwl_unmap_win"
+    fn xwl_raise_win(host: u64, win: u64) -> i32 = "xwl_raise_win"
+    fn xwl_focus_win(host: u64, win: u64) -> i32 = "xwl_focus_win"
+    fn xwl_kill_win(host: u64, win: u64) -> i32 = "xwl_kill_win"
+    fn xwl_close_win(host: u64, win: u64) -> i32 = "xwl_close_win"
+    fn xwl_set_fullscreen_win(host: u64, win: u64, on: i32) -> i32 = "xwl_set_fullscreen_win"
+    fn xwl_set_maximized_win(host: u64, win: u64, vert: i32, horz: i32) -> i32 = "xwl_set_maximized_win"
+    fn xwl_set_border_win(host: u64, win: u64, width: i32, argb: u32) -> i32 = "xwl_set_border_win"
+    fn xwl_read_props_win(host: u64, win: u64, out: Option<std.ffi.MutPtr<WmwlProps>>) -> i32 = "xwl_read_props_win"
+    fn xwl_set_input_focus(host: u64, xid: u32) = "xwl_set_input_focus"
+}
+
+// --- scalar/pointer conversions -------------------------------------------
+
+fn window_i32_get(raw: u64) -> i32 {
+    raw.to_u32().to_i32()
+}
+
+fn window_bool_bits(value: bool) -> u64 {
+    if value { 1u64 } else { 0u64 }
+}
+
+fn window_read_u64(addr: u64) -> u64 needs { std.Unsafe } {
+    if addr == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<u64>(addr).read()
+}
+
+fn window_read_byte(ptr: u64, index: u64) -> u8 needs { std.Unsafe } {
+    if ptr == 0u64 { return 0u8 }
+    std.ffi.Ptr.from_raw<u8>(ptr).read_at(index)
+}
+
+// Same truncation as snprintf(dst, cap, "%s", src): at most cap-1 bytes,
+// always NUL terminated; a null source leaves the zeroed array.
+fn window_copy_cstr_256(ptr: u64) -> [u8; 256] needs { std.Unsafe } {
+    let out: [u8; 256] = [0u8; 256]
+    if ptr == 0u64 { return out }
+    let i: u64 = 0u64
+    while i < 255u64 {
+        let byte = window_read_byte(ptr, i)
+        if byte == 0u8 { break }
+        out[i] = byte
+        i += 1u64
+    }
+    out
+}
+
+fn window_copy_cstr_128(ptr: u64) -> [u8; 128] needs { std.Unsafe } {
+    let out: [u8; 128] = [0u8; 128]
+    if ptr == 0u64 { return out }
+    let i: u64 = 0u64
+    while i < 127u64 {
+        let byte = window_read_byte(ptr, i)
+        if byte == 0u8 { break }
+        out[i] = byte
+        i += 1u64
+    }
+    out
+}
+
+// Copy a NUL-terminated string from a bounded fixed C field into the
+// 256-byte startup_id output field.
+fn window_copy_cstr_256_bounded(ptr: u64, source_cap: u64) -> [u8; 256] needs { std.Unsafe } {
+    let out: [u8; 256] = [0u8; 256]
+    if ptr == 0u64 { return out }
+    let limit = if source_cap < 255u64 { source_cap } else { 255u64 }
+    let i: u64 = 0u64
+    while i < limit {
+        let byte = window_read_byte(ptr, i)
+        if byte == 0u8 { break }
+        out[i] = byte
+        i += 1u64
+    }
+    out
+}
+
+fn window_copy_array_128_to_256(src: [u8; 128]) -> [u8; 256] {
+    let out: [u8; 256] = [0u8; 256]
+    let i: u64 = 0u64
+    while i < 128u64 {
+        let byte = src[i]
+        if byte == 0u8 { break }
+        out[i] = byte
+        i += 1u64
+    }
+    out
+}
+
+fn window_xwl_load(raw: u64) -> XwlWindowMirror needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<XwlWindowMirror>(raw).read()
+}
+
+fn window_xwl_store(raw: u64, xw: XwlWindowMirror) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<XwlWindowMirror>(raw).write(xw)
+}
+
+fn window_xwl_ready(host: u64) -> bool needs { HostFieldAccessors, std.Unsafe } {
+    let addr = hostfield_addr_WmwlHost_xwl(host)
+    if addr == 0u64 { return false }
+    let prefix = std.ffi.MutPtr.from_raw<XwlHostPrefixMirror>(addr).read()
+    prefix.ready != 0i32
+}
+
+// --- bar window lookup and state mirror -----------------------------------
+
+// Bars live in their own id space but share the window API surface. The old
+// C helper skipped id 0 and dead slots; keep that exact lookup rule.
+fn window_bar(host: u64, id: u32) -> u64 needs { HostFieldAccessors, std.Unsafe } {
+    let count = window_i32_get(hostfield_get_WmwlHost_bar_count(host))
+    if count <= 0i32 { return 0u64 }
+    let base = hostfield_addr_WmwlHost_bars(host)
+    if base == 0u64 { return 0u64 }
+    let i: i32 = 0i32
+    while i < count {
+        let elem = base + i.to_u64() * WINDOW_BAR_STRIDE
+        let elem_id = hostfield_get_WmwlBar_id(elem).to_u32()
+        let dead = hostfield_get_WmwlBar_dead(elem).to_u32() != 0u32
+        if elem_id == id && elem_id != 0u32 && !dead {
+            return elem
+        }
+        i += 1i32
+    }
+    0u64
+}
+
+fn window_bar_load(b: u64) -> BarOverlayWindowState needs { HostFieldAccessors } {
+    let st = BarOverlayWindowState.empty()
+    st.x = window_i32_get(hostfield_get_WmwlBar_x(b))
+    st.y = window_i32_get(hostfield_get_WmwlBar_y(b))
+    st.w = window_i32_get(hostfield_get_WmwlBar_w(b))
+    st.h = window_i32_get(hostfield_get_WmwlBar_h(b))
+    st.want_w = window_i32_get(hostfield_get_WmwlBar_want_w(b))
+    st.want_h = window_i32_get(hostfield_get_WmwlBar_want_h(b))
+    st.mapped = if hostfield_get_WmwlBar_mapped(b).to_u32() != 0u32 { 1u32 } else { 0u32 }
+    st.dead = if hostfield_get_WmwlBar_dead(b).to_u32() != 0u32 { 1u32 } else { 0u32 }
+    st
+}
+
+fn window_bar_store(b: u64, st: BarOverlayWindowState) needs { HostFieldAccessors } {
+    hostfield_set_WmwlBar_x(b, host_i32_bits(st.x))
+    hostfield_set_WmwlBar_y(b, host_i32_bits(st.y))
+    hostfield_set_WmwlBar_w(b, host_i32_bits(st.w))
+    hostfield_set_WmwlBar_h(b, host_i32_bits(st.h))
+    hostfield_set_WmwlBar_want_w(b, host_i32_bits(st.want_w))
+    hostfield_set_WmwlBar_want_h(b, host_i32_bits(st.want_h))
+    hostfield_set_WmwlBar_mapped(b, if st.mapped != 0u32 { 1u64 } else { 0u64 })
+    hostfield_set_WmwlBar_dead(b, if st.dead != 0u32 { 1u64 } else { 0u64 })
+}
+
+fn window_bar_apply(
+    b: u64, op: u32, x: i32, y: i32, w: i32, h: i32,
+) -> u32 needs { HostFieldAccessors } {
+    let st = window_bar_load(b)
+    let (next, actions) = bar_window_step(st, op, x, y, w, h)
+    window_bar_store(b, next)
+    actions
+}
+
+// --- surface presentation state and action execution ----------------------
+
+fn window_state_bits(s: u64) -> u32 needs { HostFieldAccessors } {
+    let bits: u32 = 0u32
+    if hostfield_get_WmwlSurface_wm_mapped(s).to_u32() != 0u32 {
+        bits |= WINDOW_STATE_MAPPED
+    }
+    if hostfield_get_WmwlSurface_wm_presentation_hidden(s).to_u32() != 0u32 {
+        bits |= WINDOW_STATE_HIDDEN
+    }
+    if hostfield_get_WmwlSurface_wm_minimized(s).to_u32() != 0u32 {
+        bits |= WINDOW_STATE_MINIMIZED
+    }
+    if hostfield_get_WmwlSurface_drawable(s).to_u32() != 0u32 {
+        bits |= WINDOW_STATE_DRAWABLE
+    }
+    if hostfield_get_WmwlSurface_in_stack(s).to_u32() != 0u32 {
+        bits |= WINDOW_STATE_IN_STACK
+    }
+    if hostfield_get_WmwlSurface_buffer(s) != 0u64 {
+        bits |= WINDOW_STATE_BUFFER
+    }
+    bits
+}
+
+fn window_store_state(s: u64, state: u32) needs { HostFieldAccessors } {
+    hostfield_set_WmwlSurface_wm_mapped(
+        s, window_bool_bits((state & WINDOW_STATE_MAPPED) != 0u32),
+    )
+    hostfield_set_WmwlSurface_wm_presentation_hidden(
+        s, window_bool_bits((state & WINDOW_STATE_HIDDEN) != 0u32),
+    )
+    hostfield_set_WmwlSurface_wm_minimized(
+        s, window_bool_bits((state & WINDOW_STATE_MINIMIZED) != 0u32),
+    )
+    hostfield_set_WmwlSurface_drawable(
+        s, window_bool_bits((state & WINDOW_STATE_DRAWABLE) != 0u32),
+    )
+}
+
+// wl_surface.enter opcode 0 takes one object argument (the wl_output resource).
+// This is the exact wire action of the header's inline wl_surface_send_enter.
+fn window_surface_send_enter(surface_res: u64, output_res: u64) needs { WlServerDirect } {
+    if surface_res == 0u64 || output_res == 0u64 { return }
+    wl_post_event_object(
+        wire_resource_of(surface_res), WINDOW_WL_SURFACE_ENTER_OPCODE, output_res,
+    )
+}
+
+// xdg_toplevel.close opcode 1 has no arguments; matches inline
+// xdg_toplevel_send_close in protocols/xdg-shell-server-protocol.h.
+fn window_toplevel_send_close(toplevel_res: u64) needs { WlServerDirect } {
+    if toplevel_res == 0u64 { return }
+    wl_post_event_empty(wire_resource_of(toplevel_res), WINDOW_XDG_TOPLEVEL_CLOSE_OPCODE)
+}
+
+fn window_push_expose(host: u64, win: u32) needs { WindowCHost } {
+    let ev = WmwlEvent.zero()
+    ev.kind = WLEV_EXPOSE
+    ev.win = win
+    WindowCHost.push_event_activation(host, move ev)
+}
+
+fn window_apply_actions(
+    host: u64, s: u64, actions: u32,
+) needs {
+    HostFieldAccessors, WlServerDirect, WindowCHost, std.Unsafe,
+} {
+    if (actions & WINDOW_ACT_STACK_REMOVE) != 0u32 {
+        WindowCHost.stack_remove(s)
+    }
+    if (actions & WINDOW_ACT_STACK_ADD) != 0u32 &&
+        hostfield_get_WmwlSurface_in_stack(s).to_u32() == 0u32 {
+        WlServerDirect.list_insert(
+            hostfield_addr_WmwlHost_stack(host),
+            hostfield_addr_WmwlSurface_link_stack(s),
+        )
+        hostfield_set_WmwlSurface_in_stack(s, 1u64)
+    }
+    if (actions & WINDOW_ACT_CONFIGURE) != 0u32 &&
+        hostfield_get_WmwlSurface_xdg_toplevel(s) != 0u64 {
+        WindowCHost.toplevel_configure_send(s)
+    }
+    if (actions & WINDOW_ACT_EXT_MAP) != 0u32 {
+        WindowCHost.toplevel_ext_map(s)
+    }
+    if (actions & WINDOW_ACT_EXT_STATE) != 0u32 {
+        WindowCHost.toplevel_ext_state(s)
+    }
+    if (actions & WINDOW_ACT_DRAG_UNMAP) != 0u32 {
+        WindowCHost.toplevel_drag_surface_unmapped(s)
+    }
+    if (actions & WINDOW_ACT_CAPTURE_GONE) != 0u32 {
+        WindowCHost.image_capture_toplevel_gone(
+            host, hostfield_get_WmwlSurface_id(s).to_u32(),
+        )
+    }
+    if (actions & WINDOW_ACT_FOCUS_CLEAR) != 0u32 {
+        WindowCHost.focus_clear_if(host, s)
+    }
+    if (actions & WINDOW_ACT_EXPOSE) != 0u32 {
+        let client = WindowCHost.surface_client(s)
+        let out_res = surface_output_for_client(host, s, client)
+        if out_res != 0u64 {
+            window_surface_send_enter(
+                hostfield_get_WmwlSurface_resource(s), out_res,
+            )
+        }
+        window_push_expose(host, hostfield_get_WmwlSurface_id(s).to_u32())
+    }
+}
+
+// --- flat window API -------------------------------------------------------
+
+@c_fn("wmwl_configure")
+pub fn window_configure_host(
+    handle: u64, win: u32, x: i32, y: i32, w: i32, ht: i32,
+) -> i32 {
+    provide {
+        HostFieldAccessors, WlServerDirect, WindowCHost, std.Unsafe,
+    } {
+        let host = WindowCHost.host_of(handle)
+        if host == 0u64 { return 0i32 }
+        let bar = window_bar(host, win)
+        if bar != 0u64 {
+            let actions = window_bar_apply(bar, BAR_WIN_OP_CONFIGURE, x, y, w, ht)
+            if (actions & BAR_WIN_ACT_MARK_DIRTY) != 0u32 {
+                WindowCHost.mark_dirty(host)
+            }
+            return 1i32
+        }
+        let xw = WindowCHost.xwl_win_by_id(host, win)
+        if xw != 0u64 {
+            return WindowCHost.xwl_configure_win(host, xw, x, y, w, ht)
+        }
+        let s = WindowCHost.surface_by_id(host, win)
+        if s == 0u64 { return 0i32 }
+        let track_output = connector_count(host) > 1u64 && hostfield_get_WmwlSurface_drawable(s) != 0u64
+        let client = if track_output { WindowCHost.surface_client(s) } else { 0u64 }
+        let before = if track_output { surface_output_for_client(host, s, client) } else { 0u64 }
+        let border_raw = window_i32_get(hostfield_get_WmwlSurface_border_w(s))
+        let border = if border_raw > 0i32 { border_raw } else { 0i32 }
+        // Configure rects use the model convention: outer origin, content
+        // size. The surface content is inset by the border ring.
+        hostfield_set_WmwlSurface_sx(s, host_i32_bits(x + border))
+        hostfield_set_WmwlSurface_sy(s, host_i32_bits(y + border))
+        let changed = false
+        if w > 0i32 && ht > 0i32 &&
+            hostfield_get_WmwlSurface_layout_assigned(s).to_u32() == 0u32 {
+            hostfield_set_WmwlSurface_layout_assigned(s, 1u64)
+            changed = true
+        }
+        if w > 0i32 &&
+            w != window_i32_get(hostfield_get_WmwlSurface_sw(s)) {
+            hostfield_set_WmwlSurface_sw(s, host_i32_bits(w))
+            changed = true
+        }
+        if ht > 0i32 &&
+            ht != window_i32_get(hostfield_get_WmwlSurface_sh(s)) {
+            hostfield_set_WmwlSurface_sh(s, host_i32_bits(ht))
+            changed = true
+        }
+        if track_output {
+            let after = surface_output_for_client(host, s, client)
+            let res = hostfield_get_WmwlSurface_resource(s)
+            if before != after && res != 0u64 {
+                if before != 0u64 { wl_post_event_object(wire_resource_of(res), 1u32, before) }
+                window_surface_send_enter(res, after)
+            }
+        }
+        if changed &&
+            hostfield_get_WmwlSurface_xdg_toplevel(s) != 0u64 &&
+            (hostfield_get_WmwlSurface_wm_mapped(s).to_u32() != 0u32 ||
+             hostfield_get_WmwlSurface_wm_presentation_hidden(s).to_u32() != 0u32) {
+            WindowCHost.toplevel_configure_send(s)
+        }
+        if hostfield_get_WmwlSurface_layer_surface(s) != 0u64 &&
+            hostfield_get_WmwlSurface_layer_configured(s).to_u32() != 0u32 {
+            WindowCHost.layer_surface_configure_send(s)
+        }
+        WindowCHost.text_input_popups_reposition(host)
+        WindowCHost.mark_dirty(host)
+        1i32
+    }
+}
+
+@c_fn("wmwl_map")
+pub fn flat_window_map_host(handle: u64, win: u32) -> i32 {
+    provide {
+        HostFieldAccessors, WlServerDirect, WindowCHost, std.Unsafe,
+    } {
+        let host = WindowCHost.host_of(handle)
+        if host == 0u64 { return 0i32 }
+        let bar = window_bar(host, win)
+        if bar != 0u64 {
+            let actions = window_bar_apply(bar, BAR_WIN_OP_MAP, 0i32, 0i32, 0i32, 0i32)
+            if (actions & BAR_WIN_ACT_MARK_DIRTY) != 0u32 {
+                WindowCHost.mark_dirty(host)
+            }
+            return 1i32
+        }
+        let xw = WindowCHost.xwl_win_by_id(host, win)
+        if xw != 0u64 {
+            return WindowCHost.xwl_map_win(host, xw)
+        }
+        let s = WindowCHost.surface_by_id(host, win)
+        if s == 0u64 || hostfield_get_WmwlSurface_xdg_toplevel(s) == 0u64 {
+            return 0i32
+        }
+        let (next, actions) = window_map_step(window_state_bits(s))
+        window_store_state(s, next)
+        window_apply_actions(host, s, actions)
+        WindowCHost.mark_dirty(host)
+        1i32
+    }
+}
+
+@c_fn("wmwl_unmap")
+pub fn flat_window_unmap_host(handle: u64, win: u32) -> i32 {
+    provide {
+        HostFieldAccessors, WlServerDirect, WindowCHost, std.Unsafe,
+    } {
+        let host = WindowCHost.host_of(handle)
+        if host == 0u64 { return 0i32 }
+        let bar = window_bar(host, win)
+        if bar != 0u64 {
+            let actions = window_bar_apply(bar, BAR_WIN_OP_UNMAP, 0i32, 0i32, 0i32, 0i32)
+            if (actions & BAR_WIN_ACT_MARK_DIRTY) != 0u32 {
+                WindowCHost.mark_dirty(host)
+            }
+            return 1i32
+        }
+        let xw = WindowCHost.xwl_win_by_id(host, win)
+        if xw != 0u64 {
+            return WindowCHost.xwl_unmap_win(host, xw)
+        }
+        let s = WindowCHost.surface_by_id(host, win)
+        if s == 0u64 { return 0i32 }
+        let (next, actions) = window_unmap_step(window_state_bits(s))
+        window_store_state(s, next)
+        window_apply_actions(host, s, actions)
+        WindowCHost.mark_dirty(host)
+        1i32
+    }
+}
+
+@c_fn("wmwl_set_presented")
+pub fn window_set_presented_host(handle: u64, win: u32, visible: i32) -> i32 {
+    provide {
+        HostFieldAccessors, WlServerDirect, WindowCHost, std.Unsafe,
+    } {
+        let host = WindowCHost.host_of(handle)
+        if host == 0u64 { return 0i32 }
+        let show = visible != 0i32
+        let xw_raw = WindowCHost.xwl_win_by_id(host, win)
+        if xw_raw != 0u64 {
+            let xw = window_xwl_load(xw_raw)
+            xw.policy.presentation_hidden = if show { 0u32 } else { 1u32 }
+            window_xwl_store(xw_raw, xw)
+            let s = xw.surface
+            // X11 map can precede surface association.
+            if s == 0u64 { return 1i32 }
+            if show && xw.policy.managed != 0u32 && xw.policy.mapped == 0u32 {
+                return 0i32
+            }
+            if show && hostfield_get_WmwlSurface_in_stack(s).to_u32() == 0u32 {
+                WlServerDirect.list_insert(
+                    hostfield_addr_WmwlHost_stack(host),
+                    hostfield_addr_WmwlSurface_link_stack(s),
+                )
+                hostfield_set_WmwlSurface_in_stack(s, 1u64)
+            }
+            if !show && hostfield_get_WmwlHost_focused(host) == s {
+                WindowCHost.focus_clear_if(host, s)
+            }
+            hostfield_set_WmwlSurface_wm_presentation_hidden(
+                s, window_bool_bits(!show),
+            )
+            hostfield_set_WmwlSurface_wm_mapped(s, window_bool_bits(show))
+            if show &&
+                hostfield_get_WmwlSurface_buffer(s) != 0u64 &&
+                hostfield_get_WmwlSurface_drawable(s).to_u32() == 0u32 {
+                hostfield_set_WmwlSurface_drawable(s, 1u64)
+                let client = WindowCHost.surface_client(s)
+                let out_res = surface_output_for_client(host, s, client)
+                if out_res != 0u64 {
+                    window_surface_send_enter(
+                        hostfield_get_WmwlSurface_resource(s), out_res,
+                    )
+                }
+                window_push_expose(host, hostfield_get_WmwlSurface_id(s).to_u32())
+            }
+            WindowCHost.mark_dirty(host)
+            return 1i32
+        }
+        let s = WindowCHost.surface_by_id(host, win)
+        if s == 0u64 ||
+            hostfield_get_WmwlSurface_role(s).to_u32() != WM_ROLE_TOPLEVEL {
+            return 0i32
+        }
+        let (next, actions) = window_present_step(window_state_bits(s), show)
+        if (actions & WINDOW_ACT_REJECT) != 0u32 { return 0i32 }
+        window_store_state(s, next)
+        window_apply_actions(host, s, actions)
+        WindowCHost.mark_dirty(host)
+        1i32
+    }
+}
+
+@c_fn("wmwl_raise")
+pub fn window_raise_host(handle: u64, win: u32) -> i32 {
+    provide {
+        HostFieldAccessors, WlServerDirect, WindowCHost, std.Unsafe,
+    } {
+        let host = WindowCHost.host_of(handle)
+        if host == 0u64 { return 0i32 }
+        let xw = WindowCHost.xwl_win_by_id(host, win)
+        if xw != 0u64 {
+            return WindowCHost.xwl_raise_win(host, xw)
+        }
+        let s = WindowCHost.surface_by_id(host, win)
+        if s == 0u64 { return 0i32 }
+        if hostfield_get_WmwlSurface_in_stack(s).to_u32() != 0u32 {
+            let link = hostfield_addr_WmwlSurface_link_stack(s)
+            WlServerDirect.list_remove(link)
+            WlServerDirect.list_insert(hostfield_addr_WmwlHost_stack(host), link)
+        }
+        let popup_link = hostfield_addr_WmwlSurface_link_popup(s)
+        if WlServerDirect.list_empty(popup_link) == 0i32 {
+            WlServerDirect.list_remove(popup_link)
+            let popups_head = hostfield_addr_WmwlHost_popups(host)
+            let tail = window_read_u64(popups_head)
+            WlServerDirect.list_insert(tail, popup_link)
+        }
+        WindowCHost.mark_dirty(host)
+        1i32
+    }
+}
+
+@c_fn("wmwl_focus")
+pub fn window_focus_host(handle: u64, win: u32) -> i32 {
+    provide {
+        HostFieldAccessors, WindowCHost, std.Unsafe,
+    } {
+        let host = WindowCHost.host_of(handle)
+        if host == 0u64 { return 0i32 }
+        // While locked the lock client owns keyboard focus; WM requests are
+        // rejected (the original sticky-grab-proof focus path).
+        let lock = hostfield_get_WmwlHost_session_lock(host)
+        if lock != 0u64 &&
+            hostfield_get_WmwlSessionLock_active(lock).to_u32() != 0u32 {
+            return 0i32
+        }
+        let xw = WindowCHost.xwl_win_by_id(host, win)
+        if xw != 0u64 {
+            return WindowCHost.xwl_focus_win(host, xw)
+        }
+        let s = if win == 0u32 {
+            0u64
+        } else {
+            WindowCHost.surface_by_id(host, win)
+        }
+        if win != 0u32 && s == 0u64 { return 0i32 }
+        // Focusing a non-X11 target drops X input focus.
+        if window_xwl_ready(host) {
+            WindowCHost.xwl_set_input_focus(host, WINDOW_XCB_NONE)
+        }
+        if hostfield_get_WmwlHost_focused(host) == s { return 1i32 }
+        let old = hostfield_get_WmwlHost_focused(host)
+        if old != 0u64 {
+            hostfield_set_WmwlSurface_state_activated(old, 0u64)
+            if hostfield_get_WmwlSurface_xdg_toplevel(old) != 0u64 {
+                WindowCHost.toplevel_configure_send(old)
+            }
+            WindowCHost.toplevel_ext_state(old)
+        }
+        hostfield_set_WmwlHost_focused(host, s)
+        if s != 0u64 {
+            hostfield_set_WmwlSurface_state_activated(s, 1u64)
+            if hostfield_get_WmwlSurface_xdg_toplevel(s) != 0u64 {
+                WindowCHost.toplevel_configure_send(s)
+            }
+            WindowCHost.toplevel_ext_state(s)
+        }
+        WindowCHost.keyboard_focus_update(host)
+        1i32
+    }
+}
+
+@c_fn("wmwl_kill")
+pub fn window_kill_host(handle: u64, win: u32) -> i32 {
+    provide {
+        HostFieldAccessors, WlServerDirect, WlHeap, WindowCHost, std.Unsafe,
+    } {
+        let host = WindowCHost.host_of(handle)
+        if host == 0u64 { return 0i32 }
+        let bar = window_bar(host, win)
+        if bar != 0u64 {
+            let actions = window_bar_apply(bar, BAR_WIN_OP_REMOVE, 0i32, 0i32, 0i32, 0i32)
+            if (actions & BAR_WIN_ACT_FREE_PIXELS) != 0u32 {
+                let pixels = hostfield_get_WmwlBar_pixels(bar)
+                if pixels != 0u64 { WlHeap.free(pixels) }
+                hostfield_set_WmwlBar_pixels(bar, 0u64)
+            }
+            if (actions & BAR_WIN_ACT_CLEAR_TEX) != 0u32 {
+                hostfield_set_WmwlBar_tex_valid(bar, 0u64)
+            }
+            if (actions & BAR_WIN_ACT_MARK_DIRTY) != 0u32 {
+                WindowCHost.mark_dirty(host)
+            }
+            return 1i32
+        }
+        let xw = WindowCHost.xwl_win_by_id(host, win)
+        if xw != 0u64 {
+            return WindowCHost.xwl_kill_win(host, xw)
+        }
+        let s = WindowCHost.surface_by_id(host, win)
+        if s == 0u64 || hostfield_get_WmwlSurface_resource(s) == 0u64 {
+            return 0i32
+        }
+        let client = WindowCHost.surface_client(s)
+        if client == 0u64 { return 0i32 }
+        WlServerDirect.client_destroy(wire_client_of(client))
+        1i32
+    }
+}
+
+@c_fn("wmwl_close_win")
+pub fn window_close_host(handle: u64, win: u32) -> i32 {
+    provide {
+        HostFieldAccessors, WlServerDirect, WindowCHost, std.Unsafe,
+    } {
+        let host = WindowCHost.host_of(handle)
+        if host == 0u64 { return 0i32 }
+        let xw = WindowCHost.xwl_win_by_id(host, win)
+        if xw != 0u64 {
+            return WindowCHost.xwl_close_win(host, xw)
+        }
+        let s = WindowCHost.surface_by_id(host, win)
+        if s == 0u64 || hostfield_get_WmwlSurface_xdg_toplevel(s) == 0u64 {
+            return 0i32
+        }
+        window_toplevel_send_close(hostfield_get_WmwlSurface_xdg_toplevel(s))
+        1i32
+    }
+}
+
+@c_fn("wmwl_set_fullscreen")
+pub fn window_set_fullscreen_host(handle: u64, win: u32, on: i32) -> i32 {
+    provide {
+        HostFieldAccessors, WindowCHost, std.Unsafe,
+    } {
+        let host = WindowCHost.host_of(handle)
+        if host == 0u64 { return 0i32 }
+        let xw = WindowCHost.xwl_win_by_id(host, win)
+        if xw != 0u64 {
+            return WindowCHost.xwl_set_fullscreen_win(host, xw, on)
+        }
+        let s = WindowCHost.surface_by_id(host, win)
+        if s == 0u64 { return 0i32 }
+        hostfield_set_WmwlSurface_state_fullscreen(
+            s, window_bool_bits(on != 0i32),
+        )
+        if hostfield_get_WmwlSurface_xdg_toplevel(s) != 0u64 &&
+            hostfield_get_WmwlSurface_wm_mapped(s).to_u32() != 0u32 {
+            WindowCHost.toplevel_configure_send(s)
+        }
+        WindowCHost.toplevel_ext_state(s)
+        1i32
+    }
+}
+
+@c_fn("wmwl_set_maximized")
+pub fn window_set_maximized_host(
+    handle: u64, win: u32, vert: i32, horz: i32,
+) -> i32 {
+    provide {
+        HostFieldAccessors, WindowCHost, std.Unsafe,
+    } {
+        let host = WindowCHost.host_of(handle)
+        if host == 0u64 { return 0i32 }
+        let xw = WindowCHost.xwl_win_by_id(host, win)
+        if xw != 0u64 {
+            return WindowCHost.xwl_set_maximized_win(host, xw, vert, horz)
+        }
+        let s = WindowCHost.surface_by_id(host, win)
+        if s == 0u64 { return 0i32 }
+        let v = if vert != 0i32 { 1u32 } else { 0u32 }
+        let hz = if horz != 0i32 { 1u32 } else { 0u32 }
+        let old_v = window_i32_get(hostfield_get_WmwlSurface_state_maximized_v(s))
+        let old_h = window_i32_get(hostfield_get_WmwlSurface_state_maximized_h(s))
+        if old_v == v.to_i32() && old_h == hz.to_i32() { return 1i32 }
+        hostfield_set_WmwlSurface_state_maximized_v(s, v.to_u64())
+        hostfield_set_WmwlSurface_state_maximized_h(s, hz.to_u64())
+        if hostfield_get_WmwlSurface_xdg_toplevel(s) != 0u64 &&
+            hostfield_get_WmwlSurface_wm_mapped(s).to_u32() != 0u32 {
+            WindowCHost.toplevel_configure_send(s)
+        }
+        WindowCHost.toplevel_ext_state(s)
+        1i32
+    }
+}
+
+@c_fn("wmwl_set_tiled")
+pub fn window_set_tiled_host(handle: u64, win: u32, on: i32) -> i32 {
+    provide {
+        HostFieldAccessors, WindowCHost, std.Unsafe,
+    } {
+        let host = WindowCHost.host_of(handle)
+        if host == 0u64 { return 0i32 }
+        // Tiled edges are xdg-shell state; XWayland has no counterpart.
+        if WindowCHost.xwl_win_by_id(host, win) != 0u64 { return 0i32 }
+        let s = WindowCHost.surface_by_id(host, win)
+        if s == 0u64 { return 0i32 }
+        let v = if on != 0i32 { 1u32 } else { 0u32 }
+        let old = window_i32_get(hostfield_get_WmwlSurface_state_tiled(s))
+        if old == v.to_i32() { return 1i32 }
+        hostfield_set_WmwlSurface_state_tiled(s, v.to_u64())
+        if hostfield_get_WmwlSurface_xdg_toplevel(s) != 0u64 &&
+            hostfield_get_WmwlSurface_wm_mapped(s).to_u32() != 0u32 {
+            WindowCHost.toplevel_configure_send(s)
+        }
+        1i32
+    }
+}
+
+@c_fn("wmwl_set_border")
+pub fn window_set_border_host(
+    handle: u64, win: u32, width: i32, argb: u32,
+) -> i32 {
+    provide {
+        HostFieldAccessors, WindowCHost, std.Unsafe,
+    } {
+        let host = WindowCHost.host_of(handle)
+        if host == 0u64 { return 0i32 }
+        let xw = WindowCHost.xwl_win_by_id(host, win)
+        if xw != 0u64 {
+            return WindowCHost.xwl_set_border_win(host, xw, width, argb)
+        }
+        let s = WindowCHost.surface_by_id(host, win)
+        if s == 0u64 { return 0i32 }
+        let old_raw = window_i32_get(hostfield_get_WmwlSurface_border_w(s))
+        let old_border = if old_raw > 0i32 { old_raw } else { 0i32 }
+        let new_border = if width > 0i32 { width } else { 0i32 }
+        hostfield_set_WmwlSurface_border_w(s, host_i32_bits(width))
+        hostfield_set_WmwlSurface_border_argb(s, argb.to_u64())
+        // wmwl_configure placed content inside the ring of the border width
+        // current at that time; keep the outer rect stable when width changes.
+        if new_border != old_border {
+            let shift = new_border - old_border
+            let sx = window_i32_get(hostfield_get_WmwlSurface_sx(s)) + shift
+            let sy = window_i32_get(hostfield_get_WmwlSurface_sy(s)) + shift
+            hostfield_set_WmwlSurface_sx(s, host_i32_bits(sx))
+            hostfield_set_WmwlSurface_sy(s, host_i32_bits(sy))
+        }
+        WindowCHost.mark_dirty(host)
+        1i32
+    }
+}
+
+@c_fn("wmwl_read_props")
+pub fn window_read_props_host(
+    handle: u64, win: u32, out: Option<std.ffi.MutPtr<WmwlProps>>,
+) -> i32 {
+    provide {
+        HostFieldAccessors, WindowCHost, std.Unsafe,
+    } {
+        let host = WindowCHost.host_of(handle)
+        if host == 0u64 { return 0i32 }
+        let out_raw = match out {
+            .None => 0u64,
+            .Some(p) => p.raw(),
+        }
+        if out_raw == 0u64 { return 0i32 }
+        let out_ptr = std.ffi.MutPtr.from_raw<WmwlProps>(out_raw)
+        let xw = WindowCHost.xwl_win_by_id(host, win)
+        if xw != 0u64 {
+            return WindowCHost.xwl_read_props_win(
+                host, xw, Option<std.ffi.MutPtr<WmwlProps>>.Some(out_ptr),
+            )
+        }
+        let s = WindowCHost.surface_by_id(host, win)
+        if s == 0u64 { return 0i32 }
+        let props = WmwlProps.zero()
+        props.win = hostfield_get_WmwlSurface_id(s).to_u32()
+        props.parent = hostfield_get_WmwlSurface_parent_id(s).to_u32()
+        props.x = window_i32_get(hostfield_get_WmwlSurface_sx(s))
+        props.y = window_i32_get(hostfield_get_WmwlSurface_sy(s))
+        props.w = WindowCHost.surface_logical_w(s)
+        props.h = WindowCHost.surface_logical_h(s)
+        props.min_w = window_i32_get(hostfield_get_WmwlSurface_min_w(s))
+        props.min_h = window_i32_get(hostfield_get_WmwlSurface_min_h(s))
+        props.max_w = window_i32_get(hostfield_get_WmwlSurface_max_w(s))
+        props.max_h = window_i32_get(hostfield_get_WmwlSurface_max_h(s))
+        props.flags = window_props_flags(
+            hostfield_get_WmwlSurface_drawable(s).to_u32() != 0u32,
+            hostfield_get_WmwlSurface_configured(s).to_u32() != 0u32,
+            hostfield_get_WmwlSurface_state_fullscreen(s).to_u32() != 0u32,
+            hostfield_get_WmwlSurface_state_maximized_v(s).to_u32() != 0u32,
+            hostfield_get_WmwlSurface_state_maximized_h(s).to_u32() != 0u32,
+            hostfield_get_WmwlSurface_parent_id(s).to_u32() != 0u32,
+            hostfield_get_WmwlSurface_state_activated(s).to_u32() != 0u32,
+            hostfield_get_WmwlSurface_dialog_hint(s).to_u32() != 0u32,
+        )
+        // no _NET_WM_PID equivalent on Wayland
+        props.pid = 0u32
+        props.title = window_copy_cstr_256(hostfield_get_WmwlSurface_title(s))
+        props.app_id = window_copy_cstr_128(hostfield_get_WmwlSurface_app_id(s))
+        out_ptr.write(props)
+        1i32
+    }
+}
+
+// --- launch metadata (formerly in old wayland_core.c) --------------------------
+
+fn window_client_pid(client_raw: u64) -> u32 needs {
+    WlServerDirect, std.Unsafe,
+} {
+    if client_raw == 0u64 { return 0u32 }
+    let pid = HostI32Box { value: 0i32 }
+    let uid = HostU32Box { value: 0u32 }
+    let gid = HostU32Box { value: 0u32 }
+    WlServerDirect.client_get_credentials(
+        wire_client_of(client_raw), mut pid, mut uid, mut gid,
+    )
+    if pid.value > 0i32 { pid.value.to_u32() } else { 0u32 }
+}
+
+@c_fn("wmwl_window_launch_meta")
+pub fn window_launch_meta_host(
+    handle: u64, win: u32, out: Option<std.ffi.MutPtr<WmwlLaunchMeta>>,
+) -> i32 {
+    provide {
+        HostFieldAccessors, WlServerDirect, WindowCHost, std.Unsafe,
+    } {
+        let host = WindowCHost.host_of(handle)
+        if host == 0u64 { return 0i32 }
+        let out_ptr = match out {
+            .None => return 0i32,
+            .Some(p) => p,
+        }
+        out_ptr.write(WmwlLaunchMeta.zero())
+        let xw_raw = WindowCHost.xwl_win_by_id(host, win)
+        if xw_raw != 0u64 {
+            let xw = window_xwl_load(xw_raw)
+            let meta = WmwlLaunchMeta.zero()
+            meta.pid = xw.pid
+            meta.startup_id = window_copy_array_128_to_256(xw.startup_id)
+            out_ptr.write(meta)
+            return 1i32
+        }
+        let s = WindowCHost.surface_by_id(host, win)
+        if s == 0u64 { return 0i32 }
+        let meta = WmwlLaunchMeta.zero()
+        let client = WindowCHost.surface_client(s)
+        if client != 0u64 {
+            meta.pid = window_client_pid(client)
+        }
+        meta.startup_id = window_copy_cstr_256_bounded(
+            hostfield_addr_WmwlSurface_startup_id(s), 128u64,
+        )
+        out_ptr.write(meta)
+        1i32
+    }
+}

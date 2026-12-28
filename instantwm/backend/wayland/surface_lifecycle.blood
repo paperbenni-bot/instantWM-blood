@@ -1,0 +1,1108 @@
+namespace instantwm
+
+// wl_surface protocol policy: role validation, double-buffered pending state,
+// subclass/subsurface ordering and synchronized cache staging, layer placement,
+// popup/layer lifecycle and teardown planning. The C host keeps live
+// wl_resource/wl_client pointers, wl_lists, buffer references and busy counts,
+// allocation/free and wire event sends. Shared transitions are called by
+// old wayland_surface.c (and the neighbouring role dispatch sites) and explored by
+// backend/wayland/surface_lifecycle_tests.blood.
+//
+// Layer-shell and session-lock creation validation intentionally reuse
+// backend/wayland/desktop_layers.blood (layer_surface_create_check / lock_transition), and
+// toplevel commit planning reuses backend/wayland/wayland_commit.blood (toplevel_commit_plan).
+
+// ---------------------------------------------------------------------------
+// Surface role validation
+// ---------------------------------------------------------------------------
+
+pub const SURFACE_ROLE_OK: u32 = 0u32
+pub const SURFACE_ROLE_ERR_ALREADY_CONSTRUCTED: u32 = 1u32
+pub const SURFACE_ROLE_ERR_INVALID_POSITIONER: u32 = 2u32
+pub const SURFACE_ROLE_ERR_INVALID_POPUP_PARENT: u32 = 3u32
+pub const SURFACE_ROLE_ERR_BAD_SURFACE: u32 = 4u32
+pub const SURFACE_ROLE_ERR_BAD_PARENT: u32 = 5u32
+pub const SURFACE_ROLE_ERR_ROLE: u32 = 6u32
+
+// Mirrors WM_ROLE_CURSOR in wayland_host.h (not present in backend/wayland/wayland.blood).
+pub const SURFACE_ROLE_CURSOR: u32 = 6u32
+
+// Resource-presence mask passed to a cursor role check.
+pub const SURFACE_CURSOR_HAS_XDG_SURFACE: u32 = 1u32
+pub const SURFACE_CURSOR_HAS_LAYER_SURFACE: u32 = 2u32
+pub const SURFACE_CURSOR_HAS_SUBSURFACE: u32 = 4u32
+pub const SURFACE_CURSOR_HAS_INPUT_POPUP: u32 = 8u32
+pub const SURFACE_CURSOR_HAS_XDG_TOPLEVEL: u32 = 16u32
+pub const SURFACE_CURSOR_HAS_XDG_POPUP: u32 = 32u32
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum SurfaceRoleEvent {
+    XdgSurface,
+    Toplevel,
+    Popup(bool, u32),
+    Subsurface(bool, bool),
+    InputPopup(bool, bool),
+    Cursor(u32),
+}
+
+// Shared role transition. `has_role_objects` fields are the live protocol
+// object presence bits the host knows; the action is OK or a protocol-error
+// code the host maps to its wire error. Role assignment happens only on OK.
+pub fn surface_role_transition(
+    role: u32, has_xdg_surface: bool, has_subsurface_res: bool,
+    input_popup_role: bool, event: SurfaceRoleEvent,
+) -> (u32, u32) {
+    match event {
+        .XdgSurface => {
+            if role != WM_ROLE_NONE || has_xdg_surface {
+                (role, SURFACE_ROLE_ERR_ALREADY_CONSTRUCTED)
+            } else {
+                (role, SURFACE_ROLE_OK)
+            }
+        },
+        .Toplevel => {
+            if role != WM_ROLE_NONE {
+                (role, SURFACE_ROLE_ERR_ALREADY_CONSTRUCTED)
+            } else {
+                (WM_ROLE_TOPLEVEL, SURFACE_ROLE_OK)
+            }
+        },
+        .Popup(positioner_ok, parent_role) => {
+            if role != WM_ROLE_NONE {
+                (role, SURFACE_ROLE_ERR_ALREADY_CONSTRUCTED)
+            } else if !positioner_ok {
+                (role, SURFACE_ROLE_ERR_INVALID_POSITIONER)
+            } else if parent_role == WM_ROLE_NONE || parent_role == WM_ROLE_SUBSURFACE {
+                (role, SURFACE_ROLE_ERR_INVALID_POPUP_PARENT)
+            } else {
+                (WM_ROLE_POPUP, SURFACE_ROLE_OK)
+            }
+        },
+        .Subsurface(has_res, parent_cycle) => {
+            if role != WM_ROLE_NONE || has_subsurface_res || has_res {
+                (role, SURFACE_ROLE_ERR_BAD_SURFACE)
+            } else if parent_cycle {
+                (role, SURFACE_ROLE_ERR_BAD_PARENT)
+            } else {
+                (WM_ROLE_SUBSURFACE, SURFACE_ROLE_OK)
+            }
+        },
+        .InputPopup(input_popup, same_client) => {
+            if role != WM_ROLE_NONE || input_popup_role || input_popup ||
+                !same_client {
+                (role, SURFACE_ROLE_ERR_ROLE)
+            } else {
+                (WM_ROLE_POPUP, SURFACE_ROLE_OK)
+            }
+        },
+        .Cursor(associated) => {
+            if role != WM_ROLE_NONE && role != SURFACE_ROLE_CURSOR {
+                (role, SURFACE_ROLE_ERR_ROLE)
+            } else if role == WM_ROLE_NONE && associated != 0u32 {
+                (role, SURFACE_ROLE_ERR_ROLE)
+            } else {
+                (SURFACE_ROLE_CURSOR, SURFACE_ROLE_OK)
+            }
+        },
+    }
+}
+
+fn surface_role_pack(next_role: u32, action: u32) -> u64 {
+    next_role.to_u64() | (action.to_u64() << 32u64)
+}
+
+@c_fn("wmwl_surface_role_xdg")
+pub fn surface_role_xdg_host(role: u32, has_xdg_surface: u32) -> u64 {
+    let (next, action) = surface_role_transition(
+        role, has_xdg_surface != 0u32, false, false, .XdgSurface,
+    )
+    surface_role_pack(next, action)
+}
+
+@c_fn("wmwl_surface_role_toplevel")
+pub fn surface_role_toplevel_host(role: u32) -> u64 {
+    let (next, action) = surface_role_transition(
+        role, false, false, false, .Toplevel,
+    )
+    surface_role_pack(next, action)
+}
+
+@c_fn("wmwl_surface_role_popup")
+pub fn surface_role_popup_host(
+    role: u32, positioner_ok: u32, parent_role: u32,
+) -> u64 {
+    let (next, action) = surface_role_transition(
+        role, false, false, false,
+        .Popup(positioner_ok != 0u32, parent_role),
+    )
+    surface_role_pack(next, action)
+}
+
+@c_fn("wmwl_surface_role_subsurface")
+pub fn surface_role_subsurface_host(
+    role: u32, has_subsurface_res: u32, parent_cycle: u32,
+) -> u64 {
+    let (next, action) = surface_role_transition(
+        role, false, has_subsurface_res != 0u32, false,
+        .Subsurface(false, parent_cycle != 0u32),
+    )
+    surface_role_pack(next, action)
+}
+
+@c_fn("wmwl_surface_role_input_popup")
+pub fn surface_role_input_popup_host(
+    role: u32, input_popup_role: u32, same_client: u32,
+) -> u64 {
+    let (next, action) = surface_role_transition(
+        role, false, false, input_popup_role != 0u32,
+        .InputPopup(false, same_client != 0u32),
+    )
+    surface_role_pack(next, action)
+}
+
+@c_fn("wmwl_surface_role_cursor")
+pub fn surface_role_cursor_host(role: u32, associated: u32) -> u64 {
+    let (next, action) = surface_role_transition(
+        role, false, false, false, .Cursor(associated),
+    )
+    surface_role_pack(next, action)
+}
+
+// ---------------------------------------------------------------------------
+// Double-buffered surface pending state
+// ---------------------------------------------------------------------------
+
+// Keep in sync with SurfacePendingState in old wayland_surface.c. The host mirrors
+// these fields from WmwlSurface around each call; pointer storage (input rect
+// lists) and buffer references stay in C.
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct SurfacePendingState {
+    pub role: u32,
+    pub has_geometry: u32,
+    pub geo_x: i32,
+    pub geo_y: i32,
+    pub geo_w: i32,
+    pub geo_h: i32,
+    pub geo_pending_valid: u32,
+    pub geo_pending_x: i32,
+    pub geo_pending_y: i32,
+    pub geo_pending_w: i32,
+    pub geo_pending_h: i32,
+    pub input_region_set: u32,
+    pub input_pending: u32,
+    pub input_pending_set: u32,
+    pub input_count: u32,
+    pub input_pending_count: u32,
+    pub buffer_transform: i32,
+    pub buffer_transform_pending_valid: u32,
+    pub buffer_transform_pending: i32,
+    pub buffer_scale: i32,
+    pub buffer_scale_pending_valid: u32,
+    pub buffer_scale_pending: i32,
+    pub attach_offset_pending: u32,
+    pub attach_offset_x: i32,
+    pub attach_offset_y: i32,
+}
+
+pub fn SurfacePendingState.empty() -> SurfacePendingState {
+    SurfacePendingState {
+        role: WM_ROLE_NONE, has_geometry: 0u32,
+        geo_x: 0i32, geo_y: 0i32, geo_w: 0i32, geo_h: 0i32,
+        geo_pending_valid: 0u32,
+        geo_pending_x: 0i32, geo_pending_y: 0i32,
+        geo_pending_w: 0i32, geo_pending_h: 0i32,
+        input_region_set: 0u32, input_pending: 0u32,
+        input_pending_set: 0u32, input_count: 0u32,
+        input_pending_count: 0u32,
+        buffer_transform: 0i32,
+        buffer_transform_pending_valid: 0u32,
+        buffer_transform_pending: 0i32,
+        buffer_scale: 1i32,
+        buffer_scale_pending_valid: 0u32,
+        buffer_scale_pending: 0i32,
+        attach_offset_pending: 0u32,
+        attach_offset_x: 0i32, attach_offset_y: 0i32,
+    }
+}
+
+pub const SURFACE_PEND_ACT_NONE: u32 = 0u32
+pub const SURFACE_PEND_ACT_GEOMETRY_INVALID: u32 = 1u32
+pub const SURFACE_PEND_ACT_GEOMETRY_LATCHED: u32 = 2u32
+pub const SURFACE_PEND_ACT_INPUT_LATCHED: u32 = 4u32
+pub const SURFACE_PEND_ACT_OFFSET_CONSUMED: u32 = 8u32
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum SurfacePendingEvent {
+    SetGeometry(i32, i32, i32, i32),
+    SetInputRegion(bool, u32),
+    SetTransform(i32),
+    SetScale(i32),
+    SetOffset(i32, i32),
+    Commit,
+}
+
+// Shared request/commit transition for geometry, input region, buffer
+// transform, buffer scale and committed attach offset. The state is the live
+// mirror; the action bits tell the host which pointer-bearing storage swaps or
+// dirty notifications it must perform.
+pub fn surface_pending_transition(
+    mut state: SurfacePendingState, event: SurfacePendingEvent,
+) -> u32 {
+    match event {
+        .SetGeometry(x, y, w, h) => {
+            if w <= 0i32 || h <= 0i32 {
+                return SURFACE_PEND_ACT_GEOMETRY_INVALID
+            }
+            state.geo_pending_valid = 1u32
+            state.geo_pending_x = x
+            state.geo_pending_y = y
+            state.geo_pending_w = w
+            state.geo_pending_h = h
+            SURFACE_PEND_ACT_NONE
+        },
+        .SetInputRegion(has_region, count) => {
+            state.input_pending = 1u32
+            state.input_pending_set = if has_region { 1u32 } else { 0u32 }
+            state.input_pending_count = count
+            SURFACE_PEND_ACT_NONE
+        },
+        .SetTransform(transform) => {
+            if transform < 0i32 || transform > 7i32 {
+                return SURFACE_PEND_ACT_NONE
+            }
+            if state.role == WM_ROLE_SUBSURFACE {
+                state.buffer_transform_pending_valid = 1u32
+                state.buffer_transform_pending = transform
+            } else {
+                state.buffer_transform = transform
+            }
+            SURFACE_PEND_ACT_NONE
+        },
+        .SetScale(scale) => {
+            let clamped = scale
+            if clamped < 1i32 { clamped = 1i32 }
+            if clamped > 65536i32 { clamped = 65536i32 }
+            if state.role == WM_ROLE_SUBSURFACE {
+                state.buffer_scale_pending_valid = 1u32
+                state.buffer_scale_pending = clamped
+            } else {
+                state.buffer_scale = clamped
+            }
+            SURFACE_PEND_ACT_NONE
+        },
+        .SetOffset(x, y) => {
+            state.attach_offset_pending = 1u32
+            state.attach_offset_x = x
+            state.attach_offset_y = y
+            SURFACE_PEND_ACT_NONE
+        },
+        .Commit => {
+            let actions = 0u32
+            if state.geo_pending_valid != 0u32 {
+                state.geo_pending_valid = 0u32
+                state.has_geometry = 1u32
+                state.geo_x = state.geo_pending_x
+                state.geo_y = state.geo_pending_y
+                state.geo_w = state.geo_pending_w
+                state.geo_h = state.geo_pending_h
+                actions |= SURFACE_PEND_ACT_GEOMETRY_LATCHED
+            }
+            if state.input_pending != 0u32 {
+                state.input_pending = 0u32
+                state.input_region_set = state.input_pending_set
+                state.input_count = state.input_pending_count
+                state.input_pending_count = 0u32
+                actions |= SURFACE_PEND_ACT_INPUT_LATCHED
+            }
+            if state.role == WM_ROLE_SUBSURFACE {
+                if state.buffer_transform_pending_valid != 0u32 {
+                    state.buffer_transform = state.buffer_transform_pending
+                    state.buffer_transform_pending_valid = 0u32
+                }
+                if state.buffer_scale_pending_valid != 0u32 {
+                    state.buffer_scale = state.buffer_scale_pending
+                    state.buffer_scale_pending_valid = 0u32
+                }
+            }
+            if state.attach_offset_pending != 0u32 {
+                state.attach_offset_pending = 0u32
+                actions |= SURFACE_PEND_ACT_OFFSET_CONSUMED
+            }
+            actions
+        },
+    }
+}
+
+@c_fn("wmwl_surface_pending_geometry")
+pub fn surface_pending_geometry_host(
+    mut state: SurfacePendingState, x: i32, y: i32, w: i32, h: i32,
+) -> u32 {
+    surface_pending_transition(mut state, .SetGeometry(x, y, w, h))
+}
+
+@c_fn("wmwl_surface_pending_input")
+pub fn surface_pending_input_host(
+    mut state: SurfacePendingState, has_region: u32, count: u32,
+) -> u32 {
+    surface_pending_transition(
+        mut state, .SetInputRegion(has_region != 0u32, count),
+    )
+}
+
+@c_fn("wmwl_surface_pending_transform")
+pub fn surface_pending_transform_host(
+    mut state: SurfacePendingState, transform: i32,
+) -> u32 {
+    surface_pending_transition(mut state, .SetTransform(transform))
+}
+
+@c_fn("wmwl_surface_pending_scale")
+pub fn surface_pending_scale_host(mut state: SurfacePendingState, scale: i32) -> u32 {
+    surface_pending_transition(mut state, .SetScale(scale))
+}
+
+@c_fn("wmwl_surface_pending_offset")
+pub fn surface_pending_offset_host(
+    mut state: SurfacePendingState, x: i32, y: i32,
+) -> u32 {
+    surface_pending_transition(mut state, .SetOffset(x, y))
+}
+
+@c_fn("wmwl_surface_pending_commit")
+pub fn surface_pending_commit_host(mut state: SurfacePendingState) -> u32 {
+    surface_pending_transition(mut state, .Commit)
+}
+
+// ---------------------------------------------------------------------------
+// Logical surface size and buffer transforms
+// ---------------------------------------------------------------------------
+
+/// Initial size for a toplevel's first bufferless commit. Clients such as Qt
+/// set min==max before their initial commit to declare a fixed-size dialog;
+/// the 1x1 placeholder surface size must not become its managed geometry.
+/// Explicit xdg window geometry wins, then minimum size hints, then 1x1.
+pub fn toplevel_initial_size(
+    has_geometry: bool, geo_w: i32, geo_h: i32, min_w: i32, min_h: i32,
+) -> (i32, i32) {
+    if has_geometry && geo_w > 0i32 && geo_h > 0i32 {
+        return (geo_w, geo_h)
+    }
+    let w = if min_w > 0i32 { min_w } else { 1i32 }
+    let h = if min_h > 0i32 { min_h } else { 1i32 }
+    (w, h)
+}
+
+// Reuses wm_logical_size from backend/wayland/wayland.blood.
+@c_fn("wmwl_surface_logical_size")
+pub fn surface_logical_size_host(
+    has_geometry: u32, geo: i32, buffer_len: i32, scale: i32, fallback: i32,
+) -> i32 {
+    wm_logical_size(has_geometry != 0u32, geo, buffer_len, scale, fallback)
+}
+
+pub fn surface_buffer_transform_swaps(transform: i32) -> bool {
+    transform == 1i32 || transform == 3i32 || transform == 5i32 || transform == 7i32
+}
+
+@c_fn("wmwl_surface_transform_swaps")
+pub fn surface_transform_swaps_host(transform: i32) -> u32 {
+    if surface_buffer_transform_swaps(transform) { 1u32 } else { 0u32 }
+}
+
+pub fn surface_scale_factor(scale: i32) -> i32 {
+    if scale > 0i32 { scale } else { 1i32 }
+}
+
+@c_fn("wmwl_surface_scale_factor")
+pub fn surface_scale_factor_host(scale: i32) -> i32 {
+    surface_scale_factor(scale)
+}
+
+// ---------------------------------------------------------------------------
+// Layer placement and resolved size
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct SurfacePoint {
+    pub x: i32,
+    pub y: i32,
+}
+
+pub fn SurfacePoint.zero() -> SurfacePoint {
+    SurfacePoint { x: 0i32, y: 0i32 }
+}
+
+pub fn layer_clamp_coord(value: i64) -> i32 {
+    if value > 2147483647i64 { return 2147483647i32 }
+    if value < -2147483648i64 { return -2147483648i32 }
+    value.to_i32()
+}
+
+@c_fn("wmwl_layer_clamp_coord")
+pub fn layer_clamp_coord_host(value: i64) -> i32 {
+    layer_clamp_coord(value)
+}
+
+pub fn layer_resolved_size(total: i32, margin_a: i32, margin_b: i32) -> i32 {
+    let v = total.to_i64() - margin_a.to_i64() - margin_b.to_i64()
+    if v > 2147483647i64 { return 2147483647i32 }
+    if v < 1i64 { return 1i32 }
+    v.to_i32()
+}
+
+@c_fn("wmwl_layer_resolved_size")
+pub fn layer_resolved_size_host(total: i32, margin_a: i32, margin_b: i32) -> i32 {
+    layer_resolved_size(total, margin_a, margin_b)
+}
+
+// Anchor bits: top=1, bottom=2, left=4, right=8 (wm_edges in backend/wayland/wayland.blood).
+pub fn layer_place(output_w: i32, output_h: i32, w: i32, h: i32,
+                   anchor: u32, margin_top: i32, margin_right: i32,
+                   margin_bottom: i32, margin_left: i32) -> SurfacePoint {
+    let width = if w > 0i32 { w } else if output_w > 0i32 { output_w } else { 1i32 }
+    let height = if h > 0i32 { h } else if output_h > 0i32 { output_h } else { 1i32 }
+    let x: i64 = if (anchor & WM_EDGE_LEFT) != 0u32 && (anchor & WM_EDGE_RIGHT) != 0u32 {
+        margin_left.to_i64()
+    } else if (anchor & WM_EDGE_RIGHT) != 0u32 {
+        output_w.to_i64() - width.to_i64() - margin_right.to_i64()
+    } else if (anchor & WM_EDGE_LEFT) != 0u32 {
+        margin_left.to_i64()
+    } else {
+        (output_w.to_i64() - width.to_i64()) / 2i64
+    }
+    let y: i64 = if (anchor & WM_EDGE_TOP) != 0u32 && (anchor & WM_EDGE_BOTTOM) != 0u32 {
+        margin_top.to_i64()
+    } else if (anchor & WM_EDGE_BOTTOM) != 0u32 {
+        output_h.to_i64() - height.to_i64() - margin_bottom.to_i64()
+    } else if (anchor & WM_EDGE_TOP) != 0u32 {
+        margin_top.to_i64()
+    } else {
+        (output_h.to_i64() - height.to_i64()) / 2i64
+    }
+    SurfacePoint { x: layer_clamp_coord(x), y: layer_clamp_coord(y) }
+}
+
+@c_fn("wmwl_surface_layer_place")
+pub fn surface_layer_place_host(
+    output_w: i32, output_h: i32, w: i32, h: i32, anchor: u32,
+    margin_top: i32, margin_right: i32, margin_bottom: i32, margin_left: i32,
+    mut out: SurfacePoint,
+) {
+    let p = layer_place(
+        output_w, output_h, w, h, anchor,
+        margin_top, margin_right, margin_bottom, margin_left,
+    )
+    out.x = p.x
+    out.y = p.y
+}
+
+pub fn layer_resolve_size(
+    output_w: i32, output_h: i32, want_w: i32, want_h: i32, anchor: u32,
+    margin_top: i32, margin_right: i32, margin_bottom: i32, margin_left: i32,
+) -> (i32, i32) {
+    let w = want_w
+    let h = want_h
+    if w <= 0i32 {
+        if (anchor & WM_EDGE_LEFT) != 0u32 && (anchor & WM_EDGE_RIGHT) != 0u32 {
+            w = layer_resolved_size(output_w, margin_left, margin_right)
+        } else {
+            w = if output_w > 0i32 { output_w } else { 1i32 }
+        }
+    }
+    if h <= 0i32 {
+        if (anchor & WM_EDGE_TOP) != 0u32 && (anchor & WM_EDGE_BOTTOM) != 0u32 {
+            h = layer_resolved_size(output_h, margin_top, margin_bottom)
+        } else {
+            h = if output_h > 0i32 { output_h } else { 1i32 }
+        }
+    }
+    if w < 1i32 { w = 1i32 }
+    if h < 1i32 { h = 1i32 }
+    (w, h)
+}
+
+@c_fn("wmwl_surface_layer_resolve")
+pub fn surface_layer_resolve_host(
+    output_w: i32, output_h: i32, want_w: i32, want_h: i32, anchor: u32,
+    margin_top: i32, margin_right: i32, margin_bottom: i32, margin_left: i32,
+    mut out: SurfacePoint,
+) {
+    let (w, h) = layer_resolve_size(
+        output_w, output_h, want_w, want_h, anchor,
+        margin_top, margin_right, margin_bottom, margin_left,
+    )
+    out.x = w
+    out.y = h
+}
+
+// ---------------------------------------------------------------------------
+// Role application plans (popup/layer lifecycle)
+// ---------------------------------------------------------------------------
+
+pub const SURFACE_APPLY_ACT_NONE: u32 = 0u32
+pub const SURFACE_APPLY_ACT_POPUP_INIT: u32 = 1u32
+pub const SURFACE_APPLY_ACT_POPUP_INSERT: u32 = 2u32
+pub const SURFACE_APPLY_ACT_INPUT_SYNC: u32 = 4u32
+pub const SURFACE_APPLY_ACT_LAYER_CONFIGURE: u32 = 8u32
+pub const SURFACE_APPLY_ACT_LAYER_MAP: u32 = 16u32
+pub const SURFACE_APPLY_ACT_LAYER_UNMAP: u32 = 32u32
+pub const SURFACE_APPLY_ACT_LOCK_RESIZE: u32 = 64u32
+pub const SURFACE_APPLY_ACT_LOCK_DIRTY: u32 = 128u32
+
+// Returns (next_ever_committed, actions).
+pub fn popup_apply_plan(
+    ever_committed: bool, has_xdg_popup: bool, has_xdg_surface: bool,
+    buffer_present: bool, configured: bool, listed: bool, input_popup: bool,
+) -> (bool, u32) {
+    if input_popup {
+        return (ever_committed, SURFACE_APPLY_ACT_INPUT_SYNC)
+    }
+    let next_ever = ever_committed
+    let actions = SURFACE_APPLY_ACT_NONE
+    if !ever_committed {
+        next_ever = true
+        if has_xdg_popup && has_xdg_surface {
+            actions = actions | SURFACE_APPLY_ACT_POPUP_INIT
+        }
+    }
+    if buffer_present && !listed && configured {
+        actions = actions | SURFACE_APPLY_ACT_POPUP_INSERT
+    }
+    (next_ever, actions)
+}
+
+@c_fn("wmwl_surface_popup_apply_plan")
+pub fn surface_popup_apply_plan_host(
+    ever_committed: u32, has_xdg_popup: u32, has_xdg_surface: u32,
+    buffer_present: u32, configured: u32, listed: u32, input_popup: u32,
+) -> u64 {
+    let (next_ever, actions) = popup_apply_plan(
+        ever_committed != 0u32, has_xdg_popup != 0u32,
+        has_xdg_surface != 0u32, buffer_present != 0u32,
+        configured != 0u32, listed != 0u32, input_popup != 0u32,
+    )
+    let flag = if next_ever { 1u32 } else { 0u32 }
+    actions.to_u64() | (flag.to_u64() << 32u64)
+}
+
+pub fn layer_apply_plan(
+    layer_configured: bool, buffer_present: bool, layer_mapped: bool,
+) -> u32 {
+    let actions = SURFACE_APPLY_ACT_NONE
+    if !layer_configured {
+        actions = actions | SURFACE_APPLY_ACT_LAYER_CONFIGURE
+    }
+    if buffer_present && !layer_mapped {
+        actions = actions | SURFACE_APPLY_ACT_LAYER_MAP
+    } else if !buffer_present && layer_mapped {
+        actions = actions | SURFACE_APPLY_ACT_LAYER_UNMAP
+    }
+    actions
+}
+
+@c_fn("wmwl_surface_layer_apply_plan")
+pub fn surface_layer_apply_plan_host(
+    layer_configured: u32, buffer_present: u32, layer_mapped: u32,
+) -> u32 {
+    layer_apply_plan(
+        layer_configured != 0u32, buffer_present != 0u32, layer_mapped != 0u32,
+    )
+}
+
+pub fn lock_apply_plan(buffer_present: bool) -> u32 {
+    let actions = SURFACE_APPLY_ACT_LOCK_DIRTY
+    if buffer_present { actions | SURFACE_APPLY_ACT_LOCK_RESIZE } else { actions }
+}
+
+@c_fn("wmwl_surface_lock_apply_plan")
+pub fn surface_lock_apply_plan_host(buffer_present: u32) -> u32 {
+    lock_apply_plan(buffer_present != 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Subsurface ordering, sync rule, and commit/staging plans
+// ---------------------------------------------------------------------------
+
+pub const SUBSURFACE_REF_INVALID: u32 = 0u32
+pub const SUBSURFACE_REF_PARENT: u32 = 1u32
+pub const SUBSURFACE_REF_SIBLING: u32 = 2u32
+
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct SubsurfacePlacePlan {
+    pub valid: u32,
+    pub pos: i32,
+    pub below_parent: u32,
+}
+
+pub fn SubsurfacePlacePlan.invalid() -> SubsurfacePlacePlan {
+    SubsurfacePlacePlan { valid: 0u32, pos: -1i32, below_parent: 0u32 }
+}
+
+pub fn subsurface_place_plan(
+    ref_kind: u32, ref_idx: i32, ref_below: bool,
+    pending_below: i32, above: bool,
+) -> SubsurfacePlacePlan {
+    if ref_kind == SUBSURFACE_REF_PARENT {
+        let below = if above { 0u32 } else { 1u32 }
+        return SubsurfacePlacePlan {
+            valid: 1u32, pos: pending_below, below_parent: below,
+        }
+    }
+    if ref_kind != SUBSURFACE_REF_SIBLING || ref_idx < 0i32 {
+        return SubsurfacePlacePlan.invalid()
+    }
+    let pos = if above { ref_idx + 1i32 } else { ref_idx }
+    SubsurfacePlacePlan {
+        valid: 1u32, pos: pos,
+        below_parent: if ref_below { 1u32 } else { 0u32 },
+    }
+}
+
+@c_fn("wmwl_subsurface_place_plan")
+pub fn subsurface_place_plan_host(
+    ref_kind: u32, ref_idx: i32, ref_below: u32,
+    pending_below: i32, above: u32, mut out: SubsurfacePlacePlan,
+) {
+    let plan = subsurface_place_plan(
+        ref_kind, ref_idx, ref_below != 0u32, pending_below, above != 0u32,
+    )
+    out.valid = plan.valid
+    out.pos = plan.pos
+    out.below_parent = plan.below_parent
+}
+
+pub fn subsurface_effective_sync(
+    role: u32, self_sync: bool, parent_effective_sync: bool,
+) -> bool {
+    role == WM_ROLE_SUBSURFACE && (self_sync || parent_effective_sync)
+}
+
+@c_fn("wmwl_subsurface_effective_sync")
+pub fn subsurface_effective_sync_host(
+    role: u32, self_sync: u32, parent_effective_sync: u32,
+) -> u32 {
+    if subsurface_effective_sync(
+        role, self_sync != 0u32, parent_effective_sync != 0u32,
+    ) { 1u32 } else { 0u32 }
+}
+
+pub fn subsurface_child_flushes(parent_effective_sync: bool, child_sync: bool) -> bool {
+    parent_effective_sync || child_sync
+}
+
+@c_fn("wmwl_subsurface_child_flush")
+pub fn subsurface_child_flush_host(parent_effective_sync: u32, child_sync: u32) -> u32 {
+    if subsurface_child_flushes(parent_effective_sync != 0u32, child_sync != 0u32) {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+pub fn subsurface_below_clamp(pending_below: i32, count: i32) -> i32 {
+    if pending_below < 0i32 { return 0i32 }
+    if pending_below > count { return count }
+    pending_below
+}
+
+@c_fn("wmwl_subsurface_below_clamp")
+pub fn subsurface_below_clamp_host(pending_below: i32, count: i32) -> i32 {
+    subsurface_below_clamp(pending_below, count)
+}
+
+pub fn subsurface_position_apply(
+    pending: bool, pending_x: i32, pending_y: i32, cur_x: i32, cur_y: i32,
+) -> (i32, i32, bool) {
+    if pending {
+        (pending_x, pending_y, true)
+    } else {
+        (cur_x, cur_y, false)
+    }
+}
+
+@c_fn("wmwl_subsurface_position_commit")
+pub fn subsurface_position_commit_host(
+    pending: u32, pending_x: i32, pending_y: i32, cur_x: i32, cur_y: i32,
+    mut out: SurfacePoint,
+) -> u32 {
+    let (x, y, applied) = subsurface_position_apply(
+        pending != 0u32, pending_x, pending_y, cur_x, cur_y,
+    )
+    out.x = x
+    out.y = y
+    if applied { 1u32 } else { 0u32 }
+}
+
+pub const SUBSURFACE_COMMIT_ACT_CACHE: u32 = 1u32
+pub const SUBSURFACE_COMMIT_ACT_APPLY_STAGED: u32 = 2u32
+pub const SUBSURFACE_COMMIT_ACT_APPLY_CACHE: u32 = 4u32
+pub const SUBSURFACE_COMMIT_ACT_APPLY_NOW: u32 = 8u32
+pub const SUBSURFACE_COMMIT_ACT_APPLY_POSITION: u32 = 16u32
+pub const SUBSURFACE_COMMIT_ACT_AFTER_APPLIED: u32 = 32u32
+pub const SUBSURFACE_COMMIT_ACT_SYNC_ORIGINS: u32 = 64u32
+
+pub fn subsurface_commit_plan(
+    role: u32, effective_sync: bool, pending_attach_valid: bool,
+    cached_valid: bool,
+) -> u32 {
+    if effective_sync { return SUBSURFACE_COMMIT_ACT_CACHE }
+    let actions = SUBSURFACE_COMMIT_ACT_APPLY_NOW
+        | SUBSURFACE_COMMIT_ACT_AFTER_APPLIED
+        | SUBSURFACE_COMMIT_ACT_SYNC_ORIGINS
+    let next = actions
+    if role == WM_ROLE_SUBSURFACE && pending_attach_valid {
+        next = next | SUBSURFACE_COMMIT_ACT_APPLY_STAGED
+    }
+    if cached_valid {
+        next = next | SUBSURFACE_COMMIT_ACT_APPLY_CACHE
+    }
+    if role == WM_ROLE_SUBSURFACE {
+        next = next | SUBSURFACE_COMMIT_ACT_APPLY_POSITION
+    }
+    next
+}
+
+@c_fn("wmwl_subsurface_commit_plan")
+pub fn subsurface_commit_plan_host(
+    role: u32, effective_sync: u32, pending_attach_valid: u32,
+    cached_valid: u32,
+) -> u32 {
+    subsurface_commit_plan(
+        role, effective_sync != 0u32, pending_attach_valid != 0u32,
+        cached_valid != 0u32,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Synchronized subsurface cache state
+// ---------------------------------------------------------------------------
+
+// Keep in sync with SubsurfaceCacheState in old wayland_surface.c. Buffer tokens,
+// rect storage and wl_list ownership remain in C.
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct SubsurfaceCacheState {
+    pub pending: SurfacePendingState,
+    pub sub_pending_attach_valid: u32,
+    pub sub_cached_valid: u32,
+    pub sub_cached_buffer_set: u32,
+    pub sub_cached_geometry_valid: u32,
+    pub sub_cached_geo_x: i32,
+    pub sub_cached_geo_y: i32,
+    pub sub_cached_geo_w: i32,
+    pub sub_cached_geo_h: i32,
+    pub sub_cached_input_valid: u32,
+    pub sub_cached_input_set: u32,
+    pub sub_cached_input_count: u32,
+    pub sub_cached_transform_valid: u32,
+    pub sub_cached_transform: i32,
+    pub sub_cached_scale_valid: u32,
+    pub sub_cached_scale: i32,
+    pub sub_cached_offset_valid: u32,
+    pub sub_cached_offset_x: i32,
+    pub sub_cached_offset_y: i32,
+    pub fifo_wait_pending: u32,
+    pub sub_position_pending: u32,
+    pub sub_x: i32,
+    pub sub_y: i32,
+    pub sub_pending_x: i32,
+    pub sub_pending_y: i32,
+}
+
+pub fn SubsurfaceCacheState.empty() -> SubsurfaceCacheState {
+    SubsurfaceCacheState {
+        pending: SurfacePendingState.empty(),
+        sub_pending_attach_valid: 0u32,
+        sub_cached_valid: 0u32,
+        sub_cached_buffer_set: 0u32,
+        sub_cached_geometry_valid: 0u32,
+        sub_cached_geo_x: 0i32, sub_cached_geo_y: 0i32,
+        sub_cached_geo_w: 0i32, sub_cached_geo_h: 0i32,
+        sub_cached_input_valid: 0u32,
+        sub_cached_input_set: 0u32,
+        sub_cached_input_count: 0u32,
+        sub_cached_transform_valid: 0u32,
+        sub_cached_transform: 0i32,
+        sub_cached_scale_valid: 0u32,
+        sub_cached_scale: 0i32,
+        sub_cached_offset_valid: 0u32,
+        sub_cached_offset_x: 0i32, sub_cached_offset_y: 0i32,
+        fifo_wait_pending: 0u32,
+        sub_position_pending: 0u32,
+        sub_x: 0i32, sub_y: 0i32,
+        sub_pending_x: 0i32, sub_pending_y: 0i32,
+    }
+}
+
+pub const SUBSURFACE_CACHE_ACT_NONE: u32 = 0u32
+pub const SUBSURFACE_CACHE_ACT_ATTACH: u32 = 1u32
+pub const SUBSURFACE_CACHE_ACT_INPUT: u32 = 2u32
+
+// Stage one synchronized commit into the cache (mirrors
+// surface_record_sync_commit in old wayland_surface.c for the modeled state).
+pub fn subsurface_cache_record(mut state: SubsurfaceCacheState) -> u32 {
+    state.sub_cached_valid = 1u32
+    let actions = SUBSURFACE_CACHE_ACT_NONE
+    if state.sub_pending_attach_valid != 0u32 {
+        state.sub_pending_attach_valid = 0u32
+        state.sub_cached_buffer_set = 1u32
+        actions = actions | SUBSURFACE_CACHE_ACT_ATTACH
+    }
+    if state.pending.attach_offset_pending != 0u32 {
+        if state.sub_cached_offset_valid == 0u32 {
+            state.sub_cached_offset_valid = 1u32
+            state.sub_cached_offset_x = 0i32
+            state.sub_cached_offset_y = 0i32
+        }
+        state.sub_cached_offset_x = layer_clamp_coord(
+            state.sub_cached_offset_x.to_i64()
+                + state.pending.attach_offset_x.to_i64(),
+        )
+        state.sub_cached_offset_y = layer_clamp_coord(
+            state.sub_cached_offset_y.to_i64()
+                + state.pending.attach_offset_y.to_i64(),
+        )
+        state.pending.attach_offset_pending = 0u32
+    }
+    if state.pending.geo_pending_valid != 0u32 {
+        state.pending.geo_pending_valid = 0u32
+        state.sub_cached_geometry_valid = 1u32
+        state.sub_cached_geo_x = state.pending.geo_pending_x
+        state.sub_cached_geo_y = state.pending.geo_pending_y
+        state.sub_cached_geo_w = state.pending.geo_pending_w
+        state.sub_cached_geo_h = state.pending.geo_pending_h
+    }
+    if state.pending.input_pending != 0u32 {
+        state.pending.input_pending = 0u32
+        state.sub_cached_input_valid = 1u32
+        state.sub_cached_input_set = state.pending.input_pending_set
+        state.sub_cached_input_count = state.pending.input_pending_count
+        state.pending.input_pending_count = 0u32
+        state.pending.input_pending_set = 0u32
+        actions = actions | SUBSURFACE_CACHE_ACT_INPUT
+    }
+    if state.pending.buffer_transform_pending_valid != 0u32 {
+        state.sub_cached_transform_valid = 1u32
+        state.sub_cached_transform = state.pending.buffer_transform_pending
+        state.pending.buffer_transform_pending_valid = 0u32
+    }
+    if state.pending.buffer_scale_pending_valid != 0u32 {
+        state.sub_cached_scale_valid = 1u32
+        state.sub_cached_scale = state.pending.buffer_scale_pending
+        state.pending.buffer_scale_pending_valid = 0u32
+    }
+    state.fifo_wait_pending = 0u32
+    actions
+}
+
+@c_fn("wmwl_subsurface_cache_record")
+pub fn subsurface_cache_record_host(mut state: SubsurfaceCacheState) -> u32 {
+    subsurface_cache_record(mut state)
+}
+
+// Move cached state into pending fields, clearing the cache flags. The host
+// saved newer pending requests before this call and restores them after apply.
+pub fn subsurface_cache_load(mut state: SubsurfaceCacheState) -> u32 {
+    let actions = SUBSURFACE_CACHE_ACT_NONE
+    if state.sub_cached_buffer_set != 0u32 {
+        state.sub_cached_buffer_set = 0u32
+        actions = actions | SUBSURFACE_CACHE_ACT_ATTACH
+    }
+    state.sub_cached_valid = 0u32
+    if state.sub_cached_geometry_valid != 0u32 {
+        state.sub_cached_geometry_valid = 0u32
+        state.pending.geo_pending_valid = 1u32
+        state.pending.geo_pending_x = state.sub_cached_geo_x
+        state.pending.geo_pending_y = state.sub_cached_geo_y
+        state.pending.geo_pending_w = state.sub_cached_geo_w
+        state.pending.geo_pending_h = state.sub_cached_geo_h
+    }
+    if state.sub_cached_input_valid != 0u32 {
+        state.sub_cached_input_valid = 0u32
+        state.pending.input_pending = 1u32
+        state.pending.input_pending_set = state.sub_cached_input_set
+        state.pending.input_pending_count = state.sub_cached_input_count
+        state.sub_cached_input_count = 0u32
+        state.sub_cached_input_set = 0u32
+        actions = actions | SUBSURFACE_CACHE_ACT_INPUT
+    }
+    if state.sub_cached_transform_valid != 0u32 {
+        state.sub_cached_transform_valid = 0u32
+        state.pending.buffer_transform_pending_valid = 1u32
+        state.pending.buffer_transform_pending = state.sub_cached_transform
+    }
+    if state.sub_cached_scale_valid != 0u32 {
+        state.sub_cached_scale_valid = 0u32
+        state.pending.buffer_scale_pending_valid = 1u32
+        state.pending.buffer_scale_pending = state.sub_cached_scale
+    }
+    if state.sub_cached_offset_valid != 0u32 {
+        state.sub_cached_offset_valid = 0u32
+        state.pending.attach_offset_pending = 1u32
+        state.pending.attach_offset_x = state.sub_cached_offset_x
+        state.pending.attach_offset_y = state.sub_cached_offset_y
+    }
+    actions
+}
+
+@c_fn("wmwl_subsurface_cache_load")
+pub fn subsurface_cache_load_host(mut state: SubsurfaceCacheState) -> u32 {
+    subsurface_cache_load(mut state)
+}
+
+// ---------------------------------------------------------------------------
+// Buffer hold/release planning
+// ---------------------------------------------------------------------------
+
+pub const SURFACE_HOLD_ACT_NONE: u32 = 0u32
+pub const SURFACE_HOLD_ACT_SWAP: u32 = 1u32
+pub const SURFACE_HOLD_ACT_PENDING_DETACH: u32 = 2u32
+pub const SURFACE_HOLD_ACT_DROP_HELD: u32 = 4u32
+pub const SURFACE_HOLD_ACT_ARM_RELEASE: u32 = 8u32
+
+// Ext-hold buffer swap and release decisions for one commit. Pointer swap,
+// busy flags and buffer references stay in C.
+pub fn surface_commit_hold_plan(
+    attach_pending: bool, attach_same: bool, ext_hold: bool,
+    has_buffer: bool, has_held: bool,
+) -> u32 {
+    let actions = SURFACE_HOLD_ACT_NONE
+    if !attach_pending { return actions }
+    if ext_hold {
+        let swapped = actions | SURFACE_HOLD_ACT_SWAP
+        if !has_buffer {
+            return swapped | SURFACE_HOLD_ACT_PENDING_DETACH
+        }
+        return swapped
+    }
+    let released = actions
+    if has_held {
+        released = released | SURFACE_HOLD_ACT_DROP_HELD
+    }
+    if has_buffer {
+        released = released | SURFACE_HOLD_ACT_ARM_RELEASE
+    }
+    released
+}
+
+@c_fn("wmwl_surface_commit_hold_plan")
+pub fn surface_commit_hold_plan_host(
+    attach_pending: u32, attach_same: u32, ext_hold: u32,
+    has_buffer: u32, has_held: u32,
+) -> u32 {
+    surface_commit_hold_plan(
+        attach_pending != 0u32, attach_same != 0u32, ext_hold != 0u32,
+        has_buffer != 0u32, has_held != 0u32,
+    )
+}
+
+pub const SURFACE_RELEASE_ACT_NONE: u32 = 0u32
+pub const SURFACE_RELEASE_ACT_DETACH: u32 = 1u32
+pub const SURFACE_RELEASE_ACT_SAME: u32 = 2u32
+pub const SURFACE_RELEASE_ACT_APPLY: u32 = 4u32
+pub const SURFACE_RELEASE_ACT_DROP_OLD: u32 = 8u32
+
+pub fn surface_release_pending_plan(
+    pending_detach: bool, has_pending: bool, pending_same: bool,
+    has_buffer: bool,
+) -> u32 {
+    if pending_detach { return SURFACE_RELEASE_ACT_DETACH }
+    if !has_pending { return SURFACE_RELEASE_ACT_NONE }
+    if pending_same { return SURFACE_RELEASE_ACT_SAME }
+    if has_buffer { return SURFACE_RELEASE_ACT_APPLY | SURFACE_RELEASE_ACT_DROP_OLD }
+    SURFACE_RELEASE_ACT_APPLY
+}
+
+@c_fn("wmwl_surface_release_pending_plan")
+pub fn surface_release_pending_plan_host(
+    pending_detach: u32, has_pending: u32, pending_same: u32, has_buffer: u32,
+) -> u32 {
+    surface_release_pending_plan(
+        pending_detach != 0u32, has_pending != 0u32,
+        pending_same != 0u32, has_buffer != 0u32,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Teardown planning
+// ---------------------------------------------------------------------------
+
+pub const SURFACE_TEARDOWN_ACT_NONE: u32 = 0u32
+pub const SURFACE_TEARDOWN_ACT_CLEAR_CACHE: u32 = 1u32
+pub const SURFACE_TEARDOWN_ACT_CLEAR_STAGED: u32 = 2u32
+pub const SURFACE_TEARDOWN_ACT_DETACH_BUFFERS: u32 = 4u32
+pub const SURFACE_TEARDOWN_ACT_SEND_FRAMES: u32 = 8u32
+pub const SURFACE_TEARDOWN_ACT_UNPARENT_CHILDREN: u32 = 16u32
+pub const SURFACE_TEARDOWN_ACT_UNLINK_PARENT: u32 = 32u32
+pub const SURFACE_TEARDOWN_ACT_CLEAR_LOCK_REF: u32 = 64u32
+
+pub fn surface_teardown_plan(
+    has_cached: bool, has_staged: bool, has_buffers: bool,
+    has_frame_callbacks: bool, has_children: bool, has_parent: bool,
+    has_lock_ref: bool,
+) -> u32 {
+    let actions = SURFACE_TEARDOWN_ACT_NONE
+    if has_cached { actions = actions | SURFACE_TEARDOWN_ACT_CLEAR_CACHE }
+    if has_staged { actions = actions | SURFACE_TEARDOWN_ACT_CLEAR_STAGED }
+    if has_buffers { actions = actions | SURFACE_TEARDOWN_ACT_DETACH_BUFFERS }
+    if has_frame_callbacks { actions = actions | SURFACE_TEARDOWN_ACT_SEND_FRAMES }
+    if has_children { actions = actions | SURFACE_TEARDOWN_ACT_UNPARENT_CHILDREN }
+    if has_parent { actions = actions | SURFACE_TEARDOWN_ACT_UNLINK_PARENT }
+    if has_lock_ref { actions = actions | SURFACE_TEARDOWN_ACT_CLEAR_LOCK_REF }
+    actions
+}
+
+@c_fn("wmwl_surface_teardown_plan")
+pub fn surface_teardown_plan_host(
+    has_cached: u32, has_staged: u32, has_buffers: u32,
+    has_frame_callbacks: u32, has_children: u32, has_parent: u32,
+    has_lock_ref: u32,
+) -> u32 {
+    surface_teardown_plan(
+        has_cached != 0u32, has_staged != 0u32, has_buffers != 0u32,
+        has_frame_callbacks != 0u32, has_children != 0u32,
+        has_parent != 0u32, has_lock_ref != 0u32,
+    )
+}
+
+pub fn surface_destroy_emit_plan(
+    map_requested: bool, destroy_emitted: bool,
+) -> (bool, bool) {
+    if map_requested && !destroy_emitted {
+        (true, true)
+    } else {
+        (destroy_emitted, false)
+    }
+}
+
+@c_fn("wmwl_surface_destroy_emit")
+pub fn surface_destroy_emit_host(map_requested: u32, destroy_emitted: u32) -> u32 {
+    let (next, emit) = surface_destroy_emit_plan(
+        map_requested != 0u32, destroy_emitted != 0u32,
+    )
+    let next_flag = if next { 1u32 } else { 0u32 }
+    next_flag | (if emit { 2u32 } else { 0u32 })
+}
+
+// Unparenting a child clears its cached and staged state before/with unlinking.
+pub const SURFACE_UNPARENT_ACT_UNLINK: u32 = 1u32
+pub const SURFACE_UNPARENT_ACT_CLEAR_CACHE: u32 = 2u32
+pub const SURFACE_UNPARENT_ACT_CLEAR_STAGED: u32 = 4u32
+
+pub fn subsurface_unparent_plan(
+    parented: bool, has_cached: bool, has_staged: bool,
+) -> u32 {
+    let actions = 0u32
+    if parented { actions = actions | SURFACE_UNPARENT_ACT_UNLINK }
+    if has_cached { actions = actions | SURFACE_UNPARENT_ACT_CLEAR_CACHE }
+    if has_staged { actions = actions | SURFACE_UNPARENT_ACT_CLEAR_STAGED }
+    actions
+}
+
+@c_fn("wmwl_subsurface_unparent_plan")
+pub fn subsurface_unparent_plan_host(
+    parented: u32, has_cached: u32, has_staged: u32,
+) -> u32 {
+    subsurface_unparent_plan(
+        parented != 0u32, has_cached != 0u32, has_staged != 0u32,
+    )
+}

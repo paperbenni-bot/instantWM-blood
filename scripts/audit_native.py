@@ -12,7 +12,7 @@ def category(path):
         return "Generated protocols"
     if path.name.endswith(("-generated.c", "_generated.c")):
         return "Generated glue"
-    if path.stem.endswith("_tests") or "test_clients" in path.parts or "scripts" in path.parts:
+    if path.stem.endswith("_tests") or "testclients" in path.parts or "scripts" in path.parts:
         return "Tests and tools"
     return "Host headers" if path.suffix == ".h" else "Host implementations"
 

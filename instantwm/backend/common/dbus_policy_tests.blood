@@ -1,0 +1,678 @@
+namespace instantwm
+
+// Verification models and regression tests for backend/common/dbus_policy.blood.
+// The models cover bounded queue/dispatch admission, basic wire type
+// classification and bounded copies, and the client portal pending request
+// state. The integration test drives the real old dbus_host.c hooks over a
+// private dbus-daemon and checks queue overflow, Peer.Ping, signal drop,
+// object-path validation, name requests and truncated text copies.
+
+// ---------------------------------------------------------------------------
+// Dispatch / queue model
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct DbusDispatchState {
+    pub queue_len: u32,
+    pub dispatched: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum DbusDispatchAction {
+    EnqueueCall,
+    EnqueueSignal,
+    Pop,
+    DispatchStep,
+    Gate(u32, bool),
+}
+
+@derive(std.Copy)
+pub struct DbusDispatchModel {
+    pub cap: u32,
+}
+
+impl verify.Model<DbusDispatchState, DbusDispatchAction> for DbusDispatchModel {
+    fn init(_model: Self, mut out: Vec<DbusDispatchState>) {
+        out.push(DbusDispatchState { queue_len: 0u32, dispatched: 0u32, invalid: false })
+    }
+
+    fn actions(_model: Self, _state: DbusDispatchState, mut out: Vec<DbusDispatchAction>) {
+        out.push(DbusDispatchAction.EnqueueCall)
+        out.push(DbusDispatchAction.EnqueueSignal)
+        out.push(DbusDispatchAction.Pop)
+        out.push(DbusDispatchAction.DispatchStep)
+        for kind in [
+            DBUS_MESSAGE_INVALID, DBUS_MESSAGE_METHOD_CALL,
+            DBUS_MESSAGE_SIGNAL, DBUS_MESSAGE_METHOD_RETURN,
+        ] {
+            out.push(DbusDispatchAction.Gate(kind, false))
+            out.push(DbusDispatchAction.Gate(kind, true))
+        }
+    }
+
+    fn step(
+        model: Self, state: DbusDispatchState, action: DbusDispatchAction,
+    ) -> Option<DbusDispatchState> {
+        let cap = model.cap
+        let next = state
+        match action {
+            .EnqueueCall => {
+                let expected_action = if state.queue_len < cap {
+                    DBUS_QUEUE_ACT_PUSH
+                } else {
+                    DBUS_QUEUE_ACT_ERROR
+                }
+                let expected_len = if state.queue_len < cap {
+                    state.queue_len + 1u32
+                } else {
+                    state.queue_len
+                }
+                let (actual_len, actual_action) = dbus_queue_step(
+                    state.queue_len, cap, DBUS_QUEUE_ITEM_CALL,
+                )
+                if actual_len != expected_len || actual_action != expected_action {
+                    next.invalid = true
+                }
+                next.queue_len = expected_len
+            },
+            .EnqueueSignal => {
+                let expected_action = if state.queue_len < cap {
+                    DBUS_QUEUE_ACT_PUSH
+                } else {
+                    DBUS_QUEUE_ACT_DROP
+                }
+                let expected_len = if state.queue_len < cap {
+                    state.queue_len + 1u32
+                } else {
+                    state.queue_len
+                }
+                let (actual_len, actual_action) = dbus_queue_step(
+                    state.queue_len, cap, DBUS_QUEUE_ITEM_SIGNAL,
+                )
+                if actual_len != expected_len || actual_action != expected_action {
+                    next.invalid = true
+                }
+                next.queue_len = expected_len
+            },
+            .Pop => {
+                let expected_popped = state.queue_len > 0u32
+                let expected_len = if expected_popped {
+                    state.queue_len - 1u32
+                } else {
+                    0u32
+                }
+                let (actual_len, actual_popped) = dbus_queue_pop(state.queue_len)
+                if actual_len != expected_len || actual_popped != expected_popped {
+                    next.invalid = true
+                }
+                next.queue_len = expected_len
+            },
+            .DispatchStep => {
+                let expected_next = if state.dispatched < cap {
+                    state.dispatched + 1u32
+                } else {
+                    state.dispatched
+                }
+                let expected_keep = expected_next < cap
+                let (actual_next, actual_keep) = dbus_dispatch_step(state.dispatched, cap)
+                if actual_next != expected_next || actual_keep != expected_keep {
+                    next.invalid = true
+                }
+                next.dispatched = expected_next
+            },
+            .Gate(kind, ping) => {
+                let expected = if kind != DBUS_MESSAGE_METHOD_CALL {
+                    DBUS_GATE_IGNORE
+                } else if ping {
+                    DBUS_GATE_PING
+                } else {
+                    DBUS_GATE_CALLBACK
+                }
+                if dbus_message_gate(kind, ping) != expected {
+                    next.invalid = true
+                }
+            },
+        }
+        Option<DbusDispatchState>.Some(next)
+    }
+
+    fn check(model: Self, state: DbusDispatchState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.queue_len > model.cap || state.dispatched > model.cap {
+            broken.push(verify.FailureId.invariant(
+                "dbus_dispatch", verify.FailureKind.Custom("bounded-queue-drain"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Basic type / path / reply policy model
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct DbusParseState {
+    pub actual: u32,
+    pub requested: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum DbusParseAction {
+    SetActual(u32),
+    SetRequested(u32),
+    CheckPath(u32),
+    Reply(bool, i32),
+    BoolResult(bool),
+}
+
+@derive(std.Copy)
+pub struct DbusParseModel {}
+
+fn dbus_policy_test_kind(index: u32) -> u32 {
+    match index {
+        0u32 => 0u32,
+        1u32 => DBUS_TYPE_STRING,
+        2u32 => DBUS_TYPE_OBJECT_PATH,
+        3u32 => DBUS_TYPE_BYTE,
+        4u32 => DBUS_TYPE_BOOLEAN,
+        5u32 => DBUS_TYPE_UINT32,
+        _ => DBUS_TYPE_ARRAY,
+    }
+}
+
+fn dbus_policy_test_expected_class(actual: u32, requested: u32) -> u32 {
+    if actual != requested { return DBUS_BASIC_NONE }
+    match actual {
+        1u32 | 2u32 => DBUS_BASIC_TEXT,
+        3u32 | 4u32 | 5u32 => DBUS_BASIC_NUMBER,
+        _ => DBUS_BASIC_NONE,
+    }
+}
+
+fn dbus_policy_test_path_case(pattern: u32) -> (str, bool) {
+    match pattern {
+        0u32 => ("/", true),
+        1u32 => ("/a", true),
+        2u32 => ("/org/freedesktop/DBus", true),
+        3u32 => ("/A_9/z", true),
+        4u32 => ("", false),
+        5u32 => ("a", false),
+        6u32 => ("/a/", false),
+        7u32 => ("//", false),
+        8u32 => ("/a//b", false),
+        9u32 => ("/a-b", false),
+        10u32 => ("/a.b", false),
+        _ => ("/a b", false),
+    }
+}
+
+impl verify.Model<DbusParseState, DbusParseAction> for DbusParseModel {
+    fn init(_model: Self, mut out: Vec<DbusParseState>) {
+        out.push(DbusParseState { actual: 0u32, requested: 0u32, invalid: false })
+    }
+
+    fn actions(_model: Self, _state: DbusParseState, mut out: Vec<DbusParseAction>) {
+        for i in 0u32..7u32 {
+            out.push(DbusParseAction.SetActual(i))
+            out.push(DbusParseAction.SetRequested(i))
+        }
+        for pattern in 0u32..12u32 {
+            out.push(DbusParseAction.CheckPath(pattern))
+        }
+        for has_error in [false, true] {
+            out.push(DbusParseAction.BoolResult(has_error))
+            for reply in [-1i32, 1i32, 2i32, 3i32, 4i32] {
+                out.push(DbusParseAction.Reply(has_error, reply))
+            }
+        }
+    }
+
+    fn step(
+        _model: Self, state: DbusParseState, action: DbusParseAction,
+    ) -> Option<DbusParseState> {
+        let next = state
+        match action {
+            .SetActual(index) => {
+                next.actual = index
+                let actual_kind = dbus_policy_test_kind(index)
+                let requested_kind = dbus_policy_test_kind(state.requested)
+                let expected = dbus_policy_test_expected_class(index, state.requested)
+                if dbus_basic_match(actual_kind, requested_kind) != expected {
+                    next.invalid = true
+                }
+            },
+            .SetRequested(index) => {
+                next.requested = index
+                let actual_kind = dbus_policy_test_kind(state.actual)
+                let requested_kind = dbus_policy_test_kind(index)
+                let expected = dbus_policy_test_expected_class(state.actual, index)
+                if dbus_basic_match(actual_kind, requested_kind) != expected {
+                    next.invalid = true
+                }
+            },
+            .CheckPath(pattern) => {
+                let (text, expected) = dbus_policy_test_path_case(pattern)
+                let bytes = std.bytes.of_str(text)
+                if dbus_object_path_valid(bytes) != expected {
+                    next.invalid = true
+                }
+            },
+            .Reply(has_error, reply) => {
+                let expected = if has_error { -1i32 } else { reply }
+                if dbus_reply_result(has_error, reply) != expected {
+                    next.invalid = true
+                }
+            },
+            .BoolResult(has_error) => {
+                let expected = if has_error { 0i32 } else { 1i32 }
+                if dbus_bool_result(has_error) != expected {
+                    next.invalid = true
+                }
+            },
+        }
+        Option<DbusParseState>.Some(next)
+    }
+
+    fn check(_model: Self, state: DbusParseState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.actual >= 7u32 || state.requested >= 7u32 {
+            broken.push(verify.FailureId.invariant(
+                "dbus_parse", verify.FailureKind.Custom("basic-type-path-reply"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded copy model
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct DbusCopyState {
+    pub source_len: u32,
+    pub cap: u32,
+    pub copy: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum DbusCopyAction {
+    SetSource(u32),
+    SetCap(u32),
+}
+
+@derive(std.Copy)
+pub struct DbusCopyModel {}
+
+fn dbus_policy_test_copy_expected(source_len: u32, cap: u32) -> u32 {
+    if cap == 0u32 { return 0u32 }
+    if source_len < cap { source_len } else { cap - 1u32 }
+}
+
+impl verify.Model<DbusCopyState, DbusCopyAction> for DbusCopyModel {
+    fn init(_model: Self, mut out: Vec<DbusCopyState>) {
+        out.push(DbusCopyState {
+            source_len: 0u32, cap: 0u32, copy: 0u32, invalid: false,
+        })
+    }
+
+    fn actions(_model: Self, _state: DbusCopyState, mut out: Vec<DbusCopyAction>) {
+        for value in 0u32..5u32 {
+            out.push(DbusCopyAction.SetSource(value))
+            out.push(DbusCopyAction.SetCap(value))
+        }
+    }
+
+    fn step(
+        _model: Self, state: DbusCopyState, action: DbusCopyAction,
+    ) -> Option<DbusCopyState> {
+        let next = state
+        match action {
+            .SetSource(value) => next.source_len = value,
+            .SetCap(value) => next.cap = value,
+        }
+        let expected = dbus_policy_test_copy_expected(next.source_len, next.cap)
+        let actual = dbus_copy_len(next.source_len.to_u64(), next.cap.to_u64()).to_u32()
+        if actual != expected { next.invalid = true }
+        next.copy = expected
+        Option<DbusCopyState>.Some(next)
+    }
+
+    fn check(_model: Self, state: DbusCopyState, mut broken: Vec<verify.FailureId>) {
+        let bounded = state.copy <= state.source_len
+            && (if state.cap == 0u32 { state.copy == 0u32 } else { state.copy < state.cap })
+        if state.invalid || !bounded || state.source_len > 4u32 || state.cap > 4u32 {
+            broken.push(verify.FailureId.invariant(
+                "dbus_copy", verify.FailureKind.Custom("bounded-copy"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client portal pending request model
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct DbusPortalModelState {
+    pub kind: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum DbusPortalModelAction {
+    BeginCreate,
+    BeginBind,
+    BeginInvalid,
+    Fail,
+    Response(bool, bool, bool),
+}
+
+@derive(std.Copy)
+pub struct DbusPortalRequestModel {}
+
+impl verify.Model<DbusPortalModelState, DbusPortalModelAction> for DbusPortalRequestModel {
+    fn init(_model: Self, mut out: Vec<DbusPortalModelState>) {
+        out.push(DbusPortalModelState { kind: DBUS_PORTAL_PENDING_NONE, invalid: false })
+    }
+
+    fn actions(_model: Self, _state: DbusPortalModelState, mut out: Vec<DbusPortalModelAction>) {
+        out.push(DbusPortalModelAction.BeginCreate)
+        out.push(DbusPortalModelAction.BeginBind)
+        out.push(DbusPortalModelAction.BeginInvalid)
+        out.push(DbusPortalModelAction.Fail)
+        for token_match in [false, true] {
+            for code_ok in [false, true] {
+                for has_session in [false, true] {
+                    out.push(DbusPortalModelAction.Response(token_match, code_ok, has_session))
+                }
+            }
+        }
+    }
+
+    fn step(
+        _model: Self, state: DbusPortalModelState, action: DbusPortalModelAction,
+    ) -> Option<DbusPortalModelState> {
+        let old_kind = state.kind
+        let expected_kind = old_kind
+        let expected_event = DBUS_PORTAL_EVENT_NONE
+        let event = match action {
+            .BeginCreate => {
+                expected_kind = DBUS_PORTAL_PENDING_CREATE
+                DbusPortalRequestEvent.Begin(DBUS_PORTAL_PENDING_CREATE)
+            },
+            .BeginBind => {
+                expected_kind = DBUS_PORTAL_PENDING_BIND
+                DbusPortalRequestEvent.Begin(DBUS_PORTAL_PENDING_BIND)
+            },
+            .BeginInvalid => {
+                expected_kind = DBUS_PORTAL_PENDING_NONE
+                DbusPortalRequestEvent.Begin(99u32)
+            },
+            .Fail => {
+                expected_kind = DBUS_PORTAL_PENDING_NONE
+                DbusPortalRequestEvent.Failed
+            },
+            .Response(token_match, code_ok, has_session) => {
+                let code = if code_ok { 0u32 } else { 2u32 }
+                if old_kind == DBUS_PORTAL_PENDING_NONE || !token_match {
+                    expected_kind = old_kind
+                    expected_event = DBUS_PORTAL_EVENT_IGNORE
+                } else if old_kind == DBUS_PORTAL_PENDING_CREATE {
+                    expected_kind = DBUS_PORTAL_PENDING_NONE
+                    if !code_ok {
+                        expected_event = DBUS_PORTAL_EVENT_CREATE_FAILED
+                    } else if has_session {
+                        expected_event = DBUS_PORTAL_EVENT_SESSION_CREATED
+                    } else {
+                        expected_event = DBUS_PORTAL_EVENT_NONE
+                    }
+                } else if old_kind == DBUS_PORTAL_PENDING_BIND {
+                    expected_kind = DBUS_PORTAL_PENDING_NONE
+                    if !code_ok {
+                        expected_event = DBUS_PORTAL_EVENT_BIND_FAILED
+                    } else {
+                        expected_event = DBUS_PORTAL_EVENT_SHORTCUTS_BOUND
+                    }
+                } else {
+                    expected_kind = DBUS_PORTAL_PENDING_NONE
+                    expected_event = DBUS_PORTAL_EVENT_NONE
+                }
+                DbusPortalRequestEvent.Response(token_match, code, has_session)
+            },
+        }
+        let (actual_kind, actual_event) = dbus_portal_request_transition(old_kind, event)
+        let next = state
+        if actual_kind != expected_kind || actual_event != expected_event {
+            next.invalid = true
+        }
+        next.kind = expected_kind
+        Option<DbusPortalModelState>.Some(next)
+    }
+
+    fn check(_model: Self, state: DbusPortalModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.kind > DBUS_PORTAL_PENDING_BIND {
+            broken.push(verify.FailureId.invariant(
+                "dbus_portal_request", verify.FailureKind.Custom("pending-request"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model exploration + direct transition tests
+// ---------------------------------------------------------------------------
+
+test "dbus dispatch admission bounds the queue and drain" {
+    let spec = verify.spec<DbusDispatchModel, DbusDispatchState, DbusDispatchAction>(
+        DbusDispatchModel { cap: 2u32 },
+    )
+    let space = spec.explore(.{ name: "dbus_dispatch_bounds" })
+    assert space.is_exhausted() && space.states_len() == 9u64
+
+    // Production cap boundaries.
+    let (len, action) = dbus_queue_step(0u32, DBUS_QUEUE_CAP, DBUS_QUEUE_ITEM_CALL)
+    assert len == 1u32 && action == DBUS_QUEUE_ACT_PUSH
+    let (len, action) = dbus_queue_step(63u32, DBUS_QUEUE_CAP, DBUS_QUEUE_ITEM_CALL)
+    assert len == 64u32 && action == DBUS_QUEUE_ACT_PUSH
+    let (len, action) = dbus_queue_step(64u32, DBUS_QUEUE_CAP, DBUS_QUEUE_ITEM_CALL)
+    assert len == 64u32 && action == DBUS_QUEUE_ACT_ERROR
+    let (len, action) = dbus_queue_step(64u32, DBUS_QUEUE_CAP, DBUS_QUEUE_ITEM_SIGNAL)
+    assert len == 64u32 && action == DBUS_QUEUE_ACT_DROP
+
+    let (len, popped) = dbus_queue_pop(64u32)
+    assert len == 63u32 && popped
+    let (len, popped) = dbus_queue_pop(0u32)
+    assert len == 0u32 && !popped
+
+    assert dbus_message_gate(DBUS_MESSAGE_METHOD_CALL, true) == DBUS_GATE_PING
+    assert dbus_message_gate(DBUS_MESSAGE_METHOD_CALL, false) == DBUS_GATE_CALLBACK
+    assert dbus_message_gate(DBUS_MESSAGE_SIGNAL, false) == DBUS_GATE_IGNORE
+    assert dbus_message_gate(DBUS_MESSAGE_METHOD_RETURN, true) == DBUS_GATE_IGNORE
+
+    let (next, keep) = dbus_dispatch_step(1022u32, DBUS_DISPATCH_MAX)
+    assert next == 1023u32 && keep
+    let (next, keep) = dbus_dispatch_step(1023u32, DBUS_DISPATCH_MAX)
+    assert next == 1024u32 && !keep
+    let (next, keep) = dbus_dispatch_step(1024u32, DBUS_DISPATCH_MAX)
+    assert next == 1024u32 && !keep
+    let (next, keep) = dbus_dispatch_step(0u32, 0u32)
+    assert next == 0u32 && !keep
+}
+
+test "dbus basic types paths and reply mapping stay finite" {
+    let spec = verify.spec<DbusParseModel, DbusParseState, DbusParseAction>(
+        DbusParseModel {},
+    )
+    let space = spec.explore(.{ name: "dbus_basic_path_reply" })
+    assert space.is_exhausted() && space.states_len() == 49u64
+
+    assert dbus_basic_kind(DBUS_TYPE_STRING) == DBUS_BASIC_TEXT
+    assert dbus_basic_kind(DBUS_TYPE_OBJECT_PATH) == DBUS_BASIC_TEXT
+    assert dbus_basic_kind(DBUS_TYPE_SIGNATURE) == DBUS_BASIC_TEXT
+    assert dbus_basic_kind(DBUS_TYPE_BYTE) == DBUS_BASIC_NUMBER
+    assert dbus_basic_kind(DBUS_TYPE_BOOLEAN) == DBUS_BASIC_NUMBER
+    assert dbus_basic_kind(DBUS_TYPE_INT32) == DBUS_BASIC_NUMBER
+    assert dbus_basic_kind(DBUS_TYPE_UINT32) == DBUS_BASIC_NUMBER
+    assert dbus_basic_kind(DBUS_TYPE_INT64) == DBUS_BASIC_NUMBER
+    assert dbus_basic_kind(DBUS_TYPE_UINT64) == DBUS_BASIC_NUMBER
+    assert dbus_basic_kind(DBUS_TYPE_DOUBLE) == DBUS_BASIC_NONE
+    assert dbus_basic_kind(DBUS_TYPE_ARRAY) == DBUS_BASIC_NONE
+    assert dbus_basic_match(DBUS_TYPE_UINT32, DBUS_TYPE_UINT32) == DBUS_BASIC_NUMBER
+    assert dbus_basic_match(DBUS_TYPE_UINT32, DBUS_TYPE_STRING) == DBUS_BASIC_NONE
+
+    assert dbus_object_path_valid(std.bytes.of_str("/"))
+    assert dbus_object_path_valid(std.bytes.of_str("/org/freedesktop/DBus"))
+    assert !dbus_object_path_valid(std.bytes.of_str(""))
+    assert !dbus_object_path_valid(std.bytes.of_str("relative"))
+    assert !dbus_object_path_valid(std.bytes.of_str("/trailing/"))
+    assert !dbus_object_path_valid(std.bytes.of_str("//"))
+    assert !dbus_object_path_valid(std.bytes.of_str("/a//b"))
+    assert !dbus_object_path_valid(std.bytes.of_str("/a-b"))
+    assert !dbus_object_path_valid(std.bytes.of_str("/a b"))
+    assert dbus_address_valid(1u64)
+    assert !dbus_address_valid(0u64)
+
+    assert dbus_reply_result(true, 1i32) == -1i32
+    assert dbus_reply_result(false, 1i32) == 1i32
+    assert dbus_reply_result(false, -1i32) == -1i32
+    assert dbus_bool_result(true) == 0i32
+    assert dbus_bool_result(false) == 1i32
+    assert name_owned(dbus_reply_result(false, DBUS_REQUEST_NAME_PRIMARY_OWNER))
+    assert !name_owned(dbus_reply_result(true, DBUS_REQUEST_NAME_PRIMARY_OWNER))
+}
+
+test "dbus bounded text copies never exceed buffer" {
+    let spec = verify.spec<DbusCopyModel, DbusCopyState, DbusCopyAction>(DbusCopyModel {})
+    let space = spec.explore(.{ name: "dbus_copy_bounds" })
+    assert space.is_exhausted() && space.states_len() == 25u64
+
+    assert dbus_copy_len(0u64, 0u64) == 0u64
+    assert dbus_copy_len(10u64, 0u64) == 0u64
+    assert dbus_copy_len(0u64, 1u64) == 0u64
+    assert dbus_copy_len(10u64, 1u64) == 0u64
+    assert dbus_copy_len(3u64, 4u64) == 3u64
+    assert dbus_copy_len(4u64, 4u64) == 3u64
+    assert dbus_copy_len(10u64, 4u64) == 3u64
+    assert dbus_copy_len(10u64, 11u64) == 10u64
+    assert dbus_portal_token_matches("tok", "/org/request/tok")
+    assert dbus_portal_token_matches("", "/org/request/anything")
+    assert !dbus_portal_token_matches("tok", "/org/request/other")
+}
+
+test "dbus portal pending request ignores late responses and clears on match" {
+    let spec = verify.spec<DbusPortalRequestModel, DbusPortalModelState, DbusPortalModelAction>(
+        DbusPortalRequestModel {},
+    )
+    let space = spec.explore(.{ name: "dbus_portal_pending" })
+    assert space.is_exhausted() && space.states_len() == 3u64
+
+    let (kind, event) = dbus_portal_request_transition(
+        DBUS_PORTAL_PENDING_NONE, DbusPortalRequestEvent.Response(true, 0u32, true),
+    )
+    assert kind == DBUS_PORTAL_PENDING_NONE && event == DBUS_PORTAL_EVENT_IGNORE
+
+    let (kind, _) = dbus_portal_request_transition(
+        DBUS_PORTAL_PENDING_NONE, DbusPortalRequestEvent.Begin(DBUS_PORTAL_PENDING_CREATE),
+    )
+    assert kind == DBUS_PORTAL_PENDING_CREATE
+    let (kind, event) = dbus_portal_request_transition(
+        kind, DbusPortalRequestEvent.Response(false, 0u32, true),
+    )
+    assert kind == DBUS_PORTAL_PENDING_CREATE && event == DBUS_PORTAL_EVENT_IGNORE
+    let (kind, event) = dbus_portal_request_transition(
+        kind, DbusPortalRequestEvent.Response(true, 0u32, true),
+    )
+    assert kind == DBUS_PORTAL_PENDING_NONE && event == DBUS_PORTAL_EVENT_SESSION_CREATED
+
+    let (kind, event) = dbus_portal_request_transition(
+        DBUS_PORTAL_PENDING_CREATE, DbusPortalRequestEvent.Response(true, 2u32, true),
+    )
+    assert kind == DBUS_PORTAL_PENDING_NONE && event == DBUS_PORTAL_EVENT_CREATE_FAILED
+    let (kind, event) = dbus_portal_request_transition(
+        DBUS_PORTAL_PENDING_CREATE, DbusPortalRequestEvent.Response(true, 0u32, false),
+    )
+    assert kind == DBUS_PORTAL_PENDING_NONE && event == DBUS_PORTAL_EVENT_NONE
+
+    let (kind, _) = dbus_portal_request_transition(
+        DBUS_PORTAL_PENDING_NONE, DbusPortalRequestEvent.Begin(DBUS_PORTAL_PENDING_BIND),
+    )
+    assert kind == DBUS_PORTAL_PENDING_BIND
+    let (kind, event) = dbus_portal_request_transition(
+        kind, DbusPortalRequestEvent.Response(true, 2u32, false),
+    )
+    assert kind == DBUS_PORTAL_PENDING_NONE && event == DBUS_PORTAL_EVENT_BIND_FAILED
+    let (kind, event) = dbus_portal_request_transition(
+        DBUS_PORTAL_PENDING_BIND, DbusPortalRequestEvent.Response(true, 0u32, false),
+    )
+    assert kind == DBUS_PORTAL_PENDING_NONE && event == DBUS_PORTAL_EVENT_SHORTCUTS_BOUND
+    let (kind, event) = dbus_portal_request_transition(
+        DBUS_PORTAL_PENDING_BIND, DbusPortalRequestEvent.Failed,
+    )
+    assert kind == DBUS_PORTAL_PENDING_NONE && event == DBUS_PORTAL_EVENT_NONE
+}
+
+// ---------------------------------------------------------------------------
+// Native regression over a private bus
+// ---------------------------------------------------------------------------
+
+
+
+fn dbus_policy_test_daemon_pid(conn: u64) -> u64 needs { DbusHost } {
+    let args: Vec<DbusValue> = [.Str("org.freedesktop.DBus")]
+    let values = call_method_values(
+        conn, DBUS_SERVICE, DBUS_PATH, DBUS_IFACE, "GetConnectionUnixProcessID",
+        args, 2000i32, 2u64,
+    )
+    match values.get_cloned(0u64) {
+        .Some(.U32(pid)) => pid.to_u64(),
+        _ => 0u64,
+    }
+}
+
+fn dbus_policy_test_drain(conn: u64) needs { DbusHost } {
+    loop {
+        let msg = DbusHost.next_call(conn)
+        if msg == 0u64 { break }
+        DbusHost.message_unref(msg)
+    }
+}
+
+@tag("integration")
+test "dbus host policy queue overflow ping and parsing over a private bus" {
+    provide { DbusHost, testclients.DbusPolicyTestHost, std.sys.Host } {
+        let cmd = std.sys.command("dbus-daemon")
+        std.sys.arg(mut cmd, "--session")
+        std.sys.arg(mut cmd, "--print-address")
+        std.sys.arg(mut cmd, "--fork")
+        std.sys.arg(mut cmd, "--nopidfile")
+        let out = try { std.sys.Process.run(cmd)? } catch {
+            std.sys.IoError { .. } => return,
+            std.sys.Nonzero { .. } => return,
+        }
+        let address = trim_bus_address(out.stdout.clone())
+        if address.is_empty() { return }
+
+        let server = DbusHost.open_at(address)
+        assert server != 0u64
+        defer { DbusHost.close(server) }
+        let daemon_pid = dbus_policy_test_daemon_pid(server)
+        defer {
+            if daemon_pid > 0u64 {
+                let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+            }
+        }
+        let client = DbusHost.open_at(address)
+        assert client != 0u64
+        defer { DbusHost.close(client) }
+
+        assert testclients.DbusPolicyTestHost.policy(server, client) == 1i32
+
+        dbus_policy_test_drain(server)
+        dbus_policy_test_drain(client)
+        assert DbusHost.queue_len(server) == 0u32
+        assert DbusHost.queue_len(client) == 0u32
+        assert DbusHost.live_iters() == 0u32
+        assert DbusHost.live_messages() == 0u32
+    }
+}

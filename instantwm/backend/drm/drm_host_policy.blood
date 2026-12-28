@@ -1,0 +1,536 @@
+namespace instantwm
+
+// DRM host runtime state and policy extracted from old wayland_drm.c: VT session
+// event coalescing, keyboard held-key/VT-switch handling, seat input gating
+// and hotplug/reprobe bookkeeping. Live seat/input/KMS objects stay in C.
+
+pub const DRM_KEY_STATE_CAP: u64 = 1024u64
+
+pub const DRM_KEY_ACT_NONE: u32 = 0u32
+pub const DRM_KEY_ACT_SEND: u32 = 1u32
+pub const DRM_KEY_ACT_VT: u32 = 2u32
+
+pub const DRM_POLL_GATE_IDLE: i32 = 0i32
+pub const DRM_POLL_GATE_DEVICES: i32 = -1i32
+pub const DRM_POLL_GATE_DRAIN: i32 = -2i32
+
+// Mirrors WmDrmRuntime in old wayland_drm.c. held_keys is one byte per evdev key
+// code (0 released / 1 held); input_generation invalidates queued pad presses.
+@repr(C)
+pub struct DrmHostRuntime {
+    pub session_active: u32,
+    pub seat_event: u32,
+    pub hotplug_pending: u32,
+    pub devices_changed: u32,
+    pub input_generation: u64,
+    pub held_keys: [u8; 1024],
+}
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct DrmKeyDecision {
+    pub held: u8,
+    pub action: u32,
+    pub vt: u32,
+}
+
+/// Coalesce session notifications: hotplug ORs a pending flag, pause/resume
+/// replaces the single latest seat event.
+pub fn drm_session_event_push(seat_event: u32, hotplug: bool, kind: u32) -> (u32, bool) {
+    if kind == DRM_SESSION_EVENT_HOTPLUG {
+        (seat_event, true)
+    } else {
+        (kind, hotplug)
+    }
+}
+
+/// Take the next queued session event: seat pause/resume first, then hotplug.
+pub fn drm_session_event_take(seat_event: u32, hotplug: bool) -> (u32, u32, bool) {
+    if seat_event != 0u32 {
+        (seat_event, 0u32, hotplug)
+    } else if hotplug {
+        (DRM_SESSION_EVENT_HOTPLUG, 0u32, false)
+    } else {
+        (0u32, 0u32, hotplug)
+    }
+}
+
+/// Poll-time precedence: drain session events before reporting a device-list
+/// reconfigure. The device flag is consumed only when it is reported.
+pub fn drm_poll_gate_decision(
+    seat_event: u32, hotplug: bool, devices_changed: bool,
+) -> (i32, bool) {
+    if seat_event != 0u32 || hotplug {
+        (DRM_POLL_GATE_DRAIN, false)
+    } else if devices_changed {
+        (DRM_POLL_GATE_DEVICES, true)
+    } else {
+        (DRM_POLL_GATE_IDLE, false)
+    }
+}
+
+/// Shared key event transition. A press whose modifiers match a VT chord is
+/// cancelled without entering held state; duplicate presses/releases and
+/// events while paused are ignored.
+pub fn drm_keyboard_transition(
+    active: bool, code: u32, code_valid: bool, held: u8, pressed: bool,
+    mods_valid: bool, mods: u16,
+) -> DrmKeyDecision {
+    let want: u8 = if pressed { 1u8 } else { 0u8 }
+    if !active || !code_valid || held == want {
+        return DrmKeyDecision { held: held, action: DRM_KEY_ACT_NONE, vt: 0u32 }
+    }
+    if pressed && mods_valid {
+        let vt = drm_switch_vt(code, mods)
+        if vt != 0u32 {
+            return DrmKeyDecision { held: held, action: DRM_KEY_ACT_VT, vt: vt }
+        }
+    }
+    DrmKeyDecision { held: want, action: DRM_KEY_ACT_SEND, vt: 0u32 }
+}
+
+/// Clear held key flags in ascending code order and report each released code
+/// up to `out` capacity.
+pub fn drm_release_held_keys(mut held: [u8], mut out: [u32]) -> u32 {
+    let n: u32 = 0u32
+    let i: u64 = 0u64
+    while i < held.len() {
+        if held[i] != 0u8 {
+            held[i] = 0u8
+            if n.to_u64() < out.len() {
+                out[n.to_u64()] = i.to_u32()
+                n += 1u32
+            }
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Tablet pad button bindings only queue presses while the seat is active and
+/// un-locked; releases and lock-screen input are discarded.
+pub fn drm_pad_queue_decision(pressed: bool, active: bool, session_locked: bool) -> bool {
+    pressed && active && !session_locked
+}
+
+/// Queued pad presses carry the input generation of their device list.
+pub fn drm_pad_keep_decision(
+    serial: u64, generation: u64, active: bool, session_locked: bool,
+) -> bool {
+    serial == generation && active && !session_locked
+}
+
+/// Removing a tracked libinput device advances the generation that queued
+/// tablet-pad presses carry; an unknown device leaves it unchanged.
+pub fn drm_device_removed_generation(generation: u64, found: bool) -> u64 {
+    if found { generation + 1u64 } else { generation }
+}
+
+@c_fn("wmwl_drm_session_push")
+pub fn drm_session_push_host(mut state: DrmHostRuntime, kind: u32) {
+    let (seat, hotplug) = drm_session_event_push(
+        state.seat_event, state.hotplug_pending != 0u32, kind)
+    state.seat_event = seat
+    state.hotplug_pending = if hotplug { 1u32 } else { 0u32 }
+}
+
+@c_fn("wmwl_drm_state_set_active")
+pub fn drm_state_set_active_host(mut state: DrmHostRuntime, active: u32) {
+    state.session_active = if active != 0u32 { 1u32 } else { 0u32 }
+}
+
+@c_fn("wmwl_drm_state_take_event")
+pub fn drm_state_take_event_host(mut state: DrmHostRuntime) -> u32 {
+    let (event, seat, hotplug) = drm_session_event_take(
+        state.seat_event, state.hotplug_pending != 0u32)
+    state.seat_event = seat
+    state.hotplug_pending = if hotplug { 1u32 } else { 0u32 }
+    event
+}
+
+@c_fn("wmwl_drm_state_poll_gate")
+pub fn drm_state_poll_gate_host(mut state: DrmHostRuntime) -> i32 {
+    let (gate, consume) = drm_poll_gate_decision(
+        state.seat_event, state.hotplug_pending != 0u32, state.devices_changed != 0u32)
+    if consume { state.devices_changed = 0u32 }
+    gate
+}
+
+@c_fn("wmwl_drm_state_device_added")
+pub fn drm_state_device_added_host(mut state: DrmHostRuntime) {
+    state.devices_changed = 1u32
+}
+
+@c_fn("wmwl_drm_state_device_removed")
+pub fn drm_state_device_removed_host(mut state: DrmHostRuntime, found: u32) {
+    state.input_generation = drm_device_removed_generation(
+        state.input_generation, found != 0u32)
+}
+
+@c_fn("wmwl_drm_state_key_step")
+pub fn drm_state_key_step_host(
+    mut state: DrmHostRuntime, code: u32, pressed: u32,
+    mods_valid: u32, mods: u32,
+) -> u64 {
+    if code.to_u64() >= DRM_KEY_STATE_CAP { return 0u64 }
+    let idx = code.to_u64()
+    let held = state.held_keys[idx]
+    let decision = drm_keyboard_transition(
+        state.session_active != 0u32, code, true, held,
+        pressed != 0u32, mods_valid != 0u32, mods.to_u16())
+    state.held_keys[idx] = decision.held
+    decision.action.to_u64() | (decision.vt.to_u64() << 32u64)
+}
+
+@c_fn("wmwl_drm_state_release_keys")
+pub fn drm_state_release_keys_host(mut state: DrmHostRuntime, mut out: [u32]) -> u32 {
+    drm_release_held_keys(mut state.held_keys, mut out)
+}
+
+@c_fn("wmwl_drm_state_pad_queue_allowed")
+pub fn drm_state_pad_queue_allowed_host(
+    state: DrmHostRuntime, pressed: u32, session_locked: u32,
+) -> u32 {
+    if drm_pad_queue_decision(pressed != 0u32, state.session_active != 0u32,
+                              session_locked != 0u32) { 1u32 } else { 0u32 }
+}
+
+@c_fn("wmwl_drm_state_pad_keep")
+pub fn drm_state_pad_keep_host(
+    state: DrmHostRuntime, serial: u64, session_locked: u32,
+) -> u32 {
+    if drm_pad_keep_decision(serial, state.input_generation,
+                             state.session_active != 0u32,
+                             session_locked != 0u32) { 1u32 } else { 0u32 }
+}
+
+@c_fn("wmwl_drm_state_reprobe_allowed")
+pub fn drm_state_reprobe_allowed_host(state: DrmHostRuntime) -> u32 {
+    if state.session_active != 0u32 { 1u32 } else { 0u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Output, render, commit and discovery policy
+// ---------------------------------------------------------------------------
+
+/// One output row for logical desktop bounds (mirrors WmDrmProjectionHead
+/// built from WmDrmOut in old wayland_drm.c).
+@repr(C) @derive(std.Copy)
+pub struct WmDrmProjectionHead {
+    pub enabled: u32,
+    pub mirrored: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub transform: i32,
+    pub scale_milli: i32,
+}
+
+/// Logical bounds (min_x, min_y, width, height) over active, non-mirroring
+/// heads. Transformed dimensions are divided by scale, rounded up per head;
+/// no matching head yields (0, 0, 0, 0). Mirrors wmwl_drm_set_projection.
+pub fn drm_projection_bounds(heads: [WmDrmProjectionHead]) -> (i32, i32, i32, i32) {
+    let min_x: i32 = 0i32
+    let min_y: i32 = 0i32
+    let right: i64 = 0i64
+    let bottom: i64 = 0i64
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < heads.len() {
+        let head = heads[i]
+        i += 1u64
+        if head.enabled == 0u32 || head.mirrored != 0u32 { continue }
+        let swaps = drm_touch_transform_swaps(head.transform.to_u32())
+        let width = if swaps { head.height.to_i64() } else { head.width.to_i64() }
+        let height = if swaps { head.width.to_i64() } else { head.height.to_i64() }
+        let scale = if head.scale_milli > 0i32 { head.scale_milli.to_i64() } else { 1000i64 }
+        let r = head.x.to_i64() + (width * 1000i64 + scale - 1i64) / scale
+        let b = head.y.to_i64() + (height * 1000i64 + scale - 1i64) / scale
+        if !found || head.x < min_x { min_x = head.x }
+        if !found || head.y < min_y { min_y = head.y }
+        if !found || r > right { right = r }
+        if !found || b > bottom { bottom = b }
+        found = true
+    }
+    if !found {
+        min_x = 0i32
+        min_y = 0i32
+    }
+    let total_w = right - min_x.to_i64()
+    let total_h = bottom - min_y.to_i64()
+    let out_w = if total_w > 2147483647i64 { 2147483647i32 } else { total_w.to_i32() }
+    let out_h = if total_h > 2147483647i64 { 2147483647i32 } else { total_h.to_i32() }
+    (min_x, min_y, out_w, out_h)
+}
+
+@c_fn("wmwl_drm_projection_bounds")
+pub fn drm_projection_bounds_host(
+    heads: [WmDrmProjectionHead], mut out: [i32],
+) -> u32 {
+    let (min_x, min_y, width, height) = drm_projection_bounds(heads)
+    if out.len() < 4u64 { return 0u32 }
+    out[0] = min_x
+    out[1] = min_y
+    out[2] = width
+    out[3] = height
+    1u32
+}
+
+pub const DRM_OUTPUT_STEP_NOOP: u32 = 0u32
+pub const DRM_OUTPUT_STEP_ENABLE: u32 = 1u32
+pub const DRM_OUTPUT_STEP_DISABLE: u32 = 2u32
+
+pub fn drm_output_enable_step(enabled: bool, request: bool) -> u32 {
+    if enabled == request { DRM_OUTPUT_STEP_NOOP }
+    else if request { DRM_OUTPUT_STEP_ENABLE }
+    else { DRM_OUTPUT_STEP_DISABLE }
+}
+
+@c_fn("wmwl_drm_output_enable_step")
+pub fn drm_output_enable_step_host(enabled: u32, request: u32) -> u32 {
+    drm_output_enable_step(enabled != 0u32, request != 0u32)
+}
+
+pub const DRM_MODESET_REJECT: u32 = 0u32
+pub const DRM_MODESET_NOOP: u32 = 1u32
+pub const DRM_MODESET_APPLY: u32 = 2u32
+
+/// Mode selection input gate: out-of-range reject, current index no-op (even
+/// while the seat is paused/disabled), otherwise require an active seat and
+/// enabled output before the host allocates a new scanout.
+pub fn drm_modeset_precheck(
+    mode_index: u32, mode_count: u32, current_mode: i32, active: bool, enabled: bool,
+) -> u32 {
+    if mode_index >= mode_count { return DRM_MODESET_REJECT }
+    if current_mode >= 0i32 && mode_index == current_mode.to_u32() { return DRM_MODESET_NOOP }
+    if !active || !enabled { return DRM_MODESET_REJECT }
+    DRM_MODESET_APPLY
+}
+
+@c_fn("wmwl_drm_modeset_precheck")
+pub fn drm_modeset_precheck_host(
+    mode_index: u32, mode_count: u32, current_mode: i32, active: u32, enabled: u32,
+) -> u32 {
+    drm_modeset_precheck(mode_index, mode_count, current_mode,
+                         active != 0u32, enabled != 0u32)
+}
+
+pub const DRM_RENDER_SKIP_NO_GL: u32 = 0u32
+pub const DRM_RENDER_RUN: u32 = 1u32
+pub const DRM_RENDER_SKIP: u32 = 2u32
+pub const DRM_RENDER_DEFER_FLIP: u32 = 3u32
+
+pub fn drm_render_step(
+    gl_ready: bool, enabled: bool, has_egl: bool, host_dirty: bool,
+    out_dirty: bool, flip_pending: bool,
+) -> u32 {
+    if !gl_ready { return DRM_RENDER_SKIP_NO_GL }
+    if !enabled || !has_egl || (!host_dirty && !out_dirty) { return DRM_RENDER_SKIP }
+    if flip_pending { return DRM_RENDER_DEFER_FLIP }
+    DRM_RENDER_RUN
+}
+
+@c_fn("wmwl_drm_render_step")
+pub fn drm_render_step_host(
+    gl_ready: u32, enabled: u32, has_egl: u32, host_dirty: u32,
+    out_dirty: u32, flip_pending: u32,
+) -> u32 {
+    drm_render_step(gl_ready != 0u32, enabled != 0u32, has_egl != 0u32,
+                    host_dirty != 0u32, out_dirty != 0u32, flip_pending != 0u32)
+}
+
+/// Blocking KMS commits are required for non-local routes (PRIME/COPY), the
+/// first frame (no front buffer) and mode changes; otherwise page-flip async.
+pub fn drm_submit_blocking(route: u32, has_front: bool, needs_modeset: bool) -> bool {
+    route != DRM_LOCAL || !has_front || needs_modeset
+}
+
+@c_fn("wmwl_drm_submit_blocking")
+pub fn drm_submit_blocking_host(route: u32, has_front: u32, needs_modeset: u32) -> u32 {
+    if drm_submit_blocking(route, has_front != 0u32, needs_modeset != 0u32) { 1u32 } else { 0u32 }
+}
+
+pub const DRM_COMMIT_FAIL: u32 = 0u32
+pub const DRM_COMMIT_LEGACY: u32 = 1u32
+pub const DRM_COMMIT_ATOMIC: u32 = 2u32
+pub const DRM_COMMIT_ALLOW_MODESET: u32 = 4u32
+pub const DRM_COMMIT_NONBLOCK_FLIP: u32 = 8u32
+pub const DRM_COMMIT_RESET_EXTRA: u32 = 16u32
+pub const DRM_COMMIT_CURSOR_OFF: u32 = 32u32
+
+/// Commit kind and flags for one output update. Legacy CRTC commits clear
+/// the hardware cursor on modeset; atomic commits need every property id and
+/// request a modeset or non-blocking page-flip event.
+pub fn drm_commit_plan(legacy: bool, modeset: bool, properties_ok: bool) -> u32 {
+    if legacy {
+        let plan = DRM_COMMIT_LEGACY
+        if modeset { plan | DRM_COMMIT_CURSOR_OFF } else { plan }
+    } else if !properties_ok {
+        DRM_COMMIT_FAIL
+    } else {
+        let plan = DRM_COMMIT_ATOMIC
+        if modeset {
+            plan | DRM_COMMIT_ALLOW_MODESET | DRM_COMMIT_RESET_EXTRA
+        } else {
+            plan | DRM_COMMIT_NONBLOCK_FLIP
+        }
+    }
+}
+
+@c_fn("wmwl_drm_commit_plan")
+pub fn drm_commit_plan_host(legacy: u32, modeset: u32, properties_ok: u32) -> u32 {
+    drm_commit_plan(legacy != 0u32, modeset != 0u32, properties_ok != 0u32)
+}
+
+/// Whether a reprobe changed the live output topology. `keep` is the bitmask
+/// of borrowed output slots in the previous topology's index space.
+pub fn drm_reprobe_changed(keep: u32, old_count: u32, new_count: u32) -> bool {
+    let expected: u32 = if old_count >= 32u32 {
+        0xFFFFFFFFu32
+    } else {
+        (1u32 << old_count) - 1u32
+    }
+    keep != expected || new_count != old_count
+}
+
+@c_fn("wmwl_drm_reprobe_changed")
+pub fn drm_reprobe_changed_host(keep: u32, old_count: u32, new_count: u32) -> u32 {
+    if drm_reprobe_changed(keep, old_count, new_count) { 1u32 } else { 0u32 }
+}
+
+/// A usable head is a connected connector with at least one advertised mode.
+pub fn drm_connector_usable(connected: bool, mode_count: u32) -> bool {
+    connected && mode_count > 0u32
+}
+
+@c_fn("wmwl_drm_connector_usable")
+pub fn drm_connector_usable_host(connected: u32, mode_count: u32) -> u32 {
+    if drm_connector_usable(connected != 0u32, mode_count) { 1u32 } else { 0u32 }
+}
+
+/// Stable partition of connector indices: desktop heads first, preserving
+/// relative order inside each group. Mirrors the insertion sort in discover.
+pub fn drm_desktop_first_order(flags: [u32], mut out: [u32]) -> u32 {
+    let n = if flags.len() < out.len() { flags.len() } else { out.len() }
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if flags[i] == 0u32 {
+            out[w] = i.to_u32()
+            w += 1u64
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < n {
+        if flags[i] != 0u32 {
+            out[w] = i.to_u32()
+            w += 1u64
+        }
+        i += 1u64
+    }
+    w.to_u32()
+}
+
+@c_fn("wmwl_drm_desktop_first_order")
+pub fn drm_desktop_first_order_host(flags: [u32], mut out: [u32]) -> u32 {
+    drm_desktop_first_order(flags, mut out)
+}
+
+/// udev connector seat filtering: a missing ID_SEAT means seat0.
+pub fn drm_card_seat_match(
+    device_seat_present: bool, device_seat: [u8], session_seat: [u8],
+) -> bool {
+    let device = if device_seat_present {
+        std.text.from_utf8_lossy(device_seat)
+    } else {
+        "seat0"
+    }
+    let session = std.text.from_utf8_lossy(session_seat)
+    device == session
+}
+
+@c_fn("wmwl_drm_card_seat_match")
+pub fn drm_card_seat_match_host(
+    device_seat_present: u32, device_seat: [u8], session_seat: [u8],
+) -> u32 {
+    if drm_card_seat_match(device_seat_present != 0u32, device_seat, session_seat) {
+        1u32
+    } else { 0u32 }
+}
+
+/// EVDI and DisplayLink/UDL heads cannot share local scanout buffers and need
+/// the CPU-copy route on remote cards.
+pub fn drm_displaylink_driver(name: [u8]) -> bool {
+    let driver = cstr_at(name)
+    driver == "evdi" || driver == "udl"
+}
+
+@c_fn("wmwl_drm_displaylink_driver")
+pub fn drm_displaylink_driver_host(name: [u8]) -> u32 {
+    if drm_displaylink_driver(name) { 1u32 } else { 0u32 }
+}
+
+/// Host entry for mode selection with the full current/refresh ladder from
+/// backend/drm/drm_policy.blood. Returns the selected mode's advertised index or -1.
+@c_fn("wmwl_drm_pick_mode")
+pub fn drm_pick_mode_host(
+    modes: [WmDrmModeInfo], has_current: u32,
+    cur_w: u32, cur_h: u32, cur_refresh_mhz: u32,
+    has_refresh: u32, refresh_mhz: u32,
+) -> i32 {
+    let list: Vec<DrmMode> = []
+    let i: u64 = 0u64
+    while i < modes.len() {
+        let m = modes[i]
+        list.push(DrmMode {
+            width: m.width.to_i32(),
+            height: m.height.to_i32(),
+            refresh_mhz: m.refresh_mhz,
+            preferred: m.preferred != 0u32,
+            index: m.index,
+        })
+        i += 1u64
+    }
+    let current: Option<DrmMode> = if has_current != 0u32 {
+        Option<DrmMode>.Some(DrmMode {
+            width: cur_w.to_i32(), height: cur_h.to_i32(),
+            refresh_mhz: cur_refresh_mhz, preferred: false, index: 0u32,
+        })
+    } else {
+        Option<DrmMode>.None
+    }
+    let want: Option<u32> = if has_refresh != 0u32 {
+        Option<u32>.Some(refresh_mhz)
+    } else {
+        Option<u32>.None
+    }
+    match drm_pick_mode(list, current, want) {
+        .Some(m) => m.index.to_i32(),
+        .None => -1i32,
+    }
+}
+
+/// Whether a plane's possible-CRTC bitmask covers a CRTC index. Indices at
+/// or beyond 32 cannot match any bit and never shift-overflow.
+pub fn drm_extra_plane_applies(possible_crtcs: u32, crtc_index: u32) -> bool {
+    if crtc_index >= 32u32 { return false }
+    (possible_crtcs & (1u32 << crtc_index)) != 0u32
+}
+
+@c_fn("wmwl_drm_extra_plane_applies")
+pub fn drm_extra_plane_applies_host(possible_crtcs: u32, crtc_index: u32) -> u32 {
+    if drm_extra_plane_applies(possible_crtcs, crtc_index) { 1u32 } else { 0u32 }
+}
+
+/// Clamp a pointer/tablet coordinate to the inclusive layout pixel bounds.
+pub fn drm_clamp_axis(value: f64, origin: i32, extent: i32) -> f64 {
+    let start = origin.to_f64()
+    let last = start + if extent > 0i32 { (extent - 1i32).to_f64() } else { 0.0 }
+    if value < start { start } else if value > last { last } else { value }
+}
+
+@c_fn("wmwl_drm_clamp_axis")
+pub fn drm_clamp_axis_host(value: f64, origin: i32, extent: i32) -> f64 {
+    drm_clamp_axis(value, origin, extent)
+}

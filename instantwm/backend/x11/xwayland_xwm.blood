@@ -1,0 +1,1316 @@
+namespace instantwm
+
+// XWayland XWM policy state and transitions.
+//
+// old wayland_xwayland.c keeps the live xcb connection, window ids/atoms,
+// wl_surface pointers, sockets/locks and process fork/exec. This module owns
+// the protocol decisions and the policy state embedded in the host records:
+// serial/surface association staging, window lifecycle and WM_STATE writes,
+// configure-request forwarding vs granting, property decode/flag assembly,
+// launcher/override-redirect focus, _NET_WM_STATE atom list updates, the
+// clipboard bridge flags, and display reservation helpers. Existing helpers in
+// backend/x11/xwayland.blood and backend/common/selection.blood are reused rather than
+// duplicated.
+
+// ---------------------------------------------------------------------------
+// Constants shared with wayland_host.h / old wayland_xwayland.c
+// ---------------------------------------------------------------------------
+
+pub const XWL_DISPLAY_RESERVE_LIMIT: u32 = 64u32
+pub const XWL_DISPLAYFD_CAP: u32 = 32u32
+
+// Association transition actions.
+pub const XWL_ASSOC_ACT_NONE: u32 = 0u32
+pub const XWL_ASSOC_ACT_BIND: u32 = 1u32 << 0u32
+pub const XWL_ASSOC_ACT_SET_SURFACE_ID: u32 = 1u32 << 1u32
+pub const XWL_ASSOC_ACT_SHOW: u32 = 1u32 << 2u32
+pub const XWL_ASSOC_ACT_PLACE: u32 = 1u32 << 3u32
+pub const XWL_ASSOC_ACT_OVERLAY_FOCUS: u32 = 1u32 << 4u32
+
+// Surface serial commit action.
+pub const XWL_SURF_SERIAL_ACT_NONE: u32 = 0u32
+pub const XWL_SURF_SERIAL_ACT_COMMIT: u32 = 1u32 << 0u32
+
+// Window serial lookup action.
+pub const XWL_SERIAL_ACT_NONE: u32 = 0u32
+pub const XWL_SERIAL_ACT_LOOKUP_SURFACE: u32 = 1u32 << 0u32
+
+// Window event action mask. The C host applies these in the order documented
+// at xwl_apply_window_actions in old wayland_xwayland.c; REMOVE is last.
+pub const XWL_WIN_ACT_NONE: u32 = 0u32
+pub const XWL_WIN_ACT_SELECT_EVENTS: u32 = 1u32 << 0u32
+pub const XWL_WIN_ACT_REFRESH_GEOMETRY: u32 = 1u32 << 1u32
+pub const XWL_WIN_ACT_REFRESH_PROPS: u32 = 1u32 << 2u32
+pub const XWL_WIN_ACT_ASSOCIATE: u32 = 1u32 << 3u32
+pub const XWL_WIN_ACT_CONFIGURE_X: u32 = 1u32 << 4u32
+pub const XWL_WIN_ACT_WM_STATE_WRITE: u32 = 1u32 << 5u32
+pub const XWL_WIN_ACT_MAP_X: u32 = 1u32 << 6u32
+pub const XWL_WIN_ACT_UNMAP_X: u32 = 1u32 << 7u32
+pub const XWL_WIN_ACT_SURFACE_SHOW: u32 = 1u32 << 8u32
+pub const XWL_WIN_ACT_SURFACE_PLACE: u32 = 1u32 << 9u32
+pub const XWL_WIN_ACT_SURFACE_HIDE: u32 = 1u32 << 10u32
+pub const XWL_WIN_ACT_OVERLAY_FOCUS: u32 = 1u32 << 11u32
+pub const XWL_WIN_ACT_FOCUS: u32 = 1u32 << 12u32
+pub const XWL_WIN_ACT_PUSH_EXPOSE: u32 = 1u32 << 13u32
+pub const XWL_WIN_ACT_PUSH_MAP_REQUEST: u32 = 1u32 << 14u32
+pub const XWL_WIN_ACT_PUSH_UNMAP_NOTIFY: u32 = 1u32 << 15u32
+pub const XWL_WIN_ACT_PUSH_DESTROY_NOTIFY: u32 = 1u32 << 16u32
+pub const XWL_WIN_ACT_PUSH_CONFIGURE_REQUEST: u32 = 1u32 << 17u32
+pub const XWL_WIN_ACT_REMOVE: u32 = 1u32 << 18u32
+pub const XWL_WIN_ACT_FLUSH: u32 = 1u32 << 19u32
+pub const XWL_WIN_ACT_GRANT_CONFIGURE: u32 = 1u32 << 20u32
+pub const XWL_WIN_ACT_CLEAR_SURFACE_ID: u32 = 1u32 << 21u32
+
+// Overlay/keyboard focus actions.
+pub const XWL_OVERLAY_ACT_NONE: u32 = 0u32
+pub const XWL_OVERLAY_ACT_SET_KBD: u32 = 1u32 << 0u32
+pub const XWL_OVERLAY_ACT_X_FOCUS: u32 = 1u32 << 1u32
+pub const XWL_OVERLAY_ACT_KBD_UPDATE: u32 = 1u32 << 2u32
+pub const XWL_OVERLAY_ACT_CLEAR_KBD: u32 = 1u32 << 3u32
+pub const XWL_OVERLAY_ACT_X_FOCUS_NONE: u32 = 1u32 << 4u32
+pub const XWL_OVERLAY_ACT_RESTORE_X_FOCUS: u32 = 1u32 << 5u32
+
+pub const XWL_FOCUS_ACT_NONE: u32 = 0u32
+pub const XWL_FOCUS_ACT_CLEAR_OVERLAY: u32 = 1u32 << 0u32
+pub const XWL_FOCUS_ACT_FOCUS_SURFACE: u32 = 1u32 << 1u32
+pub const XWL_FOCUS_ACT_SET_X_FOCUS: u32 = 1u32 << 2u32
+pub const XWL_FOCUS_ACT_TAKE_FOCUS: u32 = 1u32 << 3u32
+pub const XWL_FOCUS_ACT_ACTIVE_PROP: u32 = 1u32 << 4u32
+
+pub const XWL_FOCUS_IN_ACT_NONE: u32 = 0u32
+pub const XWL_FOCUS_IN_ACT_PUSH: u32 = 1u32 << 0u32
+
+// Property notification plan. Low byte action, bits 8..15 property mode,
+// bit 16 emits a property event.
+pub const XWL_PROP_ACT_NONE: u32 = 0u32
+pub const XWL_PROP_ACT_ASSOCIATE: u32 = 1u32
+pub const XWL_PROP_ACT_READ_WM_STATE: u32 = 2u32
+pub const XWL_PROP_ACT_REFRESH: u32 = 3u32
+
+// Clipboard bridge actions.
+pub const XWL_CLIP_ACT_NONE: u32 = 0u32
+pub const XWL_CLIP_ACT_READ_X11: u32 = 1u32 << 0u32
+pub const XWL_CLIP_ACT_CLEAR_X11_OWNER: u32 = 1u32 << 1u32
+pub const XWL_CLIP_ACT_SET_X11_OWNER_SELF: u32 = 1u32 << 2u32
+pub const XWL_CLIP_ACT_CHECK_X11: u32 = 1u32 << 3u32
+pub const XWL_CLIP_ACT_PUSH_WAYLAND: u32 = 1u32 << 4u32
+
+// ---------------------------------------------------------------------------
+// State records embedded in the C host
+// ---------------------------------------------------------------------------
+
+// Mirrors XwlSurfaceAssocState in wayland_host.h. Serial staging is
+// double-buffered: set_serial stages pending and wl_surface.commit applies it.
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct XwlSurfaceAssocState {
+    pub serial: u64,
+    pub pending: u64,
+    pub valid: u32,
+    pub pending_valid: u32,
+}
+
+pub fn XwlSurfaceAssocState.empty() -> XwlSurfaceAssocState {
+    XwlSurfaceAssocState {
+        serial: 0u64, pending: 0u64, valid: 0u32, pending_valid: 0u32,
+    }
+}
+
+// Mirrors XwlWindowPolicy in wayland_host.h. Live X11 window fields (xid,
+// surface pointer, geometry, strings, hints and pid) stay in C.
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct XwlWindowPolicy {
+    pub serial: u64,
+    pub managed: u32,
+    pub mapped: u32,
+    pub map_requested: u32,
+    pub override_redirect: u32,
+    pub presentation_hidden: u32,
+    pub ignore_unmap: u32,
+    pub wm_state: u32,
+    pub associated: u32,
+    pub serial_valid: u32,
+    pub state_fullscreen: u32,
+    pub state_max_v: u32,
+    pub state_max_h: u32,
+    pub has_desktop_hint: u32,
+    pub desktop_hint: u32,
+}
+
+pub fn XwlWindowPolicy.empty() -> XwlWindowPolicy {
+    XwlWindowPolicy {
+        serial: 0u64, managed: 0u32, mapped: 0u32, map_requested: 0u32,
+        override_redirect: 0u32, presentation_hidden: 0u32, ignore_unmap: 0u32,
+        wm_state: WM_STATE_WITHDRAWN, associated: 0u32, serial_valid: 0u32,
+        state_fullscreen: 0u32, state_max_v: 0u32, state_max_h: 0u32,
+        has_desktop_hint: 0u32, desktop_hint: 0u32,
+    }
+}
+
+// Mirrors XwlClipboardState in wayland_host.h.
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct XwlClipboardState {
+    pub owner: u32,
+    pub sel_owned: u32,
+    pub check_x11: u32,
+    pub push_wayland: u32,
+    pub last_owner: u32,
+    pub pad: u32,
+}
+
+pub fn XwlClipboardState.empty() -> XwlClipboardState {
+    XwlClipboardState {
+        owner: XWL_SEL_OWNER_NONE, sel_owned: 0u32, check_x11: 0u32,
+        push_wayland: 0u32, last_owner: 0u32, pad: 0u32,
+    }
+}
+
+// Mirrors XwlDisplayFdState in wayland_host.h: -displayfd line accumulator.
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct XwlDisplayFdState {
+    pub buf: [u8; 32],
+    pub len: u32,
+    pub pad: u32,
+}
+
+pub fn XwlDisplayFdState.empty() -> XwlDisplayFdState {
+    XwlDisplayFdState { buf: [0u8; 32], len: 0u32, pad: 0u32 }
+}
+
+// Mirrors XwlSizeHints in wayland_host.h.
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct XwlSizeHints {
+    pub min_w: i32,
+    pub min_h: i32,
+    pub max_w: i32,
+    pub max_h: i32,
+}
+
+pub fn XwlSizeHints.empty() -> XwlSizeHints {
+    XwlSizeHints { min_w: 0i32, min_h: 0i32, max_w: 0i32, max_h: 0i32 }
+}
+
+// ---------------------------------------------------------------------------
+// State store helpers for C ABI
+// ---------------------------------------------------------------------------
+
+fn surface_assoc_store(mut state: XwlSurfaceAssocState, next: XwlSurfaceAssocState) {
+    state.serial = next.serial
+    state.pending = next.pending
+    state.valid = next.valid
+    state.pending_valid = next.pending_valid
+}
+
+fn window_policy_store(mut state: XwlWindowPolicy, next: XwlWindowPolicy) {
+    state.serial = next.serial
+    state.managed = next.managed
+    state.mapped = next.mapped
+    state.map_requested = next.map_requested
+    state.override_redirect = next.override_redirect
+    state.presentation_hidden = next.presentation_hidden
+    state.ignore_unmap = next.ignore_unmap
+    state.wm_state = next.wm_state
+    state.associated = next.associated
+    state.serial_valid = next.serial_valid
+    state.state_fullscreen = next.state_fullscreen
+    state.state_max_v = next.state_max_v
+    state.state_max_h = next.state_max_h
+    state.has_desktop_hint = next.has_desktop_hint
+    state.desktop_hint = next.desktop_hint
+}
+
+fn clipboard_state_store(mut state: XwlClipboardState, next: XwlClipboardState) {
+    state.owner = next.owner
+    state.sel_owned = next.sel_owned
+    state.check_x11 = next.check_x11
+    state.push_wayland = next.push_wayland
+    state.last_owner = next.last_owner
+    state.pad = next.pad
+}
+
+fn displayfd_store(mut state: XwlDisplayFdState, next: XwlDisplayFdState) {
+    let i = 0u64
+    while i < 32u64 {
+        state.buf[i] = next.buf[i]
+        i += 1u64
+    }
+    state.len = next.len
+    state.pad = next.pad
+}
+
+// ---------------------------------------------------------------------------
+// Surface serial staging and window <-> surface association
+// ---------------------------------------------------------------------------
+
+pub fn xwl_surface_set_serial_transition(
+    state: XwlSurfaceAssocState, lo: u32, hi: u32,
+) -> XwlSurfaceAssocState {
+    let next = state
+    next.pending = (hi.to_u64() << 32u64) | lo.to_u64()
+    next.pending_valid = if next.pending != 0u64 { 1u32 } else { 0u32 }
+    next
+}
+
+pub fn xwl_surface_commit_transition(
+    state: XwlSurfaceAssocState,
+) -> (XwlSurfaceAssocState, u32) {
+    if state.pending_valid == 0u32 {
+        return (state, XWL_SURF_SERIAL_ACT_NONE)
+    }
+    let next = state
+    next.serial = state.pending
+    next.valid = if state.pending != 0u64 { 1u32 } else { 0u32 }
+    next.pending_valid = 0u32
+    (next, XWL_SURF_SERIAL_ACT_COMMIT)
+}
+
+pub fn xwl_surface_has_serial(state: XwlSurfaceAssocState) -> bool {
+    state.valid != 0u32 && state.serial != 0u64
+}
+
+pub fn xwl_serial_match(
+    surface: XwlSurfaceAssocState, window_serial: u64, window_valid: u32,
+) -> bool {
+    if !xwl_surface_has_serial(surface) { return false }
+    window_valid != 0u32 && window_serial != 0u64 && window_serial == surface.serial
+}
+
+pub fn xwl_window_serial_transition(
+    state: XwlWindowPolicy, serial: u64,
+) -> (XwlWindowPolicy, u32) {
+    if serial == 0u64 { return (state, XWL_SERIAL_ACT_NONE) }
+    let next = state
+    next.serial = serial
+    next.serial_valid = 1u32
+    let actions = if state.associated == 0u32 {
+        XWL_SERIAL_ACT_LOOKUP_SURFACE
+    } else {
+        XWL_SERIAL_ACT_NONE
+    }
+    (next, actions)
+}
+
+// Bind a matched surface if the window has no surface yet. Emits whether the
+// window should be shown or placed and asks for overlay focus for a mapped
+// launcher-like override-redirect window.
+pub fn xwl_associate_transition(
+    state: XwlWindowPolicy, surface_matched: bool, surface_id_zero: bool,
+) -> (XwlWindowPolicy, u32) {
+    if state.associated != 0u32 || !surface_matched {
+        return (state, XWL_ASSOC_ACT_NONE)
+    }
+    let next = state
+    next.associated = 1u32
+    let actions = XWL_ASSOC_ACT_BIND
+    if surface_id_zero { actions |= XWL_ASSOC_ACT_SET_SURFACE_ID }
+    if state.presentation_hidden == 0u32 && (state.managed == 0u32 || state.mapped != 0u32) {
+        actions |= XWL_ASSOC_ACT_SHOW
+    } else {
+        actions |= XWL_ASSOC_ACT_PLACE
+    }
+    if state.override_redirect != 0u32 && state.map_requested != 0u32 {
+        actions |= XWL_ASSOC_ACT_OVERLAY_FOCUS
+    }
+    (next, actions)
+}
+
+pub fn xwl_surface_detach_transition(state: XwlWindowPolicy) -> XwlWindowPolicy {
+    let next = state
+    next.associated = 0u32
+    next
+}
+
+// ---------------------------------------------------------------------------
+// WM_STATE, map/unmap/destroy lifecycle and configure requests
+// ---------------------------------------------------------------------------
+
+pub fn xwl_wm_state_write_transition(
+    state: XwlWindowPolicy, ev: u32,
+) -> (XwlWindowPolicy, u32) {
+    let step = xwl_wm_state_step_event(state.wm_state, ev)
+    let next = state
+    next.wm_state = step.state
+    let changed = step.state != state.wm_state
+    let actions = if changed && step.notify {
+        XWL_WIN_ACT_WM_STATE_WRITE
+    } else {
+        XWL_WIN_ACT_NONE
+    }
+    (next, actions)
+}
+
+pub fn xwl_create_transition(override_redirect: bool) -> (XwlWindowPolicy, u32) {
+    let next = XwlWindowPolicy.empty()
+    next.override_redirect = if override_redirect { 1u32 } else { 0u32 }
+    (next, XWL_WIN_ACT_SELECT_EVENTS)
+}
+
+// WM-driven map (xwl_map_win): configure, write WM_STATE Normal, map the X
+// window, mark mapped, show the surface. Repeated maps are no-ops.
+pub fn xwl_map_transition(state: XwlWindowPolicy) -> (XwlWindowPolicy, u32) {
+    if state.mapped != 0u32 { return (state, XWL_WIN_ACT_NONE) }
+    let (next_wm, wm_actions) = xwl_wm_state_write_transition(state, XWL_WM_STATE_EV_MAP)
+    let next = next_wm
+    next.mapped = 1u32
+    let actions = XWL_WIN_ACT_CONFIGURE_X | wm_actions | XWL_WIN_ACT_MAP_X
+        | XWL_WIN_ACT_SURFACE_SHOW | XWL_WIN_ACT_FLUSH
+    (next, actions)
+}
+
+// WM-driven hide (xwl_unmap_win): unmap the X window, set Iconic/WM_STATE
+// Notify, hide the surface and expect one echoed UnmapNotify.
+pub fn xwl_unmap_transition(state: XwlWindowPolicy) -> (XwlWindowPolicy, u32) {
+    if state.mapped == 0u32 { return (state, XWL_WIN_ACT_NONE) }
+    let next = state
+    next.ignore_unmap = state.ignore_unmap + 1u32
+    next.mapped = 0u32
+    let (next_wm, wm_actions) = xwl_wm_state_write_transition(next, XWL_WM_STATE_EV_HIDE)
+    let actions = XWL_WIN_ACT_UNMAP_X | wm_actions | XWL_WIN_ACT_SURFACE_HIDE
+        | XWL_WIN_ACT_FLUSH
+    (next_wm, actions)
+}
+
+pub fn xwl_map_request_transition(
+    state: XwlWindowPolicy, override_redirect: bool,
+) -> (XwlWindowPolicy, u32) {
+    if override_redirect {
+        let next = state
+        next.override_redirect = 1u32
+        next.managed = 0u32
+        next.map_requested = 1u32
+        let actions = XWL_WIN_ACT_SELECT_EVENTS | XWL_WIN_ACT_REFRESH_GEOMETRY
+            | XWL_WIN_ACT_REFRESH_PROPS | XWL_WIN_ACT_ASSOCIATE
+            | XWL_WIN_ACT_MAP_X | XWL_WIN_ACT_SURFACE_SHOW
+            | XWL_WIN_ACT_OVERLAY_FOCUS | XWL_WIN_ACT_FLUSH
+        return (next, actions)
+    }
+    let remap = state.managed != 0u32 && state.map_requested != 0u32
+    let next = state
+    next.override_redirect = 0u32
+    next.managed = 1u32
+    next.map_requested = 1u32
+    let base_actions = XWL_WIN_ACT_SELECT_EVENTS | XWL_WIN_ACT_REFRESH_GEOMETRY
+        | XWL_WIN_ACT_REFRESH_PROPS | XWL_WIN_ACT_ASSOCIATE
+    if remap {
+        let (mapped, map_actions) = xwl_map_transition(next)
+        let actions = base_actions | map_actions | XWL_WIN_ACT_FOCUS
+            | XWL_WIN_ACT_PUSH_EXPOSE
+        return (mapped, actions)
+    }
+    (next, base_actions | XWL_WIN_ACT_PUSH_MAP_REQUEST)
+}
+
+pub fn xwl_map_notify_transition(
+    state: XwlWindowPolicy,
+) -> (XwlWindowPolicy, u32) {
+    if state.managed != 0u32 { return (state, XWL_WIN_ACT_NONE) }
+    if state.override_redirect == 0u32 || state.map_requested != 0u32 {
+        return (state, XWL_WIN_ACT_NONE)
+    }
+    let next = state
+    next.managed = 0u32
+    next.map_requested = 1u32
+    let actions = XWL_WIN_ACT_REFRESH_GEOMETRY | XWL_WIN_ACT_REFRESH_PROPS
+        | XWL_WIN_ACT_ASSOCIATE | XWL_WIN_ACT_SURFACE_SHOW
+        | XWL_WIN_ACT_OVERLAY_FOCUS
+    (next, actions)
+}
+
+pub fn xwl_unmap_notify_transition(
+    state: XwlWindowPolicy,
+) -> (XwlWindowPolicy, u32) {
+    if state.ignore_unmap > 0u32 {
+        let next = state
+        next.ignore_unmap = state.ignore_unmap - 1u32
+        return (next, XWL_WIN_ACT_NONE)
+    }
+    if state.managed == 0u32 {
+        return (state, XWL_WIN_ACT_SURFACE_HIDE)
+    }
+    if state.mapped != 0u32 {
+        let next = state
+        next.mapped = 0u32
+        let (next_wm, wm_actions) = xwl_wm_state_write_transition(next, XWL_WM_STATE_EV_UNMAP)
+        return (next_wm, wm_actions | XWL_WIN_ACT_PUSH_UNMAP_NOTIFY)
+    }
+    (state, XWL_WIN_ACT_NONE)
+}
+
+pub fn xwl_destroy_notify_transition(
+    state: XwlWindowPolicy,
+) -> (XwlWindowPolicy, u32) {
+    let (next_wm, _) = xwl_wm_state_write_transition(state, XWL_WM_STATE_EV_DESTROY)
+    let actions = if state.managed != 0u32 && state.map_requested != 0u32 {
+        XWL_WIN_ACT_PUSH_DESTROY_NOTIFY
+    } else {
+        XWL_WIN_ACT_SURFACE_HIDE
+    }
+    let clear_id = if state.associated != 0u32 {
+        XWL_WIN_ACT_CLEAR_SURFACE_ID
+    } else {
+        XWL_WIN_ACT_NONE
+    }
+    (next_wm, actions | clear_id | XWL_WIN_ACT_REMOVE)
+}
+
+pub fn xwl_stop_window_transition(
+    state: XwlWindowPolicy,
+) -> (XwlWindowPolicy, u32) {
+    let actions = if state.managed != 0u32 && state.map_requested != 0u32 {
+        XWL_WIN_ACT_PUSH_DESTROY_NOTIFY
+    } else if state.associated != 0u32 {
+        XWL_WIN_ACT_SURFACE_HIDE
+    } else {
+        XWL_WIN_ACT_NONE
+    }
+    (state, actions)
+}
+
+pub fn xwl_configure_request_decision(managed: bool) -> u32 {
+    if managed {
+        XWL_WIN_ACT_PUSH_CONFIGURE_REQUEST
+    } else {
+        XWL_WIN_ACT_GRANT_CONFIGURE
+    }
+}
+
+pub fn xwl_configure_request_transition(
+    state: XwlWindowPolicy,
+) -> (XwlWindowPolicy, u32) {
+    (state, xwl_configure_request_decision(state.managed != 0u32))
+}
+
+pub fn xwl_clamp_i16(value: i32) -> i32 {
+    if value < -32768i32 {
+        -32768i32
+    } else if value > 32767i32 {
+        32767i32
+    } else {
+        value
+    }
+}
+
+pub fn xwl_clamp_u16_nonzero(value: i32) -> i32 {
+    if value < 1i32 {
+        1i32
+    } else if value > 65535i32 {
+        65535i32
+    } else {
+        value
+    }
+}
+
+pub fn xwl_clamp_border(value: i32) -> i32 {
+    if value < 0i32 {
+        0i32
+    } else if value > 65535i32 {
+        65535i32
+    } else {
+        value
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Focus policy
+// ---------------------------------------------------------------------------
+
+pub fn xwl_overlay_focus_transition(
+    state: XwlWindowPolicy, surface_present: bool, launcher: bool,
+    session_locked: bool,
+) -> u32 {
+    if !surface_present || !launcher || session_locked { return XWL_OVERLAY_ACT_NONE }
+    if state.override_redirect == 0u32 || state.map_requested == 0u32 {
+        return XWL_OVERLAY_ACT_NONE
+    }
+    XWL_OVERLAY_ACT_SET_KBD | XWL_OVERLAY_ACT_X_FOCUS | XWL_OVERLAY_ACT_KBD_UPDATE
+}
+
+pub fn xwl_overlay_unfocus_transition(
+    surface_present: bool, kbd_matches_surface: bool,
+) -> u32 {
+    if !surface_present || !kbd_matches_surface {
+        return XWL_OVERLAY_ACT_NONE
+    }
+    XWL_OVERLAY_ACT_CLEAR_KBD | XWL_OVERLAY_ACT_KBD_UPDATE
+        | XWL_OVERLAY_ACT_X_FOCUS_NONE | XWL_OVERLAY_ACT_RESTORE_X_FOCUS
+}
+
+pub fn xwl_focus_win_transition(
+    surface_present: bool, overlay_kbd_active: bool,
+    overlay_matches_surface: bool, session_locked: bool,
+) -> u32 {
+    if session_locked { return XWL_FOCUS_ACT_NONE }
+    let actions = XWL_FOCUS_ACT_FOCUS_SURFACE | XWL_FOCUS_ACT_SET_X_FOCUS
+        | XWL_FOCUS_ACT_TAKE_FOCUS | XWL_FOCUS_ACT_ACTIVE_PROP
+    if overlay_kbd_active && (!surface_present || !overlay_matches_surface) {
+        actions |= XWL_FOCUS_ACT_CLEAR_OVERLAY
+    }
+    actions
+}
+
+pub fn xwl_focus_in_transition(
+    own_request: bool, window_present: bool, managed: bool,
+) -> u32 {
+    if own_request || !window_present || !managed { return XWL_FOCUS_IN_ACT_NONE }
+    XWL_FOCUS_IN_ACT_PUSH
+}
+
+// ---------------------------------------------------------------------------
+// Property notification / decode / flag assembly
+// ---------------------------------------------------------------------------
+
+pub fn xwl_property_plan(
+    atom: u32, wl_surface_id: u32, wm_state_atom: u32,
+    wm_name: u32, net_wm_name: u32, wm_class: u32, transient_for: u32,
+    normal_hints: u32, net_wm_state: u32, managed: bool, map_requested: bool,
+) -> u64 {
+    if atom == wl_surface_id {
+        return XWL_PROP_ACT_ASSOCIATE.to_u64()
+    }
+    if atom == wm_state_atom {
+        return XWL_PROP_ACT_READ_WM_STATE.to_u64()
+    }
+    let mode = if atom == wm_name || atom == net_wm_name {
+        WM_PROP_ID_TITLE
+    } else if atom == wm_class {
+        WM_PROP_ID_APP_ID
+    } else if atom == transient_for {
+        WM_PROP_ID_PARENT
+    } else if atom == normal_hints || atom == net_wm_state {
+        WM_PROP_ID_SIZE
+    } else {
+        0u32
+    }
+    let emit = mode != 0u32 && managed && map_requested
+    XWL_PROP_ACT_REFRESH.to_u64()
+        | (mode.to_u64() << 8u64)
+        | (if emit { 1u64 << 16u64 } else { 0u64 })
+}
+
+pub fn xwl_title_pick(first: [u8], second: [u8], mut out: [u8]) -> u32 {
+    if out.len() == 0u64 { return 0u32 }
+    let src = if first.len() > 0u64 { first } else { second }
+    if src.len() == 0u64 {
+        out[0] = 0u8
+        return 0u32
+    }
+    let cap = out.len() - 1u64
+    let n = if src.len() < cap { src.len() } else { cap }
+    let i = 0u64
+    while i < n {
+        out[i] = src[i]
+        i += 1u64
+    }
+    out[n] = 0u8
+    n.to_u32()
+}
+
+pub fn xwl_wm_class_pick(raw: [u8], mut out: [u8]) -> u32 {
+    if out.len() == 0u64 { return 0u32 }
+    out[0] = 0u8
+    if raw.len() == 0u64 { return 0u32 }
+    let first_end = raw.len()
+    let i = 0u64
+    while i < raw.len() {
+        if raw[i] == 0u8 {
+            break
+        }
+        i += 1u64
+    }
+    first_end = i
+    let second_start = first_end + 1u64
+    let pick_second = first_end < raw.len() && second_start < raw.len()
+        && raw[second_start] != 0u8
+    let start = if pick_second { second_start } else { 0u64 }
+    let end = raw.len()
+    if pick_second {
+        let j = second_start
+        while j < raw.len() {
+            if raw[j] == 0u8 { end = j; break }
+            j += 1u64
+        }
+    } else {
+        end = first_end
+    }
+    if end <= start { return 0u32 }
+    let cap = out.len() - 1u64
+    let avail = end - start
+    let n = if avail < cap { avail } else { cap }
+    let k = 0u64
+    while k < n {
+        out[k] = raw[start + k]
+        k += 1u64
+    }
+    out[n] = 0u8
+    n.to_u32()
+}
+
+pub fn xwl_normal_hints(
+    flags: u32, word5: u32, word6: u32, word7: u32, word8: u32,
+) -> XwlSizeHints {
+    let hints = XwlSizeHints.empty()
+    if (flags & 16u32) != 0u32 {
+        hints.min_w = word5.to_i32()
+        hints.min_h = word6.to_i32()
+    }
+    if (flags & 32u32) != 0u32 {
+        hints.max_w = word7.to_i32()
+        hints.max_h = word8.to_i32()
+    }
+    hints
+}
+
+pub fn xwl_net_wm_state_props_decode(
+    atoms: [u32], fullscreen_atom: u32, max_vert_atom: u32, max_horz_atom: u32,
+) -> u32 {
+    let mask: u32 = 0u32
+    let i = 0u64
+    while i < atoms.len() {
+        let a = atoms[i]
+        if a == fullscreen_atom {
+            mask |= 1u32
+        } else if a == max_vert_atom {
+            mask |= 2u32
+        } else if a == max_horz_atom {
+            mask |= 4u32
+        }
+        i += 1u64
+    }
+    mask
+}
+
+pub fn xwl_parent_id(parent_xid: u32, parent_found: bool, parent_id: u32) -> u32 {
+    if parent_xid != 0u32 && parent_found { parent_id } else { 0u32 }
+}
+
+pub fn xwl_assemble_props_flags(
+    mapped: bool, configured: bool, fullscreen: bool,
+    maximized_v: bool, maximized_h: bool, transient: bool,
+    activated: bool, has_desktop_hint: bool,
+) -> u32 {
+    let flags = xwl_props_flags(mapped, configured, fullscreen, maximized_v,
+        maximized_h, transient, activated)
+    if has_desktop_hint { flags | WM_PROP_HAS_DESKTOP } else { flags }
+}
+
+// ---------------------------------------------------------------------------
+// _NET_WM_STATE actions and property list updates
+// ---------------------------------------------------------------------------
+
+pub fn xwl_net_wm_state_action_transition(
+    current: bool, action: u32,
+) -> (bool, bool) {
+    if !xwl_net_wm_state_action_valid(action) { return (current, false) }
+    (xwl_net_wm_state_apply(current, action), true)
+}
+
+// Translate one client message into the runtime's event fields. Mirrors the
+// backend/x11/xwayland.blood decoder and drops messages whose slots are both unknown.
+pub fn xwl_net_wm_state_request_plan(
+    action: u32, first: u32, second: u32,
+    modal: u32, maximized_v: u32, maximized_h: u32, fullscreen: u32,
+) -> u64 {
+    let decoded = xwl_net_wm_state_decode(action, first, second, modal,
+        maximized_v, maximized_h, fullscreen)
+    let valid = (decoded >> 16u64) & 1u64
+    let f = decoded & 0xFFu64
+    let s = (decoded >> 8u64) & 0xFFu64
+    if valid == 0u64 || (f == 0u64 && s == 0u64) { return 0u64 }
+    decoded
+}
+
+// Update the fixed atom list for one add/remove operation. Preserves the
+// original host bound: scan at most 15 kept entries, append only if on.
+pub fn xwl_net_wm_state_list_update(
+    existing: [u32], atom: u32, on: bool, mut out: [u32],
+) -> u32 {
+    let n: u64 = 0u64
+    let i = 0u64
+    while i < existing.len() && n < 15u64 && n < out.len() {
+        if existing[i] != atom {
+            out[n] = existing[i]
+            n += 1u64
+        }
+        i += 1u64
+    }
+    if on && n < 16u64 && n < out.len() {
+        out[n] = atom
+        n += 1u64
+    }
+    n.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard bridge transitions (selection_step from backend/common/selection.blood)
+// ---------------------------------------------------------------------------
+
+pub fn xwl_clipboard_notify_wayland_transition(
+    state: XwlClipboardState, cleared: bool,
+) -> (XwlClipboardState, u32) {
+    let ev = if cleared { XWL_SEL_EV_WAYLAND_CLEARED } else { XWL_SEL_EV_WAYLAND_CHANGED }
+    let packed = selection_step_code(state.owner, ev)
+    let next = state
+    next.owner = (packed & 0xFFu64).to_u32()
+    let action = (packed >> 8u64).to_u32()
+    if action == XWL_SEL_ACT_SERVE_X11 || action == XWL_SEL_ACT_CLEAR_BOTH {
+        next.push_wayland = 1u32
+        return (next, XWL_CLIP_ACT_PUSH_WAYLAND)
+    }
+    (next, XWL_CLIP_ACT_NONE)
+}
+
+pub fn xwl_clipboard_check_x11_transition(
+    state: XwlClipboardState, owner_xid: u32, self_xid: u32,
+) -> (XwlClipboardState, u32) {
+    if owner_xid == state.last_owner {
+        return (state, XWL_CLIP_ACT_NONE)
+    }
+    let next = state
+    next.last_owner = owner_xid
+    if owner_xid == self_xid || self_xid == 0u32 && owner_xid == 0u32 {
+        return (next, XWL_CLIP_ACT_NONE)
+    }
+    let ev = if owner_xid == 0u32 {
+        XWL_SEL_EV_X11_CLEARED
+    } else {
+        XWL_SEL_EV_X11_CHANGED
+    }
+    let packed = selection_step_code(state.owner, ev)
+    next.owner = (packed & 0xFFu64).to_u32()
+    let action = (packed >> 8u64).to_u32()
+    if action == XWL_SEL_ACT_READ_X11 {
+        return (next, XWL_CLIP_ACT_READ_X11)
+    }
+    (next, XWL_CLIP_ACT_NONE)
+}
+
+pub fn xwl_clipboard_push_transition(
+    state: XwlClipboardState, has_data: bool, self_xid: u32,
+) -> (XwlClipboardState, u32) {
+    if has_data {
+        let next = state
+        next.sel_owned = 1u32
+        next.last_owner = self_xid
+        return (next, XWL_CLIP_ACT_SET_X11_OWNER_SELF)
+    }
+    if state.sel_owned != 0u32 {
+        let next = state
+        next.sel_owned = 0u32
+        next.owner = XWL_SEL_OWNER_NONE
+        next.last_owner = 0u32
+        return (next, XWL_CLIP_ACT_CLEAR_X11_OWNER)
+    }
+    (state, XWL_CLIP_ACT_NONE)
+}
+
+pub fn xwl_clipboard_pending_transition(
+    state: XwlClipboardState, ready: bool,
+) -> (XwlClipboardState, u32) {
+    if !ready { return (state, XWL_CLIP_ACT_NONE) }
+    let next = state
+    let actions: u32 = XWL_CLIP_ACT_NONE
+    if state.check_x11 != 0u32 {
+        next.check_x11 = 0u32
+        actions |= XWL_CLIP_ACT_CHECK_X11
+    }
+    if state.push_wayland != 0u32 {
+        next.push_wayland = 0u32
+        actions |= XWL_CLIP_ACT_PUSH_WAYLAND
+    }
+    (next, actions)
+}
+
+pub fn xwl_clipboard_data_clear_transition(state: XwlClipboardState) -> XwlClipboardState {
+    let next = state
+    next.sel_owned = 0u32
+    next.owner = XWL_SEL_OWNER_NONE
+    next
+}
+
+pub fn xwl_clipboard_ready_transition(
+    state: XwlClipboardState, self_xid: u32,
+) -> XwlClipboardState {
+    let next = state
+    next.last_owner = self_xid
+    next
+}
+
+pub fn xwl_clipboard_schedule_check_transition(state: XwlClipboardState) -> XwlClipboardState {
+    let next = state
+    next.check_x11 = 1u32
+    next
+}
+
+// ---------------------------------------------------------------------------
+// Display reservation helpers
+// ---------------------------------------------------------------------------
+
+pub fn xwl_stale_lock_keep(pid: i64, alive: bool) -> bool {
+    pid > 0i64 && alive
+}
+
+pub fn xwl_displayfd_accumulate_transition(
+    state: XwlDisplayFdState, data: [u8],
+) -> (XwlDisplayFdState, i32) {
+    let next = state
+    let i = 0u64
+    while i < data.len() {
+        if next.len + 1u32 >= XWL_DISPLAYFD_CAP {
+            return (next, -1i32)
+        }
+        next.buf[next.len.to_u64()] = data[i]
+        next.len = next.len + 1u32
+        if data[i] == 10u8 {
+            next.buf[next.len.to_u64()] = 0u8
+            return (next, 1i32)
+        }
+        i += 1u64
+    }
+    if next.len < XWL_DISPLAYFD_CAP {
+        next.buf[next.len.to_u64()] = 0u8
+    }
+    (next, 0i32)
+}
+
+fn xwl_path_copy(text: str, mut out: [u8]) -> u32 {
+    let bytes = std.bytes.of_str(text)
+    if out.len() == 0u64 || bytes.len() + 1u64 > out.len() { return 0u32 }
+    let i = 0u64
+    while i < bytes.len() {
+        out[i] = bytes[i]
+        i += 1u64
+    }
+    out[bytes.len()] = 0u8
+    if bytes.len() == 0u64 { 0u32 } else { bytes.len().to_u32() }
+}
+
+// ---------------------------------------------------------------------------
+// C ABI: state init and transition entry points
+// ---------------------------------------------------------------------------
+
+@c_fn("wmwl_xwl_policy_init")
+pub fn policy_init_host(mut state: XwlWindowPolicy) {
+    window_policy_store(mut state, XwlWindowPolicy.empty())
+}
+
+@c_fn("wmwl_xwl_surface_init")
+pub fn surface_init_host(mut state: XwlSurfaceAssocState) {
+    surface_assoc_store(mut state, XwlSurfaceAssocState.empty())
+}
+
+@c_fn("wmwl_xwl_surface_set_serial")
+pub fn surface_set_serial_host(mut state: XwlSurfaceAssocState, lo: u32, hi: u32) -> u64 {
+    let next = xwl_surface_set_serial_transition(state, lo, hi)
+    surface_assoc_store(mut state, next)
+    next.pending
+}
+
+@c_fn("wmwl_xwl_surface_commit_serial")
+pub fn surface_commit_serial_host(mut state: XwlSurfaceAssocState) -> u32 {
+    let (next, actions) = xwl_surface_commit_transition(state)
+    surface_assoc_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_xwl_surface_has_serial")
+pub fn surface_has_serial_host(state: XwlSurfaceAssocState) -> u32 {
+    if xwl_surface_has_serial(state) { 1u32 } else { 0u32 }
+}
+
+@c_fn("wmwl_xwl_serial_match")
+pub fn serial_match_host(
+    surface: XwlSurfaceAssocState, window_serial: u64, window_valid: u32,
+) -> u32 {
+    if xwl_serial_match(surface, window_serial, window_valid) { 1u32 } else { 0u32 }
+}
+
+@c_fn("wmwl_xwl_window_serial_step")
+pub fn window_serial_step_host(mut state: XwlWindowPolicy, serial: u64) -> u32 {
+    let (next, actions) = xwl_window_serial_transition(state, serial)
+    window_policy_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_xwl_associate_step")
+pub fn associate_step_host(
+    mut state: XwlWindowPolicy, surface_matched: u32, surface_id_zero: u32,
+) -> u32 {
+    let (next, actions) = xwl_associate_transition(
+        state, surface_matched != 0u32, surface_id_zero != 0u32,
+    )
+    window_policy_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_xwl_surface_detach_step")
+pub fn surface_detach_step_host(mut state: XwlWindowPolicy) {
+    window_policy_store(mut state, xwl_surface_detach_transition(state))
+}
+
+@c_fn("wmwl_xwl_window_wm_state_step")
+pub fn window_wm_state_step_host(mut state: XwlWindowPolicy, ev: u32) -> u32 {
+    let (next, actions) = xwl_wm_state_write_transition(state, ev)
+    window_policy_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_xwl_wm_state_observe")
+pub fn wm_state_observe_host(mut state: XwlWindowPolicy, value: u32) {
+    state.wm_state = value
+}
+
+@c_fn("wmwl_xwl_create_step")
+pub fn create_step_host(mut state: XwlWindowPolicy, override_redirect: u32) -> u32 {
+    let (next, actions) = xwl_create_transition(override_redirect != 0u32)
+    window_policy_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_xwl_map_request_step")
+pub fn map_request_step_host(
+    mut state: XwlWindowPolicy, override_redirect: u32,
+) -> u32 {
+    let (next, actions) = xwl_map_request_transition(state, override_redirect != 0u32)
+    window_policy_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_xwl_map_notify_step")
+pub fn map_notify_step_host(mut state: XwlWindowPolicy) -> u32 {
+    let (next, actions) = xwl_map_notify_transition(state)
+    window_policy_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_xwl_unmap_notify_step")
+pub fn unmap_notify_step_host(mut state: XwlWindowPolicy) -> u32 {
+    let (next, actions) = xwl_unmap_notify_transition(state)
+    window_policy_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_xwl_destroy_notify_step")
+pub fn destroy_notify_step_host(mut state: XwlWindowPolicy) -> u32 {
+    let (next, actions) = xwl_destroy_notify_transition(state)
+    window_policy_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_xwl_stop_window_step")
+pub fn stop_window_step_host(mut state: XwlWindowPolicy) -> u32 {
+    let (next, actions) = xwl_stop_window_transition(state)
+    window_policy_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_xwl_map_step")
+pub fn map_step_host(mut state: XwlWindowPolicy) -> u32 {
+    let (next, actions) = xwl_map_transition(state)
+    window_policy_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_xwl_unmap_step")
+pub fn unmap_step_host(mut state: XwlWindowPolicy) -> u32 {
+    let (next, actions) = xwl_unmap_transition(state)
+    window_policy_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_xwl_configure_request_step")
+pub fn configure_request_step_host(mut state: XwlWindowPolicy) -> u32 {
+    let (next, actions) = xwl_configure_request_transition(state)
+    window_policy_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_xwl_configure_request_action")
+pub fn configure_request_action_host(managed: u32) -> u32 {
+    xwl_configure_request_decision(managed != 0u32)
+}
+
+@c_fn("wmwl_xwl_clamp_i16")
+pub fn clamp_i16_host(value: i32) -> i32 { xwl_clamp_i16(value) }
+
+@c_fn("wmwl_xwl_clamp_u16_nonzero")
+pub fn clamp_u16_nonzero_host(value: i32) -> i32 { xwl_clamp_u16_nonzero(value) }
+
+@c_fn("wmwl_xwl_clamp_border")
+pub fn clamp_border_host(value: i32) -> i32 { xwl_clamp_border(value) }
+
+@c_fn("wmwl_xwl_fullscreen_step")
+pub fn fullscreen_step_host(mut state: XwlWindowPolicy, on: u32) -> u32 {
+    state.state_fullscreen = if on != 0u32 { 1u32 } else { 0u32 }
+    1u32
+}
+
+@c_fn("wmwl_xwl_maximized_step")
+pub fn maximized_step_host(
+    mut state: XwlWindowPolicy, vert: u32, horz: u32,
+) -> u32 {
+    state.state_max_v = if vert != 0u32 { 1u32 } else { 0u32 }
+    state.state_max_h = if horz != 0u32 { 1u32 } else { 0u32 }
+    1u32
+}
+
+@c_fn("wmwl_xwl_overlay_focus_step")
+pub fn overlay_focus_step_host(
+    state: XwlWindowPolicy, surface_present: u32, launcher: u32,
+    session_locked: u32,
+) -> u32 {
+    xwl_overlay_focus_transition(
+        state, surface_present != 0u32, launcher != 0u32,
+        session_locked != 0u32,
+    )
+}
+
+@c_fn("wmwl_xwl_overlay_unfocus_step")
+pub fn overlay_unfocus_step_host(
+    surface_present: u32, kbd_matches_surface: u32,
+) -> u32 {
+    xwl_overlay_unfocus_transition(
+        surface_present != 0u32, kbd_matches_surface != 0u32,
+    )
+}
+
+@c_fn("wmwl_xwl_surface_gone_kbd_step")
+pub fn surface_gone_kbd_step_host(kbd_matches: u32) -> u32 {
+    if kbd_matches != 0u32 {
+        XWL_OVERLAY_ACT_CLEAR_KBD | XWL_OVERLAY_ACT_KBD_UPDATE
+    } else {
+        XWL_OVERLAY_ACT_NONE
+    }
+}
+
+@c_fn("wmwl_xwl_focus_win_step")
+pub fn focus_win_step_host(
+    surface_present: u32, overlay_kbd_active: u32,
+    overlay_matches_surface: u32, session_locked: u32,
+) -> u32 {
+    xwl_focus_win_transition(
+        surface_present != 0u32, overlay_kbd_active != 0u32,
+        overlay_matches_surface != 0u32, session_locked != 0u32,
+    )
+}
+
+@c_fn("wmwl_xwl_focus_in_step")
+pub fn focus_in_step_host(
+    own_request: u32, window_present: u32, managed: u32,
+) -> u32 {
+    xwl_focus_in_transition(
+        own_request != 0u32, window_present != 0u32, managed != 0u32,
+    )
+}
+
+@c_fn("wmwl_xwl_property_plan")
+pub fn property_plan_host(
+    atom: u32, wl_surface_id: u32, wm_state_atom: u32,
+    wm_name: u32, net_wm_name: u32, wm_class: u32, transient_for: u32,
+    normal_hints: u32, net_wm_state: u32, managed: u32, map_requested: u32,
+) -> u64 {
+    xwl_property_plan(atom, wl_surface_id, wm_state_atom, wm_name,
+        net_wm_name, wm_class, transient_for, normal_hints, net_wm_state,
+        managed != 0u32, map_requested != 0u32)
+}
+
+@c_fn("wmwl_xwl_title_pick")
+pub fn title_pick_host(first: [u8], second: [u8], mut out: [u8]) -> u32 {
+    xwl_title_pick(first, second, mut out)
+}
+
+@c_fn("wmwl_xwl_wm_class_pick")
+pub fn wm_class_pick_host(raw: [u8], mut out: [u8]) -> u32 {
+    xwl_wm_class_pick(raw, mut out)
+}
+
+@c_fn("wmwl_xwl_normal_hints")
+pub fn normal_hints_host(
+    flags: u32, word5: u32, word6: u32, word7: u32, word8: u32,
+    mut out: XwlSizeHints,
+) -> u32 {
+    let hints = xwl_normal_hints(flags, word5, word6, word7, word8)
+    out.min_w = hints.min_w
+    out.min_h = hints.min_h
+    out.max_w = hints.max_w
+    out.max_h = hints.max_h
+    if flags & 48u32 != 0u32 { 1u32 } else { 0u32 }
+}
+
+@c_fn("wmwl_xwl_net_wm_state_props")
+pub fn net_wm_state_props_host(
+    atoms: [u32], fullscreen_atom: u32, max_vert_atom: u32,
+    max_horz_atom: u32, mut state: XwlWindowPolicy,
+) -> u32 {
+    let mask = xwl_net_wm_state_props_decode(
+        atoms, fullscreen_atom, max_vert_atom, max_horz_atom,
+    )
+    state.state_fullscreen = if (mask & 1u32) != 0u32 { 1u32 } else { 0u32 }
+    state.state_max_v = if (mask & 2u32) != 0u32 { 1u32 } else { 0u32 }
+    state.state_max_h = if (mask & 4u32) != 0u32 { 1u32 } else { 0u32 }
+    mask
+}
+
+@c_fn("wmwl_xwl_parent_id")
+pub fn parent_id_host(parent_xid: u32, parent_found: u32, parent_id: u32) -> u32 {
+    xwl_parent_id(parent_xid, parent_found != 0u32, parent_id)
+}
+
+@c_fn("wmwl_xwl_assemble_props_flags")
+pub fn assemble_props_flags_host(
+    mapped: u32, configured: u32, fullscreen: u32, max_v: u32, max_h: u32,
+    transient: u32, activated: u32, has_desktop: u32,
+) -> u32 {
+    xwl_assemble_props_flags(
+        mapped != 0u32, configured != 0u32, fullscreen != 0u32,
+        max_v != 0u32, max_h != 0u32, transient != 0u32,
+        activated != 0u32, has_desktop != 0u32,
+    )
+}
+
+@c_fn("wmwl_xwl_desktop_hint_step")
+pub fn desktop_hint_step_host(
+    mut state: XwlWindowPolicy, present: u32, value: u32,
+) {
+    state.has_desktop_hint = if present != 0u32 { 1u32 } else { 0u32 }
+    state.desktop_hint = if present != 0u32 { value } else { 0u32 }
+}
+
+@c_fn("wmwl_xwl_net_wm_state_action")
+pub fn net_wm_state_action_host(current: u32, action: u32) -> u64 {
+    let (next, valid) = xwl_net_wm_state_action_transition(current != 0u32, action)
+    (if next { 1u64 } else { 0u64 }) | (if valid { 2u64 } else { 0u64 })
+}
+
+@c_fn("wmwl_xwl_net_wm_state_request")
+pub fn net_wm_state_request_host(
+    action: u32, first: u32, second: u32, modal: u32, max_vert: u32,
+    max_horz: u32, fullscreen: u32,
+) -> u64 {
+    xwl_net_wm_state_request_plan(action, first, second, modal, max_vert,
+        max_horz, fullscreen)
+}
+
+@c_fn("wmwl_xwl_net_wm_state_list_update")
+pub fn net_wm_state_list_update_host(
+    existing: [u32], atom: u32, on: u32, mut out: [u32],
+) -> u32 {
+    xwl_net_wm_state_list_update(existing, atom, on != 0u32, mut out)
+}
+
+@c_fn("wmwl_xwl_clipboard_init")
+pub fn clipboard_init_host(mut state: XwlClipboardState) {
+    clipboard_state_store(mut state, XwlClipboardState.empty())
+}
+
+@c_fn("wmwl_xwl_clipboard_notify_wayland")
+pub fn clipboard_notify_wayland_host(
+    mut state: XwlClipboardState, cleared: u32,
+) -> u32 {
+    let (next, actions) = xwl_clipboard_notify_wayland_transition(
+        state, cleared != 0u32,
+    )
+    clipboard_state_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_xwl_clipboard_check_x11")
+pub fn clipboard_check_x11_host(
+    mut state: XwlClipboardState, owner_xid: u32, self_xid: u32,
+) -> u32 {
+    let (next, actions) = xwl_clipboard_check_x11_transition(
+        state, owner_xid, self_xid,
+    )
+    clipboard_state_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_xwl_clipboard_push")
+pub fn clipboard_push_host(
+    mut state: XwlClipboardState, has_data: u32, self_xid: u32,
+) -> u32 {
+    let (next, actions) = xwl_clipboard_push_transition(
+        state, has_data != 0u32, self_xid,
+    )
+    clipboard_state_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_xwl_clipboard_pending_step")
+pub fn clipboard_pending_step_host(
+    mut state: XwlClipboardState, ready: u32,
+) -> u32 {
+    let (next, actions) = xwl_clipboard_pending_transition(
+        state, ready != 0u32,
+    )
+    clipboard_state_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_xwl_clipboard_data_clear")
+pub fn clipboard_data_clear_host(mut state: XwlClipboardState) {
+    clipboard_state_store(mut state, xwl_clipboard_data_clear_transition(state))
+}
+
+@c_fn("wmwl_xwl_clipboard_ready")
+pub fn clipboard_ready_host(mut state: XwlClipboardState, self_xid: u32) {
+    clipboard_state_store(mut state, xwl_clipboard_ready_transition(state, self_xid))
+}
+
+@c_fn("wmwl_xwl_clipboard_schedule_check")
+pub fn clipboard_schedule_check_host(mut state: XwlClipboardState) {
+    clipboard_state_store(mut state, xwl_clipboard_schedule_check_transition(state))
+}
+
+@c_fn("wmwl_xwl_displayfd_init")
+pub fn displayfd_init_host(mut state: XwlDisplayFdState) {
+    displayfd_store(mut state, XwlDisplayFdState.empty())
+}
+
+@c_fn("wmwl_xwl_displayfd_accumulate")
+pub fn displayfd_accumulate_host(
+    mut state: XwlDisplayFdState, data: [u8],
+) -> i32 {
+    let (next, status) = xwl_displayfd_accumulate_transition(state, data)
+    displayfd_store(mut state, next)
+    status
+}
+
+@c_fn("wmwl_xwl_displayfd_chunks")
+pub fn displayfd_chunks_host(first: [u8], second: [u8], mut out: [u8]) -> i32 {
+    let state = XwlDisplayFdState.empty()
+    let (s1, st1) = xwl_displayfd_accumulate_transition(state, first)
+    if st1 != 0i32 { return -1i32 }
+    let (s2, st2) = xwl_displayfd_accumulate_transition(s1, second)
+    if st2 != 1i32 { return -1i32 }
+    if out.len() > 0u64 {
+        let n = if s2.len.to_u64() < out.len() { s2.len.to_u64() } else { out.len() }
+        let i = 0u64
+        while i < n {
+            out[i] = s2.buf[i]
+            i += 1u64
+        }
+    }
+    s2.len.to_i32()
+}
+
+@c_fn("wmwl_xwl_reserve_limit")
+pub fn reserve_limit_host() -> u32 { XWL_DISPLAY_RESERVE_LIMIT }
+
+@c_fn("wmwl_xwl_stale_lock_keep")
+pub fn stale_lock_keep_host(pid: i64, alive: u32) -> u32 {
+    if xwl_stale_lock_keep(pid, alive != 0u32) { 1u32 } else { 0u32 }
+}
+
+@c_fn("wmwl_xwl_display_lock_path")
+pub fn display_lock_path_host(n: u32, mut out: [u8]) -> u32 {
+    xwl_path_copy(display_lock_path(n), mut out)
+}
+
+@c_fn("wmwl_xwl_display_socket_path")
+pub fn display_socket_path_host(n: u32, mut out: [u8]) -> u32 {
+    xwl_path_copy(display_socket_path(n), mut out)
+}
+
+@c_fn("wmwl_xwl_display_env")
+pub fn display_env_host(n: u32, mut out: [u8]) -> u32 {
+    xwl_path_copy(display_env(n), mut out)
+}
