@@ -63,6 +63,129 @@ fn rl_clear_with_clip(
     }
 }
 
+// Preflight for explicit-sync acquire points. A presentation must not issue a
+// scene draw (and, for DRM, queue software rasterizer work without a swap)
+// while a visible surface is still waiting on an unsignalled acquire point.
+// The previous scanout stays presented and the sync retry timer marks the
+// host dirty once the timeline is ready, so the next flush renders once.
+fn rl_subsurface_tree_sync_blocked(s: u64) -> bool needs {
+    HostFieldAccessors, RenderBridge, std.Unsafe,
+} {
+    if s == 0u64 || hostfield_get_WmwlSurface_buffer(s) == 0u64 { return false }
+    if RenderBridge.sync_surface_ready(s) == 0i32 { return true }
+    let head = hostfield_addr_WmwlSurface_subsurfaces(s)
+    let link_off = hostfield_addr_WmwlSurface_link_sub(0u64)
+    let link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = ffi_list_read(link, 1u64)
+        if rl_subsurface_tree_sync_blocked(link - link_off) { return true }
+        link = next
+    }
+    false
+}
+
+fn rl_surface_tree_sync_blocked(s: u64) -> bool needs {
+    HostFieldAccessors, RenderBridge, std.Unsafe,
+} {
+    if s == 0u64 { return false }
+    let wm_mapped = hostfield_get_WmwlSurface_wm_mapped(s).to_u32() != 0u32
+    let layer_mapped = hostfield_get_WmwlSurface_layer_mapped(s).to_u32() != 0u32
+    let role = hostfield_get_WmwlSurface_role(s).to_u32()
+    if !render_surface_draw_visible(wm_mapped, layer_mapped, role) {
+        return false
+    }
+    if RenderBridge.sync_surface_ready(s) == 0i32 { return true }
+    if hostfield_get_WmwlSurface_buffer(s) == 0u64 { return false }
+    let head = hostfield_addr_WmwlSurface_subsurfaces(s)
+    let link_off = hostfield_addr_WmwlSurface_link_sub(0u64)
+    let link = ffi_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let next = ffi_list_read(link, 1u64)
+        if rl_subsurface_tree_sync_blocked(link - link_off) { return true }
+        link = next
+    }
+    false
+}
+
+fn rl_scene_sync_blocked(h: u64) -> bool needs {
+    HostFieldAccessors, RenderBridge, std.Unsafe,
+} {
+    if h == 0u64 { return false }
+    if hostfield_get_WmwlHost_output_power_off(h).to_u32() != 0u32 ||
+        hostfield_get_WmwlHost_output_enabled(h).to_u32() == 0u32 {
+        return false
+    }
+    let lock = hostfield_get_WmwlHost_session_lock(h)
+    if lock != 0u64 &&
+        hostfield_get_WmwlSessionLock_active(lock).to_u32() != 0u32 {
+        let head = hostfield_addr_WmwlSessionLock_surfaces(lock)
+        let link_off = hostfield_addr_WmwlLockSurface_link(0u64)
+        let link = ffi_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let next = ffi_list_read(link, 1u64)
+            let ls = link - link_off
+            let ls_surf = hostfield_get_WmwlLockSurface_surface(ls)
+            if ls_surf != 0u64 &&
+                hostfield_get_WmwlSurface_buffer(ls_surf) != 0u64 &&
+                hostfield_get_WmwlLockSurface_configured(ls).to_u32() != 0u32 &&
+                RenderBridge.sync_surface_ready(ls_surf) == 0i32 {
+                return true
+            }
+            link = next
+        }
+        return false
+    }
+    let layers_base = hostfield_addr_WmwlHost_layers(h)
+    let surface_layer_off = hostfield_addr_WmwlSurface_link_layer(0u64)
+    let l = 0i32
+    while l <= 1i32 {
+        let head = layers_base + l.to_u64() * 16u64
+        let link = ffi_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let next = ffi_list_read(link, 1u64)
+            if rl_surface_tree_sync_blocked(link - surface_layer_off) {
+                return true
+            }
+            link = next
+        }
+        l += 1i32
+    }
+    let stack_head = hostfield_addr_WmwlHost_stack(h)
+    let surface_stack_off = hostfield_addr_WmwlSurface_link_stack(0u64)
+    let slink = ffi_list_read(stack_head, 0u64)
+    while slink != 0u64 && slink != stack_head {
+        let prev = ffi_list_read(slink, 0u64)
+        if rl_surface_tree_sync_blocked(slink - surface_stack_off) {
+            return true
+        }
+        slink = prev
+    }
+    let popup_head = hostfield_addr_WmwlHost_popups(h)
+    let surface_popup_off = hostfield_addr_WmwlSurface_link_popup(0u64)
+    let plink = ffi_list_read(popup_head, 1u64)
+    while plink != 0u64 && plink != popup_head {
+        let next = ffi_list_read(plink, 1u64)
+        if rl_surface_tree_sync_blocked(plink - surface_popup_off) {
+            return true
+        }
+        plink = next
+    }
+    l = 2i32
+    while l <= 3i32 {
+        let head = layers_base + l.to_u64() * 16u64
+        let link = ffi_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let next = ffi_list_read(link, 1u64)
+            if rl_surface_tree_sync_blocked(link - surface_layer_off) {
+                return true
+            }
+            link = next
+        }
+        l += 1i32
+    }
+    false
+}
+
 fn rl_render_scene_run(
     h: u64, p: RenderProjection, cursors: i32,
     clip_active: i32, clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32,

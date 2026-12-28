@@ -2650,6 +2650,7 @@ int32_t wmwl_test_dmabuf_select_priority(void);
 int32_t wmwl_test_wl_drm_enable(uint64_t handle);
 int32_t wmwl_test_wl_drm(uint64_t handle);
 int32_t wmwl_test_explicit_sync(uint64_t handle);
+int32_t wmwl_test_explicit_sync_stall(uint64_t handle);
 int32_t wmwl_test_input_protocols(uint64_t handle);
 int32_t wmwl_test_presentation(uint64_t handle);
 int32_t wmwl_test_viewport(uint64_t handle);

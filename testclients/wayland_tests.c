@@ -417,6 +417,8 @@ extern int32_t wmwl_drm_flush(uint64_t handle);
 extern int32_t wmwl_test_drm_render_delay(uint64_t handle, uint32_t delay_ms);
 extern int32_t wmwl_test_drm_frame(uint64_t handle, int32_t active, int32_t dirty,
                                    int32_t accepted, int32_t blocked, int32_t *out);
+extern uint64_t wmwl_test_drm_sync_frame(uint64_t handle, int32_t dirty,
+                                         int32_t accepted);
 
 static int tc_pump(TClient *tc, int rounds) {
     WmwlHost *h = tc->host;
@@ -3266,6 +3268,149 @@ out:
     if (mgr != NULL) wp_linux_drm_syncobj_manager_v1_destroy(mgr);
     if (obj_fd >= 0) close(obj_fd);
     if (obj != 0) drmSyncobjDestroy(h->drm_fd, obj);
+    tc_map_win_destroy(&mw);
+    tc_close(c);
+    return rc;
+}
+
+/* Regression for explicit-sync stalls (issue #34). While a visible surface's
+ * acquire point is unsignalled, repeated DRM flushes must not run the scene
+ * submit at all (a rejected/cleared submit exposes background pixels and, with
+ * a software renderer, queues work that delays the eventual frame for seconds).
+ * Once the retry timer sees the point ready, the next flush must submit one
+ * frame promptly, complete its wl_callback, release the buffer and consume
+ * both sync points. The blocked point is synthetic so this runs without a
+ * real render node: a non-DRM fd makes the timeline wait fail, then an invalid
+ * handle models the fallback-ready point exactly as dmabuf_sync_point_ready. */
+int32_t wmwl_test_explicit_sync_stall(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    int stage = 0;
+    TMapWin mw;
+    memset(&mw, 0, sizeof mw);
+    struct wl_buffer *buf = NULL;
+    struct wl_callback *fcb = NULL;
+    int frames = 0, releases = 0;
+    int drm_opened = 0, fake_fd = -1;
+    int saved_drm_fd = h->drm_fd;
+    WmwlSurface *sync_s = NULL;
+    WmwlSurface *it = NULL;
+    const uint32_t render_delay_ms = 40u;
+    const uint32_t prompt_ms = 250u;
+    uint64_t obs = 0;
+    if (!tc_map_toplevel(c, 0, 0, 100, 100, &mw)) { stage = 1; goto out; }
+    if (!wmwl_focus(handle, mw.win)) { stage = 2; goto out; }
+    buf = tc_shm_buffer(c, 100, 100, NULL);
+    if (buf == NULL) { stage = 3; goto out; }
+    wl_buffer_add_listener(buf, &tc_buffer_listener, &releases);
+    wl_surface_attach(mw.surf, buf, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 100, 100);
+    fcb = wl_surface_frame(mw.surf);
+    if (fcb != NULL) {
+        wl_callback_add_listener(fcb, &tc_lifecycle_frame_listener, &frames);
+    }
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 8);
+    wl_list_for_each(it, &h->surfaces, link) {
+        if (it->wm_mapped && it->buffer != NULL) { sync_s = it; break; }
+    }
+    if (sync_s == NULL) { stage = 4; goto out; }
+    fake_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (fake_fd < 0) { stage = 5; goto out; }
+    h->drm_fd = fake_fd;
+    sync_s->sync.acquire_set = 1u;
+    sync_s->sync.acquire_blocked = 1u;
+    sync_s->sync.acquire_handle = 1;
+    sync_s->sync.acquire_point = 1u;
+    sync_s->sync.release_set = 1u;
+    sync_s->sync.release_handle = -1;
+    sync_s->sync.release_point = 2u;
+    if (wmwl_test_drm_touch_host_open() == 0) { stage = 6; goto out; }
+    drm_opened = 1;
+    if (wmwl_test_drm_render_delay(handle, render_delay_ms) != 1) {
+        stage = 7; goto out;
+    }
+    /* While blocked, repeated dirty flushes must not invoke the submit (the
+     * injected submit would sleep render_delay_ms and present a cleared
+     * frame). They stay cheap, preserve the prior scanout seq and dirty bit. */
+    uint64_t blocked_start = (uint64_t)now_ms();
+    for (int i = 0; i < 12; i++) {
+        obs = wmwl_test_drm_sync_frame(handle, 1, 1);
+        if ((obs & (1ull << 32)) != 0u) { stage = 8; goto out; }
+        uint64_t calls = obs & 0xFFFFu;
+        uint64_t delta = (obs >> 16u) & 0xFFFFu;
+        uint64_t dirty_after = (obs >> 33u) & 1u;
+        if (calls != 0u || delta != 0u || dirty_after != 1u) {
+            stage = 9; goto out;
+        }
+    }
+    uint64_t blocked_ms = (uint64_t)now_ms() - blocked_start;
+    if (blocked_ms >= 240u) { stage = 10; goto out; }
+    tc_pump(c, 4);
+    if (frames != 0 || releases != 0) { stage = 11; goto out; }
+
+    /* Mark the acquire point ready; the 1ms retry timer must notice and clear
+     * the block promptly instead of waiting for a slow idle/poll cycle. */
+    sync_s->sync.acquire_handle = -1;
+    uint64_t ready_start = (uint64_t)now_ms();
+    uint64_t deadline = ready_start + prompt_ms;
+    while ((sync_s->sync.acquire_blocked != 0u ||
+            sync_s->sync.acquire_source != NULL) &&
+           (uint64_t)now_ms() < deadline) {
+        tc_pump_wait(c, 5);
+    }
+    uint64_t ready_ms = (uint64_t)now_ms() - ready_start;
+    if (sync_s->sync.acquire_blocked != 0u ||
+        sync_s->sync.acquire_source != NULL || ready_ms > prompt_ms) {
+        stage = 12; goto out;
+    }
+
+    /* Once ready, one flush submits exactly one frame (bounded by the modeled
+     * render, not a long unpaced stall), and presentation completes the sync
+     * points, callback and buffer release. */
+    uint64_t present_start = (uint64_t)now_ms();
+    obs = wmwl_test_drm_sync_frame(handle, 1, 1);
+    uint64_t present_ms = (uint64_t)now_ms() - present_start;
+    if ((obs & (1ull << 32)) != 0u) { stage = 13; goto out; }
+    if ((obs & 0xFFFFu) != 1u || ((obs >> 16u) & 0xFFFFu) != 1u ||
+        ((obs >> 33u) & 1u) != 0u) {
+        stage = 14; goto out;
+    }
+    if (present_ms < render_delay_ms / 2u ||
+        present_ms > render_delay_ms + prompt_ms) {
+        stage = 15; goto out;
+    }
+    if (sync_s->sync.acquire_set != 0u || sync_s->sync.release_set != 0u) {
+        stage = 16; goto out;
+    }
+    tc_pump(c, 8);
+    if (frames != 1 || releases != 1) { stage = 17; goto out; }
+    rc = 1;
+out:
+    if (rc != 1) {
+        fprintf(stderr, "instantwm[test]: explicit sync stall failed at stage %d\n",
+                stage);
+    }
+    if (sync_s != NULL) {
+        if (sync_s->sync.acquire_source != NULL) {
+            wl_event_source_remove(sync_s->sync.acquire_source);
+            sync_s->sync.acquire_source = NULL;
+        }
+        sync_s->sync.acquire_set = 0u;
+        sync_s->sync.acquire_blocked = 0u;
+        sync_s->sync.release_set = 0u;
+        sync_s->sync.acquire_handle = -1;
+        sync_s->sync.release_handle = -1;
+    }
+    if (fake_fd >= 0) {
+        h->drm_fd = saved_drm_fd;
+        close(fake_fd);
+    }
+    if (drm_opened) wmwl_test_drm_touch_host_close();
+    if (buf != NULL) wl_buffer_destroy(buf);
     tc_map_win_destroy(&mw);
     tc_close(c);
     return rc;
