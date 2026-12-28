@@ -1,7 +1,7 @@
 # Rewrite queue
 
-Start with [status](../STATUS.md) and the relevant section of the
-[code map](CODEMAP.md). The [previous queue](history/BACKLOG-HISTORY.md),
+Start with [status](../STATUS.md) and the relevant module header (see
+[AGENTS.md](../AGENTS.md)). The [previous queue](history/BACKLOG-HISTORY.md),
 [parity audit](architecture/PARITY.md) and adversarial reports record multiple
 revisions. Check the implementation and nearby tests before acting on an
 old OPEN or PARTIAL label.

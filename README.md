@@ -26,7 +26,7 @@ Captured on Xvfb (1600×900) with the X11 backend:
 instantWM-blood/
 ├── README.md, STATUS.md, AGENTS.md
 ├── docs/                  # living docs, audits, notes, history (see docs/README.md)
-│   ├── CODEMAP.md         # file map, data flow, host boundaries, recipes
+│   ├── README.md          # docs index
 │   ├── TESTING.md, BACKLOG.md, BACKEND-CONFORMANCE.md
 │   ├── architecture/      # docs/architecture/PARITY.md, docs/architecture/PROTOCOLS.md
 │   ├── audits/            # DX/readability/C/parity audits, adversarial + QA reports
@@ -60,8 +60,8 @@ instantWM-blood/
 └── scripts/               # checks, generators, test runner, harnesses, benchmarks
 ```
 
-See [`docs/CODEMAP.md`](docs/CODEMAP.md) for the per-file map, event/effect
-flow, C host boundaries and "how to change X" recipes.
+See [`AGENTS.md`](AGENTS.md) for layout and invariants, and
+[`docs/README.md`](docs/README.md) for the documentation index.
 
 ## Building
 
@@ -87,7 +87,7 @@ for a real Wayland client on a private display. The wrapper runs Blood
 inside Bubblewrap and keeps desktop effects out of the active session.
 
 See [Testing](docs/TESTING.md) for engine selection and broader checks,
-[Code map](docs/CODEMAP.md) for compatibility and implementation notes,
+[AGENTS](AGENTS.md) for layout/invariants, [Docs index](docs/README.md) for the rest,
 and [Worktrees](scripts/README.md#parallel-agent-worktrees) for shared builds.
 
 ## Installing

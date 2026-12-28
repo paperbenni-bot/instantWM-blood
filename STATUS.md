@@ -5,7 +5,7 @@ Rewrite of instantWM (Rust, `../instantWM`) in Blood. Package: `instantwm/`
 (debug native linking currently needs `--release`; VM tests work in debug).
 Detailed parity/evidence lives in `docs/architecture/PARITY.md`, `docs/architecture/PROTOCOLS.md`,
 `docs/audits/RUST-PARITY-AUDIT-2.md`, `docs/notes/TECH-DEBT.md`, `docs/audits/C-AUDIT.md`,
-`docs/audits/QA-FINDINGS*.md` and `docs/BACKLOG.md`; module map in `docs/CODEMAP.md`.
+`docs/audits/QA-FINDINGS*.md` and `docs/BACKLOG.md`; layout and workflow in `AGENTS.md`.
 
 ## Done
 

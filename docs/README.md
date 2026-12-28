@@ -1,13 +1,12 @@
 # Documentation index
 
-Start with the root [README](../README.md), [STATUS](../STATUS.md) and the
-[code map](CODEMAP.md). Historical snapshots are kept under `history/` and are
-not maintained against the current tree.
+Start with the root [README](../README.md), [STATUS](../STATUS.md) and
+[AGENTS](../AGENTS.md) (layout, invariants, commands). Code is documented by
+module header comments beside the tests. Historical snapshots are kept under
+`history/` and are not maintained against the current tree.
 
 ## Living docs
 
-- [CODEMAP.md](CODEMAP.md) — repository layout, file ownership, data flow,
-  host boundaries and "how to change X" recipes.
 - [TESTING.md](TESTING.md) — test engines, isolation runner, verification model.
 - [BACKLOG.md](BACKLOG.md) — current work queue and physical-seat checklist.
 - [BACKEND-CONFORMANCE.md](BACKEND-CONFORMANCE.md) — backend service matrix.
