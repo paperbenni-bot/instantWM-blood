@@ -1243,6 +1243,12 @@ int32_t wmwl_test_data_drag_lifecycle(uint64_t handle) {
     DD_CHECK(dd_bind_data_device(&b, &tb));
     DD_CHECK(dd_pump(&a, 4) && dd_pump(&b, 4));
 
+    /* Keep a regular pointer over B across drop and cancellation. */
+    struct wl_pointer *pointer = wl_seat_get_pointer(b.seat);
+    DD_CHECK(pointer != NULL && dd_pump(&b, 4));
+    DD_CHECK(!wl_list_empty(&h->pointer_resources));
+    WmwlPtr *ptr = wl_container_of(h->pointer_resources.next, ptr, link);
+
     /* Start drag, enter target, negotiate MIME/actions and motion. */
     src1 = wl_data_device_manager_create_data_source(a.ddm);
     DD_CHECK(src1 != NULL);
@@ -1266,7 +1272,7 @@ int32_t wmwl_test_data_drag_lifecycle(uint64_t handle) {
     int motions_before = tb.motions;
     DD_CHECK(wmwl_test_inject_pointer(handle, 160, 160, 0u, 0) == 1);
     DD_CHECK(dd_pump(&b, 4));
-    DD_CHECK(tb.motions > motions_before);
+    DD_CHECK(tb.motions > motions_before && ptr->focused == NULL);
 
     /* Leaving the target revokes the hover offer; re-entry creates a new one. */
     struct wl_data_offer *offer1 = tb.offer;
@@ -1292,6 +1298,8 @@ int32_t wmwl_test_data_drag_lifecycle(uint64_t handle) {
         handle, 150, 150, BTN_LEFT, 0) == 1);
     DD_CHECK(dd_pump(&a, 6) && dd_pump(&b, 6));
     DD_CHECK(tb.drops == drops_before + 1);
+    DD_CHECK(ptr->focused == surface_by_id(h, btop.win));
+    uint32_t first_enter = ptr->enter_serial;
     DD_CHECK(tb.leaves == leaves_before + 1);
     DD_CHECK(s1.drop_performed == 1 && s1.finished == 0);
     memset(buf, 0, sizeof buf);
@@ -1320,6 +1328,7 @@ int32_t wmwl_test_data_drag_lifecycle(uint64_t handle) {
     DD_CHECK(wmwl_test_inject_pointer(handle, 150, 150, 0u, 0) == 1);
     DD_CHECK(dd_pump(&b, 6) && dd_pump(&a, 6));
     DD_CHECK(tb.enters == enters_before + 1 && tb.offer != NULL);
+    DD_CHECK(ptr->focused == NULL);
     struct wl_data_offer *offer2 = tb.offer;
     int motions2 = tb.motions;
     int leaves2 = tb.leaves;
@@ -1327,6 +1336,8 @@ int32_t wmwl_test_data_drag_lifecycle(uint64_t handle) {
     wl_data_source_destroy(src2);
     src2 = NULL;
     DD_CHECK(dd_pump(&a, 4) && dd_pump(&b, 4));
+    DD_CHECK(ptr->focused == surface_by_id(h, btop.win) && ptr->enter_serial != first_enter);
+    wl_pointer_destroy(pointer);
     DD_CHECK(dd_offer_receive_wl(&b, NULL, offer2, DD_TEST_MIME,
                                  buf, sizeof buf) == 0);
     DD_CHECK(wmwl_test_inject_pointer(handle, 160, 160, 0u, 0) == 1);
