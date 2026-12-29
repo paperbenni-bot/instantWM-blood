@@ -1937,6 +1937,7 @@ typedef struct XwDndTarget {
     int type_list_events;
     int type_list_has_mime;
     int probe_before_drop;
+    int positions_at_probe;
     uint8_t *data;
     size_t len;
     uint8_t fmt;
@@ -2163,6 +2164,7 @@ static int xwdnd_target_reset(XwDndTarget *t, const char *mime) {
     t->property_missing = 0;
     t->type_list_events = 0;
     t->type_list_has_mime = 0;
+    t->positions_at_probe = -1;
     t->probe_before_drop = t->actions_ok = 0;
     return 1;
 }
@@ -2271,6 +2273,8 @@ static void xwdnd_target_drain(XwDndTarget *t) {
             xcb_selection_notify_event_t *sn = (void *)gev;
             if (sn->requestor == t->win &&
                 sn->selection == t->xdnd_selection) {
+                if (t->probe_before_drop && !t->drop_events)
+                    t->positions_at_probe = t->position_events;
                 t->notify_events++;
                 if (sn->property == XCB_NONE) {
                     t->property_missing = 1;
@@ -2354,10 +2358,15 @@ static int xwdnd_drop_round(WmwlHost *h, uint64_t handle, XwDndTarget *t,
     /* Thunar can reject during a URI probe and accept after release. */
     if (expect_type_list) {
         uint64_t deadline = (uint64_t)now_ms() + 4000u;
+        /* Startup and pointer injection can both generate motion. Require
+         * a fresh Position after SelectionNotify, before release can itself
+         * produce another motion. */
         while ((uint64_t)now_ms() < deadline &&
-               (!t->notify_events || !s.action_events))
+               (t->positions_at_probe < 0 || t->position_events == t->positions_at_probe ||
+                !s.action_events))
             if (!xwdnd_pump(&s, h, t)) break;
-        if (!s.action_events || s.last_action || t->notify_events != 1 ||
+        if (t->positions_at_probe < 1 || t->position_events != t->positions_at_probe + 1 ||
+            !s.action_events || s.last_action || t->notify_events != 1 ||
             t->len != payload_len || !t->data || memcmp(t->data, payload, payload_len))
             goto out;
         if (wmwl_test_inject_pointer(handle, 150, 150, BTN_LEFT, 0) != 1 ||
@@ -2365,10 +2374,6 @@ static int xwdnd_drop_round(WmwlHost *h, uint64_t handle, XwDndTarget *t,
             goto out;
         if (!xwdnd_pump(&s, h, t) || s.cancelled || s.drop_performed ||
             t->drop_events) goto out;
-        /* Require one fresh Position after the selection probe. */
-        while ((uint64_t)now_ms() < deadline && t->position_events < 2)
-            if (!xwdnd_pump(&s, h, t)) break;
-        if (t->position_events != 2) goto out;
         xwdnd_target_send_status(t);
     }
     {
