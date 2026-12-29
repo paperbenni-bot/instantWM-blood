@@ -595,17 +595,60 @@ priv fn drm_cursor_damage_rect(
     }
 }
 
+// Bound scene walks per swap while keeping distant changes (for example
+// a clock and a terminal prompt) separate across buffer reuse.
+@repr(C) @derive(std.Copy)
+pub struct DrmDamage {
+    pub rects: [WmwlRect; 4],
+    pub count: u64,
+}
+
+priv fn drm_damage_single(r: WmwlRect) -> DrmDamage {
+    let damage = DrmDamage { rects: [DRM_NO_REPAIR; 4], count: 0 }
+    if r.w > 0 && r.h > 0 {
+        damage.rects[0] = r
+        damage.count = 1
+    }
+    damage
+}
+
+priv fn drm_damage_add(mut damage: DrmDamage, rect: WmwlRect) {
+    let r = rect
+    let i = 0u64
+    while i < damage.count {
+        let a = damage.rects[i]
+        if a.x <= r.x + r.w && r.x <= a.x + a.w &&
+            a.y <= r.y + r.h && r.y <= a.y + a.h {
+            r = drm_damage_bounds(a, r)
+            damage.count -= 1
+            damage.rects[i] = damage.rects[damage.count]
+            i = 0
+        } else {
+            i += 1
+        }
+    }
+    if damage.count == 4 {
+        // Fall back to the bounding box without dropping any damage.
+        while damage.count > 0 {
+            damage.count -= 1
+            r = drm_damage_bounds(damage.rects[damage.count], r)
+        }
+    }
+    damage.rects[damage.count] = r
+    damage.count += 1
+}
+
 @repr(C) @derive(std.Copy)
 pub struct DrmDamageHistory {
-    pub recent: [WmwlRect; 3],
+    pub recent: [DrmDamage; 3],
     pub count: i32,
 }
 
 pub fn DrmDamageHistory.empty() -> DrmDamageHistory {
-    DrmDamageHistory { recent: [DRM_NO_REPAIR; 3], count: 0 }
+    DrmDamageHistory { recent: [drm_damage_single(DRM_NO_REPAIR); 3], count: 0 }
 }
 
-priv fn drm_damage_record(mut history: DrmDamageHistory, damage: WmwlRect) {
+priv fn drm_damage_record(mut history: DrmDamageHistory, damage: DrmDamage) {
     history.recent[2] = history.recent[1]
     history.recent[1] = history.recent[0]
     history.recent[0] = damage
@@ -623,13 +666,20 @@ priv fn drm_damage_bounds(a: WmwlRect, b: WmwlRect) -> WmwlRect {
     WmwlRect { x, y, w: right - x, h: bottom - y }
 }
 
-priv fn drm_damage_repair(history: DrmDamageHistory, age: i32, damage: WmwlRect, full: WmwlRect) -> WmwlRect {
+priv fn drm_damage_repair(
+    history: DrmDamageHistory, age: i32, damage: DrmDamage, full: DrmDamage,
+) -> DrmDamage {
     if history.count == 0 || age <= 0 || age > history.count + 1 { return full }
     let repair = damage
     let i = 0i32
     while i < age - 1 {
-        repair = drm_damage_bounds(repair, history.recent[i.to_u64()])
+        let prev = history.recent[i.to_u64()]
+        let j = 0u64
+        while j < prev.count {
+            drm_damage_add(mut repair, prev.rects[j])
+            j += 1
+        }
         i += 1
     }
-    if repair.w <= 0 { full } else { repair }
+    if repair.count == 0 { full } else { repair }
 }

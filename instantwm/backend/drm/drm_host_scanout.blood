@@ -604,13 +604,14 @@ priv fn drm_commit_out(d: u64, mut o: DrmHostOut, fb: u32, modeset: bool) -> i32
 
 // Damage history belongs to this EGL swapchain. Only the single-head
 // identity projection can use logical damage directly as scanout pixels.
-priv fn drm_backbuffer_damage(d: u64, host: u64, o: DrmHostOut) -> (WmwlRect, WmwlRect)
+priv fn drm_backbuffer_damage(d: u64, host: u64, o: DrmHostOut) -> (DrmDamage, DrmDamage)
     needs { DrmNative, HostFieldAccessors, std.Unsafe } {
-    let full = WmwlRect { x: 0, y: 0, w: o.width.to_i32(), h: o.height.to_i32() }
+    let output = WmwlRect { x: 0, y: 0, w: o.width.to_i32(), h: o.height.to_i32() }
+    let full = drm_damage_single(output)
     if drm_wget(d, ST_BUFFER_AGE) == 0u64 || drm_wget_i32(d, ST_OUT_COUNT) != 1i32 ||
         o.route == DRM_COPY || o.x != 0 || o.y != 0 || o.transform != 0 ||
         o.scale_milli != 1000 || o.mirror.enabled != 0 {
-        return (DRM_NO_REPAIR, full)
+        return (drm_damage_single(DRM_NO_REPAIR), full)
     }
     if o.needs_modeset != 0 || hostfield_get_WmwlHost_frame_damage_full(host) != 0u64 ||
         hostfield_get_WmwlHost_output_power_off(host) != 0u64 ||
@@ -620,11 +621,11 @@ priv fn drm_backbuffer_damage(d: u64, host: u64, o: DrmHostOut) -> (WmwlRect, Wm
     let count = hostfield_get_WmwlHost_frame_damage_count(host)
     if count > HOST_FRAME_DAMAGE_MAX.to_u64() { return (full, full) }
     let rects = std.ffi.Ptr.from_raw<WmwlRect>(hostfield_addr_WmwlHost_frame_damage_rects(host))
-    let damage = DRM_NO_REPAIR
+    let damage = drm_damage_single(DRM_NO_REPAIR)
     let i = 0u64
     while i < count {
-        match render_rect_intersect(full, rects.read_at(i)) {
-            .Some(r) => { damage = drm_damage_bounds(damage, r) }
+        match render_rect_intersect(output, rects.read_at(i)) {
+            .Some(r) => { drm_damage_add(mut damage, r) }
             .None => {}
         }
         i += 1u64
@@ -689,7 +690,15 @@ priv fn drm_submit_head(
     DrmNative, WlHeap, HostFieldAccessors, BloodGlobals, std.Unsafe,
 } {
     let (repair, damage) = drm_backbuffer_damage(d, host, o)
-    drm_draw_head(host, o, repair)
+    if repair.count == 0 {
+        drm_draw_head(host, o, DRM_NO_REPAIR)
+    } else {
+        let i = 0u64
+        while i < repair.count {
+            drm_draw_head(host, o, repair.rects[i])
+            i += 1
+        }
+    }
     if hostfield_get_WmwlHost_sync_blocked(host).to_u32() != 0u32 {
         // Keep the previous scanout buffer instead of flipping a frame that
         // omitted a surface whose explicit-sync acquire point is not ready.
