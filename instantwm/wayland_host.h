@@ -1753,6 +1753,7 @@ struct WmwlHost {
      * frame_damage_full forces a full redraw; otherwise frame_damage_rects
      * lists the changed regions. Empty with full==0 means frame scheduling
      * only (no scene pixels changed). */
+    uint64_t scene_revision; /* survives presentation and copy damage consumption */
     int frame_damage_full;
     int frame_damage_count;
     WmwlRect frame_damage_rects[32];
