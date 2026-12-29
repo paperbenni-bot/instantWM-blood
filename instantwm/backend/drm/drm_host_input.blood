@@ -420,7 +420,7 @@ fn drm_handle_input(d: u64, ev: u64) needs {
         drm_pointer_move_relative(
             d, px + dx, py + dy, dx, dy, dx_unaccel, dy_unaccel, time,
         )
-        DrmNative.mark_dirty(host)
+        drm_cursor_motion_damage(host, px, py, drm_wget_i32(d, ST_OUT_COUNT))
         return
     }
     if ev_type == LIBINPUT_EV_POINTER_MOTION_ABSOLUTE {
@@ -435,8 +435,10 @@ fn drm_handle_input(d: u64, ev: u64) needs {
         let y = DrmNative.libinput_event_pointer_get_absolute_y_transformed(pe, height)
         let ax = x + drm_wget_i32(d, ST_MIN_X).to_f64()
         let ay = y + drm_wget_i32(d, ST_MIN_Y).to_f64()
+        let px = drm_bits_f64(hostfield_get_WmwlHost_pointer_x(host))
+        let py = drm_bits_f64(hostfield_get_WmwlHost_pointer_y(host))
         drm_pointer_move(d, ax, ay)
-        DrmNative.mark_dirty(host)
+        drm_cursor_motion_damage(host, px, py, drm_wget_i32(d, ST_OUT_COUNT))
         return
     }
     if ev_type == LIBINPUT_EV_POINTER_BUTTON {
@@ -710,4 +712,34 @@ pub fn drm_capture_input_pending(host: u64) -> bool needs {
         drm_wget(d, ST_KEYS_HELD).to_u32(),
         drm_wget(d, ST_LAST_KEY_MS), DrmNative.now_ms().to_u64(),
     )
+}
+
+// A deferred head may miss damage cleared by another head's presentation.
+// Keep full invalidation there and for cursors with arbitrary surface trees.
+fn drm_cursor_motion_damage(h: u64, px: f64, py: f64, outputs: i32) needs {
+    DrmNative, HostFieldAccessors, std.Unsafe,
+} {
+    if outputs != 1 || hostfield_get_WmwlHost_drag_active(h) != 0u64 ||
+        hostfield_get_WmwlHost_client_cursor_mode(h) != 0u64 ||
+        hostfield_get_WmwlHost_cursor_texture_valid(h) == 0u64 ||
+        hostfield_get_WmwlHost_cursor_img_valid(h) == 0u64 {
+        DrmNative.mark_dirty(h)
+        return
+    }
+    let x = drm_bits_f64(hostfield_get_WmwlHost_pointer_x(h))
+    let y = drm_bits_f64(hostfield_get_WmwlHost_pointer_y(h))
+    if x == px && y == py { return }
+    let hot_x = hostfield_get_WmwlHost_cursor_img_hot_x(h).to_u32().to_i32()
+    let hot_y = hostfield_get_WmwlHost_cursor_img_hot_y(h).to_u32().to_i32()
+    let width = hostfield_get_WmwlHost_cursor_img_w(h).to_u32().to_i32()
+    let height = hostfield_get_WmwlHost_cursor_img_h(h).to_u32().to_i32()
+    let old = drm_cursor_damage_rect(px, py, hot_x, hot_y, width, height)
+    if old.w <= 0 {
+        DrmNative.mark_dirty(h)
+        return
+    }
+    let new = drm_cursor_damage_rect(x, y, hot_x, hot_y, width, height)
+    host_damage_add_rect(h, old.x, old.y, old.w, old.h)
+    host_damage_add_rect(h, new.x, new.y, new.w, new.h)
+    // core_host_flush_impl polls the accumulated screencopy damage before submit.
 }

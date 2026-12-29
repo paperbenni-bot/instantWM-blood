@@ -133,7 +133,9 @@ For native processes, `scripts/ffi-profile.sh` measures it in four layers:
 - `scripts/ffi-count.c` is an `LD_PRELOAD` shim counting direct calls from
   the main executable into fontconfig, FreeType, Xft, xkbcommon, X11 pixel
   access (`XGetPixel`/`XPutPixel`), xcb flush, Wayland display calls, EGL and
-  GLES2. Library-internal calls between shared libraries are excluded.
+  GLES2. Library-internal calls between shared libraries are excluded. It also
+  totals GL texture upload bytes (`glTexImage2D`/`glTexSubImage2D` with pixel
+  data, excluding storage-only allocations) and `glReadPixels` readback bytes.
 - Generated `wmwl_field_*` accessors tally get/set/addr/offset/size calls when
   built with `scripts/ffi-cc.sh` (`-DWM_FFI_COUNT`). Production builds compile
   the tally to nothing; `wm_ffi_field_read`/`reset` return zero.
@@ -147,11 +149,19 @@ scripts/ffi-profile.sh --save /tmp/ffi-baseline.tsv
 scripts/ffi-profile.sh --check /tmp/ffi-baseline.tsv
 ```
 
-The bar, x11 and cursor workloads each run as a setup pass and a full pass;
-reported `*_delta` rows subtract setup so they describe the operation loop.
-A full pass with `--check` fails on any deterministic FFI, symbol, field or
-syscall count regression (PMU rows are reported but not gated; they vary with
-host timing). Baselines are environment-specific when installed fonts differ.
+The bar, x11, cursor and GPU workloads each run as a setup pass and a full
+pass; reported `*_delta` rows subtract setup so they describe the operation
+loop. The GPU passes drive 24 fractional pointer moves over a headless EGL
+pbuffer through both the direct DRM buffer-repair path (`gpu`) and the
+retained renderer (`gpu_retained`). `gpu_workload.blood` reports repainted
+`damage_pixels`, while the shim reports upload/readback bytes, draw calls,
+`glFinish`, and texture creation/deletion. Every run enforces the cursor GPU
+budget: bounded damage, no uploads/readbacks/`glFinish`/texture churn in the
+loop, and at most one draw for the direct path or two (scene pass plus
+full-output blit) for the retained path per frame. A full pass with `--check`
+fails on any deterministic FFI, symbol, field or syscall count regression
+(PMU rows are reported but not gated; they vary with host timing). Baselines
+are environment-specific when installed fonts differ.
 
 ## Capability audit
 

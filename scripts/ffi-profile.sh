@@ -3,9 +3,10 @@
 # accessors, file syscalls via strace, and hardware counters via perf.
 #
 # Builds instantwm.ffi_workload.main with -DWM_FFI_COUNT, preloads
-# scripts/ffi-count.c, and runs the bar, x11 and cursor workloads (x11 is
-# skipped cleanly when no display is available). Results are printed and
-# written to WORK/report.
+# scripts/ffi-count.c, and runs the bar, x11, cursor and GPU workloads (x11
+# is skipped cleanly when no display is available; GPU passes enforce their
+# cursor damage/transfer/draw budgets). Results are printed and written to
+# WORK/report.
 #
 # Usage:
 #   scripts/ffi-profile.sh                 # print report
@@ -70,8 +71,16 @@ run_mode() {
         echo "   FAILED rc=$rc (see $log)"
         sed -n '1,20p' "$log"
     fi
+    if [[ $mode == gpu* ]]; then
+        if ((rc)) || [[ ! -s $cats ]] || ! grep -q '^# gpu damage_pixels=[0-9]\+$' "$log"; then
+            echo "Missing GPU measurements" >&2
+            exit 1
+        fi
+        awk -F= -v mode="$mode" '/^# gpu / {printf "gpu\t%s\tdamage_pixels\t%s\n", mode, $2}' "$log" >> "$REPORT_TSV"
+    fi
     if [ -f "$cats" ]; then
         awk -v mode="$mode" '
+            $1 == "gpu" { printf "gpu\t%s\t%s\t%s\n", mode, $2, $3 }
             $1 == "category" { printf "ffi\t%s\t%s\t%s\n", mode, $2, $3; cats[$2] = $3 }
             $1 == "symbol" { printf "ffi_symbol\t%s\t%s.%s\t%s\n", mode, $2, $3, $4 }
         ' "$cats" >> "$REPORT_TSV"
@@ -132,7 +141,7 @@ run_mode() {
     fi
 }
 
-for mode in bar_setup bar x11_setup x11 cursor_setup cursor; do
+for mode in bar_setup bar x11_setup x11 cursor_setup cursor gpu_setup gpu gpu_retained_setup gpu_retained; do
     run_mode "$mode"
 done
 
@@ -152,7 +161,7 @@ awk -F'\t' '
         key = $1 "\t" $2 "\t" $3
         if (key in base) {
             d = $4 - base[key]
-            if (d > 0) printf "%s_delta\t%s\t%s\t%s\n", $1, $2, $3, d
+            if (d > 0 || $1 == "gpu") printf "%s_delta\t%s\t%s\t%s\n", $1, $2, $3, d
         }
     }
 ' "$REPORT_TSV" "$REPORT_TSV" > "$WORK/delta.tsv"
@@ -164,6 +173,28 @@ awk -F'\t' '$1 == "ffi_delta" || $1 == "field_delta" || $1 == "strace_delta" {
 }' "$WORK/delta.tsv" | sort -k1,1 -k4,4nr | head -40
 
 cp "$REPORT_TSV" "$WORK/report"
+for scene in gpu gpu_retained; do
+awk -F'\t' -v scene="$scene" '
+    function bad(message) {
+        printf "GPU cursor budget failed (%s): %s\n", scene, message
+        failed = 1
+    }
+    $2 == scene && $1 == "gpu_delta" { print scene, $3, $4; metric[$3]=$4 }
+    $2 == scene && $1 == "ffi_symbol_delta" { print scene, $3, $4; calls[$3]=$4 }
+    END {
+        if (metric["damage_pixels"] < 24 || metric["damage_pixels"] > 24*128*128)
+            bad("damage_pixels=" metric["damage_pixels"])
+        if (metric["upload_bytes"]) bad("upload_bytes=" metric["upload_bytes"])
+        if (metric["readback_bytes"]) bad("readback_bytes=" metric["readback_bytes"])
+        if (calls["gl.glFinish"]) bad("glFinish=" calls["gl.glFinish"])
+        if (calls["gl.glGenTextures"]) bad("glGenTextures=" calls["gl.glGenTextures"])
+        if (calls["gl.glDeleteTextures"]) bad("glDeleteTextures=" calls["gl.glDeleteTextures"])
+        if (calls["gl.glDrawArrays"] > (scene == "gpu" ? 24 : 48))
+            bad("glDrawArrays=" calls["gl.glDrawArrays"])
+        if (failed) exit 1
+    }
+' "$WORK/delta.tsv" || exit 1
+done
 
 if [ -n "$SAVE" ]; then
     cp "$REPORT_TSV" "$SAVE"

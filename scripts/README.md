@@ -69,11 +69,12 @@ Kitty when installed and checks that a Wayland EGL window maps.
 against `pub service Backend` and the production layers.
 
 `ffi-profile.sh` builds `bench/ffi_workload.blood` with `-DWM_FFI_COUNT`
-and runs its bar, x11 and cursor workloads with an `LD_PRELOAD` counter,
+and runs its bar, x11, cursor and GPU workloads with an `LD_PRELOAD` counter,
 generated host-field counters, `strace -c` file syscalls and `perf stat`
-hardware counters. Use `--save FILE` to record the setup-subtracted operation
-deltas and `--check FILE` to fail when a deterministic FFI/field/syscall
-count grows.
+hardware counters. The `gpu`/`gpu_retained` passes also enforce cursor
+damage, draw-call, upload/readback and synchronization budgets. Use
+`--save FILE` to record the setup-subtracted operation deltas and
+`--check FILE` to fail when a deterministic FFI/field/syscall count grows.
 
 `capture_cursor_shapes.sh` runs the nested Wayland backend under
 Xvfb + weston with one floating window, moves the pointer over the interior

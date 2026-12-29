@@ -2979,6 +2979,10 @@ uint32_t wmwl_test_drm_card_name_fallback(const uint8_t *name, size_t len);
 uint32_t wmwl_test_drm_sort_paths(uint8_t *paths, size_t paths_len, uint32_t stride, uint32_t count);
 uint32_t wmwl_test_drm_sort_paths_fallback(uint8_t *paths, size_t paths_len, uint32_t stride, uint32_t count);
 
+/* GPU profiling workload (scripts/ffi-profile.sh): drive cursor moves through
+ * the retained or direct DRM repair path on a headless EGL pbuffer. */
+int32_t wmwl_profile_cursor_frames(uint64_t handle, int32_t frames, int32_t retained);
+
 /* Round-trip accounting (benchmarks): awaited event-loop dispatches plus
  * explicit wl_display_roundtrip calls, readable and resettable from Blood via
  * WlHost.round_trips / WlHost.reset_round_trips. Counter only: no behaviour

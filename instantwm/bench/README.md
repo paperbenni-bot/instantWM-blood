@@ -18,7 +18,8 @@ increments only.
 | `events_bench_tests.blood` | event-loop throughput through `Runtime.handle_event` with `FakeBackend`: ns/event and heap allocations per 1000 events |
 | `x11_roundtrip_tests.blood` | synchronous X round trips for focus, arranging 20 windows and a tag switch (Xvfb) |
 | `wayland_roundtrip_tests.blood` | Wayland event-loop dispatches, plus parent round trips when nested under weston |
-| `ffi_workload.blood` | Native bar/x11/cursor FFI and host-field access counts used by `scripts/ffi-profile.sh` |
+| `ffi_workload.blood` | Native bar/x11/cursor/gpu FFI, host-field and GPU-work counts used by `scripts/ffi-profile.sh` |
+| `gpu_workload.blood` | Headless EGL cursor-motion workload: bounded damage, direct vs retained draw calls, upload/readback budget source |
 
 ## Running
 
@@ -107,7 +108,10 @@ reason in `docs/RUNTIME-PERF.md`.
 `scripts/ffi-profile.sh` builds `ffi_workload.blood` with `-DWM_FFI_COUNT` and
 runs it under the `scripts/ffi-count.c` preload shim, `strace` and `perf`.
 It reports shared-library FFI calls by category and symbol, generated
-host-field accessor counts, file syscalls, and PMU counters. See
+host-field accessor counts, file syscalls, PMU counters, and GPU transfer
+bytes. The `gpu` and `gpu_retained` passes render the headless EGL cursor
+workload from `gpu_workload.blood` and enforce damage, draw-call, upload,
+readback and synchronization budgets on every run. See
 [`docs/TESTING.md`](../../docs/TESTING.md#ffi-call-profiling).
 
 ## Historical measurements

@@ -112,7 +112,19 @@ static inline int ffi_direct(void *ra) {
         return real_##name args;                                                \
     }
 
-#define WRAP_VOID(cat, name, params, args)                                      \
+static uint64_t upload_bytes, readback_bytes;
+
+/* GLES2 transfers used by the renderer. Exclude storage-only allocations. */
+static void transfer(uint64_t *counter, GLsizei w, GLsizei h, GLenum fmt, GLenum type) {
+    if (w <= 0 || h <= 0) return;
+    unsigned channels = fmt == GL_RGB ? 3 : fmt == GL_LUMINANCE_ALPHA ? 2 :
+        (fmt == GL_ALPHA || fmt == GL_LUMINANCE) ? 1 : 4;
+    unsigned bytes = type == GL_UNSIGNED_BYTE ? channels :
+        type == GL_FLOAT ? channels * 4 : 2;
+    __atomic_add_fetch(counter, (uint64_t)w * h * bytes, __ATOMIC_RELAXED);
+}
+
+#define WRAP_MEASURE(cat, name, params, args, measure)                          \
     static void (*real_##name) params;                                          \
     static uint64_t count_##name;                                               \
     __attribute__((constructor)) static void reg_##name(void) {                \
@@ -124,11 +136,15 @@ static inline int ffi_direct(void *ra) {
             real_##name = (void (*) params)dlsym(RTLD_NEXT, #name);             \
         }                                                                       \
         if (ffi_direct(ra)) {                                                   \
+            measure;                                                            \
             ffi_bump(cat);                                                      \
             __atomic_add_fetch(&count_##name, 1u, __ATOMIC_RELAXED);            \
         }                                                                       \
         if (real_##name) real_##name args;                                      \
     }
+
+#define WRAP_VOID(cat, name, params, args)                                      \
+    WRAP_MEASURE(cat, name, params, args, (void)0)
 
 /* fontconfig */
 WRAP_RET(CAT_FONTCONFIG, FcPattern *, FcNameParse, (const FcChar8 *name), (name))
@@ -250,14 +266,17 @@ WRAP_VOID(CAT_GL, glBlendFunc, (GLenum sfactor, GLenum dfactor), (sfactor, dfact
 WRAP_VOID(CAT_GL, glBlendFuncSeparate, (GLenum srgb, GLenum drgb, GLenum salpha, GLenum dalpha), (srgb, drgb, salpha, dalpha))
 WRAP_VOID(CAT_GL, glBindTexture, (GLenum target, GLuint texture), (target, texture))
 WRAP_VOID(CAT_GL, glActiveTexture, (GLenum texture), (texture))
-WRAP_VOID(CAT_GL, glTexImage2D, (GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const void *pixels), (target, level, internalformat, width, height, border, format, type, pixels))
-WRAP_VOID(CAT_GL, glTexSubImage2D, (GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const void *pixels), (target, level, xoffset, yoffset, width, height, format, type, pixels))
+WRAP_MEASURE(CAT_GL, glTexImage2D, (GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const void *pixels), (target, level, internalformat, width, height, border, format, type, pixels), if (pixels) transfer(&upload_bytes, width, height, format, type))
+WRAP_MEASURE(CAT_GL, glTexSubImage2D, (GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const void *pixels), (target, level, xoffset, yoffset, width, height, format, type, pixels), if (pixels) transfer(&upload_bytes, width, height, format, type))
 WRAP_VOID(CAT_GL, glPixelStorei, (GLenum pname, GLint param), (pname, param))
 WRAP_VOID(CAT_GL, glScissor, (GLint x, GLint y, GLsizei width, GLsizei height), (x, y, width, height))
-WRAP_VOID(CAT_GL, glReadPixels, (GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *pixels), (x, y, width, height, format, type, pixels))
+WRAP_MEASURE(CAT_GL, glReadPixels, (GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *pixels), (x, y, width, height, format, type, pixels), transfer(&readback_bytes, width, height, format, type))
 WRAP_VOID(CAT_GL, glFinish, (void), ())
 WRAP_VOID(CAT_GL, glFlush, (void), ())
 WRAP_VOID(CAT_GL, glDrawElements, (GLenum mode, GLsizei count, GLenum type, const void *indices), (mode, count, type, indices))
+
+WRAP_VOID(CAT_GL, glGenTextures, (GLsizei n, GLuint *textures), (n, textures))
+WRAP_VOID(CAT_GL, glDeleteTextures, (GLsizei n, const GLuint *textures), (n, textures))
 
 __attribute__((destructor))
 static void ffi_count_write(void) {
@@ -265,6 +284,10 @@ static void ffi_count_write(void) {
     if (!path || !*path) return;
     static char buffer[32768];
     size_t len = (size_t)snprintf(buffer, sizeof buffer, "# ffi-count v1\n");
+    len += snprintf(buffer + len, sizeof buffer - len,
+        "gpu upload_bytes %llu\ngpu readback_bytes %llu\n",
+        (unsigned long long)__atomic_load_n(&upload_bytes, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&readback_bytes, __ATOMIC_RELAXED));
     for (unsigned i = 0; i < CAT_COUNT; ++i) {
         len += (size_t)snprintf(buffer + len, sizeof buffer - len,
                         "category %s %llu\n", ffi_cat_names[i],
@@ -280,7 +303,8 @@ static void ffi_count_write(void) {
     }
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {
-        (void)write(fd, buffer, (size_t)len);
+        ssize_t written = write(fd, buffer, (size_t)len);
+        (void)written;
         close(fd);
     }
 }
