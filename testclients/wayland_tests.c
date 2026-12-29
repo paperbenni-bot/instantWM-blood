@@ -10,6 +10,7 @@
 #include <drm_fourcc.h>
 
 #include <gbm.h>
+#include <sys/eventfd.h>
 #include <xf86drm.h>
 
 #include "../instantwm/protocols/linux-dmabuf-v1-client-protocol.h"
@@ -3699,6 +3700,19 @@ int32_t wmwl_test_explicit_sync_stall(uint64_t handle) {
     drm_opened = 1;
     if (wmwl_test_drm_render_delay(handle, render_delay_ms) != 1) {
         stage = 7; goto out;
+    }
+    /* A real readable eventfd with a still-blocked timeline must wake
+     * the loop and retire its watch without permitting a presentation. */
+    int wake = eventfd(1, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (wake < 0) { stage = 18; goto out; }
+    sync_s->sync.acquire_source = wl_event_loop_add_fd(
+        h->loop, wake, WL_EVENT_READABLE, wmwl_sync_acquire_fd_cb, sync_s);
+    if (!sync_s->sync.acquire_source) { close(wake); stage = 19; goto out; }
+    sync_s->sync.acquire_fd_plus_one = (uint32_t)wake + 1u;
+    tc_pump_wait(c, 5);
+    if (sync_s->sync.acquire_source || sync_s->sync.acquire_fd_plus_one ||
+        !sync_s->sync.acquire_blocked || fcntl(wake, F_GETFD) != -1) {
+        stage = 20; goto out;
     }
     /* While blocked, repeated dirty flushes must not invoke the submit (the
      * injected submit would sleep render_delay_ms and present a cleared

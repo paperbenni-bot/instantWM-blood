@@ -585,7 +585,8 @@ typedef struct WmwlRegion {
 /* Explicit-sync state shared with backend/wayland/surface/dmabuf_policy.blood. The modeled
  * prefix mirrors DmabufSyncState field for field; syncobj_res holds the live
  * resource pointer (0/null when no syncobj surface object is attached). The
- * trailing acquire_source pointer is host-only (legacy event source cleanup). */
+ * policy padding stores the host eventfd plus one. acquire_source owns the
+ * Wayland watch or fallback retry timer. */
 typedef struct WmwlSyncState {
     struct wl_resource *syncobj_res;
     uint64_t acquire_point;
@@ -601,7 +602,7 @@ typedef struct WmwlSyncState {
     uint32_t release_set;
     uint32_t pending_acquire_set;
     uint32_t pending_release_set;
-    uint32_t pad;
+    uint32_t acquire_fd_plus_one;
     struct wl_event_source *acquire_source;
 } WmwlSyncState;
 
@@ -2643,6 +2644,7 @@ void dmabuf_buffer_cleanup(WmwlBuffer *b);
 GLuint dmabuf_texture(WmwlBuffer *b);
 int sync_surface_ready(WmwlSurface *s);
 void sync_pump(WmwlHost *h);
+int32_t wmwl_sync_acquire_fd_cb(int32_t fd, uint32_t mask, void *data);
 void sync_surface_commit(WmwlSurface *s);
 void sync_surface_held_current(WmwlSurface *s);
 void sync_surface_presented(WmwlSurface *s);
