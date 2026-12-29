@@ -4036,6 +4036,24 @@ uint64_t wmwl_field_offset_WmwlHost_dirty(void) {
     WM_FFI_FIELD_TALLY(3u);
     return (uint64_t)offsetof(WmwlHost, dirty);
 }
+uint64_t wmwl_field_get_WmwlHost_scene_revision(const WmwlHost *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->scene_revision, sizeof p->scene_revision < 8u ? sizeof p->scene_revision : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_scene_revision(WmwlHost *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->scene_revision, &v, sizeof p->scene_revision < 8u ? sizeof p->scene_revision : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_scene_revision(WmwlHost *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->scene_revision;
+}
+uint64_t wmwl_field_offset_WmwlHost_scene_revision(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlHost, scene_revision);
+}
 uint64_t wmwl_field_get_WmwlHost_frame_damage_full(const WmwlHost *p) {
     WM_FFI_FIELD_TALLY(0u);
     uint64_t v = 0u;

@@ -2416,6 +2416,24 @@ int32_t wmwl_test_screencopy_damage(uint64_t handle) {
         fr.damage[0][1] != 700 || fr.damage[0][2] != 1280 ||
         fr.damage[0][3] != 30 || !fr.data ||
         fr.data[25u * fr.stride + 15u * 4u + 1u] < 200u) goto out;
+    tc_sc_destroy_frame(&fr);
+
+    stage = 6;
+    /* Replace the entire scene between capture bands. No ready frame
+     * may splice rows from the red and green versions together. */
+    bar = wmwl_create_bar(handle, 0, 0, 1280, 800);
+    if (!bar || !wmwl_draw_begin(handle, bar, 1280, 800) ||
+        !wmwl_draw_rect(handle, 0, 0, 1280, 800, red) ||
+        !wmwl_draw_present(handle, bar) || !tc_sc_start_frame(c, &fr) ||
+        !tc_pump(c, 4) || fr.ready || fr.failed) goto out;
+    if (!wmwl_draw_begin(handle, bar, 1280, 800) ||
+        !wmwl_draw_rect(handle, 0, 0, 1280, 800, green) ||
+        !wmwl_draw_present(handle, bar) ||
+        !tc_sc_pump_until_done(c, &fr, 600) || !fr.ready || !fr.data) goto out;
+    for (size_t y = 0; y < 800u; ++y) {
+        uint8_t *pixel = fr.data + y * fr.stride + 500u * 4u;
+        if (pixel[1] < 200u || pixel[2] > 60u) goto out;
+    }
     rc = 1;
 out:
     if (rc != 1) fprintf(stderr, "instantwm[test]: screencopy damage fail stage %d\n", stage);
