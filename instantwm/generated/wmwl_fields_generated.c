@@ -12942,23 +12942,23 @@ uint64_t wmwl_field_offset_WmwlSyncState_pending_release_set(void) {
     WM_FFI_FIELD_TALLY(3u);
     return (uint64_t)offsetof(WmwlSyncState, pending_release_set);
 }
-uint64_t wmwl_field_get_WmwlSyncState_pad(const WmwlSyncState *p) {
+uint64_t wmwl_field_get_WmwlSyncState_acquire_fd_plus_one(const WmwlSyncState *p) {
     WM_FFI_FIELD_TALLY(0u);
     uint64_t v = 0u;
-    memcpy(&v, &p->pad, sizeof p->pad < 8u ? sizeof p->pad : 8u);
+    memcpy(&v, &p->acquire_fd_plus_one, sizeof p->acquire_fd_plus_one < 8u ? sizeof p->acquire_fd_plus_one : 8u);
     return v;
 }
-void wmwl_field_set_WmwlSyncState_pad(WmwlSyncState *p, uint64_t v) {
+void wmwl_field_set_WmwlSyncState_acquire_fd_plus_one(WmwlSyncState *p, uint64_t v) {
     WM_FFI_FIELD_TALLY(1u);
-    memcpy(&p->pad, &v, sizeof p->pad < 8u ? sizeof p->pad : 8u);
+    memcpy(&p->acquire_fd_plus_one, &v, sizeof p->acquire_fd_plus_one < 8u ? sizeof p->acquire_fd_plus_one : 8u);
 }
-uint64_t wmwl_field_addr_WmwlSyncState_pad(WmwlSyncState *p) {
+uint64_t wmwl_field_addr_WmwlSyncState_acquire_fd_plus_one(WmwlSyncState *p) {
     WM_FFI_FIELD_TALLY(2u);
-    return (uint64_t)(uintptr_t)&p->pad;
+    return (uint64_t)(uintptr_t)&p->acquire_fd_plus_one;
 }
-uint64_t wmwl_field_offset_WmwlSyncState_pad(void) {
+uint64_t wmwl_field_offset_WmwlSyncState_acquire_fd_plus_one(void) {
     WM_FFI_FIELD_TALLY(3u);
-    return (uint64_t)offsetof(WmwlSyncState, pad);
+    return (uint64_t)offsetof(WmwlSyncState, acquire_fd_plus_one);
 }
 uint64_t wmwl_field_get_WmwlSyncState_acquire_source(const WmwlSyncState *p) {
     WM_FFI_FIELD_TALLY(0u);
