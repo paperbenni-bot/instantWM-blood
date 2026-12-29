@@ -755,6 +755,7 @@ struct WmwlSurface {
     /* stacking */
     struct wl_list link_stack; /* host->stack (toplevels) */
     int in_stack;
+    uint32_t pending_layer_plus_one; /* zero when no set_layer is pending */
     struct wl_list link_popup;  /* host->popups */
     struct wl_list link_layer;  /* host->layers[layer] */
     uint32_t layer;

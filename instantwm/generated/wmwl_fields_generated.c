@@ -6740,6 +6740,24 @@ uint64_t wmwl_field_offset_WmwlSurface_in_stack(void) {
     WM_FFI_FIELD_TALLY(3u);
     return (uint64_t)offsetof(WmwlSurface, in_stack);
 }
+uint64_t wmwl_field_get_WmwlSurface_pending_layer_plus_one(const WmwlSurface *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->pending_layer_plus_one, sizeof p->pending_layer_plus_one < 8u ? sizeof p->pending_layer_plus_one : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSurface_pending_layer_plus_one(WmwlSurface *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->pending_layer_plus_one, &v, sizeof p->pending_layer_plus_one < 8u ? sizeof p->pending_layer_plus_one : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSurface_pending_layer_plus_one(WmwlSurface *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->pending_layer_plus_one;
+}
+uint64_t wmwl_field_offset_WmwlSurface_pending_layer_plus_one(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlSurface, pending_layer_plus_one);
+}
 uint64_t wmwl_field_get_WmwlSurface_link_popup(const WmwlSurface *p) {
     WM_FFI_FIELD_TALLY(0u);
     uint64_t v = 0u;
