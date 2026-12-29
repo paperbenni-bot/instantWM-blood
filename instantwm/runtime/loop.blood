@@ -14,32 +14,25 @@ pub fn MotionCoalescer.new() -> MotionCoalescer { MotionCoalescer { pending: Opt
 /// Feed one event; returns the events that are ready to dispatch, in order.
 pub fn MotionCoalescer.push(mut c: MotionCoalescer, rt: Runtime, move ev: BackendEvent) -> Vec<BackendEvent> {
     let out: Vec<BackendEvent> = []
-    match ev {
-        .Motion { .. } | .RawMotion if pointer_gesture_active(rt) => {
-            c.pending = Option<BackendEvent>.Some(ev)
+    if (ev is .Motion { .. } | .RawMotion) && pointer_gesture_active(rt) {
+        c.pending = Option<BackendEvent>.Some(ev)
+    } else {
+        if c.pending is .Some(m) {
+            c.pending = Option<BackendEvent>.None
+            out.push(m)
         }
-        _ => {
-            match c.pending {
-                .Some(m) => {
-                    c.pending = Option<BackendEvent>.None
-                    out.push(m)
-                }
-                .None => {}
-            }
-            out.push(move ev)
-        }
+        out.push(move ev)
     }
     out
 }
 
 /// Flush the last pending sample at the end of a drain.
 pub fn MotionCoalescer.finish(mut c: MotionCoalescer) -> Vec<BackendEvent> {
-    match c.pending {
-        .Some(m) => {
-            c.pending = Option<BackendEvent>.None
-            [m]
-        }
-        .None => [],
+    if c.pending is .Some(m) {
+        c.pending = Option<BackendEvent>.None
+        [m]
+    } else {
+        []
     }
 }
 
@@ -77,17 +70,15 @@ pub fn raw_motion_allowed(
 pub fn dispatch_event_now(mut rt: Runtime, ev: BackendEvent) needs { Backend, DbusHost, std.sys.Host } {
     let now = std.sys.Clock.now()
     rt.now_ms = now / 1000000u64
-    match ev {
-        .Motion { .. } => { rt.last_core_motion_ms = rt.now_ms }
-        .RawMotion => {
-            if !raw_motion_allowed(
-                rt.last_core_motion_ms, rt.last_raw_motion_ms, rt.now_ms,
-            ) {
-                return
-            }
-            rt.last_raw_motion_ms = rt.now_ms
+    if ev is .Motion { .. } {
+        rt.last_core_motion_ms = rt.now_ms
+    } else if ev is .RawMotion {
+        if !raw_motion_allowed(
+            rt.last_core_motion_ms, rt.last_raw_motion_ms, rt.now_ms,
+        ) {
+            return
         }
-        _ => {}
+        rt.last_raw_motion_ms = rt.now_ms
     }
     let fx = handle_event_deferred(mut rt, ev)
     if rt.dirty_layout || !fx.is_empty() { rt.protocols_dirty = true }
@@ -110,11 +101,8 @@ pub fn run(mut rt: Runtime) needs {
     if fd >= 0 {
         let _ = try { std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => () }
     }
-    match IpcServer.listener_raw(rt.ipc_server) {
-        .Some(raw) => {
-            let _ = try { std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => () }
-        }
-        .None => {}
+    if IpcServer.listener_raw(rt.ipc_server) is .Some(raw) {
+        let _ = try { std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => () }
     }
     // D-Bus fds share the poller with distinct tokens (3 = tray, 4 = portal).
     // When a connection has no fd the per-tick dispatch still runs, so the
@@ -203,15 +191,11 @@ priv fn drain_backend_events(mut rt: Runtime) needs { Backend, DbusHost, std.sys
     // otherwise re-plan the drag and repaint the bar.
     let motion = MotionCoalescer.new()
     loop {
-        match Backend.next_event() {
-            .Some(ev) => {
-                guard += 1
-                if guard > 10000 { break }
-                for ready in MotionCoalescer.push(mut motion, rt, move ev).view_of() {
-                    dispatch_event_now(mut rt, ready)
-                }
-            }
-            .None => break,
+        let .Some(ev) = Backend.next_event() else { break }
+        guard += 1
+        if guard > 10000 { break }
+        for ready in MotionCoalescer.push(mut motion, rt, move ev).view_of() {
+            dispatch_event_now(mut rt, ready)
         }
     }
     for ready in MotionCoalescer.finish(mut motion).view_of() {
@@ -255,14 +239,11 @@ priv fn tick_dbus(mut rt: Runtime) needs { Backend, std.sys.Host, DbusHost } {
     // actions receive DESKTOP_STARTUP_ID / hook env / pending launch metadata.
     let pending = std.mem.take(mut rt.dbus.pending_shortcut_actions)
     for (id, _timestamp) in pending.view_of() {
-        match rt.shortcut_table.lookup(id.clone()) {
-            .Some(action) => {
-                let fx = execute_action(mut rt.state, action)
-                apply_effects_rt(mut rt, fx)
-                rt.dirty_layout = true
-                rt.dirty_bar = true
-            }
-            .None => {}
+        if rt.shortcut_table.lookup(id.clone()) is .Some(action) {
+            let fx = execute_action(mut rt.state, action)
+            apply_effects_rt(mut rt, fx)
+            rt.dirty_layout = true
+            rt.dirty_bar = true
         }
     }
     rt.portal = rt.dbus.portal.clone()
@@ -318,10 +299,7 @@ priv fn tick_animations_and_scratchpad(mut rt: Runtime) needs { Backend, std.sys
 /// Status producer: at most one bounded read/timer step.
 priv fn tick_status_source(mut rt: Runtime) needs { std.sys.Host } {
     if status_tick(mut rt.status_source) {
-        match status_text(rt.status_source) {
-            .Some(text) => { rt.state.ipc_status_text = Option<str>.Some(text) },
-            .None => { rt.state.ipc_status_text = Option<str>.None },
-        }
+        rt.state.ipc_status_text = status_text(rt.status_source)
         rt.dirty_bar = true
     }
     // The producer's click-event opt-in can change with its header line,
@@ -354,15 +332,11 @@ priv fn tick_ipc(mut rt: Runtime) needs { Backend, std.sys.Host } {
     // A view of rt cannot stay live across mutation: take the override out.
     let status_override = rt.ipc_server.pending_status.clone()
     rt.ipc_server.pending_status = Option<str>.None
-    match status_override {
-        .Some(text) => {
-            update_status_override(mut rt.status_source, text.clone())
-            rt.state.ipc_status_text = Option<str>.Some(text)
-            rt.state.status_click_events = false
-            rt.dirty_bar = true
-        }
-        .None => {}
-    }
+    let .Some(text) = status_override else { return }
+    update_status_override(mut rt.status_source, text.clone())
+    rt.state.ipc_status_text = Option<str>.Some(text)
+    rt.state.status_click_events = false
+    rt.dirty_bar = true
 }
 
 /// Pending IPC reload/status-restart and live theme changes.
@@ -559,9 +533,10 @@ priv fn paint_runtime_bars(mut rt: Runtime) needs { Backend, TextMetrics } {
     let tray = rt.tray_items.clone()
     let tray_menu = rt.tray_menu.clone()
     let xembed = rt.xembed_tray_width
-    match rt.pointer.bar_hover {
-        .Some(h) => paint_bars_tray_xembed(mut rt.state, h.monitor_id, h.hover, tray, tray_menu, xembed),
-        .None => paint_bars_tray_xembed(mut rt.state, 0u64, BarHover.new(.None), tray, tray_menu, xembed),
+    if rt.pointer.bar_hover is .Some(h) {
+        paint_bars_tray_xembed(mut rt.state, h.monitor_id, h.hover, tray, tray_menu, xembed)
+    } else {
+        paint_bars_tray_xembed(mut rt.state, 0u64, BarHover.new(.None), tray, tray_menu, xembed)
     }
 }
 

@@ -54,12 +54,10 @@ pub struct MenuProcess {
 /// true; `statusbar` and the fallback stay in the bar. A non-empty runtime
 /// program override (tests/embedding) counts as available.
 pub fn instantmenu_available(program: Option<str>) -> bool needs { std.sys.Env, std.sys.Fs } {
-    match program {
-        .Some(path) => !path.is_empty(),
-        .None => match std.sys.which(INSTANTMENU_BIN, std.sys.WhichMode.BinaryOnly) {
-            .Some(_) => true,
-            .None => false,
-        },
+    if program is .Some(path) {
+        !path.is_empty()
+    } else {
+        std.sys.which(INSTANTMENU_BIN, std.sys.WhichMode.BinaryOnly).is_some()
     }
 }
 
@@ -101,7 +99,7 @@ priv fn signal_menu_group(pid: u32, sig: i32) -> bool needs { std.sys.Process } 
     }
     match out.status {
         .Code { code } => code == 0u8,
-        _ => false,
+        .Signal { .. } | .Unknown => false,
     }
 }
 
@@ -131,10 +129,7 @@ priv fn menu_wait_child(mut child: std.sys.IoChild) -> MenuWait {
     } catch {
         std.sys.IoError { kind: _, path: _ } => return .Failed,
     }
-    match done {
-        .Some(_) => .Exited,
-        .None => .Running,
-    }
+    if done.is_some() { .Exited } else { .Running }
 }
 
 /// One non-blocking stdout read result.
@@ -147,10 +142,9 @@ priv fn menu_read_chunk(
     let n = try {
         std.sys.IoChild.read_stdout_within(mut child, mut into, 0u64)?
     } catch {
-        std.sys.IoError { kind, path: _ } => match kind {
-            .TimedOut | .WouldBlock => return .Timeout,
-            _ => return .Failed,
-        },
+        std.sys.IoError { kind, path: _ } => {
+            if kind is .TimedOut | .WouldBlock { return .Timeout } else { return .Failed }
+        }
     }
     if n == 0u64 { .Eof } else { .Bytes(n) }
 }
@@ -163,17 +157,13 @@ priv fn reap_retired(mut p: MenuProcess) needs { std.sys.Process } {
         let popped: Option<std.sys.IoChild> = try {
             Option<std.sys.IoChild>.Some(p.retired.pop_linear()?)
         } catch {
-            _ => Option<std.sys.IoChild>.None
+            std.NotFound { .. } => Option<std.sys.IoChild>.None
         }
-        match popped {
-            .Some(child) => {
-                let wait = menu_wait_child(mut child)
-                match wait {
-                    .Running => p.retired.push_linear(move child),
-                    .Exited | .Failed => std.sys.IoChild.abort(move child),
-                }
-            }
-            .None => break,
+        let .Some(child) = popped else { break }
+        let wait = menu_wait_child(mut child)
+        match wait {
+            .Running => p.retired.push_linear(move child),
+            .Exited | .Failed => std.sys.IoChild.abort(move child),
         }
         i += 1u64
     }
@@ -186,10 +176,9 @@ priv fn menu_write_chunk(mut child: std.sys.IoChild, bytes: [u8]) -> MenuWrite {
     let n = try {
         std.sys.IoChild.write_some(mut child, bytes)?
     } catch {
-        std.sys.IoError { kind, path: _ } => match kind {
-            .WouldBlock => return .Blocked,
-            _ => return .Failed,
-        },
+        std.sys.IoError { kind, path: _ } => {
+            if kind is .WouldBlock { return .Blocked } else { return .Failed }
+        }
     }
     .Wrote(n)
 }
@@ -310,12 +299,10 @@ pub fn MenuProcess.cancel(mut p: MenuProcess) needs { std.sys.Process } {
         let popped: Option<std.sys.IoChild> = try {
             Option<std.sys.IoChild>.Some(p.child.pop_linear()?)
         } catch {
-            _ => Option<std.sys.IoChild>.None
+            std.NotFound { .. } => Option<std.sys.IoChild>.None
         }
-        match popped {
-            .Some(child) => retire_child(mut p, move child),
-            .None => break,
-        }
+        let .Some(child) = popped else { break }
+        retire_child(mut p, move child)
     }
 }
 
@@ -332,25 +319,17 @@ priv struct CompletedMenu {
 /// context.
 priv fn complete_session(mut p: MenuProcess, answer: str, responded: bool) -> Option<CompletedMenu> needs { std.sys.Process } {
     let is_portal = p.portal
-    let apply = match p.pending.take() {
-        .Some(a) => Option<MenuApply>.Some(a),
-        .None => if is_portal {
-            Option<MenuApply>.None
-        } else {
-            return Option<CompletedMenu>.None
-        },
-    }
+    let apply = p.pending.take()
+    if apply.is_none() && !is_portal { return Option<CompletedMenu>.None }
     let generation = p.generation
     while !p.child.is_empty_linear() {
         let popped: Option<std.sys.IoChild> = try {
             Option<std.sys.IoChild>.Some(p.child.pop_linear()?)
         } catch {
-            _ => Option<std.sys.IoChild>.None
+            std.NotFound { .. } => Option<std.sys.IoChild>.None
         }
-        match popped {
-            .Some(child) => retire_child(mut p, move child),
-            .None => break,
-        }
+        let .Some(child) = popped else { break }
+        retire_child(mut p, move child)
     }
     p.input.clear()
     p.input_offset = 0u64
@@ -424,14 +403,11 @@ priv fn poll_session(mut p: MenuProcess) -> Option<CompletedMenu> needs { std.sy
                         buffer.len()
                     }
                     let head = buffer.view_range(0u64, scan_len)
-                    match std.bytes.find_byte_opt(head, 10u8) {
-                        .Some(at) => {
-                            answer = buffer_prefix_str(buffer.clone(), at)
-                            responded = true
-                            finished = true
-                            break
-                        }
-                        .None => {}
+                    if std.bytes.find_byte_opt(head, 10u8) is .Some(at) {
+                        answer = buffer_prefix_str(buffer.clone(), at)
+                        responded = true
+                        finished = true
+                        break
                     }
                     if buffer.len() > MENU_MAX_ANSWER_BYTES {
                         answer = ""
@@ -454,14 +430,8 @@ priv fn poll_session(mut p: MenuProcess) -> Option<CompletedMenu> needs { std.sy
 /// menu is open). Retired children are still reaped through poll_session.
 pub fn MenuProcess.poll(mut p: MenuProcess) -> Option<MenuAnswer> needs { std.sys.Process } {
     if p.portal { return Option<MenuAnswer>.None }
-    let done = match poll_session(mut p) {
-        .Some(done) => done,
-        .None => return Option<MenuAnswer>.None,
-    }
-    let apply = match done.apply {
-        .Some(apply) => apply,
-        .None => return Option<MenuAnswer>.None,
-    }
+    let .Some(done) = poll_session(mut p) else { return Option<MenuAnswer>.None }
+    let .Some(apply) = done.apply else { return Option<MenuAnswer>.None }
     Option<MenuAnswer>.Some(MenuAnswer {
         generation: done.generation,
         apply: apply,
@@ -472,10 +442,7 @@ pub fn MenuProcess.poll(mut p: MenuProcess) -> Option<MenuAnswer> needs { std.sy
 /// Poll a portal prompt session; None while a WM chooser is active.
 pub fn MenuProcess.poll_portal(mut p: MenuProcess) -> Option<PortalMenuAnswer> needs { std.sys.Process } {
     if !p.portal { return Option<PortalMenuAnswer>.None }
-    let done = match poll_session(mut p) {
-        .Some(done) => done,
-        .None => return Option<PortalMenuAnswer>.None,
-    }
+    let .Some(done) = poll_session(mut p) else { return Option<PortalMenuAnswer>.None }
     Option<PortalMenuAnswer>.Some(PortalMenuAnswer {
         responded: done.responded,
         generation: done.generation,

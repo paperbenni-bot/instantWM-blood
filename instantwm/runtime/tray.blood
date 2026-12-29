@@ -63,18 +63,15 @@ pub fn apply_dbus_changes(mut rt: Runtime, changes: DbusChanges) needs { Backend
         if !has_refresh { rt.pending_tray_menu.push(TrayMenuCommand.Refresh) }
     }
     for (id, _ts) in changes.shortcut_activations.view_of() {
-        match rt.shortcut_table.lookup(id.clone()) {
-            .Some(action) => {
-                // Portal shortcut actions are WM launches like key/bar
-                // actions: route through the runtime spawn helpers so they
-                // get DESKTOP_STARTUP_ID, hook env, backend spawn env
-                // (XDG_ACTIVATION_TOKEN) and a pending-launch record.
-                let fx = execute_action(mut rt.state, action)
-                apply_effects_rt(mut rt, fx)
-                rt.dirty_layout = true
-                rt.dirty_bar = true
-            }
-            .None => {}
+        if rt.shortcut_table.lookup(id.clone()) is .Some(action) {
+            // Portal shortcut actions are WM launches like key/bar
+            // actions: route through the runtime spawn helpers so they
+            // get DESKTOP_STARTUP_ID, hook env, backend spawn env
+            // (XDG_ACTIVATION_TOKEN) and a pending-launch record.
+            let fx = execute_action(mut rt.state, action)
+            apply_effects_rt(mut rt, fx)
+            rt.dirty_layout = true
+            rt.dirty_bar = true
         }
     }
 }
@@ -84,37 +81,36 @@ pub fn apply_dbus_changes(mut rt: Runtime, changes: DbusChanges) needs { Backend
 /// is skipped. No D-Bus call happens here: the action runs from the event loop.
 priv fn tray_press_record(mut rt: Runtime, x: i32, y: i32, button: u8) -> bool {
     if !rt.state.config.systray.show { return false }
-    match bar_position_at_root_tray_menu_xembed(
+    let .Some((mon_id, _, pos)) = bar_position_at_root_tray_menu_xembed(
         rt.state, rt.tray_items.clone(), rt.tray_menu.clone(), x, y, rt.xembed_tray_width,
-    ) {
-        .Some((mon_id, _, pos)) => match pos {
-            .SystrayItem(idx) => {
-                match button {
-                    1u8 => rt.pending_tray.push(TrayAction.Activate(idx, x, y)),
-                    2u8 => rt.pending_tray.push(TrayAction.Secondary(idx, x, y)),
-                    3u8 => rt.pending_tray.push(TrayAction.ContextMenu(idx, x, y)),
-                    _ => {}
-                }
-                rt.pointer.bar_hover = Option<BarHoverState>.Some(BarHoverState {
-                    monitor_id: mon_id,
-                    hover: BarHover.new(BarPosition.to_gesture(pos)),
-                })
-                rt.dirty_bar = true
-                true
+    ) else { return false }
+    match pos {
+        .SystrayItem(idx) => {
+            match button {
+                1u8 => rt.pending_tray.push(TrayAction.Activate(idx, x, y)),
+                2u8 => rt.pending_tray.push(TrayAction.Secondary(idx, x, y)),
+                3u8 => rt.pending_tray.push(TrayAction.ContextMenu(idx, x, y)),
+                _ => {}
             }
-            .SystrayMenuItem(idx) => {
-                // Left confirms the row, right closes; both run from the loop.
-                if button == 1u8 {
-                    rt.pending_tray_menu.push(TrayMenuCommand.Click(idx))
-                } else if button == 3u8 {
-                    rt.pending_tray_menu.push(TrayMenuCommand.Close)
-                }
-                rt.dirty_bar = true
-                true
+            rt.pointer.bar_hover = Option<BarHoverState>.Some(BarHoverState {
+                monitor_id: mon_id,
+                hover: BarHover.new(BarPosition.to_gesture(pos)),
+            })
+            rt.dirty_bar = true
+            true
+        }
+        .SystrayMenuItem(idx) => {
+            // Left confirms the row, right closes; both run from the loop.
+            if button == 1u8 {
+                rt.pending_tray_menu.push(TrayMenuCommand.Click(idx))
+            } else if button == 3u8 {
+                rt.pending_tray_menu.push(TrayMenuCommand.Close)
             }
-            _ => false,
-        },
-        .None => false,
+            rt.dirty_bar = true
+            true
+        }
+        .StartMenu | .Tag(_) | .LayoutSymbol | .ShutDown | .WinTitle(_)
+        | .CloseButton(_) | .ResizeWidget(_) | .StatusText | .Root => false,
     }
 }
 
@@ -123,38 +119,30 @@ priv fn tray_action_run(mut rt: Runtime, action: TrayAction) needs { DbusHost } 
     if rt.dbus.tray_conn == 0u64 { return }
     let conn = rt.dbus.tray_conn
     match action {
-        .Activate(idx, x, y) => match rt.tray_items.get_view(idx) {
-            .Some(item) => { let _ = sni_activate(conn, item, x, y) },
-            .None => {}
+        .Activate(idx, x, y) => if rt.tray_items.get_view(idx) is .Some(item) {
+            let _ = sni_activate(conn, item, x, y)
         },
-        .Secondary(idx, x, y) => match rt.tray_items.get_view(idx) {
-            .Some(item) => { let _ = sni_secondary_activate(conn, item, x, y) },
-            .None => {}
+        .Secondary(idx, x, y) => if rt.tray_items.get_view(idx) is .Some(item) {
+            let _ = sni_secondary_activate(conn, item, x, y)
         },
-        .ContextMenu(idx, x, y) => match rt.tray_items.get_cloned(idx) {
-            .Some(item) => {
-                if item.menu_path.is_empty() {
-                    let _ = sni_call_item(conn, item, "ContextMenu", x, y)
-                } else {
-                    // Read the DBusMenu layout into menus.blood rows and open
-                    // the bar-hosted menu (painted next to the tray icons).
-                    let _ = sni_menu_about_to_show(conn, item.service.clone(), item.menu_path.clone(), 0i32)
-                    match sni_get_layout(conn, item.service.clone(), item.menu_path.clone(), 0i32) {
-                        .Some(reply) => {
-                            let nodes = decode_menu_reply(reply)
-                            DbusHost.message_unref(reply)
-                            rt.tray_menu = Option<Menu>.Some(menu_from_nodes(nodes, "Tray"))
-                            rt.tray_menu_owner = Option<TrayMenuOwner>.Some(TrayMenuOwner {
-                                service: item.service.clone(),
-                                menu_path: item.menu_path.clone(),
-                            })
-                            rt.dirty_bar = true
-                        }
-                        .None => {}
-                    }
+        .ContextMenu(idx, x, y) => if rt.tray_items.get_cloned(idx) is .Some(item) {
+            if item.menu_path.is_empty() {
+                let _ = sni_call_item(conn, item, "ContextMenu", x, y)
+            } else {
+                // Read the DBusMenu layout into menus.blood rows and open
+                // the bar-hosted menu (painted next to the tray icons).
+                let _ = sni_menu_about_to_show(conn, item.service.clone(), item.menu_path.clone(), 0i32)
+                if sni_get_layout(conn, item.service.clone(), item.menu_path.clone(), 0i32) is .Some(reply) {
+                    let nodes = decode_menu_reply(reply)
+                    DbusHost.message_unref(reply)
+                    rt.tray_menu = Option<Menu>.Some(menu_from_nodes(nodes, "Tray"))
+                    rt.tray_menu_owner = Option<TrayMenuOwner>.Some(TrayMenuOwner {
+                        service: item.service.clone(),
+                        menu_path: item.menu_path.clone(),
+                    })
+                    rt.dirty_bar = true
                 }
             }
-            .None => {}
         },
     }
 }
@@ -170,7 +158,7 @@ priv fn bar_win_of(m: Model, win: u32) -> Option<u64> {    for mon in m.monitors
 /// Route one key to the open tray menu. Every key is consumed while it is
 /// open; confirm/submenu D-Bus work is queued for the run loop.
 priv fn tray_menu_key(mut rt: Runtime, keysym: u32) {
-    let menu = match rt.tray_menu.clone() { .Some(m) => m, .None => return }
+    let .Some(menu) = rt.tray_menu.clone() else { return }
     match menu_key(menu, keysym) {
         .Continue(m) => { rt.tray_menu = Option<Menu>.Some(m) },
         .Confirm(action) => {
@@ -214,9 +202,9 @@ pub fn tray_menus_equal(a: Menu, b: Menu) -> bool {
 pub fn tray_menu_apply_nodes(mut rt: Runtime, nodes: Vec<MenuNode>) -> bool {
     if rt.tray_menu_owner.is_none() { return false }
     let next = menu_from_nodes(nodes, "Tray")
-    match rt.tray_menu.clone() {
-        .Some(current) => if tray_menus_equal(current, next.clone()) { return false },
-        .None => {}
+    if rt.tray_menu.clone() is .Some(current)
+        && tray_menus_equal(current, next.clone()) {
+        return false
     }
     rt.tray_menu = Option<Menu>.Some(next)
     rt.dirty_bar = true
@@ -228,43 +216,21 @@ priv fn tray_menu_run(mut rt: Runtime, cmd: TrayMenuCommand) needs { DbusHost } 
     let conn = rt.dbus.tray_conn
     let mark_dirty = true
     match cmd {
-        .Activate(id) => match rt.tray_menu_owner.clone() {
-            .Some(owner) => {
-                if conn != 0u64 {
-                    let _ = sni_menu_event(conn, owner.service, owner.menu_path, id)
-                }
-            }
-            .None => {}
+        .Activate(id) => if rt.tray_menu_owner.clone() is .Some(owner) && conn != 0u64 {
+            let _ = sni_menu_event(conn, owner.service, owner.menu_path, id)
         },
-        .OpenSubmenu(id) => match rt.tray_menu_owner.clone() {
-            .Some(owner) => {
-                if conn != 0u64 {
-                    match sni_get_layout(conn, owner.service.clone(), owner.menu_path.clone(), id) {
-                        .Some(reply) => {
-                            let nodes = decode_menu_reply(reply)
-                            DbusHost.message_unref(reply)
-                            rt.tray_menu = Option<Menu>.Some(menu_from_nodes(nodes, "Tray"))
-                        }
-                        .None => {}
-                    }
-                }
+        .OpenSubmenu(id) => if rt.tray_menu_owner.clone() is .Some(owner) && conn != 0u64 {
+            if sni_get_layout(conn, owner.service.clone(), owner.menu_path.clone(), id) is .Some(reply) {
+                let nodes = decode_menu_reply(reply)
+                DbusHost.message_unref(reply)
+                rt.tray_menu = Option<Menu>.Some(menu_from_nodes(nodes, "Tray"))
             }
-            .None => {}
         },
         .Click(idx) => {
-            let action = match rt.tray_menu.clone() {
-                .Some(m) => match m.items.get_cloned(idx) {
-                    .Some(item) => Option<str>.Some(item.action.clone()),
-                    .None => Option<str>.None,
-                },
-                .None => Option<str>.None,
-            }
-            match action {
-                .Some(a) => {
-                    rt.tray_menu = Option<Menu>.None
-                    tray_menu_queue_action(mut rt, a)
-                }
-                .None => {}
+            if rt.tray_menu.clone() is .Some(m)
+                && m.items.get_cloned(idx) is .Some(item) {
+                rt.tray_menu = Option<Menu>.None
+                tray_menu_queue_action(mut rt, item.action)
             }
         }
         .Close => { rt.tray_menu = Option<Menu>.None },
@@ -274,18 +240,12 @@ priv fn tray_menu_run(mut rt: Runtime, cmd: TrayMenuCommand) needs { DbusHost } 
             // owner. No AboutToShow here: GetLayout alone re-reads the rows,
             // and unchanged rows leave the model/dirty flag untouched.
             if rt.tray_menu.is_some() && conn != 0u64 {
-                match rt.tray_menu_owner.clone() {
-                    .Some(owner) => {
-                        match sni_get_layout(conn, owner.service, owner.menu_path, 0i32) {
-                            .Some(reply) => {
-                                let nodes = decode_menu_reply(reply)
-                                DbusHost.message_unref(reply)
-                                let _ = tray_menu_apply_nodes(mut rt, nodes)
-                            }
-                            .None => {}
-                        }
+                if rt.tray_menu_owner.clone() is .Some(owner) {
+                    if sni_get_layout(conn, owner.service, owner.menu_path, 0i32) is .Some(reply) {
+                        let nodes = decode_menu_reply(reply)
+                        DbusHost.message_unref(reply)
+                        let _ = tray_menu_apply_nodes(mut rt, nodes)
                     }
-                    .None => {}
                 }
             }
         }
@@ -311,10 +271,7 @@ priv fn tray_menu_external_hosting(mut rt: Runtime) -> bool needs { std.sys.Env,
     if rt.tray_menu_available.is_none() {
         rt.tray_menu_available = Option<bool>.Some(instantmenu_available(rt.menu_program.clone()))
     }
-    match rt.tray_menu_available {
-        .Some(true) => true,
-        _ => false,
-    }
+    rt.tray_menu_available is .Some(true)
 }
 
 /// Present the bar's tray menu model with external instantMENU when the
@@ -323,10 +280,7 @@ priv fn tray_menu_external_hosting(mut rt: Runtime) -> bool needs { std.sys.Env,
 pub fn tray_menu_reconcile_external(mut rt: Runtime)
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if rt.menu_process.is_open() { return }
-    let menu = match rt.tray_menu.clone() {
-        .Some(m) => m,
-        .None => return,
-    }
+    let .Some(menu) = rt.tray_menu.clone() else { return }
     if !tray_menu_external_hosting(mut rt) { return }
     let choices = tray_menu_choices(menu.clone())
     if choices.is_empty() {
@@ -336,10 +290,7 @@ pub fn tray_menu_reconcile_external(mut rt: Runtime)
     }
     let bar_h = bar_height_for_fonts(rt.state.config.fonts.clone(), rt.state.config.bar.height)
     let (spec, _) = tray_menu_spec(menu.clone(), bar_h)
-    let owner = match rt.tray_menu_owner.clone() {
-        .Some(o) => o,
-        .None => TrayMenuOwner { service: "", menu_path: "" },
-    }
+    let owner = rt.tray_menu_owner.clone() ?? TrayMenuOwner { service: "", menu_path: "" }
     let apply = MenuApply.Tray(TrayMenuState { menu: menu.clone(), owner })
     if start_menu_process(mut rt, spec, apply) {
         // External process owns presentation; hide the native bar overlay.
