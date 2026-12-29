@@ -2327,6 +2327,12 @@ static int xwdnd_drop_round(WmwlHost *h, uint64_t handle, XwDndTarget *t,
         if (h->drag_active == 0 || h->drag_source == NULL) goto out;
     }
     if (wmwl_test_inject_pointer(handle, 150, 150, 0u, 0) != 1) goto out;
+    /* Release the URI drag before dispatching the target's first status. */
+    if (expect_type_list) {
+        if (wmwl_test_inject_pointer(handle, 150, 150, BTN_LEFT, 0) != 1 ||
+            h->drag_active || !h->xwl.dnd_release || h->xwl.dnd_dropped)
+            goto out;
+    }
     {
         uint64_t deadline = (uint64_t)now_ms() + 4000u;
         while ((uint64_t)now_ms() < deadline &&
@@ -2340,7 +2346,7 @@ static int xwdnd_drop_round(WmwlHost *h, uint64_t handle, XwDndTarget *t,
             s.last_action != WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY)
             goto out;
     }
-    if (wmwl_test_inject_pointer(
+    if (!expect_type_list && wmwl_test_inject_pointer(
             handle, 150, 150, BTN_LEFT, 0) != 1) goto out;
     {
         uint64_t deadline = (uint64_t)now_ms() + 6000u;
