@@ -43,7 +43,7 @@ def check():
         models.update(re.findall(r'impl\s+verify\.Model<[^>]+>\s+for\s+(\w+)', code))
         # Keep the proof, exhaustion check and reachability assertion in
         # the same test or helper, so deleting a proof is visible in review.
-        for section in re.split(r'(?m)^(?:test |(?:pub )?fn )', code):
+        for section in re.split(r'(?m)^(?:test |(?:(?:pub|priv) )?fn )', code):
             for model in re.findall(r'verify\.spec<([\w]+),', section):
                 if not all(token in section for token in ('.explore(', '.is_exhausted()', '.states_len()')):
                     errors.append(f'{relative}: missing exploration or reachability check for {model}')

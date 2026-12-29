@@ -161,7 +161,7 @@ def check_blood_globals(versions):
     consts = {}
     for code in sources.values():
         for name, value in re.findall(
-            r'^\s*(?:pub\s+)?const\s+(\w+)\s*:\s*(?:u32|i32)\s*=\s*(\d+)(?:u32|i32)?\s*$', code, re.M,
+            r'^\s*(?:(?:pub|priv)\s+)?const\s+(\w+)\s*:\s*(?:u32|i32)\s*=\s*(\d+)(?:u32|i32)?\s*$', code, re.M,
         ):
             consts[name] = int(value)
     checked = dynamic = 0

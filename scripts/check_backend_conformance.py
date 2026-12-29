@@ -126,7 +126,7 @@ HOST_CALLS = {
 }
 
 def function_body(source: str, caller: str) -> str:
-    match = re.search(r"^\s*(?:pub\s+)?fn\s+" + re.escape(caller) + r"\s*\(", source, re.M)
+    match = re.search(r"^\s*(?:(?:pub|priv)\s+)?fn\s+" + re.escape(caller) + r"\s*\(", source, re.M)
     if not match:
         return ""
     # Find the matching close parenthesis for the parameter list.
@@ -204,7 +204,7 @@ def event_errors() -> list[str]:
         header = (ROOT / f"instantwm/{host}_host.h").read_text()
         blood = (ROOT / MOVED_HOSTS[host]).read_text()
         wire = dict(re.findall(r"^\s*WM_EVENT_(\w+)\s*=\s*(\d+)", header, re.M))
-        constants = dict(re.findall(r"^pub const " + prefix + r"(\w+): u32 = (\d+)", blood, re.M))
+        constants = dict(re.findall(r"^(?:(?:pub|priv)\s+)?const " + prefix + r"(\w+): u32 = (\d+)", blood, re.M))
         if wire != constants:
             errors.append(f"{host}: C and Blood event identifiers disagree")
         if not exceptions <= wire.keys():
