@@ -1161,6 +1161,8 @@ enum {
     XWL_A_XDND_SELECTION,
     XWL_A_XDND_ACTION_COPY,
     XWL_A_XDND_TYPE_LIST,
+    XWL_A_XDND_ACTION_LIST,
+    XWL_A_XDND_ACTION_MOVE,
     XWL_A_COUNT
 };
 
@@ -1376,6 +1378,9 @@ typedef struct Xwl {
     uint32_t dnd_dropped;
     uint32_t dnd_wait_status;
     uint32_t dnd_probing;
+    uint32_t dnd_actions;
+    uint32_t dnd_position, dnd_time, dnd_motion_pending;
+    uint64_t dnd_generation;
     uint64_t dnd_release; /* pending drop, original uint32_t timestamp plus one */
     void *selection_streams;
     uint32_t primary_owner;
@@ -1393,7 +1398,7 @@ typedef struct Xwl {
 } Xwl;
 
 _Static_assert(offsetof(Xwl, ready) == 116, "Xwl prefix ready offset");
-_Static_assert(offsetof(Xwl, clip) == 20992, "Xwl clipboard offset");
+_Static_assert(offsetof(Xwl, clip) == 21000, "Xwl clipboard offset");
 
 /* One committed xdg-activation token (bounded ring). Externally minted
  * tokens (XDG_ACTIVATION_TOKEN for spawned children) also carry the launch

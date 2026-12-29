@@ -338,8 +338,9 @@ int32_t wmwl_test_desktop_layers_shell(uint64_t handle) {
                            wl_proxy_get_version(ls), 0, 0);
     wl_proxy_marshal_flags(ls, DL_LAYER_SET_KEYBOARD, NULL,
                            wl_proxy_get_version(ls), 0, 0u);
+    h->dirty = 0;
     wl_surface_commit(surf);
-    if (!dl_pump(&c, 8) || !cfg.configured) goto out;
+    if (!dl_pump(&c, 8) || !cfg.configured || h->dirty) goto out;
     buf = dl_shm_buffer(&c, 64, 32, 256, WL_SHM_FORMAT_ARGB8888, 0, 0);
     if (buf == NULL) goto out;
     wl_surface_attach(surf, buf, 0, 0);
@@ -379,10 +380,12 @@ int32_t wmwl_test_desktop_layers_shell(uint64_t handle) {
                            0, 0u);
     if (!dl_pump(&c, 4)) goto out;
     if (s->layer != 3) goto out;
+    h->dirty = h->frame_damage_full = h->frame_damage_count = 0;
     wl_proxy_marshal_flags(ls, DL_LAYER_DESTROY, NULL, wl_proxy_get_version(ls),
                            WL_MARSHAL_FLAG_DESTROY);
     ls = NULL;
     if (!dl_pump(&c, 6)) goto out;
+    if (!h->dirty || !h->frame_damage_full) goto out;
     if (s->role != WM_ROLE_NONE || s->layer_surface != NULL ||
         s->layer_mapped != 0 || !wl_list_empty(&h->layers[0]) ||
         !wl_list_empty(&h->layers[1]) || !wl_list_empty(&h->layers[3])) goto out;

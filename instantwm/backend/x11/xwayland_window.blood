@@ -776,6 +776,8 @@ pub fn xwh_xdnd_reset(xwl: u64) needs { HostFieldAccessors } {
     hostfield_set_Xwl_dnd_dropped(xwl, 0u64)
     hostfield_set_Xwl_dnd_wait_status(xwl, 0u64)
     hostfield_set_Xwl_dnd_probing(xwl, 0u64)
+    hostfield_set_Xwl_dnd_motion_pending(xwl, 0u64)
+    hostfield_set_Xwl_dnd_generation(xwl, hostfield_get_Xwl_dnd_generation(xwl).wrapping_add(1u64))
     hostfield_set_Xwl_dnd_release(xwl, 0u64)
 }
 
@@ -833,6 +835,25 @@ priv fn xwh_xdnd_commit(xwl: u64, time: u32) needs {
     XwlCHost.xdnd_source_event(hostfield_get_Xwl_dnd_source(xwl), DATA_WL_DATA_SOURCE_EV_DND_DROP_PERFORMED, 0u32)
 }
 
+// Keep at most one Position outstanding. A slow target's Status applies
+// to the position it saw, never to a later motion or a pending release.
+priv fn xwh_xdnd_position(xwl: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if hostfield_get_Xwl_dnd_wait_status(xwl) != 0u64 {
+        hostfield_set_Xwl_dnd_motion_pending(xwl, 1u64)
+        return
+    }
+    hostfield_set_Xwl_dnd_motion_pending(xwl, 0u64)
+    hostfield_set_Xwl_dnd_wait_status(xwl, 1u64)
+    let suggested = if (hostfield_get_Xwl_dnd_actions(xwl) & 1u64) != 0u64 {
+        XWL_A_XDND_ACTION_COPY
+    } else { XWL_A_XDND_ACTION_MOVE }
+    xwh_xdnd_send(xwl, hostfield_get_Xwl_dnd_target(xwl).to_u32(), XWL_A_XDND_POSITION,
+        0u32, hostfield_get_Xwl_dnd_position(xwl).to_u32(),
+        hostfield_get_Xwl_dnd_time(xwl).to_u32(), xwh_atom(xwl, suggested))
+}
+
 priv fn xwh_xdnd_message(xwl: u64, e: XcbClientMessageEvent) -> bool needs {
     WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
 } {
@@ -842,8 +863,16 @@ priv fn xwh_xdnd_message(xwl: u64, e: XcbClientMessageEvent) -> bool needs {
         e.window != hostfield_get_Xwl_sel_window(xwl).to_u32() { return false }
     let dropped = hostfield_get_Xwl_dnd_dropped(xwl) != 0u64
     if !dropped && e.type_ == xwh_atom(xwl, XWL_A_XDND_STATUS) {
-        let copy = (e.data[1] & 1u32) != 0u32 && e.data[4] == xwh_atom(xwl, XWL_A_XDND_ACTION_COPY)
-        let accepted = if copy { 1u32 } else { 0u32 }
+        hostfield_set_Xwl_dnd_wait_status(xwl, 0u64)
+        if hostfield_get_Xwl_dnd_motion_pending(xwl) != 0u64 {
+            xwh_xdnd_position(xwl)
+            return true
+        }
+        let action = if (e.data[1] & 1u32) == 0u32 { 0u32 }
+            else if e.data[4] == xwh_atom(xwl, XWL_A_XDND_ACTION_COPY) { 1u32 }
+            else if e.data[4] == xwh_atom(xwl, XWL_A_XDND_ACTION_MOVE) { 2u32 }
+            else { 0u32 }
+        let accepted = action & hostfield_get_Xwl_dnd_actions(xwl).to_u32()
         let was_accepted = hostfield_get_Xwl_dnd_accepted(xwl) != 0u64
         hostfield_set_Xwl_dnd_accepted(xwl, accepted.to_u64())
         if accepted != 0u32 && !was_accepted {
@@ -851,11 +880,10 @@ priv fn xwh_xdnd_message(xwl: u64, e: XcbClientMessageEvent) -> bool needs {
         } else if accepted == 0u32 && was_accepted {
             XwlCHost.xdnd_source_target(src, 0u64)
         }
-        hostfield_set_Xwl_dnd_wait_status(xwl, 0u64)
         XwlCHost.xdnd_source_event(src, DATA_WL_DATA_SOURCE_EV_ACTION, accepted)
         let release = hostfield_get_Xwl_dnd_release(xwl)
         if release != 0u64 {
-            if copy {
+            if accepted != 0u32 {
                 xwh_xdnd_commit(xwl, (release - 1u64).to_u32())
             } else if hostfield_get_Xwl_dnd_probing(xwl) == 0u64 {
                 xwh_xdnd_cancel_impl(xwl)
@@ -864,7 +892,11 @@ priv fn xwh_xdnd_message(xwl: u64, e: XcbClientMessageEvent) -> bool needs {
         return true
     }
     if dropped && e.type_ == xwh_atom(xwl, XWL_A_XDND_FINISHED) {
-        let event = if (e.data[1] & 1u32) != 0u32 {
+        // Never tell a native MOVE source to delete its original on a
+        // missing or mismatched completion action.
+        let moved = hostfield_get_Xwl_dnd_accepted(xwl) == 2u64
+        let event = if (e.data[1] & 1u32) != 0u32 &&
+            (!moved || e.data[2] == xwh_atom(xwl, XWL_A_XDND_ACTION_MOVE)) {
             DATA_WL_DATA_SOURCE_EV_DND_FINISHED
         } else { DATA_WL_DATA_SOURCE_EV_CANCELLED }
         XwlCHost.xdnd_source_event(src, event, 0u32)
@@ -910,6 +942,26 @@ priv fn xwh_xdnd_motion(h: u64, surface: u64, x: i32, y: i32, time: u32) -> i32 
         }
         if n == 0u64 { return 0i32 }
         let v = if version < 5u32 { version } else { 5u32 }
+        let resource = hostfield_get_WmwlDataSource_resource(src)
+        if resource == 0u64 { return 0i32 }
+        let source_version = WlServerDirect.resource_get_version(wire_resource_of(resource))
+        // Only v5 Finished confirms the performed action for MOVE.
+        let actions = drag_offer_source_actions(source_version.to_u32(),
+            hostfield_get_WmwlDataSource_actions(src).to_u32()) & (if v == 5u32 { 3u32 } else { 1u32 })
+        if actions == 0u32 { return 0i32 }
+        let offered = [0u32; 2]
+        let len = 0u64
+        if (actions & 1u32) != 0u32 {
+            offered[len] = xwh_atom(xwl, XWL_A_XDND_ACTION_COPY)
+            len += 1u64
+        }
+        if (actions & 2u32) != 0u32 {
+            offered[len] = xwh_atom(xwl, XWL_A_XDND_ACTION_MOVE)
+            len += 1u64
+        }
+        let _ = XcbDirect.change_property_u32(conn, XWH_PROP_MODE_REPLACE, proxy,
+            xwh_atom(xwl, XWL_A_XDND_ACTION_LIST), XWH_ATOM_ATOM, 32u8, len.to_u32(), offered)
+        hostfield_set_Xwl_dnd_actions(xwl, actions.to_u64())
         let flags = v << 24u32
         if n > 3u64 {
             flags |= 1u32
@@ -922,8 +974,9 @@ priv fn xwh_xdnd_motion(h: u64, surface: u64, x: i32, y: i32, time: u32) -> i32 
         xwh_xdnd_send(xwl, target, XWL_A_XDND_ENTER, flags, types[0], types[1], types[2])
     }
     let packed = (x.to_u32() << 16u32) | (y.to_u32() & 65535u32)
-    hostfield_set_Xwl_dnd_wait_status(xwl, 1u64)
-    xwh_xdnd_send(xwl, target, XWL_A_XDND_POSITION, 0u32, packed, time, xwh_atom(xwl, XWL_A_XDND_ACTION_COPY))
+    hostfield_set_Xwl_dnd_position(xwl, packed.to_u64())
+    hostfield_set_Xwl_dnd_time(xwl, time.to_u64())
+    xwh_xdnd_position(xwl)
     1i32
 }
 
@@ -949,7 +1002,7 @@ pub fn xwh_xdnd_drop_host(h: u64, time: u32) -> i32 {
             if target == 0u32 || hostfield_get_Xwl_dnd_source(xwl) != hostfield_get_WmwlHost_drag_source(h) {
                 return 0i32
             }
-            if hostfield_get_Xwl_dnd_accepted(xwl) != 0u64 {
+            if hostfield_get_Xwl_dnd_accepted(xwl) != 0u64 && hostfield_get_Xwl_dnd_wait_status(xwl) == 0u64 {
                 xwh_xdnd_commit(xwl, time)
             } else if hostfield_get_Xwl_sel_timer(xwl) != 0u64 &&
                 (hostfield_get_Xwl_dnd_wait_status(xwl) != 0u64 ||

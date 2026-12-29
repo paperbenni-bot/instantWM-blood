@@ -3852,6 +3852,41 @@ int32_t wmwl_test_explicit_sync_stall(uint64_t handle) {
     }
     tc_pump(c, 8);
     if (frames != 1 || releases != 1) { stage = 17; goto out; }
+
+    /* Compare two warm commits with identical damage and submit cost.
+     * Only the second waits for an acquire. Neither may need another
+     * submission or lose its callback or release. */
+    for (int blocked = 0; blocked <= 1; ++blocked) {
+        wl_surface_attach(mw.surf, buf, 0, 0);
+        wl_surface_damage(mw.surf, 5, 5, 20, 10);
+        fcb = wl_surface_frame(mw.surf);
+        if (!fcb) { stage = 21; goto out; }
+        wl_callback_add_listener(fcb, &tc_lifecycle_frame_listener, &frames);
+        wl_surface_commit(mw.surf);
+        tc_pump(c, 8);
+        sync_s->sync.acquire_set = 1;
+        sync_s->sync.acquire_blocked = blocked;
+        sync_s->sync.acquire_handle = blocked ? 1 : -1;
+        sync_s->sync.acquire_point = 3 + 2 * blocked;
+        sync_s->sync.release_set = 1;
+        sync_s->sync.release_handle = -1;
+        sync_s->sync.release_point = 4 + 2 * blocked;
+        if (blocked) {
+            obs = wmwl_test_drm_sync_frame(handle, 1, 1);
+            tc_pump(c, 4);
+            if ((obs & 0xFFFFFFFFull) || frames != 2 || releases != 2 ||
+                !sync_s->sync.release_set) { stage = 22; goto out; }
+            sync_s->sync.acquire_handle = -1;
+        }
+        uint64_t start = (uint64_t)now_ms();
+        obs = wmwl_test_drm_sync_frame(handle, 1, 1);
+        tc_pump(c, 8);
+        if (obs != 0x10001ull || frames != 2 + blocked || releases != 2 + blocked ||
+            sync_s->sync.acquire_set || sync_s->sync.release_set ||
+            (uint64_t)now_ms() - start > prompt_ms + render_delay_ms) {
+            stage = 23 + blocked; goto out;
+        }
+    }
     rc = 1;
 out:
     if (rc != 1) {
@@ -5466,6 +5501,24 @@ int32_t wmwl_test_scene_build(uint64_t handle) {
     popup->sy = 30;
     top->border_w = 2;
     if (wmwl_border_ring_surface_at(h, 19, 38) != top || surface_at(h, 24, 38) != top) return 0;
+    /* Rounded floating geometry moves the ring inward without changing
+     * the requested configure. Tiling keeps the assigned frame. */
+    popup->sx = 60;
+    int geometry = top->has_geometry;
+    top->has_geometry = 1;
+    int gw = top->geo_w, gh = top->geo_h, tiled = top->state_tiled;
+    top->state_tiled = 0;
+    top->geo_w = 28;
+    top->geo_h = 20;
+    if (wmwl_border_ring_surface_at(h, 48, 37) != top ||
+        wmwl_border_ring_surface_at(h, 30, 38) != top ||
+        wmwl_border_ring_surface_at(h, 52, 37) == top) return 0;
+    top->state_tiled = 1;
+    if (wmwl_border_ring_surface_at(h, 52, 37) != top) return 0;
+    top->has_geometry = geometry;
+    top->geo_w = gw;
+    top->geo_h = gh;
+    top->state_tiled = tiled;
     popup->sx = 16;
     if (surface_at(h, 24, 38) != popup || drag_target_surface_at(h, 24, 38) != popup
         || wmwl_border_ring_surface_at(h, 19, 38) != NULL) return 0;

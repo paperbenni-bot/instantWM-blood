@@ -1920,7 +1920,8 @@ typedef struct XwDndTarget {
     xcb_atom_t xdnd_drop;
     xcb_atom_t xdnd_finished;
     xcb_atom_t xdnd_selection;
-    xcb_atom_t xdnd_action_copy;
+    xcb_atom_t xdnd_action_copy, xdnd_action_move, xdnd_action_list;
+    int actions_ok;
     xcb_atom_t xdnd_type_list;
     xcb_window_t source;
     uint32_t drop_time;
@@ -2114,8 +2115,8 @@ static int xwdnd_source_open(XwDndSource *s, WmwlHost *h, const char *mime,
     if (s->source == NULL) return 0;
     wl_data_source_add_listener(s->source, &xwdnd_source_listener, s);
     wl_data_source_offer(s->source, mime);
-    wl_data_source_set_actions(
-        s->source, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+    wl_data_source_set_actions(s->source, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY |
+        WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE);
     return 1;
 }
 
@@ -2162,7 +2163,7 @@ static int xwdnd_target_reset(XwDndTarget *t, const char *mime) {
     t->property_missing = 0;
     t->type_list_events = 0;
     t->type_list_has_mime = 0;
-    t->probe_before_drop = 0;
+    t->probe_before_drop = t->actions_ok = 0;
     return 1;
 }
 
@@ -2191,7 +2192,7 @@ static void xwdnd_target_send_status(XwDndTarget *t) {
     if (t->source == XCB_NONE) return;
     xwdnd_target_send_message(
         t, t->source, t->xdnd_status, t->win,
-        1u /* accept */, 0u, 0u, t->xdnd_action_copy);
+        1u /* accept */, 0u, 0u, t->probe_before_drop ? t->xdnd_action_move : t->xdnd_action_copy);
     t->status_sent++;
 }
 
@@ -2199,7 +2200,7 @@ static void xwdnd_target_send_finished(XwDndTarget *t, int accepted) {
     if (t->source == XCB_NONE) return;
     xwdnd_target_send_message(
         t, t->source, t->xdnd_finished, t->win,
-        accepted ? 1u : 0u, 0u, t->xdnd_action_copy, 0u);
+        accepted ? 1u : 0u, t->probe_before_drop ? t->xdnd_action_move : t->xdnd_action_copy, 0u, 0u);
     t->finished_sent++;
 }
 
@@ -2213,6 +2214,15 @@ static void xwdnd_target_drain(XwDndTarget *t) {
             if (cm->type == t->xdnd_enter) {
                 t->source = cm->data.data32[0];
                 t->enter_events++;
+                xcb_get_property_reply_t *actions = xcb_get_property_reply(t->conn,
+                    xcb_get_property(t->conn, 0, t->source, t->xdnd_action_list,
+                                     XCB_ATOM_ATOM, 0, 3), NULL);
+                if (actions && xcb_get_property_value_length(actions) == 8) {
+                    const xcb_atom_t *list = xcb_get_property_value(actions);
+                    t->actions_ok = list[0] == t->xdnd_action_copy &&
+                                    list[1] == t->xdnd_action_move;
+                }
+                free(actions);
                 if ((cm->data.data32[1] & 1u) != 0u &&
                     t->xdnd_type_list != XCB_NONE) {
                     xcb_get_property_reply_t *pr = xcb_get_property_reply(
@@ -2339,6 +2349,8 @@ static int xwdnd_drop_round(WmwlHost *h, uint64_t handle, XwDndTarget *t,
         if (h->drag_active == 0 || h->drag_source == NULL) goto out;
     }
     if (wmwl_test_inject_pointer(handle, 150, 150, 0u, 0) != 1) goto out;
+    uint32_t expected_action = expect_type_list ? WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE
+                                                : WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
     /* Thunar can reject during a URI probe and accept after release. */
     if (expect_type_list) {
         uint64_t deadline = (uint64_t)now_ms() + 4000u;
@@ -2353,6 +2365,10 @@ static int xwdnd_drop_round(WmwlHost *h, uint64_t handle, XwDndTarget *t,
             goto out;
         if (!xwdnd_pump(&s, h, t) || s.cancelled || s.drop_performed ||
             t->drop_events) goto out;
+        /* Require one fresh Position after the selection probe. */
+        while ((uint64_t)now_ms() < deadline && t->position_events < 2)
+            if (!xwdnd_pump(&s, h, t)) break;
+        if (t->position_events != 2) goto out;
         xwdnd_target_send_status(t);
     }
     {
@@ -2360,12 +2376,12 @@ static int xwdnd_drop_round(WmwlHost *h, uint64_t handle, XwDndTarget *t,
         while ((uint64_t)now_ms() < deadline &&
                (t->enter_events == 0 || t->position_events == 0 ||
                 t->status_sent == 0 || s.action_events == 0 ||
-                s.last_action != WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY)) {
+                s.last_action != expected_action)) {
             if (!xwdnd_pump(&s, h, t)) break;
         }
         if (t->enter_events == 0 || t->position_events == 0 ||
             t->status_sent == 0 || s.action_events == 0 ||
-            s.last_action != WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY)
+            s.last_action != expected_action)
             goto out;
     }
     if (!expect_type_list && wmwl_test_inject_pointer(
@@ -2388,7 +2404,7 @@ static int xwdnd_drop_round(WmwlHost *h, uint64_t handle, XwDndTarget *t,
         t->type_list_has_mime, t->len, s.send_events, s.send_mime_ok,
         s.target_events, s.last_target, s.drop_performed, s.finished,
         s.cancelled, s.action_events, s.last_action);
-    if (t->enter_events != 1 || t->position_events < 1 ||
+    if (!t->actions_ok || t->enter_events != 1 || t->position_events < 1 ||
         t->drop_events != 1 || t->leave_events != 0 ||
         t->notify_events != 1 + expect_type_list || t->property_missing ||
         t->status_sent < 1 || t->finished_sent != 1 ||
@@ -2406,7 +2422,7 @@ static int xwdnd_drop_round(WmwlHost *h, uint64_t handle, XwDndTarget *t,
         s.send_events != 1 + expect_type_list || !s.send_mime_ok ||
         s.drop_performed != 1 || s.finished != 1 || s.cancelled != 0 ||
         s.action_events < 1 ||
-        s.last_action != WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY)
+        s.last_action != expected_action)
         goto out;
     if (h->drag_active != 0 || h->drag_source != NULL ||
         h->xwl.dnd_source != NULL || h->xwl.dnd_target != 0u ||
@@ -2458,6 +2474,8 @@ int32_t wmwl_test_xwayland_dnd(uint64_t handle) {
     t.xdnd_finished = xwtest_xcb_intern(t.conn, "XdndFinished");
     t.xdnd_selection = xwtest_xcb_intern(t.conn, "XdndSelection");
     t.xdnd_action_copy = xwtest_xcb_intern(t.conn, "XdndActionCopy");
+    t.xdnd_action_move = xwtest_xcb_intern(t.conn, "XdndActionMove");
+    t.xdnd_action_list = xwtest_xcb_intern(t.conn, "XdndActionList");
     t.xdnd_type_list = xwtest_xcb_intern(t.conn, "XdndTypeList");
     if (t.mime == XCB_NONE || t.prop == XCB_NONE ||
         t.xdnd_aware == XCB_NONE || t.xdnd_enter == XCB_NONE ||
