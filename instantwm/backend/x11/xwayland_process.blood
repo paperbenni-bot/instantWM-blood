@@ -6,22 +6,6 @@ namespace instantwm
 // Display reservation, Xwayland process lifecycle
 // ---------------------------------------------------------------------------
 
-fn xwh_close_ret(fd: i32) -> i32 needs {
-    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
-} {
-    if fd >= 0i32 { let _ = XwlLibc.close(fd) }
-    -1i32
-}
-
-fn xwh_cstr_from_bytes_bytes(buf: [u8; 64]) -> u64 {
-    let i: u64 = 0u64
-    while i < 64u64 {
-        if buf[i] == 0u8 { return i }
-        i += 1u64
-    }
-    64u64
-}
-
 fn xwh_parse_long(buf: [u8; 64]) -> i64 {
     let i: u64 = 0u64
     while i < 64u64 &&
@@ -53,15 +37,6 @@ fn xwh_release_display(h: u64) needs {
     WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
 } {
     let xwl = xwh_xwl_of(h)
-    let count = xwh_listen_count(xwl)
-    let i: i32 = 0i32
-    while i < count {
-        let fd = xwh_listen_fd_get(xwl, i)
-        if fd >= 0i32 { let _ = XwlLibc.close(fd) }
-        xwh_listen_fd_set(xwl, i, -1i32)
-        i += 1i32
-    }
-    xwh_listen_count_set(xwl, 0i32)
     let disp_num = xwh_u64_to_i32(hostfield_get_Xwl_display_number(xwl))
     if disp_num >= 0i32 {
         let sock: [u8; 64] = [0u8; 64]
@@ -77,13 +52,21 @@ fn xwh_release_display(h: u64) needs {
         let _ = XwlLibc.unlink_raw(lock_path)
     }
     xwh_write_u8(lock_path, 0u8)
+    // Keep the abstract address reserved until both paths are gone.
+    let count = xwh_listen_count(xwl)
+    let i: i32 = 0i32
+    while i < count {
+        let fd = xwh_listen_fd_get(xwl, i)
+        if fd >= 0i32 { let _ = XwlLibc.close(fd) }
+        xwh_listen_fd_set(xwl, i, -1i32)
+        i += 1i32
+    }
+    xwh_listen_count_set(xwl, 0i32)
     hostfield_set_Xwl_display_number(xwl, host_i32_bits(-1i32))
     hostfield_set_Xwl_available(xwl, 0u64)
 }
 
-fn xwh_handle_stale_lock(lock: [u8; 64]) -> bool needs {
-    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
-} {
+fn xwh_handle_stale_lock(lock: [u8; 64]) -> bool needs { XwlLibc } {
     let rfd = try {
         XwlLibc.open(lock, XWH_O_RDONLY | HOST_O_CLOEXEC, 0i32)?
     } catch {
@@ -112,140 +95,90 @@ fn xwh_handle_stale_lock(lock: [u8; 64]) -> bool needs {
     xwl_stale_lock_keep(pid, alive)
 }
 
+// A Linux abstract socket has a single owner and disappears on close.
+// Bind it before inspecting stale locks so competing hosts cannot both
+// unlink and replace the same display's lock and filesystem socket.
+fn xwh_bind_display_socket(path: [u8], abstract: bool) -> i32 needs { XwlLibc } {
+    let addr = XwhUnixAddress.empty()
+    addr.family = XWH_AF_UNIX.to_u16()
+    let offset = if abstract { 1u64 } else { 0u64 }
+    if path.len() + 1 > addr.path.len() { return -1i32 }
+    for i in 0..path.len() { addr.path[offset + i] = path[i] }
+    let fd = XwlLibc.socket(XWH_AF_UNIX, XWH_SOCK_STREAM | HOST_SOCK_CLOEXEC, 0i32)
+    if fd < 0i32 { return -1i32 }
+    // Include the leading NUL for abstract addresses or the trailing NUL for paths.
+    if XwlLibc.bind(fd, addr, 3u32 + path.len().to_u32()) != 0i32 {
+        let _ = XwlLibc.close(fd)
+        return -1i32
+    }
+    fd
+}
+
+fn xwh_claim_lock(lock: [u8; 64]) -> i32 needs { XwlLibc, WlServerDirect } {
+    let flags = XWH_O_RDWR | XWH_O_CREAT | XWH_O_EXCL | HOST_O_CLOEXEC
+    let fd = try {
+        XwlLibc.open(lock, flags, XWH_MODE_0644)?
+    } catch {
+        std.os.Errno { code } => {
+            if code != XWH_EEXIST || xwh_handle_stale_lock(lock) { return -1i32 }
+            let _ = XwlLibc.unlink(lock)
+            XwlLibc.open(lock, flags, XWH_MODE_0644) ?? -1i32
+        }
+    }
+    if fd < 0i32 { return -1i32 }
+    // X11 lock files contain a ten-column PID followed by a newline.
+    let line = ""
+    std.text.push_u64_pad_start(mut line, XwlLibc.getpid().to_u64(), 10, std.text.Char(' '))
+    line.push("\n")
+    if WlServerDirect.fd_write(fd, std.bytes.of_str(line)) == line.len().to_i64() { return fd }
+    let _ = XwlLibc.close(fd)
+    let _ = XwlLibc.unlink(lock)
+    -1i32
+}
+
+fn xwh_claim_display(lock: [u8; 64], sock: [u8; 64], slen: u64) -> Option<(i32, i32, i32)>
+    needs { XwlLibc, WlServerDirect } {
+    let afd = xwh_bind_display_socket(sock[0..slen], true)
+    if afd < 0i32 { return .None }
+    let fd = xwh_claim_lock(lock)
+    if fd < 0i32 {
+        let _ = XwlLibc.close(afd)
+        return .None
+    }
+    let _ = XwlLibc.unlink(sock)
+    let lfd = xwh_bind_display_socket(sock[0..slen], false)
+    if lfd < 0i32 || XwlLibc.listen(lfd, 16i32) != 0i32 || XwlLibc.listen(afd, 16i32) != 0i32 {
+        if lfd >= 0i32 {
+            let _ = XwlLibc.close(lfd)
+            let _ = XwlLibc.unlink(sock)
+        }
+        let _ = XwlLibc.close(fd)
+        let _ = XwlLibc.unlink(lock)
+        let _ = XwlLibc.close(afd)
+        return .None
+    }
+    .Some((fd, lfd, afd))
+}
+
 fn xwh_reserve_display(h: u64) -> bool needs {
     WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
 } {
     let xwl = xwh_xwl_of(h)
     let _ = XwlLibc.mkdir(c"/tmp/.X11-unix", XWH_MODE_0777)
-    let limit = XWL_DISPLAY_RESERVE_LIMIT
-    let n: u32 = 0u32
-    while n < limit {
+    for n in 0..XWL_DISPLAY_RESERVE_LIMIT {
         let lock: [u8; 64] = [0u8; 64]
-        if xwh_copy_str_to_buf(display_lock_path(n), mut lock) == 0u32 {
-            n += 1u32
-            continue
-        }
-        let flags = XWH_O_RDWR | XWH_O_CREAT | XWH_O_EXCL | HOST_O_CLOEXEC
-        let raw = try {
-            XwlLibc.open(lock, flags, XWH_MODE_0644)?
-        } catch {
-            std.os.Errno { code } => 0i32 - code,
-        }
-        let fd = raw
-        if raw < 0i32 {
-            let err = 0i32 - raw
-            if err != XWH_EEXIST {
-                n += 1u32
-                continue
-            }
-            if xwh_handle_stale_lock(lock) {
-                n += 1u32
-                continue
-            }
-            let _ = XwlLibc.unlink(lock)
-            let retry = try {
-                XwlLibc.open(lock, flags, XWH_MODE_0644)?
-            } catch {
-                std.os.Errno { .. } => -1i32,
-            }
-            if retry < 0i32 {
-                n += 1u32
-                continue
-            }
-            fd = retry
-        }
-        let pidbuf = xwh_alloc_bytes(32u64)
-        if pidbuf == 0u64 {
-            let _ = XwlLibc.close(fd)
-            let _ = XwlLibc.unlink(lock)
-            n += 1u32
-            continue
-        }
-        let pn = xwh_format_pid_line(pidbuf, XwlLibc.getpid().to_i64())
-        let wrote = try {
-            XwlLibc.write_raw(fd, pidbuf, pn)?
-        } catch {
-            std.os.Errno { .. } => -1i64,
-        }
-        xwh_free(pidbuf)
-        if wrote != pn.to_i64() {
-            let _ = XwlLibc.close(fd)
-            let _ = XwlLibc.unlink(lock)
-            n += 1u32
-            continue
-        }
         let sock: [u8; 64] = [0u8; 64]
-        if xwh_copy_str_to_buf(display_socket_path(n), mut sock) == 0u32 {
-            let _ = XwlLibc.close(fd)
-            let _ = XwlLibc.unlink(lock)
-            n += 1u32
-            continue
-        }
-        let lfd = XwlLibc.socket(
-            XWH_AF_UNIX, XWH_SOCK_STREAM | HOST_SOCK_CLOEXEC, 0i32,
-        )
-        if lfd < 0i32 {
-            let _ = XwlLibc.close(fd)
-            let _ = XwlLibc.unlink(lock)
-            n += 1u32
-            continue
-        }
-        let slen = xwh_cstr_from_bytes_bytes(sock)
-        let addr = XwhUnixAddress.empty()
-        addr.family = 1u16
-        let si: u64 = 0u64
-        while si < slen && si < 108u64 {
-            addr.path[si] = sock[si]
-            si += 1u64
-        }
-        let _ = XwlLibc.unlink(sock)
-        let bound = XwlLibc.bind(lfd, addr, 110u32)
-        if bound != 0i32 || XwlLibc.listen(lfd, 16i32) != 0i32 {
-            let _ = XwlLibc.close(lfd)
-            let _ = XwlLibc.unlink(sock)
-            let _ = XwlLibc.close(fd)
-            let _ = XwlLibc.unlink(lock)
-            n += 1u32
-            continue
-        }
+        let llen = xwh_copy_str_to_buf(display_lock_path(n), mut lock).to_u64()
+        let slen = xwh_copy_str_to_buf(display_socket_path(n), mut sock).to_u64()
+        if llen == 0 || slen == 0 { continue }
+        let .Some((fd, lfd, afd)) = xwh_claim_display(lock, sock, slen) else { continue }
         xwh_listen_fd_set(xwl, 0, lfd)
-        xwh_listen_count_set(xwl, 1i32)
-        let afd = XwlLibc.socket(
-            XWH_AF_UNIX, XWH_SOCK_STREAM | HOST_SOCK_CLOEXEC, 0i32,
-        )
-        if afd >= 0i32 {
-            let aaddr = XwhUnixAddress.empty()
-            aaddr.family = 1u16
-            aaddr.path[0] = 0u8
-            let ai: u64 = 0u64
-            while ai < slen && ai + 1u64 < 108u64 {
-                aaddr.path[ai + 1u64] = sock[ai]
-                ai += 1u64
-            }
-            let alen = (3u64 + slen).to_u32()
-            if XwlLibc.bind(afd, aaddr, alen) == 0i32 &&
-                XwlLibc.listen(afd, 16i32) == 0i32 {
-                let lc = xwh_listen_count(xwl)
-                if lc < 2i32 {
-                    xwh_listen_fd_set(xwl, lc, afd)
-                    xwh_listen_count_set(xwl, lc + 1i32)
-                } else {
-                    let _ = XwlLibc.close(afd)
-                }
-            } else {
-                let _ = XwlLibc.close(afd)
-            }
-        }
+        xwh_listen_fd_set(xwl, 1, afd)
+        xwh_listen_count_set(xwl, 2i32)
         hostfield_set_Xwl_lock_fd(xwl, host_i32_bits(fd))
         hostfield_set_Xwl_display_number(xwl, host_i32_bits(n.to_i32()))
         let lock_dst = hostfield_addr_Xwl_lock_path(xwl)
-        let llen = xwh_cstr_from_bytes_bytes(lock)
-        let li: u64 = 0u64
-        while li < llen && li < 63u64 {
-            xwh_write_u8(lock_dst + li, lock[li])
-            li += 1u64
-        }
-        xwh_write_u8(lock_dst + llen, 0u8)
+        for i in 0..=llen { xwh_write_u8(lock_dst + i, lock[i]) }
         hostfield_set_Xwl_available(xwl, 1u64)
         return true
     }

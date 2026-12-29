@@ -8,6 +8,28 @@ namespace instantwm
 // Display reservation
 // ---------------------------------------------------------------------------
 
+@tag("integration")
+test "xwayland leaves a competing display's files alone before its PID is written" {
+    provide { std.sys.Host, XwlLibc, WlServerDirect } {
+        let tmp = std.test.TempDir.with_prefix("xwl")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = std.test.TempDir.join(tmp, "lock")?
+        let socket = std.test.TempDir.join(tmp, "sock")?
+        let lock: [u8; 64] = [0u8; 64]
+        let sock: [u8; 64] = [0u8; 64]
+        assert xwh_copy_str_to_buf(path, mut lock) > 0
+        let len = xwh_copy_str_to_buf(socket, mut sock).to_u64()
+        assert len > 0
+        let owner = xwh_bind_display_socket(sock[0..len], true)
+        assert owner >= 0
+        defer { let _ = XwlLibc.close(owner) }
+        std.sys.write_text(path, "")?
+        assert xwh_claim_display(lock, sock, len).is_none()
+        assert std.sys.Fs.read_text(path)? == ""
+        assert !std.sys.Fs.exists(socket)?
+    }
+}
+
 test "xwayland parses the display number written to displayfd" {
     assert parse_display_number(b"12\n") == Option<u32>.Some(12u32)
     assert parse_display_number(b":7\n") == Option<u32>.Some(7u32)
@@ -1548,7 +1570,7 @@ test "nested XWayland xterm -fullscreen enters fullscreen via EWMH" {
                 xwt_pump_events(mut rt, h, 1u64)
                 rounds += 1u64
             }
-            if Model.client_count(rt.state.model) == 0u64 { Runtime.close(move rt); return }
+            assert Model.client_count(rt.state.model) > 0u64
             let win = xwt_first_win(rt.state.model)
             assert win != 0u32
 
@@ -1566,24 +1588,24 @@ test "nested XWayland xterm -fullscreen enters fullscreen via EWMH" {
                 tries += 1u64
             }
             assert fs_ok
-            xwt_pump_events(mut rt, h, 4u64)
             let xid = xwt_new_child(before, bn)
             assert xid != 0u32
             let net_wm_state = XcbHost.intern_atom(xh, b"_NET_WM_STATE")
             let fs = XcbHost.intern_atom(xh, b"_NET_WM_STATE_FULLSCREEN")
-            let gfs: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
-            let _ = XcbHost.get_geometry(xid.to_u64(), mut gfs)
-            assert gfs.x == 0i32 && gfs.y == 0i32
-            assert gfs.w == scr.width && gfs.h == scr.height
-            let wait_prop: u64 = 0u64
+            // The observing XCB connection can see the initial geometry
+            // while XWayland is still processing the WM's configure request.
+            let gfs = WmGeometry { x: 0, y: 0, w: 0, h: 0, border: 0 }
             let fs_prop = false
-            while wait_prop < 100u64 && !fs_prop {
+            for _ in 0..100u64 {
                 xwt_pump_events(mut rt, h, 1u64)
-                if xwt_prop_has(xid, net_wm_state, fs) { fs_prop = true }
-                else { std.sys.Clock.sleep(std.time.millis(5i64)) }
-                wait_prop += 1u64
+                fs_prop = xwt_prop_has(xid, net_wm_state, fs)
+                assert XcbHost.get_geometry(xid.to_u64(), mut gfs) == 1
+                if fs_prop && gfs.x == 0 && gfs.y == 0 && gfs.w == scr.width && gfs.h == scr.height { break }
+                std.sys.Clock.sleep(std.time.millis(5i64))
             }
             assert fs_prop
+            assert gfs.x == 0 && gfs.y == 0
+            assert gfs.w == scr.width && gfs.h == scr.height
 
             // A post-map ConfigureRequest for the old 800x600 centered size
             // (SDL/game startup resetting its window) must re-assert the
