@@ -5466,6 +5466,24 @@ int32_t wmwl_test_scene_build(uint64_t handle) {
     popup->sy = 30;
     top->border_w = 2;
     if (wmwl_border_ring_surface_at(h, 19, 38) != top || surface_at(h, 24, 38) != top) return 0;
+    /* Rounded floating geometry moves the ring inward without changing
+     * the requested configure. Tiling keeps the assigned frame. */
+    popup->sx = 60;
+    int geometry = top->has_geometry;
+    top->has_geometry = 1;
+    int gw = top->geo_w, gh = top->geo_h, tiled = top->state_tiled;
+    top->state_tiled = 0;
+    top->geo_w = 28;
+    top->geo_h = 20;
+    if (wmwl_border_ring_surface_at(h, 48, 37) != top ||
+        wmwl_border_ring_surface_at(h, 30, 38) != top ||
+        wmwl_border_ring_surface_at(h, 52, 37) == top) return 0;
+    top->state_tiled = 1;
+    if (wmwl_border_ring_surface_at(h, 52, 37) != top) return 0;
+    top->has_geometry = geometry;
+    top->geo_w = gw;
+    top->geo_h = gh;
+    top->state_tiled = tiled;
     popup->sx = 16;
     if (surface_at(h, 24, 38) != popup || drag_target_surface_at(h, 24, 38) != popup
         || wmwl_border_ring_surface_at(h, 19, 38) != NULL) return 0;
