@@ -255,11 +255,12 @@ priv const DBUS_DISPATCH_DATA_REMAINS: i32 = 0i32
 
 priv fn dbus_alloc_zeroed<T: std.Copy>(size: u64) -> Option<std.ffi.MutPtr<T>>
     needs { DbusLibc, std.Unsafe } {
-    match DbusLibc.calloc(1u64, size) {
-        .None => Option<std.ffi.MutPtr<T>>.None,
-        .Some(base) => Option<std.ffi.MutPtr<T>>.Some(
+    if DbusLibc.calloc(1u64, size) is .Some(base) {
+        Option<std.ffi.MutPtr<T>>.Some(
             std.ffi.MutPtr.from_raw<T>(base.raw()),
-        ),
+        )
+    } else {
+        Option<std.ffi.MutPtr<T>>.None
     }
 }
 
@@ -302,9 +303,8 @@ priv fn dbus_obj_write(raw: u64, entry: DbusObjEntry) needs { std.Unsafe } {
 priv fn dbus_state_ensure() -> u64 needs { DbusLibc, BloodGlobals, std.Unsafe } {
     let raw = dbus_slot_raw()
     if raw != 0u64 { return raw }
-    let state = match dbus_alloc_zeroed<DbusHostState>(std.mem.size_of<DbusHostState>()) {
-        .None => return 0u64,
-        .Some(p) => p,
+    let .Some(state) = dbus_alloc_zeroed<DbusHostState>(std.mem.size_of<DbusHostState>()) else {
+        return 0u64
     }
     state.write(DbusHostState {
         conns: 0u64,
@@ -335,12 +335,9 @@ priv fn dbus_vtable_ensure(state_raw: u64) -> u64
     if state_raw == 0u64 { return 0u64 }
     let state = dbus_state_read(state_raw)
     if state.vtable != 0u64 { return state.vtable }
-    let vtable = match dbus_alloc_zeroed<DbusObjectPathVTable>(
+    let .Some(vtable) = dbus_alloc_zeroed<DbusObjectPathVTable>(
         std.mem.size_of<DbusObjectPathVTable>(),
-    ) {
-        .None => return 0u64,
-        .Some(p) => p,
-    }
+    ) else { return 0u64 }
     vtable.write(DbusObjectPathVTable {
         unregister_function: 0u64,
         message_function: DbusSymbols.obj_message(),
@@ -427,10 +424,7 @@ priv fn dbus_live_iters_read() -> u32 needs { BloodGlobals, std.Unsafe } {
 
 priv fn dbus_dup_n(data: [u8]) -> u64 needs { DbusLibc, std.Unsafe } {
     let len = data.len()
-    let base = match DbusLibc.malloc(len + 1u64) {
-        .None => return 0u64,
-        .Some(p) => p,
-    }
+    let .Some(base) = DbusLibc.malloc(len + 1u64) else { return 0u64 }
     let dst = std.ffi.MutPtr.from_raw<u8>(base.raw())
     if len > 0u64 {
         let i = 0u64
@@ -490,13 +484,10 @@ priv fn dbus_bus_new(conn: u64, is_private: i32) -> u64
         DbusLibdbus.connection_unref(conn)
         return 0u64
     }
-    let bc_ptr = match dbus_alloc_zeroed<DbusBusConn>(std.mem.size_of<DbusBusConn>()) {
-        .None => {
-            if is_private != 0i32 { DbusLibdbus.connection_close(conn) }
-            DbusLibdbus.connection_unref(conn)
-            return 0u64
-        },
-        .Some(p) => p,
+    let .Some(bc_ptr) = dbus_alloc_zeroed<DbusBusConn>(std.mem.size_of<DbusBusConn>()) else {
+        if is_private != 0i32 { DbusLibdbus.connection_close(conn) }
+        DbusLibdbus.connection_unref(conn)
+        return 0u64
     }
     let state = dbus_state_read(state_raw)
     bc_ptr.write(DbusBusConn {
@@ -546,10 +537,7 @@ priv fn dbus_queue_push(bc_raw: u64, msg: u64, next_len: u64) -> bool
     if next_len > bc.qcap {
         let cap = if bc.qcap != 0u64 { bc.qcap * 2u64 } else { 8u64 }
         while cap < next_len { cap = cap * 2u64 }
-        let grown = match DbusLibc.realloc(bc.queue, cap * 8u64) {
-            .None => return false,
-            .Some(p) => p,
-        }
+        let .Some(grown) = DbusLibc.realloc(bc.queue, cap * 8u64) else { return false }
         bc.queue = grown.raw()
         bc.qcap = cap
     }
@@ -866,12 +854,9 @@ priv fn dbus_register_object_impl(
     if handle == 0u64 || !dbus_object_path_valid(path) { return 0i32 }
     let p = dbus_dup_n(path)
     if p == 0u64 { return 0i32 }
-    let entry = match dbus_alloc_zeroed<DbusObjEntry>(std.mem.size_of<DbusObjEntry>()) {
-        .None => {
-            dbus_free_raw(p)
-            return 0i32
-        },
-        .Some(e) => e,
+    let .Some(entry) = dbus_alloc_zeroed<DbusObjEntry>(std.mem.size_of<DbusObjEntry>()) else {
+        dbus_free_raw(p)
+        return 0i32
     }
     let state_raw = dbus_state_ensure()
     let vtable = dbus_vtable_ensure(state_raw)
@@ -881,10 +866,7 @@ priv fn dbus_register_object_impl(
         return 0i32
     }
     let bc = dbus_busconn_read(handle)
-    let cb_raw = match cb {
-        .Some(c) => c.raw(),
-        .None => 0u64,
-    }
+    let cb_raw = if cb is .Some(c) { c.raw() } else { 0u64 }
     entry.write(DbusObjEntry {
         bc: handle,
         path: p,
@@ -1155,9 +1137,8 @@ pub fn dbus_host_message_field(msg: u64, field: u32, mut out: [u8]) -> u32 {
 priv fn dbus_message_error_text_impl(msg: u64, mut out: [u8]) -> u32
     needs { DbusLibdbus, DbusLibc, std.Unsafe } {
     if msg == 0u64 { return 0u32 }
-    let it = match dbus_alloc_zeroed<DbusIter>(std.mem.size_of<DbusIter>()) {
-        .None => return 0u32,
-        .Some(p) => p,
+    let .Some(it) = dbus_alloc_zeroed<DbusIter>(std.mem.size_of<DbusIter>()) else {
+        return 0u32
     }
     let raw = it.raw()
     if DbusLibdbus.message_iter_init(msg, raw) == 0u32 {
@@ -1298,9 +1279,8 @@ pub fn dbus_host_pending_unref(pending: u64) {
 priv fn dbus_iter_new_impl(msg: u64) -> u64
     needs { DbusLibdbus, DbusLibc, BloodGlobals, std.Unsafe } {
     if msg == 0u64 { return 0u64 }
-    let iter = match dbus_alloc_zeroed<DbusIter>(std.mem.size_of<DbusIter>()) {
-        .None => return 0u64,
-        .Some(p) => p,
+    let .Some(iter) = dbus_alloc_zeroed<DbusIter>(std.mem.size_of<DbusIter>()) else {
+        return 0u64
     }
     if DbusLibdbus.message_iter_init(msg, iter.raw()) == 0u32 {
         dbus_free_raw(iter.raw())
@@ -1345,9 +1325,8 @@ priv fn dbus_iter_recurse_impl(it: u64) -> u64
     if it == 0u64 { return 0u64 }
     let kind = DbusLibdbus.message_iter_get_arg_type(it)
     if DbusLibdbus.type_is_container(kind) == 0u32 { return 0u64 }
-    let child = match dbus_alloc_zeroed<DbusIter>(std.mem.size_of<DbusIter>()) {
-        .None => return 0u64,
-        .Some(p) => p,
+    let .Some(child) = dbus_alloc_zeroed<DbusIter>(std.mem.size_of<DbusIter>()) else {
+        return 0u64
     }
     DbusLibdbus.message_iter_recurse(it, child.raw())
     if !dbus_own_iter() {
@@ -1442,9 +1421,8 @@ priv fn dbus_iter_get_bytes_impl(it: u64, mut out: [u8]) -> u32
     if DbusLibdbus.message_iter_get_arg_type(it) != DBUS_TYPE_ARRAY.to_i32() {
         return 0u32
     }
-    let sub = match dbus_alloc_zeroed<DbusIter>(std.mem.size_of<DbusIter>()) {
-        .None => return 0u32,
-        .Some(p) => p,
+    let .Some(sub) = dbus_alloc_zeroed<DbusIter>(std.mem.size_of<DbusIter>()) else {
+        return 0u32
     }
     let sub_raw = sub.raw()
     DbusLibdbus.message_iter_recurse(it, sub_raw)
@@ -1494,9 +1472,8 @@ pub fn dbus_host_iter_free(it: u64) {
 priv fn dbus_append_new_impl(msg: u64) -> u64
     needs { DbusLibdbus, DbusLibc, BloodGlobals, std.Unsafe } {
     if msg == 0u64 { return 0u64 }
-    let iter = match dbus_alloc_zeroed<DbusIter>(std.mem.size_of<DbusIter>()) {
-        .None => return 0u64,
-        .Some(p) => p,
+    let .Some(iter) = dbus_alloc_zeroed<DbusIter>(std.mem.size_of<DbusIter>()) else {
+        return 0u64
     }
     DbusLibdbus.message_iter_init_append(msg, iter.raw())
     if !dbus_own_iter() {
@@ -1588,9 +1565,8 @@ pub fn dbus_host_append_basic(
 priv fn dbus_append_bytes_impl(it: u64, data: [u8]) -> i32
     needs { DbusLibdbus, DbusLibc, std.Unsafe } {
     if it == 0u64 { return 0i32 }
-    let sub = match dbus_alloc_zeroed<DbusIter>(std.mem.size_of<DbusIter>()) {
-        .None => return 0i32,
-        .Some(p) => p,
+    let .Some(sub) = dbus_alloc_zeroed<DbusIter>(std.mem.size_of<DbusIter>()) else {
+        return 0i32
     }
     let sub_raw = sub.raw()
     let sig_ptr = std.ffi.CStr.as_ptr(c"y")
@@ -1631,12 +1607,9 @@ priv fn dbus_append_container_impl(it: u64, kind: u32, sig: [u8]) -> u64
         sigz = dbus_dup_n(sig)
         if sigz == 0u64 { return 0u64 }
     }
-    let child = match dbus_alloc_zeroed<DbusIter>(std.mem.size_of<DbusIter>()) {
-        .None => {
-            dbus_free_raw(sigz)
-            return 0u64
-        },
-        .Some(p) => p,
+    let .Some(child) = dbus_alloc_zeroed<DbusIter>(std.mem.size_of<DbusIter>()) else {
+        dbus_free_raw(sigz)
+        return 0u64
     }
     let ok = DbusLibdbus.message_iter_open_container(
         it, kind.to_i32(), sigz, child.raw(),

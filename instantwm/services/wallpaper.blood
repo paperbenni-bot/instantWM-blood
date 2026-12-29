@@ -39,7 +39,7 @@ pub fn wallpaper_request_path(argv: Vec<str>) -> Option<str> {
 pub fn wallpaper_exit_success(exit: std.sys.Exit) -> bool {
     match exit {
         .Code { code } => code == 0u8,
-        _ => false,
+        .Signal { .. } | .Unknown => false,
     }
 }
 
@@ -108,10 +108,7 @@ pub fn WallpaperModel.set(mut m: WallpaperModel, path: str) -> bool {
 /// overwritten and are never returned.
 pub fn WallpaperModel.next_launch(mut m: WallpaperModel) -> WallpaperLaunch {
     if m.stopped { return WallpaperLaunch.Idle }
-    let path = match m.pending.take() {
-        .Some(path) => path,
-        .None => return WallpaperLaunch.Idle,
-    }
+    let .Some(path) = m.pending.take() else { return WallpaperLaunch.Idle }
     let replace = m.running
     WallpaperLaunch.Launch { path, replace }
 }
@@ -134,10 +131,8 @@ pub fn WallpaperModel.launch_failed(mut m: WallpaperModel) {
 pub fn WallpaperModel.child_exited(
     mut m: WallpaperModel, pid: u64, exit: std.sys.Exit,
 ) -> Option<str> {
-    match m.running {
-        .Some(current) => if current != pid { return Option<str>.None },
-        .None => return Option<str>.None,
-    }
+    let .Some(current) = m.running else { return Option<str>.None }
+    if current != pid { return Option<str>.None }
     m.running = Option<u64>.None
     m.running_path = ""
     m.last_exit = Option<std.sys.Exit>.Some(exit)
@@ -180,10 +175,8 @@ pub fn WallpaperModel.shutdown_timed_out(mut m: WallpaperModel) -> str {
 /// Pure deadline check: returns the warning once at/after the deadline.
 pub fn WallpaperModel.shutdown_tick(mut m: WallpaperModel, now_ns: u64) -> Option<str> {
     if !m.stopped || m.shutdown_timeout_logged { return Option<str>.None }
-    match m.shutdown_deadline_ns {
-        .Some(deadline) => if now_ns < deadline { return Option<str>.None },
-        .None => return Option<str>.None,
-    }
+    let .Some(deadline) = m.shutdown_deadline_ns else { return Option<str>.None }
+    if now_ns < deadline { return Option<str>.None }
     Option<str>.Some(WallpaperModel.shutdown_timed_out(mut m))
 }
 
@@ -213,9 +206,10 @@ pub fn WallpaperProcess.set(mut p: WallpaperProcess, path: str) -> bool {
 }
 
 pub fn WallpaperProcess.helper_program(p: WallpaperProcess) -> str {
-    match p.program {
-        .Some(program) => program.clone(),
-        .None => WALLPAPER_HELPER.clone(),
+    if p.program is .Some(program) {
+        program.clone()
+    } else {
+        WALLPAPER_HELPER.clone()
     }
 }
 
@@ -256,10 +250,8 @@ priv fn pop_owned_child(mut p: WallpaperProcess) -> Option<std.sys.IoChild> {
 /// `IoChild.abort` signals only the owned process group and reaps it.
 priv fn stop_owned_children(mut p: WallpaperProcess) needs { std.sys.Process } {
     while !p.children.is_empty_linear() {
-        match pop_owned_child(mut p) {
-            .Some(child) => std.sys.IoChild.abort(move child),
-            .None => break,
-        }
+        let .Some(child) = pop_owned_child(mut p) else { break }
+        std.sys.IoChild.abort(move child)
     }
 }
 
@@ -267,31 +259,25 @@ priv fn reap_exited_children(mut p: WallpaperProcess) needs { std.sys.Host } {
     let count = p.children.len_linear()
     let i: u64 = 0
     while i < count {
-        match pop_owned_child(mut p) {
-            .Some(child) => {
-                let pid = std.sys.IoChild.pid(child).to_u64()
-                let wait: Option<std.sys.Exit> = try {
-                    std.sys.IoChild.try_wait(mut child)?
-                } catch {
-                    std.sys.IoError { kind, path } => {
-                        log_warn("wallpaper helper wait failed: ${std.sys.IoKind.message(kind)} (${path})")
-                        Option<std.sys.Exit>.Some(std.sys.Exit.Unknown)
-                    }
-                }
-                match wait {
-                    .Some(exit) => {
-                        // Release the handle/pipes and any surviving owned group
-                        // members after the leader exited.
-                        std.sys.IoChild.abort(move child)
-                        match WallpaperModel.child_exited(mut p.model, pid, exit) {
-                            .Some(message) => log_warn(message),
-                            .None => {}
-                        }
-                    }
-                    .None => p.children.push_linear(move child),
-                }
+        let .Some(child) = pop_owned_child(mut p) else { break }
+        let pid = std.sys.IoChild.pid(child).to_u64()
+        let wait: Option<std.sys.Exit> = try {
+            std.sys.IoChild.try_wait(mut child)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                log_warn("wallpaper helper wait failed: ${std.sys.IoKind.message(kind)} (${path})")
+                Option<std.sys.Exit>.Some(std.sys.Exit.Unknown)
             }
-            .None => break,
+        }
+        if wait is .Some(exit) {
+            // Release the handle/pipes and any surviving owned group
+            // members after the leader exited.
+            std.sys.IoChild.abort(move child)
+            if WallpaperModel.child_exited(mut p.model, pid, exit) is .Some(message) {
+                log_warn(message)
+            }
+        } else {
+            p.children.push_linear(move child)
         }
         i += 1u64
     }
@@ -305,20 +291,16 @@ pub fn WallpaperProcess.tick(mut p: WallpaperProcess) needs { std.sys.Host } {
     reap_exited_children(mut p)
     if p.model.stopped { return }
     let decision = WallpaperModel.next_launch(mut p.model)
-    match decision {
-        .Idle => {}
-        .Launch { path, replace } => {
-            let _ = replace
-            let program = WallpaperProcess.helper_program(p)
-            match spawn_wallpaper_helper(program, path) {
-                .Some(child) => {
-                    let pid = std.sys.IoChild.pid(child).to_u64()
-                    stop_owned_children(mut p)
-                    p.children.push_linear(move child)
-                    WallpaperModel.launch_succeeded(mut p.model, path, pid)
-                }
-                .None => WallpaperModel.launch_failed(mut p.model),
-            }
+    if decision is .Launch { path, replace } {
+        let _ = replace
+        let program = WallpaperProcess.helper_program(p)
+        if spawn_wallpaper_helper(program, path) is .Some(child) {
+            let pid = std.sys.IoChild.pid(child).to_u64()
+            stop_owned_children(mut p)
+            p.children.push_linear(move child)
+            WallpaperModel.launch_succeeded(mut p.model, path, pid)
+        } else {
+            WallpaperModel.launch_failed(mut p.model)
         }
     }
 }
@@ -350,20 +332,15 @@ pub fn WallpaperProcess.shutdown_with_timeout(
         } catch {
             std.sys.IoError { .. } => Option<std.sys.Exit>.None
         }
-        match wait {
-            .Some(exit) => {
-                let _ = exit
-                std.sys.IoChild.abort(move child)
-            }
-            .None => {
-                let message = match WallpaperModel.shutdown_tick(mut model, timeout_ns) {
-                    .Some(message) => message,
-                    .None => WallpaperModel.shutdown_timed_out(mut model),
-                }
-                warnings.push(message.clone())
-                // Deadline expired: force-kill the owned process group and reap.
-                std.sys.IoChild.abort(move child)
-            }
+        if wait is .Some(exit) {
+            let _ = exit
+            std.sys.IoChild.abort(move child)
+        } else {
+            let message = WallpaperModel.shutdown_tick(mut model, timeout_ns)
+                ?? WallpaperModel.shutdown_timed_out(mut model)
+            warnings.push(message.clone())
+            // Deadline expired: force-kill the owned process group and reap.
+            std.sys.IoChild.abort(move child)
         }
     }
     WallpaperModel.shutdown_finished(mut model)
@@ -380,17 +357,15 @@ pub fn WallpaperProcess.close(move p: WallpaperProcess) needs { std.sys.Process 
 pub fn intercept_wallpaper_spawns(mut rt: Runtime, move fx: Vec<Effect>) -> Vec<Effect> {
     let has_spawn = false
     for e in fx.view_of() {
-        match e { .Spawn { .. } => has_spawn = true, _ => {} }
+        if e is .Spawn { .. } { has_spawn = true }
     }
     if !has_spawn { return fx }
     let out: Vec<Effect> = []
     for e in move fx {
-        match e {
-            .Spawn { argv } => match wallpaper_request_path(argv) {
-                .Some(path) => { let _ = WallpaperProcess.set(mut rt.wallpaper, path) },
-                .None => out.push(.Spawn { argv }),
-            },
-            other => out.push(other),
+        if e is .Spawn { argv } && wallpaper_request_path(argv) is .Some(path) {
+            let _ = WallpaperProcess.set(mut rt.wallpaper, path)
+        } else {
+            out.push(e)
         }
     }
     out
