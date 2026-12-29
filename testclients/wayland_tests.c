@@ -6822,6 +6822,24 @@ int32_t wmwl_test_key_delivery(uint64_t handle) {
     if (baseline_ms < render_delay_ms / 2u) { stage = 7; goto fail; }
 
     int mode = 0;
+    /* A slow previous frame must not swallow a tag slide. Super is a
+     * modifier, and the WM consumes Right. Exercise both the held chord
+     * and the first frame after release before testing client typing. */
+    const uint32_t chord = now_ms();
+    if (!key_source_feed(h, handle, 125u, 1, chord, &mode) || mode != 1 ||
+        !key_source_pop_verdict(h, handle, 125u, 1, 0) ||
+        !key_source_feed(h, handle, 106u, 1, chord + 1u, &mode) ||
+        !key_source_pop_verdict(h, handle, 106u, 1, 1)) { stage = 40; goto fail; }
+    h->dirty = 1;
+    if (wmwl_drm_flush(handle) != 1 || h->dirty) { stage = 41; goto fail; }
+    if (!key_source_feed(h, handle, 106u, 0, chord + 2u, &mode) ||
+        !key_source_pop_verdict(h, handle, 106u, 0, 0) ||
+        !key_source_feed(h, handle, 125u, 0, chord + 3u, &mode) ||
+        !key_source_pop_verdict(h, handle, 125u, 0, 0)) { stage = 42; goto fail; }
+    h->dirty = 1;
+    if (wmwl_drm_flush(handle) != 1 || h->dirty) { stage = 43; goto fail; }
+    if (!tc_pump(c, 4) || !key_mod_reset_log(c)) { stage = 44; goto fail; }
+
     const uint32_t t0 = now_ms() + 2000000u;
     if (!key_source_feed(h, handle, 30u, 1, t0, &mode)) { stage = 8; goto fail; }
     if (!key_source_pop_verdict(h, handle, 30u, 1, 0)) { stage = 9; goto fail; }

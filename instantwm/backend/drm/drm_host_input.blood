@@ -206,6 +206,27 @@ fn drm_update_leds(d: u64, host: u64) needs {
     }
 }
 
+// Only client key presses can start client-side repeat. A physical edge
+// alone may be a WM shortcut. Remember the decision per code so a release
+// after a focus or keymap change clears exactly its own guard.
+fn drm_client_key(host: u64, code: u32, pressed: bool) needs {
+    BloodGlobals, InputHostCHost, InputHostXkb, HostFieldAccessors, std.Unsafe,
+} {
+    let d = drm_current_state()
+    if d == 0u64 || code.to_u64() >= DRM_KEY_STATE_CAP { return }
+    let slot = ST_CLIENT_KEYS + code.to_u64() / 64u64
+    let mask = 1u64 << (code.to_u64() % 64u64)
+    let bits = drm_wget(d, slot)
+    if ((bits & mask) != 0u64) == pressed { return }
+    if pressed && keysym_is_modifier(input_xkb_raw_keysym_impl(host, code + 8u32)) {
+        return
+    }
+    let held = drm_wget(d, ST_KEYS_HELD)
+    drm_wset(d, slot, bits ^ mask)
+    drm_wset(d, ST_KEYS_HELD, if pressed { held + 1u64 } else { held - 1u64 })
+    drm_wset(d, ST_LAST_KEY_MS, InputHostCHost.now_ms().to_u64())
+}
+
 fn drm_keyboard_event(
     d: u64, host: u64, code: u32, pressed: bool, time: u32,
 ) -> u32 needs {
@@ -220,18 +241,11 @@ fn drm_keyboard_event(
         mods_valid, mods,
     )
     let action = plan.to_u32()
-    drm_wset(d, ST_LAST_KEY_MS, DrmNative.now_ms().to_u64())
     if (action & DRM_KEY_ACT_VT) != 0u32 {
         DrmNative.shortcut_cancel(host)
         return (plan >> 32u64).to_u32()
     }
     if (action & DRM_KEY_ACT_SEND) != 0u32 {
-        let held = drm_wget(d, ST_KEYS_HELD)
-        if pressed {
-            drm_wset(d, ST_KEYS_HELD, held + 1u64)
-        } else if held > 0u64 {
-            drm_wset(d, ST_KEYS_HELD, held - 1u64)
-        }
         let prev_locked = hostfield_get_WmwlHost_mods_locked(host).to_u32()
         DrmNative.host_key_at(
             host, code, if pressed { 1i32 } else { 0i32 }, time,
