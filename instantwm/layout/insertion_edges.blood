@@ -21,9 +21,9 @@ priv fn edge_scopes(
     t: LayoutTree, target: u32, side: Side, rects: Map<NodeKey, FRect>,
 ) -> Vec<InsertionScope> {
     let out: Vec<InsertionScope> = []
-    let root = match t.root { .Some(r) => r, .None => return out }
-    let target_rect = match rects.lookup(.Window(target)) { .Some(r) => r, .None => return out }
-    let rev = match path_to_rev(root, target) { .Some(p) => p, .None => return out }
+    let .Some(root) = t.root else { return out }
+    let .Some(target_rect) = rects.lookup(.Window(target)) else { return out }
+    let .Some(rev) = path_to_rev(root, target) else { return out }
     let axis = Side.axis(side)
 
     // Exposed ancestor scopes along the requested edge.
@@ -50,12 +50,11 @@ priv fn edge_scopes(
     }
     let depth: u64 = 0
     for key in exposed.view_of() {
-        match rects.lookup(key) {
-            .Some(rect) => buckets[depth].push(EdgeCandidate {
+        if rects.lookup(key) is .Some(rect) {
+            buckets[depth].push(EdgeCandidate {
                 scope: .Node(key),
                 cross_span: cross_axis_size(rect, axis),
-            }),
-            .None => {}
+            })
         }
         depth += 1
     }
@@ -70,133 +69,122 @@ priv fn edge_scopes(
     for e in rev.view_of() {
         let scope_depth = j + 1
         let scope_key = NodeKey.Split(e.id)
-        match rects.lookup(scope_key) {
-            .Some(rect) => {
-                let parent_start = float_rect_axis_start(rect, axis)
-                let parent_len = float_rect_axis_size(rect, axis)
-                let tolerance = parent_len * 0.04
-                let parent_cross_size = cross_axis_size(rect, axis)
-                let aligned_node = parent_cross_size > target_cross_size + tolerance
-                    && seam > parent_start + tolerance
-                    && seam < parent_start + parent_len - tolerance
-                let has_ranges = parent_cross_size > target_cross_size
-                if aligned_node || has_ranges {
-                    match split_view_by_id(root, e.id) {
-                        .Some((_, children)) => {
-                            if aligned_node {
-                                match seam_partition_range(
-                                    children, 0, children.len() - 1, seam, axis, tolerance, rects,
-                                ) {
-                                    .Some(before) => buckets[scope_depth].push(EdgeCandidate {
-                                        scope: .AlignedNode { key: scope_key, seam, before },
-                                        cross_span: parent_cross_size,
-                                    }),
-                                    .None => {}
-                                }
-                            }
-                            if has_ranges {
-                                let child_rects: Vec<Option<FRect>> =
-                                    Vec.with_capacity<Option<FRect>>(children.len())
-                                for c in children {
-                                    child_rects.push(rects.lookup(node_key(c.node)))
-                                }
-                                // When the split axis differs from the edge axis, every
-                                // child spans the parent's full extent on the edge axis,
-                                // so range-edge and seam-inside predicates are properties
-                                // of the parent split once, not of every range.
-                                let split_axis_diff = e.axis != axis
-                                let range_edge = parent_start
-                                    + if leading { 0.0 } else { parent_len }
-                                let edge_matches = split_axis_diff
-                                    && (range_edge - seam).abs() <= tolerance
-                                let axis_inside = seam > parent_start + tolerance
-                                    && seam < parent_start + parent_len - tolerance
-                                if edge_matches || axis_inside {
-                                    let span = e.branch_index + 1
-                                    let ranges = span * children.len() - span * (span - 1) / 2
-                                    buckets[scope_depth].reserve(ranges)
-                                }
-                                let first: u64 = 0
-                                while first <= e.branch_index {
-                                    let have = false
-                                    let left = 0.0
-                                    let top = 0.0
-                                    let right = 0.0
-                                    let bottom = 0.0
-                                    let last = first
-                                    while last < children.len() {
-                                        match child_rects[last] {
-                                            .Some(r) => {
-                                                if !have {
-                                                    left = r.x
-                                                    top = r.y
-                                                    right = float_rect_right(r)
-                                                    bottom = float_rect_bottom(r)
-                                                    have = true
-                                                } else {
-                                                    left = min_f64(left, r.x)
-                                                    top = min_f64(top, r.y)
-                                                    right = max_f64(right, float_rect_right(r))
-                                                    bottom = max_f64(bottom, float_rect_bottom(r))
-                                                }
-                                            }
-                                            .None => {}
-                                        }
-                                        if have {
-                                            let range_w = right - left
-                                            let range_h = bottom - top
-                                            let range_cross = if axis == .Vertical { range_h } else { range_w }
-                                            let full = first == 0 && last + 1 == children.len()
-                                            if !full {
-                                                let range_len = last - first + 1
-                                                if edge_matches && range_len > 1 {
-                                                    buckets[scope_depth].push(EdgeCandidate {
-                                                        scope: .ChildRange {
-                                                            parent: e.id,
-                                                            first, last,
-                                                        },
-                                                        cross_span: range_cross,
-                                                    })
-                                                }
-                                                let range_axis = if axis == .Vertical { range_w } else { range_h }
-                                                let range_start = if axis == .Vertical { left } else { top }
-                                                let range_tol = if split_axis_diff { tolerance } else { range_axis * 0.04 }
-                                                let aligned_range = if split_axis_diff {
-                                                    axis_inside && range_cross > target_cross_size + range_tol
-                                                } else {
-                                                    seam > range_start + range_tol
-                                                        && seam < range_start + range_axis - range_tol
-                                                        && range_cross > target_cross_size + range_tol
-                                                }
-                                                if aligned_range {
-                                                    match seam_partition_range(
-                                                        children, first, last, seam, axis, range_tol, rects,
-                                                    ) {
-                                                        .Some(before) => buckets[scope_depth].push(EdgeCandidate {
-                                                            scope: .AlignedChildRange {
-                                                                parent: e.id,
-                                                                first, last,
-                                                                seam,
-                                                                before,
-                                                            },
-                                                            cross_span: range_cross,
-                                                        }),
-                                                        .None => {}
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        last += 1
-                                    }
-                                    first += 1
-                                }
-                            }
+        if rects.lookup(scope_key) is .Some(rect) {
+            let parent_start = float_rect_axis_start(rect, axis)
+            let parent_len = float_rect_axis_size(rect, axis)
+            let tolerance = parent_len * 0.04
+            let parent_cross_size = cross_axis_size(rect, axis)
+            let aligned_node = parent_cross_size > target_cross_size + tolerance
+                && seam > parent_start + tolerance
+                && seam < parent_start + parent_len - tolerance
+            let has_ranges = parent_cross_size > target_cross_size
+            if aligned_node || has_ranges {
+                if split_view_by_id(root, e.id) is .Some((_, children)) {
+                    if aligned_node {
+                        if seam_partition_range(
+                            children, 0, children.len() - 1, seam, axis, tolerance, rects,
+                        ) is .Some(before) {
+                            buckets[scope_depth].push(EdgeCandidate {
+                                scope: .AlignedNode { key: scope_key, seam, before },
+                                cross_span: parent_cross_size,
+                            })
                         }
-                        .None => {}
+                    }
+                    if has_ranges {
+                        let child_rects: Vec<Option<FRect>> =
+                            Vec.with_capacity<Option<FRect>>(children.len())
+                        for c in children {
+                            child_rects.push(rects.lookup(node_key(c.node)))
+                        }
+                        // When the split axis differs from the edge axis, every
+                        // child spans the parent's full extent on the edge axis,
+                        // so range-edge and seam-inside predicates are properties
+                        // of the parent split once, not of every range.
+                        let split_axis_diff = e.axis != axis
+                        let range_edge = parent_start
+                            + if leading { 0.0 } else { parent_len }
+                        let edge_matches = split_axis_diff
+                            && (range_edge - seam).abs() <= tolerance
+                        let axis_inside = seam > parent_start + tolerance
+                            && seam < parent_start + parent_len - tolerance
+                        if edge_matches || axis_inside {
+                            let span = e.branch_index + 1
+                            let ranges = span * children.len() - span * (span - 1) / 2
+                            buckets[scope_depth].reserve(ranges)
+                        }
+                        let first: u64 = 0
+                        while first <= e.branch_index {
+                            let have = false
+                            let left = 0.0
+                            let top = 0.0
+                            let right = 0.0
+                            let bottom = 0.0
+                            let last = first
+                            while last < children.len() {
+                                if child_rects[last] is .Some(r) {
+                                    if !have {
+                                        left = r.x
+                                        top = r.y
+                                        right = float_rect_right(r)
+                                        bottom = float_rect_bottom(r)
+                                        have = true
+                                    } else {
+                                        left = min_f64(left, r.x)
+                                        top = min_f64(top, r.y)
+                                        right = max_f64(right, float_rect_right(r))
+                                        bottom = max_f64(bottom, float_rect_bottom(r))
+                                    }
+                                }
+                                if have {
+                                    let range_w = right - left
+                                    let range_h = bottom - top
+                                    let range_cross = if axis == .Vertical { range_h } else { range_w }
+                                    let full = first == 0 && last + 1 == children.len()
+                                    if !full {
+                                        let range_len = last - first + 1
+                                        if edge_matches && range_len > 1 {
+                                            buckets[scope_depth].push(EdgeCandidate {
+                                                scope: .ChildRange {
+                                                    parent: e.id,
+                                                    first, last,
+                                                },
+                                                cross_span: range_cross,
+                                            })
+                                        }
+                                        let range_axis = if axis == .Vertical { range_w } else { range_h }
+                                        let range_start = if axis == .Vertical { left } else { top }
+                                        let range_tol = if split_axis_diff { tolerance } else { range_axis * 0.04 }
+                                        let aligned_range = if split_axis_diff {
+                                            axis_inside && range_cross > target_cross_size + range_tol
+                                        } else {
+                                            seam > range_start + range_tol
+                                                && seam < range_start + range_axis - range_tol
+                                                && range_cross > target_cross_size + range_tol
+                                        }
+                                        if aligned_range {
+                                            if seam_partition_range(
+                                                children, first, last, seam, axis, range_tol, rects,
+                                            ) is .Some(before) {
+                                                buckets[scope_depth].push(EdgeCandidate {
+                                                    scope: .AlignedChildRange {
+                                                        parent: e.id,
+                                                        first, last,
+                                                        seam,
+                                                        before,
+                                                    },
+                                                    cross_span: range_cross,
+                                                })
+                                            }
+                                        }
+                                    }
+                                }
+                                last += 1
+                            }
+                            first += 1
+                        }
                     }
                 }
             }
-            .None => {}
         }
         j += 1
     }
@@ -223,15 +211,14 @@ priv fn without_source(t: LayoutTree, source: u32, target: u32) -> Option<Node> 
 }
 
 priv fn insertion_base(t: LayoutTree, source: u32) -> Option<Node> {
-    match t.root {
-        .None => .None,
-        .Some(root) => {
-            if Node.contains(root, source) {
-                Node.remove(root, source)
-            } else {
-                .Some(root.clone())
-            }
+    if t.root is .Some(root) {
+        if Node.contains(root, source) {
+            Node.remove(root, source)
+        } else {
+            .Some(root.clone())
         }
+    } else {
+        .None
     }
 }
 
@@ -247,22 +234,18 @@ priv fn insert_at_scope_edge(
     let axis = Side.axis(side)
     let scope_is_split_on_axis = match scope_key {
         .Window(_) => false,
-        .Split(id) => match split_view_by_id(root, id) {
-            .Some((sa, _)) => sa == axis,
-            .None => false,
-        },
+        .Split(id) => split_view_by_id(root, id) is .Some((sa, _)) && sa == axis,
     }
     let run_key = if scope_is_split_on_axis {
         scope_key
+    } else if parent_split_of_key(root, scope_key) is .Some((pid, pa)) && pa == axis {
+        NodeKey.Split(pid)
     } else {
-        match parent_split_of_key(root, scope_key) {
-            .Some((pid, pa)) => if pa == axis { NodeKey.Split(pid) } else { scope_key },
-            .None => scope_key,
-        }
+        scope_key
     }
     match run_key {
-        .Split(run_id) => match split_view_by_id(root, run_id) {
-            .Some((ra, kids)) => {
+        .Split(run_id) => {
+            if split_view_by_id(root, run_id) is .Some((ra, kids)) {
                 if ra == axis && kids.len() > 1 {
                     let target_index: Option<u64> = .None
                     let i: u64 = 0
@@ -272,50 +255,43 @@ priv fn insert_at_scope_edge(
                         }
                         i += 1
                     }
-                    match target_index {
-                        .Some(ti) => {
-                            let count = kids.len().to_f64()
-                            let insert_at = ti + if Side.is_leading(side) { 0 } else { 1 }
-                            let out: Vec<WeightedNode> =
-                                Vec.with_capacity<WeightedNode>(kids.len() + 1)
-                            let k: u64 = 0
-                            while k < kids.len() {
-                                if k == insert_at {
-                                    out.push(WeightedNode { node: .Window(source), weight: 1.0 })
-                                }
-                                out.push(WeightedNode {
-                                    node: kids[k].node.clone(),
-                                    weight: kids[k].weight * count,
-                                })
-                                k += 1
-                            }
-                            if insert_at >= k {
+                    if target_index is .Some(ti) {
+                        let count = kids.len().to_f64()
+                        let insert_at = ti + if Side.is_leading(side) { 0 } else { 1 }
+                        let out: Vec<WeightedNode> =
+                            Vec.with_capacity<WeightedNode>(kids.len() + 1)
+                        let k: u64 = 0
+                        while k < kids.len() {
+                            if k == insert_at {
                                 out.push(WeightedNode { node: .Window(source), weight: 1.0 })
                             }
-                            match new_split(run_id, axis, move out) {
-                                .Some(rebuilt) => {
-                                    return (.Some(replace_key_cloned(root, run_key, rebuilt)), nid)
-                                }
-                                .None => return (Option<Node>.None, nid),
-                            }
+                            out.push(WeightedNode {
+                                node: kids[k].node.clone(),
+                                weight: kids[k].weight * count,
+                            })
+                            k += 1
                         }
-                        .None => {}
+                        if insert_at >= k {
+                            out.push(WeightedNode { node: .Window(source), weight: 1.0 })
+                        }
+                        let .Some(rebuilt) = new_split(run_id, axis, move out) else {
+                            return (Option<Node>.None, nid)
+                        }
+                        return (.Some(replace_key_cloned(root, run_key, rebuilt)), nid)
                     }
                 }
             }
-            .None => {}
-        },
+        }
         .Window(_) => {}
     }
-    let scope = match clone_node_by_key(root, scope_key) {
-        .Some(s) => s,
-        .None => return (Option<Node>.None, next_id),
+    let .Some(scope) = clone_node_by_key(root, scope_key) else {
+        return (Option<Node>.None, next_id)
     }
     let children = ordered_pair(.Window(source), 1.0, scope, 1.0, side)
-    match new_split(next_id, axis, move children) {
-        .Some(rebuilt) => (.Some(replace_key_cloned(root, scope_key, rebuilt)), nid),
-        .None => (Option<Node>.None, nid),
+    let .Some(rebuilt) = new_split(next_id, axis, move children) else {
+        return (Option<Node>.None, nid)
     }
+    (.Some(replace_key_cloned(root, scope_key, rebuilt)), nid)
 }
 
 priv fn ordered_pair(
@@ -412,32 +388,28 @@ priv fn build_child_range_insert(
 ) -> (Option<Node>, u64) {
     let parent_key = NodeKey.Split(parent_id)
     let (range, range_weight) = clone_range_with_weight(children, first, last)
-    let scope = match new_split(next_id, paxis, range) {
-        .Some(s) => s,
-        .None => return (Option<Node>.None, next_id),
+    let .Some(scope) = new_split(next_id, paxis, range) else {
+        return (Option<Node>.None, next_id)
     }
     let pair = ordered_pair(.Window(source), 1.0, scope, 1.0, side)
-    let replacement = match new_split(next_id + 1, Side.axis(side), move pair) {
-        .Some(r) => r,
-        .None => return (Option<Node>.None, next_id + 1),
+    let .Some(replacement) = new_split(next_id + 1, Side.axis(side), move pair) else {
+        return (Option<Node>.None, next_id + 1)
     }
     let new_children = replace_range(children, first, last, replacement, range_weight)
-    match new_split(parent_id, paxis, move new_children) {
-        .Some(rebuilt) => (.Some(replace_key_cloned(root, parent_key, rebuilt)), next_id + 2),
-        .None => (Option<Node>.None, next_id + 2),
+    let .Some(rebuilt) = new_split(parent_id, paxis, move new_children) else {
+        return (Option<Node>.None, next_id + 2)
     }
+    (.Some(replace_key_cloned(root, parent_key, rebuilt)), next_id + 2)
 }
 
 priv fn insert_at_child_range_edge(
     root: Node, parent_id: u64, child_keys_in: Vec<NodeKey>, source: u32, side: Side, next_id: u64,
 ) -> (Option<Node>, u64) {
-    let (paxis, children) = match split_view_by_id(root, parent_id) {
-        .Some(v) => v,
-        .None => return (Option<Node>.None, next_id),
+    let .Some((paxis, children)) = split_view_by_id(root, parent_id) else {
+        return (Option<Node>.None, next_id)
     }
-    let span = match selected_child_span(children, child_keys_in) {
-        .Some(s) => s,
-        .None => return (Option<Node>.None, next_id),
+    let .Some(span) = selected_child_span(children, child_keys_in) else {
+        return (Option<Node>.None, next_id)
     }
     if span.count == children.len() { return (Option<Node>.None, next_id) }
     build_child_range_insert(
@@ -450,9 +422,8 @@ priv fn insert_at_child_range_edge(
 priv fn insert_at_child_range_indices(
     root: Node, parent_id: u64, first: u64, last: u64, source: u32, side: Side, next_id: u64,
 ) -> (Option<Node>, u64) {
-    let (paxis, children) = match split_view_by_id(root, parent_id) {
-        .Some(v) => v,
-        .None => return (Option<Node>.None, next_id),
+    let .Some((paxis, children)) = split_view_by_id(root, parent_id) else {
+        return (Option<Node>.None, next_id)
     }
     if first > last || last >= children.len() { return (Option<Node>.None, next_id) }
     if last - first + 1 == children.len() { return (Option<Node>.None, next_id) }
@@ -475,9 +446,8 @@ priv fn filtered_node(
             for c in children.view_of() {
                 let (sub, n2) = filtered_node(c.node, before, keep_before, nid)
                 nid = n2
-                match sub {
-                    .Some(s) => kept.push(WeightedNode { node: s, weight: c.weight }),
-                    .None => {}
+                if sub is .Some(s) {
+                    kept.push(WeightedNode { node: s, weight: c.weight })
                 }
             }
             let allocated = nid
@@ -497,15 +467,9 @@ priv fn aligned_replacement(
     scope: Node, scope_rect: FRect, insertion: AlignedInsertion, next_id: u64,
 ) -> (Option<Node>, u64) {
     let (before_opt, nid1) = filtered_node(scope, insertion.before, true, next_id)
-    let before_node = match before_opt {
-        .Some(n) => n,
-        .None => return (Option<Node>.None, nid1),
-    }
+    let .Some(before_node) = before_opt else { return (Option<Node>.None, nid1) }
     let (after_opt, nid2) = filtered_node(scope, insertion.before, false, nid1)
-    let after_node = match after_opt {
-        .Some(n) => n,
-        .None => return (Option<Node>.None, nid2),
-    }
+    let .Some(after_node) = after_opt else { return (Option<Node>.None, nid2) }
     let ratio = clamp_f64(
         (insertion.seam - float_rect_axis_start(scope_rect, insertion.axis))
             / float_rect_axis_size(scope_rect, insertion.axis),
@@ -523,20 +487,16 @@ priv fn aligned_replacement(
 priv fn insert_across_aligned_node(
     root: Node, scope_key: NodeKey, insertion: AlignedInsertion, next_id: u64,
 ) -> (Option<Node>, u64) {
-    let scope = match clone_node_by_key(root, scope_key) {
-        .Some(s) => s,
-        .None => return (Option<Node>.None, next_id),
+    let .Some(scope) = clone_node_by_key(root, scope_key) else {
+        return (Option<Node>.None, next_id)
     }
     let rects = unit_bounds(root)
-    let scope_rect = match rects.lookup(scope_key) {
-        .Some(r) => r,
-        .None => return (Option<Node>.None, next_id),
+    let .Some(scope_rect) = rects.lookup(scope_key) else {
+        return (Option<Node>.None, next_id)
     }
     let (replacement, nid) = aligned_replacement(scope, scope_rect, insertion, next_id)
-    match replacement {
-        .Some(r) => (.Some(replace_key_cloned(root, scope_key, r)), nid),
-        .None => (Option<Node>.None, nid),
-    }
+    let .Some(r) = replacement else { return (Option<Node>.None, nid) }
+    (.Some(replace_key_cloned(root, scope_key, r)), nid)
 }
 
 priv fn build_aligned_range_insert(
@@ -545,47 +505,41 @@ priv fn build_aligned_range_insert(
 ) -> (Option<Node>, u64) {
     let parent_key = NodeKey.Split(parent_id)
     let (range, range_weight) = clone_range_with_weight(children, first, last)
-    let scope = match new_split(next_id, paxis, range) {
-        .Some(s) => s,
-        .None => return (Option<Node>.None, next_id),
+    let .Some(scope) = new_split(next_id, paxis, range) else {
+        return (Option<Node>.None, next_id)
     }
     let nid = next_id + 1
     let rects = unit_bounds(root)
     let selected_rects: Vec<FRect> = Vec.with_capacity<FRect>(last - first + 1)
     let i: u64 = first
     while i <= last {
-        match rects.lookup(node_key(children[i].node)) {
-            .Some(r) => selected_rects.push(r),
-            .None => {}
+        if rects.lookup(node_key(children[i].node)) is .Some(r) {
+            selected_rects.push(r)
         }
         i += 1
     }
-    let rect = match bounding_rect(selected_rects) {
-        .Some(r) => r,
-        .None => return (Option<Node>.None, nid),
+    let .Some(rect) = bounding_rect(selected_rects) else {
+        return (Option<Node>.None, nid)
     }
     let (replacement_opt, nid2) = aligned_replacement(scope, rect, insertion, nid)
-    let replacement = match replacement_opt {
-        .Some(r) => r,
-        .None => return (Option<Node>.None, nid2),
+    let .Some(replacement) = replacement_opt else {
+        return (Option<Node>.None, nid2)
     }
     let new_children = replace_range(children, first, last, replacement, range_weight)
-    match new_split(parent_id, paxis, move new_children) {
-        .Some(rebuilt) => (.Some(replace_key_cloned(root, parent_key, rebuilt)), nid2 + 1),
-        .None => (Option<Node>.None, nid2 + 1),
+    let .Some(rebuilt) = new_split(parent_id, paxis, move new_children) else {
+        return (Option<Node>.None, nid2 + 1)
     }
+    (.Some(replace_key_cloned(root, parent_key, rebuilt)), nid2 + 1)
 }
 
 priv fn insert_across_aligned_range(
     root: Node, parent_id: u64, child_keys_in: Vec<NodeKey>, insertion: AlignedInsertion, next_id: u64,
 ) -> (Option<Node>, u64) {
-    let (paxis, children) = match split_view_by_id(root, parent_id) {
-        .Some(v) => v,
-        .None => return (Option<Node>.None, next_id),
+    let .Some((paxis, children)) = split_view_by_id(root, parent_id) else {
+        return (Option<Node>.None, next_id)
     }
-    let span = match selected_child_span(children, child_keys_in) {
-        .Some(s) => s,
-        .None => return (Option<Node>.None, next_id),
+    let .Some(span) = selected_child_span(children, child_keys_in) else {
+        return (Option<Node>.None, next_id)
     }
     build_aligned_range_insert(
         root, parent_id, paxis, children, span.first, span.last, insertion, next_id,
@@ -595,9 +549,8 @@ priv fn insert_across_aligned_range(
 priv fn insert_across_aligned_indices(
     root: Node, parent_id: u64, first: u64, last: u64, insertion: AlignedInsertion, next_id: u64,
 ) -> (Option<Node>, u64) {
-    let (paxis, children) = match split_view_by_id(root, parent_id) {
-        .Some(v) => v,
-        .None => return (Option<Node>.None, next_id),
+    let .Some((paxis, children)) = split_view_by_id(root, parent_id) else {
+        return (Option<Node>.None, next_id)
     }
     if first > last || last >= children.len() { return (Option<Node>.None, next_id) }
     build_aligned_range_insert(
@@ -617,7 +570,7 @@ priv fn moved_to_scope(
         }
         .ChildRange { parent, first, last } => {
             if source_ancestors.contains(parent) {
-                let tree = match original.root { .Some(n) => n, .None => return .None }
+                let .Some(tree) = original.root else { return .None }
                 let children = child_keys_range(tree, parent, first, last)
                 insert_at_child_range_edge(root, parent, children, source, side, base_id)
             } else {
@@ -631,7 +584,7 @@ priv fn moved_to_scope(
         .AlignedChildRange { parent, first, last, seam, before } => {
             let insertion = AlignedInsertion { seam, before, source, axis: Side.axis(side) }
             if source_ancestors.contains(parent) {
-                let tree = match original.root { .Some(n) => n, .None => return .None }
+                let .Some(tree) = original.root else { return .None }
                 let children = child_keys_range(tree, parent, first, last)
                 insert_across_aligned_range(root, parent, children, insertion, base_id)
             } else {
@@ -639,22 +592,14 @@ priv fn moved_to_scope(
             }
         }
     }
-    match rebuilt {
-        .Some(out) => .Some(LayoutTree { root: .Some(out), next_split_id: nid, untouched_force: [] }),
-        .None => .None,
-    }
+    let .Some(out) = rebuilt else { return .None }
+    .Some(LayoutTree { root: .Some(out), next_split_id: nid, untouched_force: [] })
 }
 
 priv fn source_ancestor_splits(t: LayoutTree, source: u32) -> Set<u64> {
     let out: Set<u64> = Set.new()
-    match t.root {
-        .Some(root) => match path_to_rev(root, source) {
-            .Some(path) => {
-                for e in path.view_of() { out.insert(e.id) }
-            }
-            .None => {}
-        },
-        .None => {}
+    if t.root is .Some(root) && path_to_rev(root, source) is .Some(path) {
+        for e in path.view_of() { out.insert(e.id) }
     }
     out
 }
@@ -678,19 +623,19 @@ priv fn scope_always_materializes(scope: InsertionScope, ancestors: Set<u64>) ->
     match scope {
         .ChildRange { parent, .. } => !ancestors.contains(parent),
         .AlignedChildRange { parent, .. } => !ancestors.contains(parent),
-        _ => false,
+        .Node(_) | .AlignedNode { .. } => false,
     }
 }
 
 priv fn edge_candidate(
     t: LayoutTree, source: u32, target: u32, side: Side, index: u64,
 ) -> Option<LayoutTree> {
-    let rects = match t.root {
-        .Some(r) => unit_bounds(r),
-        .None => Map.new(),
+    let rects = if t.root is .Some(r) {
+        unit_bounds(r)
+    } else {
+        Map.new()
     }
-    let without = without_source(t, source, target)
-    let base = match without { .Some(b) => b, .None => return .None }
+    let .Some(base) = without_source(t, source, target) else { return .None }
     let ancestors = source_ancestor_splits(t, source)
     let scopes = edge_scopes(t, target, side, rects)
     let i: u64 = 0
@@ -699,12 +644,9 @@ priv fn edge_candidate(
             i += 1
             continue
         }
-        match moved_to_scope(t, base, source, target, side, move scope, ancestors) {
-            .Some(c) => {
-                if i == index { return .Some(c) }
-                i += 1
-            }
-            .None => {}
+        if moved_to_scope(t, base, source, target, side, move scope, ancestors) is .Some(c) {
+            if i == index { return .Some(c) }
+            i += 1
         }
     }
     if index == 0 {
@@ -717,16 +659,13 @@ priv fn edge_candidate(
 /// Candidate for dropping `source` on the edge of its own slot: local to the
 /// immediate parent only (Rust self_edge_candidate).
 priv fn self_edge_candidate(t: LayoutTree, source: u32, side: Side, next_id: u64) -> Option<LayoutTree> {
-    let root = match t.root { .Some(r) => r, .None => return .None }
-    let rev = match path_to_rev(root, source) { .Some(p) => p, .None => return .None }
+    let .Some(root) = t.root else { return .None }
+    let .Some(rev) = path_to_rev(root, source) else { return .None }
     if rev.is_empty() { return .None }
     let pid = rev[0].id
     let paxis = rev[0].axis
     let branch_index = rev[0].branch_index
-    let (_, parent_view) = match split_view_by_id(root, pid) {
-        .Some(v) => v,
-        .None => return .None,
-    }
+    let .Some((_, parent_view)) = split_view_by_id(root, pid) else { return .None }
     let parent_children = parent_view.to_vec()
     if branch_index >= parent_children.len() { return .None }
     let source_weight = parent_children[branch_index].weight
@@ -739,7 +678,7 @@ priv fn self_edge_candidate(t: LayoutTree, source: u32, side: Side, next_id: u64
         } else {
             .None
         };
-        let ni = match neighbor { .Some(x) => x, .None => return .None }
+        let .Some(ni) = neighbor else { return .None }
         let a = parent_children[branch_index].clone()
         let b = parent_children[ni].clone()
         let out: Vec<WeightedNode> = Vec.with_capacity<WeightedNode>(parent_children.len())
@@ -750,10 +689,7 @@ priv fn self_edge_candidate(t: LayoutTree, source: u32, side: Side, next_id: u64
             else { out.push(c) }
             k += 1
         }
-        let replacement = match new_split(pid, paxis, move out) {
-            .Some(r) => r,
-            .None => return .None,
-        }
+        let .Some(replacement) = new_split(pid, paxis, move out) else { return .None }
         .Some(LayoutTree {
             root: .Some(replace_key_cloned(root, .Split(pid), replacement)),
             next_split_id: next_id,
@@ -766,17 +702,11 @@ priv fn self_edge_candidate(t: LayoutTree, source: u32, side: Side, next_id: u64
             if k != branch_index { kept.push(c) }
             k += 1
         }
-        let remaining = match new_split(pid, paxis, move kept) {
-            .Some(r) => r,
-            .None => return .None,
-        }
+        let .Some(remaining) = new_split(pid, paxis, move kept) else { return .None }
         let pair = ordered_pair(
             .Window(source), source_weight, remaining, 1.0 - source_weight, side,
         )
-        let replacement = match new_split(next_id, axis, move pair) {
-            .Some(r) => r,
-            .None => return .None,
-        }
+        let .Some(replacement) = new_split(next_id, axis, move pair) else { return .None }
         .Some(LayoutTree {
             root: .Some(replace_key_cloned(root, .Split(pid), replacement)),
             next_split_id: next_id + 1,
@@ -786,17 +716,16 @@ priv fn self_edge_candidate(t: LayoutTree, source: u32, side: Side, next_id: u64
 }
 
 priv fn swapped(t: LayoutTree, first: u32, second: u32) -> Option<LayoutTree> {
-    match t.root {
-        .None => .None,
-        .Some(root) => {
-            if first == second || !Node.contains(root, first) || !Node.contains(root, second) {
-                return .None
-            }
-            .Some(LayoutTree {
-                root: .Some(Node.swap_windows(root, first, second)),
-                next_split_id: t.next_split_id,
-                untouched_force: [],
-            })
-        }
+    if t.root is .Some(root)
+        && first != second
+        && Node.contains(root, first)
+        && Node.contains(root, second) {
+        .Some(LayoutTree {
+            root: .Some(Node.swap_windows(root, first, second)),
+            next_split_id: t.next_split_id,
+            untouched_force: [],
+        })
+    } else {
+        .None
     }
 }
