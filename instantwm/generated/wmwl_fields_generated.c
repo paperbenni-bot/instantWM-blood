@@ -9566,6 +9566,42 @@ uint64_t wmwl_field_offset_WmwlSurface_resize_far_y(void) {
     WM_FFI_FIELD_TALLY(3u);
     return (uint64_t)offsetof(WmwlSurface, resize_far_y);
 }
+uint64_t wmwl_field_get_WmwlSurface_reported_w(const WmwlSurface *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->reported_w, sizeof p->reported_w < 8u ? sizeof p->reported_w : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSurface_reported_w(WmwlSurface *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->reported_w, &v, sizeof p->reported_w < 8u ? sizeof p->reported_w : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSurface_reported_w(WmwlSurface *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->reported_w;
+}
+uint64_t wmwl_field_offset_WmwlSurface_reported_w(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlSurface, reported_w);
+}
+uint64_t wmwl_field_get_WmwlSurface_reported_h(const WmwlSurface *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->reported_h, sizeof p->reported_h < 8u ? sizeof p->reported_h : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSurface_reported_h(WmwlSurface *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->reported_h, &v, sizeof p->reported_h < 8u ? sizeof p->reported_h : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSurface_reported_h(WmwlSurface *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->reported_h;
+}
+uint64_t wmwl_field_offset_WmwlSurface_reported_h(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlSurface, reported_h);
+}
 uint64_t wmwl_field_size_WmwlSurface(void) {
     WM_FFI_FIELD_TALLY(4u);
     return (uint64_t)sizeof(WmwlSurface);

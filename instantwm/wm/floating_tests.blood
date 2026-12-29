@@ -767,3 +767,142 @@ test "unsticking a selected off-tag client hands keyboard focus to a visible cli
     }
     assert focused
 }
+
+test "fixed dialog constraints before map or after tiling produce the same floating size" {
+    for late in [false, true] {
+        let s = floating_fixture_state()
+        let p = WindowProps.new(77)
+        p.geo = Rect { x: 0, y: 0, w: 800, h: 600 }
+        if late {
+            let _ = manage_client(mut s, p, 0)
+            assert fixture_client(s, 77).mode.placement == .Tiling
+        }
+        p.size_hints_valid = true
+        p.size_hints.min_width = 710
+        p.size_hints.min_height = 216
+        p.size_hints.max_width = 710
+        p.size_hints.max_height = 216
+        if late {
+            let out = refresh_properties_outcome(mut s, p)
+            assert out.layout_changed && out.bar_changed
+        } else {
+            let _ = manage_client(mut s, p, 0)
+        }
+        let c = fixture_client(s, 77)
+        assert c.mode.placement == .Floating && c.is_fixed_size
+        assert c.geo.w == 710 && c.geo.h == 216
+        let _ = set_placement(mut s.model, 77, false)
+        let _ = refresh_properties_outcome(mut s, p)
+        assert fixture_client(s, 77).mode.placement == .Tiling
+        let _ = set_placement(mut s.model, 77, true)
+        assert fixture_client(s, 77).geo.w == 710
+    }
+}
+
+// Explore orderings of a WM resize, a matching or superseded client
+// response, and placement changes. The oracle uses the expected border
+// edges, independently of the geometry recorded by the production path.
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct FloatFrameState {
+    pub floating: bool,
+    pub width: i32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum FloatFrameAction { Tile, Float, Request, Commit, Stale, FixedHints }
+
+@derive(std.Copy)
+pub struct FloatFrameModel {}
+
+impl verify.Model<FloatFrameState, FloatFrameAction> for FloatFrameModel {
+    fn init(_model: Self, mut out: Vec<FloatFrameState>) {
+        out.push(FloatFrameState { floating: false, width: 600, invalid: false })
+    }
+
+    fn actions(_model: Self, _state: FloatFrameState, mut out: Vec<FloatFrameAction>) {
+        out.push(.Tile)
+        out.push(.Float)
+        out.push(.Request)
+        out.push(.Commit)
+        out.push(.Stale)
+        out.push(.FixedHints)
+    }
+
+    fn step(_model: Self, state: FloatFrameState, action: FloatFrameAction) -> Option<FloatFrameState> {
+        let next = state
+        match action {
+            .Tile => next.floating = false,
+            .Float => next.floating = true,
+            .Request => next.width = 600,
+            .FixedHints => {
+                let s = floating_fixture_state()
+                let p = WindowProps.new(77)
+                p.geo = Rect { x: 60, y: 100, w: state.width, h: state.width / 2 }
+                let placement = if state.floating { Placement.Floating } else { Placement.Tiling }
+                if !s.model.add_client(1, floating_hint_fixture_client(77, placement, p.geo)) { return .None }
+                p.size_hints_valid = true
+                p.size_hints.min_width = 240
+                p.size_hints.min_height = 120
+                p.size_hints.max_width = 240
+                p.size_hints.max_height = 120
+                let _ = refresh_properties_outcome(mut s, p)
+                let actual = fixture_client(s, 77)
+                next.floating = true
+                next.width = 240
+                if actual.mode.placement != .Floating || actual.geo.w != 240 || actual.geo.h != 120 {
+                    next.invalid = true
+                }
+            }
+            .Commit | .Stale => {
+                let s = floating_fixture_state()
+                let placement = if state.floating { Placement.Floating } else { Placement.Tiling }
+                let geo = Rect { x: 60, y: 100, w: state.width, h: state.width / 2 }
+                let c = floating_hint_fixture_client(77, placement, geo)
+                if !s.model.add_client(1, c) { return .None }
+                let stale = action == .Stale
+                let before = if stale { 500 } else { state.width }
+                let _ = settle_floating_size(mut s.model, 77,
+                    Size { w: before, h: before / 2 }, Size { w: 240, h: 120 }, false, false)
+                if state.floating && !stale { next.width = 240 }
+                let actual = fixture_client(s, 77)
+                if actual.geo.w != next.width || actual.geo.h != next.width / 2 {
+                    next.invalid = true
+                }
+                if next.floating {
+                    let right = 60 + next.width + 6
+                    let middle = Point { x: 60 + (next.width + 6) / 2, y: 99 }
+                    let offer = HoverOffer.Resize { win: 77, edges: ResizeEdges.none() }
+                    let move_ok = hover_press_plan(s, offer, middle, 1) is .Move { win: 77 }
+                    let end = Point { x: 60 + 2 * (next.width + 6) / 3, y: 100 }
+                    let direct_ok = direct_border_press_plan(s, end, 1) is .Move { win: 77 }
+                    let band_ok = resize_target_at(s, 77, Point { x: right, y: 130 }).is_some() &&
+                        resize_target_at(s, 77, Point { x: right + RESIZE_BORDER_ZONE + 1, y: 130 }).is_none()
+                    let .Some(drag) = float_drag_begin(s, 77, 1, .Move, middle) else {
+                        next.invalid = true
+                        return .Some(next)
+                    }
+                    let root = Point { x: middle.x + 800 - right - 2, y: 150 }
+                    let moved = float_drag_applied_geometry(s, drag, root)
+                    if !move_ok || !direct_ok || !band_ok || moved.x + next.width + 6 != 800 {
+                        next.invalid = true
+                    }
+                }
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: FloatFrameState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant("floating_frame",
+                verify.FailureKind.Custom("committed-size-agrees-with-hover-and-snap")))
+        }
+    }
+}
+
+test "floating frame model keeps hover move handle and edge snap on the committed window" {
+    let spec = verify.spec<FloatFrameModel, FloatFrameState, FloatFrameAction>(FloatFrameModel {})
+    let space = spec.explore(.{ name: "floating_frame" })
+    assert space.is_exhausted() && space.states_len() == 4u64
+}

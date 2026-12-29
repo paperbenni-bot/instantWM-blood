@@ -432,6 +432,7 @@ enum {
     WM_EVENT_TABLET_PAD_PRESS = 23,
     WM_EVENT_HOST_CLOSED = 24,
     WM_EVENT_OUTPUTS_APPLIED = 25,
+    WM_EVENT_COMMITTED_SIZE = 26, /* x/y previous size, w/h displayed size, mode far edges */
 };
 
 /* Client-message sub-kinds carried in WmwlEvent.data[0] (mirror backend/wayland/core/wayland.blood). */
@@ -939,6 +940,8 @@ struct WmwlSurface {
     /* Fixed content edges while an animated resize awaits client commit. */
     int32_t resize_right, resize_bottom, resize_frame_w, resize_frame_h;
     int resize_far_x, resize_far_y;
+    /* Last frame size reported to the WM for this configure. */
+    int32_t reported_w, reported_h;
 };
 
 typedef struct WmwlBar {

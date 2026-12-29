@@ -1286,6 +1286,26 @@ int32_t wmwl_test_window_geometry(uint64_t handle) {
     if (!capture_scene_rgba(h, 0, 0, 200, 150, px)) goto out_wide;
     if (px[(60u * 200u + 190u) * 4u] != 0xff || px[(60u * 200u + 30u) * 4u] == 0xff ||
         surface_at(h, 190, 60) != tile || surface_at(h, 30, 60) == tile) goto out_wide;
+    /* A client rounds down the final configure. Its new logical frame
+     * must be reported exactly once, preserving the stationary right edge. */
+    if (!wmwl_animate_surface(handle, mw.win, 100, 20, 100, 90, 100, 90, 1, 0)) goto out_wide;
+    tc_pump(c, 8);
+    WmwlEvent event;
+    while (pop_event(h, &event)) {}
+    xdg_surface_set_window_geometry(mw.xs, 0, -10, 86, 74);
+    wl_surface_commit(mw.surf);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 8);
+    int observed = 0;
+    while (pop_event(h, &event)) {
+        if (event.kind != WM_EVENT_COMMITTED_SIZE) continue;
+        if (event.win != mw.win || event.x != 100 || event.y != 90 ||
+            event.w != 86 || event.h != 74 || event.mode != 1) goto out_wide;
+        observed++;
+    }
+    if (observed != 1 || tile->sx != 114 || tile->resize_frame_w ||
+        tile->resize_far_x || surface_at(h, 113, 60) == tile ||
+        surface_at(h, 114, 60) != tile) goto out_wide;
     rc = 1;
 out_wide:
     wl_buffer_destroy(wide);
