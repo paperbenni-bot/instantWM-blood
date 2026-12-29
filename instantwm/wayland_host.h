@@ -2736,7 +2736,7 @@ typedef enum CursorPass {
 } CursorPass;
 
 void render_output_scene(WmwlHost *h, int width, int height, int x, int y,
-                         int transform, double scale, WmwlMirror mirror, CursorPass cursors);
+                         int transform, double scale, WmwlMirror mirror, CursorPass cursors, WmwlRect repair);
 void draw_surface_tree(WmwlHost *h, WmwlSurface *s);
 /* Rendered logical size of one surface's content (buffer transform/scale,
  * single-pixel/viewport overrides), used by recursive hit testing. */

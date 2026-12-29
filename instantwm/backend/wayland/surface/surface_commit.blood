@@ -477,6 +477,37 @@ fn sf_apply_role(s: u64, attached: bool) needs {
     }
 }
 
+// Surface damage is relative to the preceding commit, not the last use
+// of a particular wl_buffer. Transfer the clean texture at commit only
+// when both buffers belong exclusively to this surface. Keep full upload
+// for shared buffers, unrendered commits, FIFO holds and format changes.
+fn sf_transfer_shm_texture(s: u64, old: u64, next: u64) needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    if next == 0u64 || old == next ||
+        hostfield_get_WmwlBuffer_kind(old).to_u32() != SD_WM_BUF_SHM ||
+        hostfield_get_WmwlBuffer_kind(next).to_u32() != SD_WM_BUF_SHM ||
+        hostfield_get_WmwlBuffer_format(old) != hostfield_get_WmwlBuffer_format(next) ||
+        hostfield_get_WmwlBuffer_w(old) != hostfield_get_WmwlBuffer_w(next) ||
+        hostfield_get_WmwlBuffer_h(old) != hostfield_get_WmwlBuffer_h(next) ||
+        hostfield_get_WmwlBuffer_attached_to(old) != s ||
+        hostfield_get_WmwlBuffer_attached_to(next) != s ||
+        hostfield_get_WmwlBuffer_tex_valid(old) == 0u64 ||
+        hostfield_get_WmwlBuffer_shm_damage_full(old) != 0u64 ||
+        hostfield_get_WmwlBuffer_shm_damage_count(old) != 0u64 { return }
+    let host = hostfield_get_WmwlSurface_host(s)
+    if host == 0u64 || rl_buffer_referenced_elsewhere(host, old, s) ||
+        rl_buffer_referenced_elsewhere(host, next, s) { return }
+    let tex = hostfield_get_WmwlBuffer_tex(old)
+    if tex == 0u64 { return }
+    hostfield_set_WmwlBuffer_tex(old, hostfield_get_WmwlBuffer_tex(next))
+    hostfield_set_WmwlBuffer_tex_valid(old, 0u64)
+    hostfield_set_WmwlBuffer_tex(next, tex)
+    hostfield_set_WmwlBuffer_tex_valid(next, 1u64)
+    hostfield_set_WmwlBuffer_shm_damage_full(next, 0u64)
+    hostfield_set_WmwlBuffer_shm_damage_count(next, 0u64)
+}
+
 fn sf_commit_apply_now(s: u64) needs {
     WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
         SurfaceCHost, SurfaceSymbols, std.Unsafe,
@@ -555,6 +586,9 @@ fn sf_commit_apply_now(s: u64) needs {
     if (hold_actions & SURFACE_HOLD_ACT_DROP_HELD) != 0u32 &&
         hostfield_get_WmwlSurface_held_prev(s) != 0u64 {
         let old = hostfield_get_WmwlSurface_held_prev(s)
+        if ext_hold == 0i32 {
+            sf_transfer_shm_texture(s, old, hostfield_get_WmwlSurface_buffer(s))
+        }
         hostfield_set_WmwlSurface_held_prev(s, 0u64)
         sf_buffer_drop_ref(old, s)
     }

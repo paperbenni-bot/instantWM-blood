@@ -602,10 +602,45 @@ fn drm_commit_out(d: u64, mut o: DrmHostOut, fb: u32, modeset: bool) -> i32 need
     if ret == 0i32 { 1i32 } else { 0i32 }
 }
 
-fn drm_draw_head(host: u64, o: DrmHostOut) needs { DrmNative } {
+// Damage history belongs to this EGL swapchain. Only the single-head
+// identity projection can use logical damage directly as scanout pixels.
+fn drm_backbuffer_damage(d: u64, host: u64, o: DrmHostOut) -> (WmwlRect, WmwlRect)
+    needs { DrmNative, HostFieldAccessors, std.Unsafe } {
+    let full = WmwlRect { x: 0, y: 0, w: o.width.to_i32(), h: o.height.to_i32() }
+    if drm_wget(d, ST_BUFFER_AGE) == 0u64 || drm_wget_i32(d, ST_OUT_COUNT) != 1i32 ||
+        o.route == DRM_COPY || o.x != 0 || o.y != 0 || o.transform != 0 ||
+        o.scale_milli != 1000 || o.mirror.enabled != 0 {
+        return (DRM_NO_REPAIR, full)
+    }
+    if o.needs_modeset != 0 || hostfield_get_WmwlHost_frame_damage_full(host) != 0u64 ||
+        hostfield_get_WmwlHost_output_power_off(host) != 0u64 ||
+        hostfield_get_WmwlHost_output_enabled(host) == 0u64 {
+        return (full, full)
+    }
+    let count = hostfield_get_WmwlHost_frame_damage_count(host)
+    if count > HOST_FRAME_DAMAGE_MAX.to_u64() { return (full, full) }
+    let rects = std.ffi.Ptr.from_raw<WmwlRect>(hostfield_addr_WmwlHost_frame_damage_rects(host))
+    let damage = DRM_NO_REPAIR
+    let i = 0u64
+    while i < count {
+        match render_rect_intersect(full, rects.read_at(i)) {
+            .Some(r) => { damage = drm_damage_bounds(damage, r) }
+            .None => {}
+        }
+        i += 1u64
+    }
+    let age = HostI32Box { value: 0i32 }
+    // EGL_BUFFER_AGE_EXT is meaningful only on the current draw surface.
+    if DrmNative.egl_query_surface(drm_wget(d, ST_EGL_DISPLAY), o.egl, 0x313Di32, mut age) == 0i32 {
+        return (full, full)
+    }
+    (drm_damage_repair(o.repairs, age.value, damage, full), damage)
+}
+
+fn drm_draw_head(host: u64, o: DrmHostOut, repair: WmwlRect) needs { DrmNative } {
     DrmNative.render_output_scene(
         host, o.width.to_i32(), o.height.to_i32(), o.x, o.y, o.transform,
-        o.scale_milli.to_f64() / 1000.0, move o.mirror, CURSOR_PASS_ALL,
+        o.scale_milli.to_f64() / 1000.0, move o.mirror, CURSOR_PASS_ALL, move repair,
     )
 }
 
@@ -653,7 +688,8 @@ fn drm_submit_head(
 ) -> (i32, DrmHostOut) needs {
     DrmNative, WlHeap, HostFieldAccessors, BloodGlobals, std.Unsafe,
 } {
-    drm_draw_head(host, o)
+    let (repair, damage) = drm_backbuffer_damage(d, host, o)
+    drm_draw_head(host, o, repair)
     if hostfield_get_WmwlHost_sync_blocked(host).to_u32() != 0u32 {
         // Keep the previous scanout buffer instead of flipping a frame that
         // omitted a surface whose explicit-sync acquire point is not ready.
@@ -662,6 +698,7 @@ fn drm_submit_head(
     if o.route == DRM_COPY { return drm_submit_copy(d, mut o) }
     let mut_bo: u64 = 0u64
     if DrmNative.egl_swap_buffers(drm_wget(d, ST_EGL_DISPLAY), o.egl) != 0i32 {
+        drm_damage_record(mut o.repairs, damage)
         // The GPU must finish writing this scanout buffer before KMS can
         // present it, and before any client buffers sampled into it may be
         // released.
@@ -672,6 +709,7 @@ fn drm_submit_head(
     let blocking = drm_submit_blocking(
         o.route, o.front != 0u64, o.needs_modeset != 0i32,
     )
+    if mut_bo == 0u64 { o.repairs = DrmDamageHistory.empty() }
     if fb != 0u32 && drm_commit_out(d, mut o, fb, blocking) != 0i32 {
         if blocking {
             if o.front != 0u64 && o.gbm != 0u64 {
@@ -691,7 +729,7 @@ fn drm_submit_head(
     drm_log(b"instantwm: PRIME submission failed, retrying via CPU copy
 ")
     o.route = drm_transfer_route(false, true, true, false, true)
-    drm_draw_head(host, o)
+    drm_draw_head(host, o, DRM_NO_REPAIR)
     drm_submit_copy(d, mut o)
 }
 
