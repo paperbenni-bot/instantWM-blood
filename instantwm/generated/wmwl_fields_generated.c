@@ -14178,6 +14178,96 @@ uint64_t wmwl_field_offset_Xwl_dnd_probing(void) {
     WM_FFI_FIELD_TALLY(3u);
     return (uint64_t)offsetof(Xwl, dnd_probing);
 }
+uint64_t wmwl_field_get_Xwl_dnd_actions(const Xwl *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->dnd_actions, sizeof p->dnd_actions < 8u ? sizeof p->dnd_actions : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_dnd_actions(Xwl *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->dnd_actions, &v, sizeof p->dnd_actions < 8u ? sizeof p->dnd_actions : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_dnd_actions(Xwl *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->dnd_actions;
+}
+uint64_t wmwl_field_offset_Xwl_dnd_actions(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(Xwl, dnd_actions);
+}
+uint64_t wmwl_field_get_Xwl_dnd_position(const Xwl *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->dnd_position, sizeof p->dnd_position < 8u ? sizeof p->dnd_position : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_dnd_position(Xwl *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->dnd_position, &v, sizeof p->dnd_position < 8u ? sizeof p->dnd_position : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_dnd_position(Xwl *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->dnd_position;
+}
+uint64_t wmwl_field_offset_Xwl_dnd_position(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(Xwl, dnd_position);
+}
+uint64_t wmwl_field_get_Xwl_dnd_time(const Xwl *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->dnd_time, sizeof p->dnd_time < 8u ? sizeof p->dnd_time : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_dnd_time(Xwl *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->dnd_time, &v, sizeof p->dnd_time < 8u ? sizeof p->dnd_time : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_dnd_time(Xwl *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->dnd_time;
+}
+uint64_t wmwl_field_offset_Xwl_dnd_time(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(Xwl, dnd_time);
+}
+uint64_t wmwl_field_get_Xwl_dnd_motion_pending(const Xwl *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->dnd_motion_pending, sizeof p->dnd_motion_pending < 8u ? sizeof p->dnd_motion_pending : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_dnd_motion_pending(Xwl *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->dnd_motion_pending, &v, sizeof p->dnd_motion_pending < 8u ? sizeof p->dnd_motion_pending : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_dnd_motion_pending(Xwl *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->dnd_motion_pending;
+}
+uint64_t wmwl_field_offset_Xwl_dnd_motion_pending(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(Xwl, dnd_motion_pending);
+}
+uint64_t wmwl_field_get_Xwl_dnd_generation(const Xwl *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->dnd_generation, sizeof p->dnd_generation < 8u ? sizeof p->dnd_generation : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_dnd_generation(Xwl *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->dnd_generation, &v, sizeof p->dnd_generation < 8u ? sizeof p->dnd_generation : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_dnd_generation(Xwl *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->dnd_generation;
+}
+uint64_t wmwl_field_offset_Xwl_dnd_generation(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(Xwl, dnd_generation);
+}
 uint64_t wmwl_field_get_Xwl_dnd_release(const Xwl *p) {
     WM_FFI_FIELD_TALLY(0u);
     uint64_t v = 0u;
