@@ -1372,6 +1372,9 @@ typedef struct Xwl {
     uint32_t dnd_target;
     uint32_t dnd_accepted;
     uint32_t dnd_dropped;
+    uint32_t dnd_wait_status;
+    uint32_t dnd_probing;
+    uint64_t dnd_release; /* pending drop, original uint32_t timestamp plus one */
     void *selection_streams;
     uint32_t primary_owner;
     int primary_pending;

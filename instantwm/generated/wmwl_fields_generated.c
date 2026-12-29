@@ -14106,6 +14106,60 @@ uint64_t wmwl_field_offset_Xwl_dnd_dropped(void) {
     WM_FFI_FIELD_TALLY(3u);
     return (uint64_t)offsetof(Xwl, dnd_dropped);
 }
+uint64_t wmwl_field_get_Xwl_dnd_wait_status(const Xwl *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->dnd_wait_status, sizeof p->dnd_wait_status < 8u ? sizeof p->dnd_wait_status : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_dnd_wait_status(Xwl *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->dnd_wait_status, &v, sizeof p->dnd_wait_status < 8u ? sizeof p->dnd_wait_status : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_dnd_wait_status(Xwl *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->dnd_wait_status;
+}
+uint64_t wmwl_field_offset_Xwl_dnd_wait_status(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(Xwl, dnd_wait_status);
+}
+uint64_t wmwl_field_get_Xwl_dnd_probing(const Xwl *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->dnd_probing, sizeof p->dnd_probing < 8u ? sizeof p->dnd_probing : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_dnd_probing(Xwl *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->dnd_probing, &v, sizeof p->dnd_probing < 8u ? sizeof p->dnd_probing : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_dnd_probing(Xwl *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->dnd_probing;
+}
+uint64_t wmwl_field_offset_Xwl_dnd_probing(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(Xwl, dnd_probing);
+}
+uint64_t wmwl_field_get_Xwl_dnd_release(const Xwl *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->dnd_release, sizeof p->dnd_release < 8u ? sizeof p->dnd_release : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_dnd_release(Xwl *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->dnd_release, &v, sizeof p->dnd_release < 8u ? sizeof p->dnd_release : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_dnd_release(Xwl *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->dnd_release;
+}
+uint64_t wmwl_field_offset_Xwl_dnd_release(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(Xwl, dnd_release);
+}
 uint64_t wmwl_field_get_Xwl_selection_streams(const Xwl *p) {
     WM_FFI_FIELD_TALLY(0u);
     uint64_t v = 0u;
