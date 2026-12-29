@@ -359,6 +359,7 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `PortalStoreModel` | Per-app and empty-app save generations, stale-save rejection | Two generation values plus payloads; disk durability direct-tested |
 | `WallpaperLifecycle` | Queue, coalesce, start, fail, exit and stop | One owner. Native helper tests check signals and reaping |
 | `PendingLaunchModel` | Launch TTL boundary, startup-id/pid matching order and one-shot consumption | Two queued entries; production capacity direct-tested |
+| `ChildLifecycleModel` | Spawn, exit, poll-reap and shutdown release of tracked fire-and-forget children | Two slots; real child wait/reap and descendant survival covered by native process tests |
 | `PendingTmpRuleModel` | One-shot rule timeout boundary, pruning, first-match consumption | Two rules; IPC timeout validation direct-tested |
 
 Unmodeled interactions include concurrent multi-seat clipboard ownership,

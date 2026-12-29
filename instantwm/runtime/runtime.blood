@@ -129,6 +129,8 @@ pub struct Runtime {
     pub portal_prompt: PortalPromptUi,
     /// Wayland/DRM/nested wallpaper helper manager (single owned swaybg).
     pub wallpaper: WallpaperProcess,
+    /// Fire-and-forget action/startup children polled and reaped each tick.
+    pub children: ChildProcesses,
     /// Cached availability of the external tray menu backend.
     pub tray_menu_available: Option<bool>,
     /// Backend string the availability cache was scanned for.
@@ -258,6 +260,7 @@ pub fn Runtime.new_with_dbus(
         menu_process: MenuProcess.new(),
         portal_prompt: PortalPromptUi.new(),
         wallpaper: WallpaperProcess.new(),
+        children: ChildProcesses.new(),
         tray_menu_available: Option<bool>.None,
         tray_menu_backend_seen: "",
         monitor_config_fp,
@@ -281,6 +284,7 @@ pub fn Runtime.close(move rt: Runtime) needs { std.sys.Process, std.sys.Net, std
     RegionSelectionProcess.close(move rt.region_selection)
     MenuProcess.close(move rt.menu_process)
     WallpaperProcess.close(move rt.wallpaper)
+    ChildProcesses.close(move rt.children)
     StatusSource.close(move rt.status_source)
     IpcServer.close(move rt.ipc_server)
     DbusRuntime.close(move rt.dbus)
@@ -461,7 +465,7 @@ pub layer ApplicationLaunch.Desktop: ApplicationLaunch needs { std.sys.Process, 
     fn argv(arguments: Vec<str>) { spawn_argv(arguments) }
     fn shell(command: str) {
         match build_shell_command(command) {
-            .Some(cmd) => { let _ = spawn_child_pid(cmd, "sh -c") },
+            .Some(_) => { spawn_argv(["sh", "-c", command.clone()]) },
             .None => {}
         }
     }
@@ -533,13 +537,32 @@ fn next_runtime_startup(mut rt: Runtime) -> (u64, str) needs { std.sys.Clock } {
     (now_ns, startup_id)
 }
 
-/// Spawn one argv detached from the WM with the default inherited env (used
-/// by backend shims outside the runtime loop; empty argv is a no-op).
+/// Spawn one argv outside the runtime event loop (backend shims such as
+/// setxkbmap or notify-send; empty argv is a no-op). A short-lived shell
+/// backgrounds the target with stdio on /dev/null and is reaped immediately,
+/// so init adopts and reaps the target without the WM collecting zombies.
+/// Runtime action/startup launches use the tracked ChildProcesses path.
 pub fn spawn_argv(argv: Vec<str>) needs { std.sys.Process, std.sys.Stdio } {
-    match build_argv_command(argv) {
-        .Some((cmd, prog)) => { let _ = spawn_child_pid(cmd, prog) },
-        .None => {}
+    if argv.is_empty() { return }
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "\"$$@\" </dev/null >/dev/null 2>&1 &")
+    std.sys.arg(mut cmd, "sh")
+    for arg in argv.view_of() {
+        std.sys.arg(mut cmd, arg.clone())
     }
+    let result: bool = try {
+        let _ = std.sys.Process.run_status(cmd)?;
+        true
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = std.sys.Stdio.eprintln(
+                "instantwm: cannot launch '${argv[0]}': ${std.sys.IoKind.message(kind)} (${path})\n",
+            )
+            false
+        }
+    }
+    let _ = result
 }
 
 /// Runtime-context argv spawn: applies launch environment and records the
@@ -629,9 +652,9 @@ fn spawn_runtime_command(
         rt.environment_backend.clone(),
     )
     cmd.env = Option<Vec<str>>.Some(env_entries_from_pairs(pairs))
-    let pid = spawn_child_pid(cmd, name)
-    match pid {
-        .Some(child_pid) => {
+    match spawn_child(cmd, name) {
+        .Some(child) => {
+            let child_pid = ChildProcesses.adopt(mut rt.children, move child)
             let now_ms = now_ns / 1000000u64
             rt.state.pending_launches = pending_launch_record(
                 rt.state.pending_launches.clone(), Option<str>.Some(startup_id.clone()),
@@ -643,10 +666,11 @@ fn spawn_runtime_command(
     }
 }
 
-/// Launch a detached child with Rust's prepare_spawn_command process policy:
+/// Launch a child with Rust's prepare_spawn_command process policy:
 /// stdin/stdout/stderr on /dev/null (no terminal or compositor pipes leak)
-/// and its own process group. Returns the pid when the spawn succeeded.
-fn spawn_child_pid(cmd: std.sys.Command, name: str) -> Option<u32>
+/// and its own process group. Returns the linear handle; the runtime child
+/// tracker owns it and reaps the exited child on a later tick.
+fn spawn_child(cmd: std.sys.Command, name: str) -> Option<std.sys.IoChild>
     needs { std.sys.Process, std.sys.Stdio } {
     let opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
@@ -655,25 +679,17 @@ fn spawn_child_pid(cmd: std.sys.Command, name: str) -> Option<u32>
         own_group: true,
         reset_sigpipe: true,
     }
-    let pid: Option<u32> = try {
-        let child = std.sys.spawn_io(cmd, opts)?
-        let detached = std.sys.IoChild.detach(move child)
-        match detached {
-            .Ok(pid) => Option<u32>.Some(pid),
-            .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
-                std.sys.IoChild.abort(move leaked)
-                Option<u32>.None
-            }
-        }
+    let child: Option<std.sys.IoChild> = try {
+        Option<std.sys.IoChild>.Some(std.sys.spawn_io(cmd, opts)?)
     } catch {
         std.sys.IoError { kind, path } => {
             let _ = std.sys.Stdio.eprintln(
                 "instantwm: cannot launch '${name}': ${std.sys.IoKind.message(kind)} (${path})\n",
             )
-            Option<u32>.None
+            Option<std.sys.IoChild>.None
         }
     }
-    pid
+    child
 }
 
 /// Publish the backend-neutral EWMH snapshot and visibility plan to the

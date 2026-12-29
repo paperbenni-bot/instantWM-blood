@@ -1,0 +1,274 @@
+namespace instantwm
+
+// Exhaustive lifecycle model for tracked fire-and-forget children plus native
+// process tests that verify real direct children are reaped and launcher
+// shells do not take surviving descendants with them.
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ChildLifecycleState {
+    /// 0 absent, 1 running, 2 exited (unreaped), 3 invalid probe result.
+    pub slot0: u8,
+    pub slot1: u8,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ChildLifecycleAction {
+    Spawn0,
+    Spawn1,
+    Exit0,
+    Exit1,
+    Fail0,
+    Fail1,
+    Tick,
+    Close,
+}
+
+@derive(std.Copy)
+pub struct ChildLifecycleModel {}
+
+fn child_model_tick_slot(slot: u8) -> u8 {
+    match slot {
+        0u8 => 0u8,
+        1u8 => match child_probe_action(ChildProbe.Running) {
+            .Retain => 1u8,
+            _ => 3u8,
+        },
+        2u8 => match child_probe_action(ChildProbe.Exited) {
+            .Reap => 0u8,
+            _ => 3u8,
+        },
+        _ => 3u8,
+    }
+}
+
+fn child_model_fail_slot(slot: u8) -> u8 {
+    if slot == 0u8 {
+        return 0u8
+    }
+    match child_probe_action(ChildProbe.Failed) {
+        .Disown => 0u8,
+        _ => 3u8,
+    }
+}
+
+impl verify.Model<ChildLifecycleState, ChildLifecycleAction> for ChildLifecycleModel {
+    fn init(_model: Self, mut out: Vec<ChildLifecycleState>) {
+        out.push(ChildLifecycleState {
+            slot0: 0u8, slot1: 0u8, invalid: false,
+        })
+    }
+
+    fn actions(
+        _model: Self, state: ChildLifecycleState, mut out: Vec<ChildLifecycleAction>,
+    ) {
+        if state.slot0 == 0u8 { out.push(ChildLifecycleAction.Spawn0) }
+        if state.slot1 == 0u8 { out.push(ChildLifecycleAction.Spawn1) }
+        if state.slot0 == 1u8 { out.push(ChildLifecycleAction.Exit0) }
+        if state.slot1 == 1u8 { out.push(ChildLifecycleAction.Exit1) }
+        if state.slot0 != 0u8 { out.push(ChildLifecycleAction.Fail0) }
+        if state.slot1 != 0u8 { out.push(ChildLifecycleAction.Fail1) }
+        out.push(ChildLifecycleAction.Tick)
+        if state.slot0 != 0u8 || state.slot1 != 0u8 {
+            out.push(ChildLifecycleAction.Close)
+        }
+    }
+
+    fn step(
+        _model: Self, state: ChildLifecycleState, action: ChildLifecycleAction,
+    ) -> Option<ChildLifecycleState> {
+        let next = state
+        match action {
+            .Spawn0 => {
+                if state.slot0 != 0u8 { return Option<ChildLifecycleState>.None }
+                next.slot0 = 1u8
+            }
+            .Spawn1 => {
+                if state.slot1 != 0u8 { return Option<ChildLifecycleState>.None }
+                next.slot1 = 1u8
+            }
+            .Exit0 => {
+                if state.slot0 != 1u8 { return Option<ChildLifecycleState>.None }
+                next.slot0 = 2u8
+            }
+            .Exit1 => {
+                if state.slot1 != 1u8 { return Option<ChildLifecycleState>.None }
+                next.slot1 = 2u8
+            }
+            .Fail0 => {
+                if state.slot0 == 0u8 { return Option<ChildLifecycleState>.None }
+                let got = child_model_fail_slot(state.slot0)
+                if got == 3u8 { next.invalid = true }
+                next.slot0 = got
+            }
+            .Fail1 => {
+                if state.slot1 == 0u8 { return Option<ChildLifecycleState>.None }
+                let got = child_model_fail_slot(state.slot1)
+                if got == 3u8 { next.invalid = true }
+                next.slot1 = got
+            }
+            .Tick => {
+                let got0 = child_model_tick_slot(state.slot0)
+                let got1 = child_model_tick_slot(state.slot1)
+                // Independent expectation: polling retains running children
+                // and removes every exited child from the tracked set.
+                let want0 = if state.slot0 == 2u8 { 0u8 } else { state.slot0 }
+                let want1 = if state.slot1 == 2u8 { 0u8 } else { state.slot1 }
+                if got0 != want0 || got1 != want1 || got0 == 3u8 || got1 == 3u8 {
+                    next.invalid = true
+                }
+                next.slot0 = got0
+                next.slot1 = got1
+            }
+            .Close => {
+                next.slot0 = 0u8
+                next.slot1 = 0u8
+            }
+        }
+        Option<ChildLifecycleState>.Some(next)
+    }
+
+    fn check(
+        _model: Self, state: ChildLifecycleState, mut broken: Vec<verify.FailureId>,
+    ) {
+        let valid = state.slot0 <= 2u8 && state.slot1 <= 2u8
+        if state.invalid || !valid {
+            broken.push(verify.FailureId.invariant(
+                "child_lifecycle", verify.FailureKind.Custom("poll-reaps-exited"),
+            ))
+        }
+    }
+}
+
+test "child lifecycle model reaps exited launches on tick" {
+    let spec = verify.spec<ChildLifecycleModel, ChildLifecycleState, ChildLifecycleAction>(
+        ChildLifecycleModel {},
+    )
+    let space = spec.explore(.{ name: "child_lifecycle" })
+    assert space.is_exhausted() && space.states_len() >= 9u64
+    let saw_running = false
+    let saw_exited = false
+    let saw_closed = false
+    let i: u64 = 0
+    while i < space.states_len() {
+        let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        if s.slot0 == 1u8 || s.slot1 == 1u8 { saw_running = true }
+        if s.slot0 == 2u8 || s.slot1 == 2u8 { saw_exited = true }
+        if s.slot0 == 0u8 && s.slot1 == 0u8 { saw_closed = true }
+        i += 1u64
+    }
+    assert saw_running && saw_exited && saw_closed
+}
+
+fn child_test_state() -> CoreState {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    cfg.tags.count = 3u32
+    let model = Model.new()
+    let monitor = Monitor.new(
+        1u64, 0i32, "DP-1", Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 },
+        tag_template(cfg.tags.clone()),
+    )
+    model.monitors.push(monitor)
+    model.selected_mon = 1u64
+    CoreState.new(move model, move cfg)
+}
+
+fn child_test_proc_stat(pid: u64) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("/proc/${pid}/stat") ?? ""
+}
+
+fn child_test_wait_zombie(pid: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let rounds: u64 = 0
+    while rounds < 600u64 {
+        if child_test_proc_stat(pid).contains(") Z ") { return true }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        rounds += 1u64
+    }
+    false
+}
+
+fn child_test_pid_gone(pid: u64) -> bool needs { std.sys.Process } {
+    let alive = try {
+        std.sys.Process.kill(pid, 0i32)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    !alive
+}
+
+fn child_test_read_pid(path: str) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    std.num.parse_u64(text.trim()) ?? 0u64
+}
+
+@tag("integration")
+test "runtime reaps exited action children on tick" {
+    provide { std.sys.Host, DbusHost } {
+        let rt = Runtime.new(child_test_state(), StatusSource.new(), IpcServer.empty())
+        let pid: u32 = match spawn_shell_runtime(mut rt, "exit 0") {
+            .Some(pid) => pid,
+            .None => {
+                Runtime.close(move rt)
+                assert_unexpected("expected shell child to spawn")
+                return
+            }
+        }
+        assert rt.children.children.len_linear() == 1u64
+        // Wait until the tracked child is an unreaped zombie, then verify the
+        // housekeeping poll reaps it instead of leaving it in /proc forever.
+        assert child_test_wait_zombie(pid.to_u64())
+        assert !child_test_pid_gone(pid.to_u64())
+        ChildProcesses.tick(mut rt.children)
+        assert rt.children.children.len_linear() == 0u64
+        assert rt.children.reaped == 1u64
+        assert child_test_pid_gone(pid.to_u64())
+        Runtime.close(move rt)
+    }
+}
+
+@tag("integration")
+test "reaping a launcher shell keeps surviving background descendants" {
+    provide { std.sys.Host, DbusHost } {
+        let tmp = try { std.test.TempDir.with_prefix("childbg")? } catch { _ => return }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let out = try { std.test.TempDir.join(tmp, "bg.pid")? } catch { _ => return }
+        let rt = Runtime.new(child_test_state(), StatusSource.new(), IpcServer.empty())
+        let command = "sleep 5 & echo $! > '${out}'; exit 0"
+        let pid: u32 = match spawn_shell_runtime(mut rt, command) {
+            .Some(pid) => pid,
+            .None => {
+                Runtime.close(move rt)
+                assert_unexpected("expected launcher shell to spawn")
+                return
+            }
+        }
+        let bg: u64 = 0u64
+        let rounds: u64 = 0
+        while rounds < 600u64 && bg == 0u64 {
+            bg = child_test_read_pid(out.clone())
+            if bg == 0u64 { std.sys.Clock.sleep(std.time.millis(5i64)) }
+            rounds += 1u64
+        }
+        assert bg > 0u64
+        let reap_rounds: u64 = 0
+        while reap_rounds < 600u64 && rt.children.reaped == 0u64 {
+            ChildProcesses.tick(mut rt.children)
+            if rt.children.reaped == 0u64 { std.sys.Clock.sleep(std.time.millis(5i64)) }
+            reap_rounds += 1u64
+        }
+        assert rt.children.reaped == 1u64
+        assert child_test_pid_gone(pid.to_u64())
+        // `close` must not signal the launcher's process group: the background
+        // sleep outlives the exited shell.
+        assert !child_test_pid_gone(bg)
+        let killed = try {
+            std.sys.Process.kill(bg, 9i32)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        let _ = killed
+        Runtime.close(move rt)
+    }
+}

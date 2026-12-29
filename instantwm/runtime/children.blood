@@ -1,0 +1,152 @@
+namespace instantwm
+
+// Lifecycle for fire-and-forget children launched by the WM (actions, startup
+// commands, hooks, IPC spawns). Unlike `std.sys.IoChild.detach`, which leaves
+// an exited direct child as a zombie while the WM stays alive, the runtime
+// keeps each linear `IoChild` handle and polls it from the housekeeping tick.
+// Exited leaders are reaped with `close` (never `abort`: descendants that
+// outlive a launcher shell keep running). On shutdown, still-running children
+// are disowned so applications survive a WM restart and are adopted by init.
+
+/// Observed state of one tracked child during a non-blocking poll.
+@derive(std.Copy, std.Eq, std.Show)
+pub enum ChildProbe { Running, Exited, Failed }
+
+/// Host action selected for a poll result.
+@derive(std.Copy, std.Eq, std.Show)
+pub enum ChildProbeAction { Retain, Reap, Disown }
+
+/// Pure decision table shared with the lifecycle model: running children stay
+/// tracked, exited children are reaped, and poll failures release the handle
+/// without blocking the loop.
+pub fn child_probe_action(probe: ChildProbe) -> ChildProbeAction {
+    match probe {
+        .Running => ChildProbeAction.Retain,
+        .Exited => ChildProbeAction.Reap,
+        .Failed => ChildProbeAction.Disown,
+    }
+}
+
+/// Linear child handles owned by the runtime plus lifetime counters.
+pub struct ChildProcesses {
+    pub children: Vec<std.sys.IoChild>,
+    pub spawned: u64,
+    pub reaped: u64,
+    pub disowned: u64,
+}
+
+pub fn ChildProcesses.new() -> ChildProcesses {
+    ChildProcesses {
+        children: std.Vec.new_linear<std.sys.IoChild>(),
+        spawned: 0u64,
+        reaped: 0u64,
+        disowned: 0u64,
+    }
+}
+
+/// Track one freshly spawned handle and return its OS pid.
+pub fn ChildProcesses.adopt(mut p: ChildProcesses, move child: std.sys.IoChild) -> u32 {
+    let pid = std.sys.IoChild.pid(child)
+    p.children.push_linear(move child)
+    p.spawned += 1u64
+    pid
+}
+
+fn pop_linear_child(mut p: ChildProcesses) -> Option<std.sys.IoChild> {
+    let popped: Option<std.sys.IoChild> = try {
+        Option<std.sys.IoChild>.Some(p.children.pop_linear()?)
+    } catch {
+        std.NotFound { .. } => Option<std.sys.IoChild>.None,
+    }
+    popped
+}
+
+fn probe_child(mut child: std.sys.IoChild) -> ChildProbe needs { std.sys.Stdio } {
+    let done: Option<std.sys.Exit> = try {
+        std.sys.IoChild.try_wait(mut child)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = std.sys.Stdio.eprintln(
+                "instantwm: cannot reap child: ${std.sys.IoKind.message(kind)} (${path})\n",
+            )
+            return ChildProbe.Failed
+        }
+    }
+    match done {
+        .Some(_) => ChildProbe.Exited,
+        .None => ChildProbe.Running,
+    }
+}
+
+/// Release a reaped child without signalling its process group. `close` after
+/// `try_wait` only drops parent-side pipes/handles and cannot kill descendants
+/// that outlived a launcher shell.
+fn release_reaped(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let closed: bool = try {
+        let _ = std.sys.IoChild.close(move child)?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = closed
+}
+
+fn disown_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
+            std.sys.IoChild.abort(move leaked)
+        }
+    }
+}
+
+/// Poll every tracked child once without blocking. Exited leaders are reaped;
+/// still-running handles stay in the list for the next tick.
+pub fn ChildProcesses.tick(mut p: ChildProcesses) needs { std.sys.Process, std.sys.Stdio } {
+    let count = p.children.len_linear()
+    let i: u64 = 0
+    while i < count {
+        match pop_linear_child(mut p) {
+            .Some(child) => {
+                let action = child_probe_action(probe_child(mut child))
+                match action {
+                    .Retain => p.children.push_linear(move child),
+                    .Reap => {
+                        release_reaped(move child)
+                        p.reaped += 1u64
+                    }
+                    .Disown => {
+                        disown_child(move child)
+                        p.disowned += 1u64
+                    }
+                }
+            }
+            .None => break,
+        }
+        i += 1u64
+    }
+}
+
+/// Consume the tracker on WM shutdown: reap children that already exited and
+/// disown still-running applications so they survive and init adopts them.
+pub fn ChildProcesses.close(move p: ChildProcesses) needs { std.sys.Process } {
+    let _ = p.spawned
+    let _ = p.reaped
+    let _ = p.disowned
+    let children = move p.children
+    for child in move children {
+        let exited = try {
+            match std.sys.IoChild.try_wait(mut child)? {
+                .Some(_) => true,
+                .None => false,
+            }
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exited {
+            release_reaped(move child)
+        } else {
+            disown_child(move child)
+        }
+    }
+}
