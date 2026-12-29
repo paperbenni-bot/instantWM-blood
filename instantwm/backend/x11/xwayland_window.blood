@@ -782,6 +782,9 @@ pub fn xwh_xdnd_reset(xwl: u64) needs { HostFieldAccessors } {
     hostfield_set_Xwl_dnd_source(xwl, 0u64)
     hostfield_set_Xwl_dnd_accepted(xwl, 0u64)
     hostfield_set_Xwl_dnd_dropped(xwl, 0u64)
+    hostfield_set_Xwl_dnd_wait_status(xwl, 0u64)
+    hostfield_set_Xwl_dnd_probing(xwl, 0u64)
+    hostfield_set_Xwl_dnd_release(xwl, 0u64)
 }
 
 // Cancel an in-flight XDND drag: tell the current target it left before
@@ -791,6 +794,9 @@ fn xwh_xdnd_cancel_impl(xwl: u64) needs {
     WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
 } {
     let target = hostfield_get_Xwl_dnd_target(xwl).to_u32()
+    if hostfield_get_Xwl_dnd_release(xwl) != 0u64 {
+        XwlCHost.xdnd_source_event(hostfield_get_Xwl_dnd_source(xwl), DATA_WL_DATA_SOURCE_EV_CANCELLED, 0u32)
+    }
     let dropped = hostfield_get_Xwl_dnd_dropped(xwl) != 0u64
     if target != 0u32 && !dropped && hostfield_get_Xwl_conn(xwl) != 0u64 {
         xwh_xdnd_send(xwl, target, XWL_A_XDND_LEAVE, 0u32, 0u32, 0u32, 0u32)
@@ -823,6 +829,18 @@ fn xwh_xdnd_source_first_mime(src: u64) -> u64 needs {
     xwh_read_u64(mimes)
 }
 
+// The pointer grab ends at release. The X11 target may still be reading
+// the URI list to decide whether it can accept the drop.
+fn xwh_xdnd_commit(xwl: u64, time: u32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let target = hostfield_get_Xwl_dnd_target(xwl).to_u32()
+    xwh_xdnd_send(xwl, target, XWL_A_XDND_DROP, 0u32, time, 0u32, 0u32)
+    hostfield_set_Xwl_dnd_release(xwl, 0u64)
+    hostfield_set_Xwl_dnd_dropped(xwl, 1u64)
+    XwlCHost.xdnd_source_event(hostfield_get_Xwl_dnd_source(xwl), DATA_WL_DATA_SOURCE_EV_DND_DROP_PERFORMED, 0u32)
+}
+
 fn xwh_xdnd_message(xwl: u64, e: XcbClientMessageEvent) -> bool needs {
     WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
 } {
@@ -841,7 +859,16 @@ fn xwh_xdnd_message(xwl: u64, e: XcbClientMessageEvent) -> bool needs {
         } else if accepted == 0u32 && was_accepted {
             XwlCHost.xdnd_source_target(src, 0u64)
         }
+        hostfield_set_Xwl_dnd_wait_status(xwl, 0u64)
         XwlCHost.xdnd_source_event(src, DATA_WL_DATA_SOURCE_EV_ACTION, accepted)
+        let release = hostfield_get_Xwl_dnd_release(xwl)
+        if release != 0u64 {
+            if copy {
+                xwh_xdnd_commit(xwl, (release - 1u64).to_u32())
+            } else if hostfield_get_Xwl_dnd_probing(xwl) == 0u64 {
+                xwh_xdnd_cancel_impl(xwl)
+            }
+        }
         return true
     }
     if dropped && e.type_ == xwh_atom(xwl, XWL_A_XDND_FINISHED) {
@@ -903,6 +930,7 @@ fn xwh_xdnd_motion(h: u64, surface: u64, x: i32, y: i32, time: u32) -> i32 needs
         xwh_xdnd_send(xwl, target, XWL_A_XDND_ENTER, flags, types[0], types[1], types[2])
     }
     let packed = (x.to_u32() << 16u32) | (y.to_u32() & 65535u32)
+    hostfield_set_Xwl_dnd_wait_status(xwl, 1u64)
     xwh_xdnd_send(xwl, target, XWL_A_XDND_POSITION, 0u32, packed, time, xwh_atom(xwl, XWL_A_XDND_ACTION_COPY))
     1i32
 }
@@ -929,13 +957,16 @@ pub fn xwh_xdnd_drop_host(h: u64, time: u32) -> i32 {
             if target == 0u32 || hostfield_get_Xwl_dnd_source(xwl) != hostfield_get_WmwlHost_drag_source(h) {
                 return 0i32
             }
-            if hostfield_get_Xwl_dnd_accepted(xwl) == 0u64 {
-                xwh_xdnd_send(xwl, target, XWL_A_XDND_LEAVE, 0u32, 0u32, 0u32, 0u32)
-                xwh_xdnd_reset(xwl)
+            if hostfield_get_Xwl_dnd_accepted(xwl) != 0u64 {
+                xwh_xdnd_commit(xwl, time)
+            } else if hostfield_get_Xwl_sel_timer(xwl) != 0u64 &&
+                (hostfield_get_Xwl_dnd_wait_status(xwl) != 0u64 ||
+                 hostfield_get_Xwl_dnd_probing(xwl) != 0u64) {
+                hostfield_set_Xwl_dnd_release(xwl, time.to_u64() + 1u64)
+            } else {
+                xwh_xdnd_cancel_impl(xwl)
                 return 0i32
             }
-            xwh_xdnd_send(xwl, target, XWL_A_XDND_DROP, 0u32, time, 0u32, 0u32)
-            hostfield_set_Xwl_dnd_dropped(xwl, 1u64)
             1i32
         }
     }

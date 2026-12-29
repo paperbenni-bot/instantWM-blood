@@ -107,6 +107,13 @@ fn cross_axis_size(r: FRect, axis: Axis) -> f64 {
     match axis { .Vertical => r.h, .Horizontal => r.w }
 }
 
+fn child_rect(rect: FRect, axis: Axis, offset: f64, span: f64) -> FRect {
+    match axis {
+        .Vertical => FRect { x: rect.x + offset, y: rect.y, w: span, h: rect.h },
+        .Horizontal => FRect { x: rect.x, y: rect.y + offset, w: rect.w, h: span },
+    }
+}
+
 fn rect_contains_rect(outer: Rect, inner: Rect) -> bool {
     inner.x >= outer.x
         && inner.y >= outer.y
@@ -127,13 +134,6 @@ fn node_key(n: Node) -> NodeKey {
     match n {
         .Window(w) => .Window(w),
         .Split { id, .. } => .Split(id),
-    }
-}
-
-fn split_on_axis(n: Node, axis: Axis) -> bool {
-    match n {
-        .Split { axis: sa, .. } => sa == axis,
-        .Window(_) => false,
     }
 }
 
@@ -246,23 +246,6 @@ fn replace_key_opt(move n: Node, key: NodeKey, move replacement: Option<Node>) -
     }
 }
 
-fn swap_windows(n: Node, first: u32, second: u32) -> Node {
-    match n {
-        .Window(w) => {
-            if w == first { .Window(second) }
-            else if w == second { .Window(first) }
-            else { .Window(w) }
-        }
-        .Split { id, axis, children } => {
-            let out: Vec<WeightedNode> = Vec.with_capacity<WeightedNode>(children.len())
-            for c in children.view_of() {
-                out.push(WeightedNode { node: swap_windows(c.node, first, second), weight: c.weight })
-            }
-            make_split(id, axis, move out) ?? .Window(0)
-        }
-    }
-}
-
 /// Every node's rectangle within a unit square (Rust LayoutTree::unit_bounds).
 fn unit_bounds(n: Node) -> Map<NodeKey, FRect> {
     let out: Map<NodeKey, FRect> = Map.new()
@@ -362,43 +345,47 @@ fn required_size_default(n: Node) -> Size {
     }
 }
 
+fn solve_child_spans(
+    axis: Axis, children: [WeightedNode], available: f64,
+    minimums: Map<u32, Size>, has_mins: bool,
+) -> Option<Vec<f64>> {
+    let weights: Vec<f64> = Vec.with_capacity<f64>(children.len())
+    let required: Vec<f64> = Vec.with_capacity<f64>(children.len())
+    for c in children {
+        weights.push(c.weight)
+        let size = if has_mins {
+            required_size(c.node, minimums)
+        } else {
+            required_size_default(c.node)
+        }
+        required.push(match axis {
+            .Vertical => size.w.to_f64(),
+            .Horizontal => size.h.to_f64(),
+        })
+    }
+    solve_spans(available, weights, required)
+}
+
 /// Always solve every split. A failure anywhere selects the fallback
 /// layout, even when a plan only needs the source window's rectangle.
 fn constrained_node_bounds(
-    n: Node, rect: FRect, minimums: Map<u32, Size>, only: Option<u32>, mut out: Map<u32, Rect>,
+    n: Node, rect: FRect, minimums: Map<u32, Size>, mut out: Map<u32, Rect>,
 ) -> bool {
     match n {
         .Window(w) => {
-            if only.is_none() || only == .Some(w) { out.insert(w, FRect.to_rect(rect)) }
+            out.insert(w, FRect.to_rect(rect))
             true
         }
         .Split { axis, children, .. } => {
             let available = float_rect_axis_size(rect, axis)
-            let weights: Vec<f64> = Vec.with_capacity<f64>(children.len())
-            let required: Vec<f64> = Vec.with_capacity<f64>(children.len())
-            for c in children.view_of() {
-                weights.push(c.weight)
-                let size = required_size(c.node, minimums)
-                required.push(match axis {
-                    .Vertical => size.w.to_f64(),
-                    .Horizontal => size.h.to_f64(),
-                })
-            }
-            match solve_spans(available, weights, required) {
+            match solve_child_spans(axis, children.view_of(), available, minimums, true) {
                 .Some(spans) => {
                     let offset = 0.0
                     let index: u64 = 0
                     for c in children.view_of() {
                         let span = spans[index]
-                        let child = match axis {
-                            .Vertical => FRect {
-                                x: rect.x + offset, y: rect.y, w: span, h: rect.h,
-                            },
-                            .Horizontal => FRect {
-                                x: rect.x, y: rect.y + offset, w: rect.w, h: span,
-                            },
-                        }
-                        if !constrained_node_bounds(c.node, child, minimums, only, mut out) {
+                        let child = child_rect(rect, axis, offset, span)
+                        if !constrained_node_bounds(c.node, child, minimums, mut out) {
                             return false
                         }
                         offset += span
@@ -424,35 +411,14 @@ fn constrained_node_slot(
         }
         .Split { axis, children, .. } => {
             let available = float_rect_axis_size(rect, axis)
-            let weights: Vec<f64> = Vec.with_capacity<f64>(children.len())
-            let required: Vec<f64> = Vec.with_capacity<f64>(children.len())
-            for c in children.view_of() {
-                weights.push(c.weight)
-                let size = if has_mins {
-                    required_size(c.node, minimums)
-                } else {
-                    required_size_default(c.node)
-                }
-                required.push(match axis {
-                    .Vertical => size.w.to_f64(),
-                    .Horizontal => size.h.to_f64(),
-                })
-            }
-            match solve_spans(available, weights, required) {
+            match solve_child_spans(axis, children.view_of(), available, minimums, has_mins) {
                 .Some(spans) => {
                     let offset = 0.0
                     let index: u64 = 0
                     let current = slot
                     for c in children.view_of() {
                         let span = spans[index]
-                        let child = match axis {
-                            .Vertical => FRect {
-                                x: rect.x + offset, y: rect.y, w: span, h: rect.h,
-                            },
-                            .Horizontal => FRect {
-                                x: rect.x, y: rect.y + offset, w: rect.w, h: span,
-                            },
-                        }
+                        let child = child_rect(rect, axis, offset, span)
                         let (ok, next) = constrained_node_slot(
                             c.node, child, minimums, source, move current, has_mins,
                         )
@@ -485,15 +451,6 @@ fn constrained_slot_bounds_root(
     if ok { .Some(slot) } else { .None }
 }
 
-fn constrained_slot_bounds(
-    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, source: u32,
-) -> Option<Option<Rect>> {
-    match t.root {
-        .None => .None,
-        .Some(root) => constrained_slot_bounds_root(root, rect, minimums, source),
-    }
-}
-
 fn constrained_bounds_root(
     root: Node, rect: Rect, minimums: Map<u32, Size>, only: Option<u32>,
 ) -> Option<Map<u32, Rect>> {
@@ -513,20 +470,11 @@ fn constrained_bounds_root(
             let required = required_size(root, minimums)
             if required.w > rect.w || required.h > rect.h { return .None }
             let out: Map<u32, Rect> = Map.new()
-            if !constrained_node_bounds(root, to_float_rect(rect), minimums, only, mut out) {
+            if !constrained_node_bounds(root, to_float_rect(rect), minimums, mut out) {
                 return .None
             }
             .Some(out)
         }
-    }
-}
-
-fn constrained_bounds(
-    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, only: Option<u32>,
-) -> Option<Map<u32, Rect>> {
-    match t.root {
-        .None => .None,
-        .Some(root) => constrained_bounds_root(root, rect, minimums, only),
     }
 }
 
@@ -571,14 +519,7 @@ fn fast_weighted_slot(
                 if !span.is_finite() || span < minimum || min_sum > available {
                     return (false, current)
                 }
-                let child = match axis {
-                    .Vertical => FRect {
-                        x: rect.x + offset, y: rect.y, w: span, h: rect.h,
-                    },
-                    .Horizontal => FRect {
-                        x: rect.x, y: rect.y + offset, w: rect.w, h: span,
-                    },
-                }
+                let child = child_rect(rect, axis, offset, span)
                 let (completed, next) = fast_weighted_slot(c.node, child, source, move current)
                 if !completed { return (false, next) }
                 current = next
@@ -708,42 +649,15 @@ fn path_to_rev(n: Node, target: u32) -> Option<Vec<PathEntry>> {
     }
 }
 
-/// Children of the split with `id`, borrowed (no subtree clone).
-fn split_children_by_id_view(n: Node, id: u64) -> Option<[WeightedNode]> {
-    match n {
-        .Window(_) => .None,
-        .Split { id: sid, children, .. } => {
-            if sid == id { return .Some(children.view_of()) }
-            let i: u64 = 0
-            while i < children.len() {
-                match split_children_by_id_view(children[i].node, id) {
-                    .Some(found) => return .Some(found),
-                    .None => {}
-                }
-                i += 1
-            }
-            .None
-        }
-    }
-}
-
-/// Children of the split with `id` as an owned vector (for rewrites).
-fn split_children_by_id(n: Node, id: u64) -> Option<Vec<WeightedNode>> {
-    match split_children_by_id_view(n, id) {
-        .Some(children) => .Some(children.to_vec()),
-        .None => .None,
-    }
-}
-
-/// Axis of the split with `id`, without cloning children.
-fn split_axis_by_id(n: Node, id: u64) -> Option<Axis> {
+/// Axis and borrowed children of the split with `id` (no subtree clone).
+fn split_view_by_id(n: Node, id: u64) -> Option<(Axis, [WeightedNode])> {
     match n {
         .Window(_) => .None,
         .Split { id: sid, axis, children, .. } => {
-            if sid == id { return .Some(axis) }
+            if sid == id { return .Some((axis, children.view_of())) }
             let i: u64 = 0
             while i < children.len() {
-                match split_axis_by_id(children[i].node, id) {
+                match split_view_by_id(children[i].node, id) {
                     .Some(found) => return .Some(found),
                     .None => {}
                 }

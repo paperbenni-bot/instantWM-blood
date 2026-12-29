@@ -13,13 +13,10 @@ namespace instantwm
 //
 // State and lifetime rules:
 // - BLOOD_SLOT_DESKTOP holds one C-allocated DesktopHostState pointer
-//   (WlHeap.calloc, zeroed). It owns the static dispatch tables and a
-//   standalone 16-byte wl_list head for the layer pending table. Ready/cleared
-//   by desktop_host_register/desktop_host_teardown around the display
-//   lifetime.
-// - Layer pending records, idle inhibitor/notification records and screencopy
-//   frame records are individually C-allocated through WlHeap and linked into
-//   host lists or the pending head with their wl_list link at offset 0, so a
+//   (WlHeap.calloc, zeroed). It owns the static dispatch tables.
+// - Pending set_layer requests live on WmwlSurface.
+// - Idle inhibitor/notification and screencopy frame records are individually
+//   allocated through WlHeap and linked into host lists at offset 0, so a
 //   record address is also its list participant address. Resource destroy
 //   callbacks unlink and free their record; teardown frees any leftovers.
 // - WmwlSessionLock/WmwlLockSurface retain the exact C layout because tests
@@ -71,7 +68,6 @@ const DESKTOP_SCREENCOPY_FRAME_EV_BUFFER_DONE: u32 = 6u32
 const DESKTOP_WL_DISPLAY_ERROR_INVALID_OBJECT: u32 = 0u32
 
 // Desktop host policy action bits (mirror backend/wayland/desktop/desktop_host_policy.blood).
-const DESKTOP_LAYER_EV_CLEAR: u32 = 3u32
 const DESKTOP_LAYER_EV_SET: u32 = 1u32
 const DESKTOP_LAYER_EV_COMMIT: u32 = 2u32
 const DESKTOP_LAYER_ACT_APPLY: u32 = 1u32
@@ -118,7 +114,6 @@ pub struct DesktopHostState {
     pub host: u64,
     pub display: u64,
     pub event_loop: u64,
-    pub layer_pending_head: u64,
     pub layer_shell_impl: u64,
     pub layer_surface_impl: u64,
     pub idle_inhibit_manager_impl: u64,
@@ -138,15 +133,6 @@ pub struct DesktopHostState {
     pub copy_pipe_pad: i32,
     pub copy_source: u64,
     pub copy_retry: u64,
-}
-
-// wl_list link at offset 0, then the legacy controller fields.
-@repr(C) @derive(std.Copy)
-pub struct DesktopLayerPendingRecord {
-    pub link_prev: u64,
-    pub link_next: u64,
-    pub surface: u64,
-    pub state: LayerPendingState,
 }
 
 @repr(C) @derive(std.Copy)
@@ -202,6 +188,8 @@ pub struct DesktopCopyFrameRecord {
     pub job_state: i32,
     pub job_phase: i32,
     pub job_progress: i32,
+    pub job_revision: u64,
+    pub job_restarts: u32,
     pub job_full: i32,
     pub job_damage_full: i32,
     pub job_damage_count: i32,
@@ -528,14 +516,6 @@ fn dh_host() -> u64 needs { BloodGlobals, std.Unsafe } {
     dh_state_at(raw).host
 }
 
-fn dh_pending_load(raw: u64) -> DesktopLayerPendingRecord needs { std.Unsafe } {
-    std.ffi.MutPtr.from_raw<DesktopLayerPendingRecord>(raw).read()
-}
-
-fn dh_pending_put(raw: u64, rec: DesktopLayerPendingRecord) needs { std.Unsafe } {
-    std.ffi.MutPtr.from_raw<DesktopLayerPendingRecord>(raw).write(rec)
-}
-
 fn dh_inhibitor_load(raw: u64) -> DesktopIdleInhibitorRecord needs { std.Unsafe } {
     std.ffi.MutPtr.from_raw<DesktopIdleInhibitorRecord>(raw).read()
 }
@@ -791,10 +771,6 @@ fn dh_teardown_internal() needs {
     if state.copy_pipe_wr >= 0i32 {
         let _ = WlServerDirect.fd_close(state.copy_pipe_wr)
     }
-    if state.layer_pending_head != 0u64 {
-        dh_free_list_records(state.layer_pending_head)
-        dh_free(state.layer_pending_head)
-    }
     if host != 0u64 {
         // Defensive cleanup for records still linked (normally their
         // resource destroy callbacks already freed them during client
@@ -846,7 +822,6 @@ fn dh_alloc_impl<T: std.Copy>() -> u64 needs { WlHeap, std.Unsafe } {
 }
 
 fn dh_clear_partial(state: DesktopHostState) needs { WlHeap, std.Unsafe } {
-    dh_free(state.layer_pending_head)
     dh_free(state.layer_shell_impl)
     dh_free(state.layer_surface_impl)
     dh_free(state.idle_inhibit_manager_impl)
@@ -879,12 +854,6 @@ pub fn desktop_host_register(host: u64) {
             .None => return,
             .Some(p) => p,
         }
-        let head = dh_alloc(16u64)
-        if head == 0u64 {
-            dh_free(state_ptr.raw())
-            return
-        }
-        ffi_list_init(head)
         let shell_impl = dh_alloc_impl<DesktopLayerShellImpl>()
         let surf_impl = dh_alloc_impl<DesktopLayerSurfaceImpl>()
         let inhibit_mgr_impl = dh_alloc_impl<DesktopIdleInhibitManagerImpl>()
@@ -904,7 +873,6 @@ pub fn desktop_host_register(host: u64) {
             copy_frame_impl == 0u64 {
             let partial = DesktopHostState {
                 host: host, display: display, event_loop: event_loop,
-                layer_pending_head: head,
                 layer_shell_impl: shell_impl,
                 layer_surface_impl: surf_impl,
                 idle_inhibit_manager_impl: inhibit_mgr_impl,
@@ -1019,7 +987,6 @@ pub fn desktop_host_register(host: u64) {
             host: host,
             display: display,
             event_loop: event_loop,
-            layer_pending_head: head,
             layer_shell_impl: shell_impl,
             layer_surface_impl: surf_impl,
             idle_inhibit_manager_impl: inhibit_mgr_impl,

@@ -379,6 +379,16 @@ int32_t wmwl_test_desktop_host_layer(uint64_t handle) {
     /* Top-anchored overlay layer sits below the top bar; ack marks configured. */
     if (s->layer_mapped != 1 || s->configured != 1 || s->sw != 64 ||
         s->sh != 32 || s->sx != 0 || s->sy != 10) goto out;
+    /* Reuse bar geometry only within a single arrangement. */
+    uint32_t serial = cfg.serial;
+    if (h->bar_count != 1) goto out;
+    h->bars[0].h = 8;
+    layer_arrange(h);
+    if (s->sy != 8) goto out;
+    h->bars[0].h = 10;
+    layer_arrange(h);
+    layer_arrange(h);
+    if (!dh_pump(&c, 4) || s->sy != 10 || cfg.serial != serial) goto out;
     /* Margin setter updates the mirrored layer state and re-places. */
     wl_proxy_marshal_flags(ls, DH_LAYER_SET_MARGIN, NULL,
                            wl_proxy_get_version(ls), 0, 12, 0, 0, 3);

@@ -4036,6 +4036,24 @@ uint64_t wmwl_field_offset_WmwlHost_dirty(void) {
     WM_FFI_FIELD_TALLY(3u);
     return (uint64_t)offsetof(WmwlHost, dirty);
 }
+uint64_t wmwl_field_get_WmwlHost_scene_revision(const WmwlHost *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->scene_revision, sizeof p->scene_revision < 8u ? sizeof p->scene_revision : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlHost_scene_revision(WmwlHost *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->scene_revision, &v, sizeof p->scene_revision < 8u ? sizeof p->scene_revision : 8u);
+}
+uint64_t wmwl_field_addr_WmwlHost_scene_revision(WmwlHost *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->scene_revision;
+}
+uint64_t wmwl_field_offset_WmwlHost_scene_revision(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlHost, scene_revision);
+}
 uint64_t wmwl_field_get_WmwlHost_frame_damage_full(const WmwlHost *p) {
     WM_FFI_FIELD_TALLY(0u);
     uint64_t v = 0u;
@@ -6739,6 +6757,24 @@ uint64_t wmwl_field_addr_WmwlSurface_in_stack(WmwlSurface *p) {
 uint64_t wmwl_field_offset_WmwlSurface_in_stack(void) {
     WM_FFI_FIELD_TALLY(3u);
     return (uint64_t)offsetof(WmwlSurface, in_stack);
+}
+uint64_t wmwl_field_get_WmwlSurface_pending_layer_plus_one(const WmwlSurface *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->pending_layer_plus_one, sizeof p->pending_layer_plus_one < 8u ? sizeof p->pending_layer_plus_one : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSurface_pending_layer_plus_one(WmwlSurface *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->pending_layer_plus_one, &v, sizeof p->pending_layer_plus_one < 8u ? sizeof p->pending_layer_plus_one : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSurface_pending_layer_plus_one(WmwlSurface *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->pending_layer_plus_one;
+}
+uint64_t wmwl_field_offset_WmwlSurface_pending_layer_plus_one(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlSurface, pending_layer_plus_one);
 }
 uint64_t wmwl_field_get_WmwlSurface_link_popup(const WmwlSurface *p) {
     WM_FFI_FIELD_TALLY(0u);
@@ -12924,23 +12960,23 @@ uint64_t wmwl_field_offset_WmwlSyncState_pending_release_set(void) {
     WM_FFI_FIELD_TALLY(3u);
     return (uint64_t)offsetof(WmwlSyncState, pending_release_set);
 }
-uint64_t wmwl_field_get_WmwlSyncState_pad(const WmwlSyncState *p) {
+uint64_t wmwl_field_get_WmwlSyncState_acquire_fd_plus_one(const WmwlSyncState *p) {
     WM_FFI_FIELD_TALLY(0u);
     uint64_t v = 0u;
-    memcpy(&v, &p->pad, sizeof p->pad < 8u ? sizeof p->pad : 8u);
+    memcpy(&v, &p->acquire_fd_plus_one, sizeof p->acquire_fd_plus_one < 8u ? sizeof p->acquire_fd_plus_one : 8u);
     return v;
 }
-void wmwl_field_set_WmwlSyncState_pad(WmwlSyncState *p, uint64_t v) {
+void wmwl_field_set_WmwlSyncState_acquire_fd_plus_one(WmwlSyncState *p, uint64_t v) {
     WM_FFI_FIELD_TALLY(1u);
-    memcpy(&p->pad, &v, sizeof p->pad < 8u ? sizeof p->pad : 8u);
+    memcpy(&p->acquire_fd_plus_one, &v, sizeof p->acquire_fd_plus_one < 8u ? sizeof p->acquire_fd_plus_one : 8u);
 }
-uint64_t wmwl_field_addr_WmwlSyncState_pad(WmwlSyncState *p) {
+uint64_t wmwl_field_addr_WmwlSyncState_acquire_fd_plus_one(WmwlSyncState *p) {
     WM_FFI_FIELD_TALLY(2u);
-    return (uint64_t)(uintptr_t)&p->pad;
+    return (uint64_t)(uintptr_t)&p->acquire_fd_plus_one;
 }
-uint64_t wmwl_field_offset_WmwlSyncState_pad(void) {
+uint64_t wmwl_field_offset_WmwlSyncState_acquire_fd_plus_one(void) {
     WM_FFI_FIELD_TALLY(3u);
-    return (uint64_t)offsetof(WmwlSyncState, pad);
+    return (uint64_t)offsetof(WmwlSyncState, acquire_fd_plus_one);
 }
 uint64_t wmwl_field_get_WmwlSyncState_acquire_source(const WmwlSyncState *p) {
     WM_FFI_FIELD_TALLY(0u);
@@ -14105,6 +14141,60 @@ uint64_t wmwl_field_addr_Xwl_dnd_dropped(Xwl *p) {
 uint64_t wmwl_field_offset_Xwl_dnd_dropped(void) {
     WM_FFI_FIELD_TALLY(3u);
     return (uint64_t)offsetof(Xwl, dnd_dropped);
+}
+uint64_t wmwl_field_get_Xwl_dnd_wait_status(const Xwl *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->dnd_wait_status, sizeof p->dnd_wait_status < 8u ? sizeof p->dnd_wait_status : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_dnd_wait_status(Xwl *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->dnd_wait_status, &v, sizeof p->dnd_wait_status < 8u ? sizeof p->dnd_wait_status : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_dnd_wait_status(Xwl *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->dnd_wait_status;
+}
+uint64_t wmwl_field_offset_Xwl_dnd_wait_status(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(Xwl, dnd_wait_status);
+}
+uint64_t wmwl_field_get_Xwl_dnd_probing(const Xwl *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->dnd_probing, sizeof p->dnd_probing < 8u ? sizeof p->dnd_probing : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_dnd_probing(Xwl *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->dnd_probing, &v, sizeof p->dnd_probing < 8u ? sizeof p->dnd_probing : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_dnd_probing(Xwl *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->dnd_probing;
+}
+uint64_t wmwl_field_offset_Xwl_dnd_probing(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(Xwl, dnd_probing);
+}
+uint64_t wmwl_field_get_Xwl_dnd_release(const Xwl *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->dnd_release, sizeof p->dnd_release < 8u ? sizeof p->dnd_release : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_dnd_release(Xwl *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->dnd_release, &v, sizeof p->dnd_release < 8u ? sizeof p->dnd_release : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_dnd_release(Xwl *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->dnd_release;
+}
+uint64_t wmwl_field_offset_Xwl_dnd_release(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(Xwl, dnd_release);
 }
 uint64_t wmwl_field_get_Xwl_selection_streams(const Xwl *p) {
     WM_FFI_FIELD_TALLY(0u);

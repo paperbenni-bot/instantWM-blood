@@ -4169,6 +4169,14 @@ int32_t wmwl_test_layer_set_layer(uint64_t handle) {
         wl_surface_commit(surf);
         mt_pump(&c, 6);
         if (s->layer != 0u || wl_list_empty(&h->layers[0])) ok = 0;
+        /* Last valid request wins. Invalid requests cannot erase it. */
+        if (!layer_surface_request_layer(s, 1u) ||
+            !layer_surface_request_layer(s, 2u) ||
+            !layer_surface_request_layer(s, 4u) || s->layer != 0u) ok = 0;
+        wl_surface_commit(surf);
+        mt_pump(&c, 6);
+        if (s->layer != 2u || !wl_list_empty(&h->layers[0]) ||
+            wl_list_empty(&h->layers[2]) || s->pending_layer_plus_one != 0u) ok = 0;
         WmwlLayerInfo info[2];
         memset(info, 0, sizeof info);
         if (wmwl_layer_infos(handle, info, 2) != 1u) ok = 0;

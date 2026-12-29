@@ -212,6 +212,7 @@ fn dh_screencopy_read_host_damage(mut rec: DesktopCopyFrameRecord, host: u64) ne
         rec.job_damage_count = if base != 0u64 { clamped } else { 0i32 }
         if base == 0u64 { rec.job_damage_full = 1i32 }
     }
+    rec.job_revision = hostfield_get_WmwlHost_scene_revision(host)
     rec.job_full = rec.job_damage_full
 }
 
@@ -352,6 +353,18 @@ fn dh_screencopy_job_unit(host: u64, rec_raw: u64) -> i32 needs {
         dh_screencopy_fail_job(host, rec_raw)
         return 0i32
     }
+    // The FBO is frozen during readback. Earlier phases still sample live
+    // surfaces, even when another consumer has already cleared the damage.
+    let revision = hostfield_get_WmwlHost_scene_revision(host)
+    if rec.job_phase < DH_COPY_PHASE_READ && rec.job_revision != revision {
+        if rec.job_phase != DH_COPY_PHASE_PREPARE { rec.job_restarts += 1u32 }
+        rec.job_revision = revision
+        rec.job_phase = DH_COPY_PHASE_PREPARE
+        rec.job_progress = 0i32
+        rec.job_full = 1i32
+        rec.job_damage_full = 1i32
+        rec.job_damage_count = 0i32
+    }
     if rec.job_phase == DH_COPY_PHASE_PREPARE {
         let cursors = if rec.overlay_cursor != 0i32 {
             DESKTOP_CURSOR_PASS_ALL
@@ -380,7 +393,8 @@ fn dh_screencopy_job_unit(host: u64, rec_raw: u64) -> i32 needs {
             rec.job_progress = 0i32
         }
         dh_frame_put(rec_raw, rec)
-        return 1i32
+        // Do not yield again between preparation and the final attempt.
+        if rec.job_restarts < 2u32 { return 1i32 }
     }
     if rec.job_phase == DH_COPY_PHASE_FULL {
         let (cw, ch) = dh_capture_size(host)
@@ -392,7 +406,12 @@ fn dh_screencopy_job_unit(host: u64, rec_raw: u64) -> i32 needs {
             dh_screencopy_fail_job(host, rec_raw)
             return 0i32
         }
-        let band = render_capture_band_height(rec.job_canvas_w)
+        // Continuous animation must not starve a recorder. After two
+        // interrupted passes submit one coherent draw, still reading the
+        // resulting texture in bounded chunks on subsequent turns.
+        let band = if rec.job_restarts >= 2u32 {
+            rec.job_canvas_h
+        } else { render_capture_band_height(rec.job_canvas_w) }
         let y = rec.job_progress
         let mut_bh = if y + band > rec.job_canvas_h {
             rec.job_canvas_h - y
@@ -538,16 +557,21 @@ pub fn desktop_screencopy_pump_cb(fd: i32, _mask: u32, data: u64) -> i32 {
             if mut_units > 0i32 && elapsed >= DH_COPY_BUDGET_NS { break }
             mut_found = false
             let head = hostfield_addr_WmwlHost_copy_frames(host)
+            // The capture texture is shared. A newly queued request must
+            // never overwrite it while its current owner is reading rows.
             let cur = dh_list_first(head)
+            let chosen = 0u64
             while cur != head && cur != 0u64 {
                 let rec = dh_frame_load(cur)
-                let next = rec.link_next
                 if rec.job_state == DH_COPY_JOB_ACTIVE {
-                    mut_found = true
-                    let _ = dh_screencopy_job_unit(host, cur)
-                    break
+                    chosen = cur
+                    if rec.job_phase != DH_COPY_PHASE_PREPARE { break }
                 }
-                cur = next
+                cur = rec.link_next
+            }
+            if chosen != 0u64 {
+                mut_found = true
+                let _ = dh_screencopy_job_unit(host, chosen)
             }
             if mut_found { mut_units += 1i32 }
         }
@@ -833,6 +857,8 @@ fn dh_screencopy_start(
                 job_state: DH_COPY_JOB_NONE,
                 job_phase: DH_COPY_PHASE_PREPARE,
                 job_progress: 0i32,
+                job_revision: 0u64,
+                job_restarts: 0u32,
                 job_full: 0i32,
                 job_damage_full: 0i32,
                 job_damage_count: 0i32,

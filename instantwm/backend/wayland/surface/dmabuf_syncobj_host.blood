@@ -34,7 +34,7 @@ fn dmabuf_sync_to_policy(st: DmabufSyncMirror) -> DmabufSyncState {
         release_set: st.release_set,
         pending_acquire_set: st.pending_acquire_set,
         pending_release_set: st.pending_release_set,
-        pad: st.pad,
+        pad: 0u32,
     }
 }
 
@@ -54,7 +54,7 @@ fn dmabuf_sync_from_policy(old: DmabufSyncMirror, next: DmabufSyncState) -> Dmab
         release_set: next.release_set,
         pending_acquire_set: next.pending_acquire_set,
         pending_release_set: next.pending_release_set,
-        pad: next.pad,
+        acquire_fd_plus_one: old.acquire_fd_plus_one,
         acquire_source: old.acquire_source,
     }
 }
@@ -65,6 +65,10 @@ fn dmabuf_sync_remove_source(s: u64) needs { WlServerDirect, HostFieldAccessors,
         let _ = WlServerDirect.event_source_remove(st.acquire_source)
         let next = st
         next.acquire_source = 0u64
+        if st.acquire_fd_plus_one != 0u32 {
+            let _ = WlServerDirect.fd_close((st.acquire_fd_plus_one - 1u32).to_i32())
+            next.acquire_fd_plus_one = 0u32
+        }
         dmabuf_sync_write(s, next)
     }
 }
@@ -138,32 +142,68 @@ pub fn sync_surface_ready_bridge(s: u64) -> i32 {
     }
 }
 
+// Arm once per acquire point. Repeated flushes must not push out an
+// existing retry deadline or register duplicate kernel watches.
 fn dmabuf_sync_arm_retry(s: u64, host: u64) needs {
-    WlServerDirect, HostFieldAccessors, DmabufHostSymbols, std.Unsafe,
+    WlServerDirect, HostFieldAccessors, DmabufHostSymbols, DmabufLibc, DmabufDrm, std.Unsafe,
 } {
-    if s == 0u64 || host == 0u64 { return }
     let st = dmabuf_sync_read(s)
-    let mut_source = st.acquire_source
-    if mut_source == 0u64 {
-        let event_loop = hostfield_get_WmwlHost_loop(host)
-        if event_loop == 0u64 { return }
-        mut_source = WlServerDirect.event_loop_add_timer(
-            event_loop, DmabufHostSymbols.sync_acquire_cb().raw(), s,
-        )
-        if mut_source == 0u64 { return }
-        let next = st
-        next.acquire_source = mut_source
-        dmabuf_sync_write(s, next)
+    if st.acquire_source != 0u64 { return }
+    let event_loop = hostfield_get_WmwlHost_loop(host)
+    if event_loop == 0u64 { return }
+    let drm = hostfield_get_WmwlHost_drm_fd(host).to_u32().to_i32()
+    // EFD_CLOEXEC | EFD_NONBLOCK. Flags zero on the timeline request
+    // means wait for signalling, not merely submission of the fence.
+    let fd = DmabufLibc.eventfd(0u32, 0x80800i32)
+    if fd >= 0i32 {
+        if DmabufDrm.syncobj_eventfd(drm, st.acquire_handle.to_u32(), st.acquire_point, fd, 0u32) == 0i32 {
+            let watch = WlServerDirect.event_loop_add_fd(
+                event_loop, fd, 1u32, DmabufHostSymbols.sync_acquire_fd_cb().raw(), s,
+            )
+            if watch != 0u64 {
+                st.acquire_source = watch
+                st.acquire_fd_plus_one = fd.to_u32() + 1u32
+                dmabuf_sync_write(s, st)
+                return
+            }
+        }
+        let _ = WlServerDirect.fd_close(fd)
     }
-    let _ = WlServerDirect.event_source_timer_update(
-        mut_source, SYNC_RETRY_MS,
+    let timer = WlServerDirect.event_loop_add_timer(
+        event_loop, DmabufHostSymbols.sync_acquire_cb().raw(), s,
     )
+    if timer == 0u64 { return }
+    if WlServerDirect.event_source_timer_update(timer, SYNC_RETRY_MS) != 0i32 {
+        let _ = WlServerDirect.event_source_remove(timer)
+        return
+    }
+    st.acquire_source = timer
+    dmabuf_sync_write(s, st)
+}
+
+@c_fn("wmwl_sync_acquire_fd_cb")
+pub fn sync_acquire_fd_cb_export(fd: i32, _mask: u32, s: u64) -> i32 {
+    provide { WlServerDirect, HostFieldAccessors, DmabufDrm, std.Unsafe } {
+        if s == 0u64 || fd < 0i32 { return 0i32 }
+        let st = dmabuf_sync_read(s)
+        if st.acquire_fd_plus_one != fd.to_u32() + 1u32 { return 0i32 }
+        dmabuf_sync_remove_source(s)
+        let host = hostfield_get_WmwlSurface_host(s)
+        if host == 0u64 || st.acquire_set == 0u32 { return 0i32 }
+        // Recheck the point even on a wakeup. An error or hangup must
+        // never authorize sampling a buffer the producer still owns.
+        let ready = dmabuf_sync_point_ready(host, st.acquire_handle, st.acquire_point)
+        let (next, _) = sync_pump_sample(dmabuf_sync_to_policy(st), ready)
+        dmabuf_sync_write(s, dmabuf_sync_from_policy(dmabuf_sync_read(s), next))
+        host_damage_mark_keep(host)
+        0i32
+    }
 }
 
 @c_fn("sync_pump")
 pub fn sync_pump_host(h: u64) {
     provide {
-        HostFieldAccessors, DmabufBridge, DmabufDrm, DmabufHostSymbols,
+        HostFieldAccessors, DmabufBridge, DmabufDrm, DmabufLibc, DmabufHostSymbols,
         WlServerDirect, std.Unsafe,
     } {
         if h == 0u64 { return }

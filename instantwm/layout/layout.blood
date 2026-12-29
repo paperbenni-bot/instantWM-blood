@@ -173,6 +173,7 @@ pub fn float_rect_axis_size(r: FRect, axis: Axis) -> f64 {
     match axis { .Vertical => r.w, .Horizontal => r.h }
 }
 
+@inline(always)
 pub fn FRect.to_rect(r: FRect) -> Rect {
     let x = round_i32(r.x)
     let y = round_i32(r.y)
@@ -312,101 +313,38 @@ pub fn solve_spans(total: f64, weights: Vec<f64>, mins: Vec<f64>) -> Option<Vec<
 // Rebuild-style edits (functional: trees are values, edits return new trees)
 // ---------------------------------------------------------------------------
 
-pub fn Node.remove(move n: Node, win: u32, next_id: u64) -> (Option<Node>, u64) {
+/// Removal can collapse or flatten splits, but never allocates a split ID.
+pub fn Node.remove(n: Node, win: u32) -> Option<Node> {
     match n {
-        .Window(w) => {
-            if w == win { (.None, next_id) } else { (.Some(.Window(w)), next_id) }
-        }
+        .Window(w) => if w == win { .None } else { .Some(.Window(w)) },
         .Split { id, axis, children } => {
-            let kept: Vec<WeightedNode> = Vec.with_capacity<WeightedNode>(children.len())
-            let nid = next_id
-            for c in move children {
-                let (sub, n2) = Node.remove(c.node, win, nid)
-                nid = n2
-                match sub {
-                    .Some(s) => kept.push(WeightedNode { node: s, weight: c.weight }),
-                    .None => {}
+            let kept = Vec.with_capacity<WeightedNode>(children.len())
+            for child in children.view_of() {
+                if Node.remove(child.node, win) is .Some(node) {
+                    kept.push(WeightedNode { node, weight: child.weight })
                 }
             }
-            (make_split(id, axis, move kept), nid)
-        }
-    }
-}
-
-/// Node.remove from a borrowed tree, building the result in one pass (the
-/// common source-removal path otherwise clones the whole tree first).
-fn remove_cloned(n: Node, win: u32, next_id: u64) -> (Option<Node>, u64) {
-    match n {
-        .Window(w) => {
-            if w == win { (.None, next_id) } else { (.Some(.Window(w)), next_id) }
-        }
-        .Split { id, axis, children } => {
-            let kept: Vec<WeightedNode> = Vec.with_capacity<WeightedNode>(children.len())
-            let nid = next_id
-            for c in children.view_of() {
-                let (sub, n2) = remove_cloned(c.node, win, nid)
-                nid = n2
-                match sub {
-                    .Some(s) => kept.push(WeightedNode { node: s, weight: c.weight }),
-                    .None => {}
-                }
-            }
-            (make_split(id, axis, move kept), nid)
+            make_split(id, axis, move kept)
         }
     }
 }
 
 pub fn LayoutTree.remove(move t: LayoutTree, win: u32) -> LayoutTree {
-    let (root, nid) = match t.root {
-        .Some(r) => Node.remove(r, win, t.next_split_id),
-        .None => (Option<Node>.None, t.next_split_id),
-    }
-    let untouched = t.untouched_force
-    untouched.retain { x => x != win }
-    LayoutTree { root, next_split_id: nid, untouched_force: move untouched }
+    if t.root is .Some(root) { t.root = Node.remove(root, win) }
+    t.untouched_force.retain { x => x != win }
+    t
 }
 
-/// Replace the occupant of one leaf (swap/promote keep topology untouched).
-pub fn Node.replace_leaf(move n: Node, old: u32, new_win: u32) -> Node {
+/// Rewrite each original occupant once, preserving split IDs and exact weights.
+fn map_windows(n: Node, occupant: u32 -> u32) -> Node {
     match n {
-        .Window(w) => .Window(if w == old { new_win } else { w }),
+        .Window(w) => .Window(occupant(w)),
         .Split { id, axis, children } => {
-            let out: Vec<WeightedNode> = []
-            for c in move children {
-                out.push(WeightedNode { node: Node.replace_leaf(c.node, old, new_win), weight: c.weight })
-            }
-            .Split { id, axis, children: out }
-        }
-    }
-}
-
-/// Swap two leaf occupants simultaneously (one pass). Doing it as two
-/// replace_leaf calls is wrong: replace_leaf replaces every occurrence, so
-/// the second pass rewrites both leaves and one window is lost.
-pub fn Node.swap_windows(move n: Node, a: u32, b: u32) -> Node {
-    match n {
-        .Window(w) => .Window(if w == a { b } else if w == b { a } else { w }),
-        .Split { id, axis, children } => {
-            let out: Vec<WeightedNode> = []
-            for c in move children {
-                out.push(WeightedNode { node: Node.swap_windows(c.node, a, b), weight: c.weight })
-            }
-            .Split { id, axis, children: out }
-        }
-    }
-}
-
-/// Swap leaves while building the result from a borrowed tree (one pass, no
-/// full pre-clone). Mirrors Node.swap_windows' structure-preserving rebuild.
-fn swap_windows_cloned(n: Node, a: u32, b: u32) -> Node {
-    match n {
-        .Window(w) => .Window(if w == a { b } else if w == b { a } else { w }),
-        .Split { id, axis, children } => {
-            let out: Vec<WeightedNode> = Vec.with_capacity<WeightedNode>(children.len())
-            for c in children.view_of() {
+            let out = Vec.with_capacity<WeightedNode>(children.len())
+            for child in children.view_of() {
                 out.push(WeightedNode {
-                    node: swap_windows_cloned(c.node, a, b),
-                    weight: c.weight,
+                    node: map_windows(child.node, occupant),
+                    weight: child.weight,
                 })
             }
             .Split { id, axis, children: out }
@@ -414,22 +352,25 @@ fn swap_windows_cloned(n: Node, a: u32, b: u32) -> Node {
     }
 }
 
+pub fn Node.swap_windows(n: Node, a: u32, b: u32) -> Node {
+    map_windows(n) { w => if w == a { b } else if w == b { a } else { w } }
+}
+
 pub fn LayoutTree.swap_windows(move t: LayoutTree, a: u32, b: u32) -> LayoutTree {
-    match t.root {
-        .Some(r) => LayoutTree {
-            root: .Some(swap_windows_cloned(r, a, b)),
-            next_split_id: t.next_split_id,
-            untouched_force: [],
-        },
-        .None => t,
+    if t.root is .Some(root) {
+        t.root = .Some(Node.swap_windows(root, a, b))
+        t.untouched_force = []
     }
+    t
+}
+
+pub fn Node.replace_leaf(n: Node, old: u32, new_win: u32) -> Node {
+    map_windows(n) { w => if w == old { new_win } else { w } }
 }
 
 pub fn LayoutTree.replace_leaf(move t: LayoutTree, old: u32, new_win: u32) -> LayoutTree {
-    match t.root {
-        .Some(r) => LayoutTree { root: .Some(Node.replace_leaf(r.clone(), old, new_win)), ..t },
-        .None => t,
-    }
+    if t.root is .Some(root) { t.root = .Some(Node.replace_leaf(root, old, new_win)) }
+    t
 }
 
 /// Split the leaf holding `target` 50/50 on `axis`, newcomer leading.
@@ -697,13 +638,6 @@ fn slot_meets_minimum(rect: FRect, minimum: Size) -> bool {
         && rect.h + INSERTION_EPSILON >= minimum.h.to_f64()
 }
 
-fn assign_map(t: LayoutTree, work: Rect) -> Map<u32, Rect> {
-    let out: Map<u32, Rect> = Map.new()
-    let slots = t.assign(work)
-    for (w, r) in slots.view_of() { out.insert(w, r) }
-    out
-}
-
 fn automatic_insertion(
     root: Node, win: u32, work: Rect, hints: Map<u32, Size>,
 ) -> Option<AutoInsertion> {
@@ -741,12 +675,12 @@ fn automatic_insertion(
                 (newcomer_slot, target_slot, true)
             } else {
                 let cand_root = Node.split_leaf(root.clone(), target, win, axis, 1)
-                let cand = LayoutTree { root: .Some(cand_root), next_split_id: 2, untouched_force: [] }
-                let (cand_slots, cand_fits) = match cand.root {
-                    .Some(cr) => soft_constrained_bounds_root(cr, work, hints),
-                    .None => (Map<u32, Rect>.new(), false),
+                let (cand_slots, cand_fits) = soft_constrained_bounds_root(cand_root, work, hints)
+                let use_slots = if cand_fits { cand_slots } else {
+                    let bounds: Map<u32, Rect> = Map.new()
+                    for (w, r) in assign_root(cand_root, work).view_of() { bounds.insert(w, r) }
+                    bounds
                 }
-                let use_slots = if cand_fits { cand_slots } else { assign_map(cand, work) }
                 let nw = match use_slots.lookup(win) { .Some(r) => r, .None => newcomer_slot }
                 let tw = match use_slots.lookup(target) { .Some(r) => r, .None => target_slot }
                 (nw, tw, cand_fits)
@@ -925,8 +859,7 @@ fn insert_force_with_context(
             .Some(current) => {
                 if Node.contains(current, candidate) {
                     generated.push(candidate)
-                    let (removed, _) = Node.remove(current, candidate, 0)
-                    base = removed
+                    base = Node.remove(current, candidate)
                 } else {
                     base = .Some(current)
                 }
@@ -958,15 +891,7 @@ pub fn LayoutTree.reconcile_for_layout(
     move t: LayoutTree, wanted: Vec<u32>, policy: InsertionPolicy, work: Rect, hints: Map<u32, Size>,
 ) -> LayoutTree {
     let current = t.leaves()
-    if current.len() == wanted.len() {
-        let same = true
-        let i: u64 = 0
-        while i < current.len() {
-            if current[i] != wanted[i] { same = false; break }
-            i += 1
-        }
-        if same { return t }
-    }
+    if current == wanted { return t }
     let tree = t
     if current.len() <= 24 {
         for w in current.view_of() {
@@ -1007,158 +932,92 @@ pub fn LayoutTree.reconcile(move t: LayoutTree, wanted: Vec<u32>, work: Rect, hi
 // Keyboard resize / swap / promote
 // ---------------------------------------------------------------------------
 
-/// Adjust the weight of the path child inside the deepest split on `side`'s
-/// axis containing `source`. Returns the new tree (unchanged on failure).
+/// Keyboard resize adjusts the first matching axis on the path to source.
+/// All siblings share the change in proportion to their current weights.
 pub fn Node.resize_in(move n: Node, source: u32, side: Side, delta: f64, min_weight: f64) -> Node {
-    match n {
+    match move n {
         .Window(w) => .Window(w),
         .Split { id, axis, children } => {
-            // find child containing source
-            let idx: i64 = -1
-            let i: u64 = 0
-            for c in children.view_of() {
-                if Node.contains(c.node, source) { idx = i.to_i64() }
-                i += 1
+            let index = children.find_index { child => child.node.contains(source) }
+            let .Some(idx) = index else { return .Split { id, axis, children } }
+            if axis != side.axis() {
+                children[idx].node = Node.resize_in(children[idx].node.clone(), source, side, delta, min_weight)
+                return .Split { id, axis, children }
             }
-            if idx < 0 { return .Split { id, axis, children } }
-            let idx = idx.to_u64()
-            if axis != Side.axis(side) {
-                // recurse into the containing child only (deepest run wins
-                // because inner splits on the axis adjust themselves)
-                let out: Vec<WeightedNode> = []
-                let j: u64 = 0
-                for c in move children {
-                    if j == idx {
-                        out.push(WeightedNode { node: Node.resize_in(c.node, source, side, delta, min_weight), weight: c.weight })
-                    } else {
-                        out.push(c)
+
+            let count = children.len().to_f64()
+            let minimum = std.num.min(clamp_f64(min_weight, 0.001, 0.49), 0.5 / count)
+            let maximum = 1.0 - minimum * (count - 1.0)
+            let change = if side == .Right || side == .Top { delta } else { -delta }
+            let current = children[idx].weight
+            let requested = clamp_f64(current + change, minimum, maximum)
+            if current < 1.0 {
+                for i in 0..children.len() {
+                    if i != idx {
+                        children[i].weight = children[i].weight * (1.0 - requested) / (1.0 - current)
                     }
-                    j += 1
                 }
-                return .Split { id, axis, children: out }
             }
-            // On-axis split: adjust the containing child's weight.
-            let grow = side == .Right || side == .Top
-            let d = if grow { delta } else { -delta }
-            let n_kids = children.len().to_f64()
-            let min_eff_raw = if min_weight < 0.001 { 0.001 } else if min_weight > 0.49 { 0.49 } else { min_weight }
-            let cap_all = 0.5 / n_kids
-            let min_eff = if min_eff_raw > cap_all && cap_all > 0.0 { cap_all } else { min_eff_raw }
-            let out: Vec<WeightedNode> = []
-            let j: u64 = 0
-            let old_w = 0.0
-            for c in children.view_of() { if j == idx { old_w = c.weight }; j += 1 }
-            let adjustable = 1.0 - min_eff * (n_kids - 1.0)
-            let new_w = old_w + d
-            if new_w < min_eff { new_w = min_eff }
-            if new_w > adjustable { new_w = adjustable }
-            let peers = 1.0 - old_w
-            let new_peers = 1.0 - new_w
-            let k: u64 = 0
-            for c in move children {
-                if k == idx {
-                    out.push(WeightedNode { node: c.node, weight: new_w })
-                } else {
-                    let w = if peers > 0.0 { c.weight * new_peers / peers } else { c.weight }
-                    out.push(WeightedNode { node: c.node, weight: w })
-                }
-                k += 1
-            }
-            .Split { id, axis, children: normalized(out) }
+            children[idx].weight = requested
+            .Split { id, axis, children: normalized(move children) }
         }
     }
 }
 
 pub fn LayoutTree.resize(move t: LayoutTree, source: u32, side: Side, delta: f64, min_weight: f64) -> LayoutTree {
-    match t.root.clone() {
-        .Some(r) => LayoutTree {
-            root: .Some(Node.resize_in(r, source, side, delta, min_weight)),
-            next_split_id: t.next_split_id,
-            untouched_force: [],
-        },
-        .None => t,
+    if std.mem.take(mut t.root) is .Some(root) {
+        t.root = .Some(Node.resize_in(root, source, side, delta, min_weight))
+        t.untouched_force = []
     }
+    t
 }
 
 /// Resize the deepest split on `side`'s axis containing `source`, letting only
 /// peers on the grabbed side yield space (Rust resize_deepest_edge_by with
 /// PeerScope::BeforeTarget/AfterTarget).
 pub fn Node.resize_edge_in(move n: Node, source: u32, side: Side, delta: f64, min_weight: f64) -> Node {
-    match n {
+    match move n {
         .Window(w) => .Window(w),
         .Split { id, axis, children } => {
-            let idx: i64 = -1
-            let i: u64 = 0
-            for c in children.view_of() {
-                if Node.contains(c.node, source) { idx = i.to_i64() }
-                i += 1
-            }
-            if idx < 0 { return .Split { id, axis, children } }
-            let idx = idx.to_u64()
+            let index = children.find_index { child => child.node.contains(source) }
+            let .Some(idx) = index else { return .Split { id, axis, children } }
             let resized = Node.resize_edge_in(children[idx].node.clone(), source, side, delta, min_weight)
             if resized != children[idx].node {
-                let out: Vec<WeightedNode> = Vec.with_capacity<WeightedNode>(children.len())
-                let j: u64 = 0
-                for c in move children {
-                    if j == idx { out.push(WeightedNode { node: resized.clone(), weight: c.weight }) }
-                    else { out.push(c) }
-                    j += 1
-                }
-                return make_split(id, axis, move out) ?? .Split { id, axis, children: [] }
+                children[idx].node = move resized
+                return make_split(id, axis, move children) ?? .Split { id, axis, children: [] }
             }
-            if axis != Side.axis(side) { return .Split { id, axis, children } }
-            // Peer scope: only children on the grabbed side may give space.
-            let peer_count: u64 = if Side.is_leading(side) { idx } else { children.len() - idx - 1u64 }
-            if peer_count == 0u64 { return .Split { id, axis, children } }
+            if axis != side.axis() { return .Split { id, axis, children } }
+
+            let (start, end) = if side.is_leading() { (0u64, idx) } else { (idx + 1, children.len()) }
+            if start == end { return .Split { id, axis, children } }
+            let selected = 0.0
+            for i in start..end { selected += children[i].weight }
             let current = children[idx].weight
-            let selected_peer = 0.0
-            let j: u64 = 0
-            for c in children.view_of() {
-                let is_peer = if Side.is_leading(side) { j < idx } else { j > idx }
-                if is_peer { selected_peer += c.weight }
-                j += 1
-            }
-            let adjustable = current + selected_peer
+            let adjustable = current + selected
             let peer_weight = adjustable - current
-            let configured = clamp_f64(min_weight, 0.001, 0.49)
-            let peer_f = peer_count.to_f64()
-            let share = 0.5 * adjustable / (peer_f + 1.0)
-            let minimum = if configured < share { configured } else { share }
-            let maximum = adjustable - minimum * peer_f
-            if maximum <= minimum + 0.000000001 || peer_weight <= 0.000000001 {
-                return .Split { id, axis, children }
-            }
-            let requested = current + delta
-            let clamped = if requested < minimum { minimum } else if requested > maximum { maximum } else { requested }
-            if abs_f64(clamped - current) < 0.000000001 { return .Split { id, axis, children } }
-            let peer_scale = (adjustable - clamped) / peer_weight
-            let out: Vec<WeightedNode> = []
-            let k: u64 = 0
-            for c in move children {
-                if k == idx {
-                    out.push(WeightedNode { node: c.node, weight: clamped })
-                } else if (if Side.is_leading(side) { k < idx } else { k > idx }) {
-                    out.push(WeightedNode { node: c.node, weight: c.weight * peer_scale })
-                } else {
-                    out.push(c)
-                }
-                k += 1
-            }
-            make_split(id, axis, move out) ?? .Split { id, axis, children: [] }
+            let peers = (end - start).to_f64()
+            let share = 0.5 * adjustable / (peers + 1.0)
+            let minimum = std.num.min(clamp_f64(min_weight, 0.001, 0.49), share)
+            let maximum = adjustable - minimum * peers
+            if maximum <= minimum + 0.000000001 || peer_weight <= 0.000000001 { return .Split { id, axis, children } }
+            let requested = clamp_f64(current + delta, minimum, maximum)
+            if abs_f64(requested - current) < 0.000000001 { return .Split { id, axis, children } }
+
+            let scale = (adjustable - requested) / peer_weight
+            for i in start..end { children[i].weight = children[i].weight * scale }
+            children[idx].weight = requested
+            make_split(id, axis, move children) ?? .Split { id, axis, children: [] }
         }
     }
 }
 
 /// Apply one edge motion to a tree.
 pub fn LayoutTree.resize_edge(move t: LayoutTree, win: u32, side: Side, delta: f64, min_weight: f64) -> LayoutTree {
-    match t.root.clone() {
-        .Some(r) => LayoutTree {
-            root: .Some(Node.resize_edge_in(r, win, side, delta, min_weight)),
-            next_split_id: t.next_split_id,
-            untouched_force: [],
-        },
-        .None => t,
+    if std.mem.take(mut t.root) is .Some(root) {
+        t.root = .Some(Node.resize_edge_in(root, win, side, delta, min_weight))
+        t.untouched_force = []
     }
+    t
 }
 
 /// Swap `source` with the geometric neighbour in `dir`: the leaf sharing the

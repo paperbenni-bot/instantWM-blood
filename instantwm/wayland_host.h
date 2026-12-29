@@ -585,7 +585,8 @@ typedef struct WmwlRegion {
 /* Explicit-sync state shared with backend/wayland/surface/dmabuf_policy.blood. The modeled
  * prefix mirrors DmabufSyncState field for field; syncobj_res holds the live
  * resource pointer (0/null when no syncobj surface object is attached). The
- * trailing acquire_source pointer is host-only (legacy event source cleanup). */
+ * policy padding stores the host eventfd plus one. acquire_source owns the
+ * Wayland watch or fallback retry timer. */
 typedef struct WmwlSyncState {
     struct wl_resource *syncobj_res;
     uint64_t acquire_point;
@@ -601,7 +602,7 @@ typedef struct WmwlSyncState {
     uint32_t release_set;
     uint32_t pending_acquire_set;
     uint32_t pending_release_set;
-    uint32_t pad;
+    uint32_t acquire_fd_plus_one;
     struct wl_event_source *acquire_source;
 } WmwlSyncState;
 
@@ -755,6 +756,7 @@ struct WmwlSurface {
     /* stacking */
     struct wl_list link_stack; /* host->stack (toplevels) */
     int in_stack;
+    uint32_t pending_layer_plus_one; /* zero when no set_layer is pending */
     struct wl_list link_popup;  /* host->popups */
     struct wl_list link_layer;  /* host->layers[layer] */
     uint32_t layer;
@@ -1372,6 +1374,9 @@ typedef struct Xwl {
     uint32_t dnd_target;
     uint32_t dnd_accepted;
     uint32_t dnd_dropped;
+    uint32_t dnd_wait_status;
+    uint32_t dnd_probing;
+    uint64_t dnd_release; /* pending drop, original uint32_t timestamp plus one */
     void *selection_streams;
     uint32_t primary_owner;
     int primary_pending;
@@ -1749,6 +1754,7 @@ struct WmwlHost {
      * frame_damage_full forces a full redraw; otherwise frame_damage_rects
      * lists the changed regions. Empty with full==0 means frame scheduling
      * only (no scene pixels changed). */
+    uint64_t scene_revision; /* survives presentation and copy damage consumption */
     int frame_damage_full;
     int frame_damage_count;
     WmwlRect frame_damage_rects[32];
@@ -2638,6 +2644,7 @@ void dmabuf_buffer_cleanup(WmwlBuffer *b);
 GLuint dmabuf_texture(WmwlBuffer *b);
 int sync_surface_ready(WmwlSurface *s);
 void sync_pump(WmwlHost *h);
+int32_t wmwl_sync_acquire_fd_cb(int32_t fd, uint32_t mask, void *data);
 void sync_surface_commit(WmwlSurface *s);
 void sync_surface_held_current(WmwlSurface *s);
 void sync_surface_presented(WmwlSurface *s);
@@ -2731,7 +2738,7 @@ typedef enum CursorPass {
 } CursorPass;
 
 void render_output_scene(WmwlHost *h, int width, int height, int x, int y,
-                         int transform, double scale, WmwlMirror mirror, CursorPass cursors);
+                         int transform, double scale, WmwlMirror mirror, CursorPass cursors, WmwlRect repair);
 void draw_surface_tree(WmwlHost *h, WmwlSurface *s);
 /* Rendered logical size of one surface's content (buffer transform/scale,
  * single-pixel/viewport overrides), used by recursive hit testing. */

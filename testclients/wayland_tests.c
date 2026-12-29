@@ -10,6 +10,7 @@
 #include <drm_fourcc.h>
 
 #include <gbm.h>
+#include <sys/eventfd.h>
 #include <xf86drm.h>
 
 #include "../instantwm/protocols/linux-dmabuf-v1-client-protocol.h"
@@ -1672,6 +1673,35 @@ static int damage_px_near(const uint8_t *px, int32_t w, int32_t x, int32_t y,
         && abs((int)p[2] - b) < 12;
 }
 
+/* Model an aged back buffer with a sentinel outside the repair. Exercise
+ * the same C ABI, GLES scissor and top-down conversion as direct DRM. */
+static int damage_check_repair(WmwlHost *h) {
+    const EGLint attrs[] = { EGL_WIDTH, 64, EGL_HEIGHT, 48, EGL_NONE };
+    EGLSurface old = h->egl_surface;
+    EGLSurface pb = eglCreatePbufferSurface(h->egl_display, h->egl_config, attrs);
+    if (pb == EGL_NO_SURFACE) return 0;
+    int ok = 0;
+    if (eglMakeCurrent(h->egl_display, pb, pb, h->egl_context)) {
+        h->egl_surface = pb;
+        glDisable(GL_SCISSOR_TEST);
+        glClearColor(0, 0, 1, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        render_output_scene(h, 64, 48, 0, 0, 0, 1.0, (WmwlMirror){0},
+                            CURSOR_PASS_NONE, (WmwlRect){ 0, 4, 64, 13 });
+        uint8_t px[48][4];
+        glReadPixels(5, 0, 1, 48, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        ok = glGetError() == GL_NO_ERROR;
+        for (int y = 0; y < 48; y++) {
+            int inside = y >= 4 && y < 17;
+            if (px[47-y][inside ? 0 : 2] < 240) ok = 0;
+        }
+        h->egl_surface = old;
+        if (!eglMakeCurrent(h->egl_display, old, old, h->egl_context)) ok = 0;
+    }
+    eglDestroySurface(h->egl_display, pb);
+    return ok;
+}
+
 int32_t wmwl_test_damage_partial(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;
@@ -1698,6 +1728,8 @@ int32_t wmwl_test_damage_partial(uint64_t handle) {
     if (wmwl_test_present_read(handle, px, len) != 1) goto out;
     tc_pump(c, 2);
     if (!damage_px_near(px, h->width, 5, 5, 255, 0, 0)) goto out;
+
+    if (!damage_check_repair(h)) goto out;
 
     /* Small surface-local damage: retained FBO rebuilds once, then updates. */
     uint32_t green = 0xFF00FF00u;
@@ -1768,6 +1800,9 @@ int32_t wmwl_test_damage_partial(uint64_t handle) {
     if (wmwl_test_present_read(handle, px, len) != 1) goto out;
     tc_pump(c, 2);
     if (!damage_px_near(px, h->width, 15, 15, 255, 0, 0)) goto out;
+    WmwlSurface *overlay = wl_container_of(h->layers[3].next, overlay, link_layer);
+    if (!overlay->buffer || !overlay->buffer->tex_valid) goto out;
+    GLuint prior_texture = overlay->buffer->tex;
     for (int i = 0; i < 64 * 48; i++) memcpy(data + (size_t)i * 4u, &red, 4u);
     for (int y = 10; y < 20; y++) {
         for (int x = 10; x < 20; x++) {
@@ -1783,6 +1818,7 @@ int32_t wmwl_test_damage_partial(uint64_t handle) {
     if (wmwl_test_present_read(handle, px, len) != 1) goto out;
     tc_pump(c, 2);
     if (!damage_px_near(px, h->width, 15, 15, 0, 255, 0)) goto out;
+    if (overlay->buffer->tex != prior_texture) goto out;
     if (!damage_px_near(px, h->width, 35, 35, 255, 0, 0)) goto out;
     if (!damage_px_near(px, h->width, 7, 7, 255, 0, 0)) goto out;
 
@@ -2499,6 +2535,24 @@ int32_t wmwl_test_screencopy_damage(uint64_t handle) {
         fr.damage[0][1] != 700 || fr.damage[0][2] != 1280 ||
         fr.damage[0][3] != 30 || !fr.data ||
         fr.data[25u * fr.stride + 15u * 4u + 1u] < 200u) goto out;
+    tc_sc_destroy_frame(&fr);
+
+    stage = 6;
+    /* Replace the entire scene between capture bands. No ready frame
+     * may splice rows from the red and green versions together. */
+    bar = wmwl_create_bar(handle, 0, 0, 1280, 800);
+    if (!bar || !wmwl_draw_begin(handle, bar, 1280, 800) ||
+        !wmwl_draw_rect(handle, 0, 0, 1280, 800, red) ||
+        !wmwl_draw_present(handle, bar) || !tc_sc_start_frame(c, &fr) ||
+        !tc_pump(c, 4) || fr.ready || fr.failed) goto out;
+    if (!wmwl_draw_begin(handle, bar, 1280, 800) ||
+        !wmwl_draw_rect(handle, 0, 0, 1280, 800, green) ||
+        !wmwl_draw_present(handle, bar) ||
+        !tc_sc_pump_until_done(c, &fr, 600) || !fr.ready || !fr.data) goto out;
+    for (size_t y = 0; y < 800u; ++y) {
+        uint8_t *pixel = fr.data + y * fr.stride + 500u * 4u;
+        if (pixel[1] < 200u || pixel[2] > 60u) goto out;
+    }
     rc = 1;
 out:
     if (rc != 1) fprintf(stderr, "instantwm[test]: screencopy damage fail stage %d\n", stage);
@@ -3729,6 +3783,19 @@ int32_t wmwl_test_explicit_sync_stall(uint64_t handle) {
     drm_opened = 1;
     if (wmwl_test_drm_render_delay(handle, render_delay_ms) != 1) {
         stage = 7; goto out;
+    }
+    /* A real readable eventfd with a still-blocked timeline must wake
+     * the loop and retire its watch without permitting a presentation. */
+    int wake = eventfd(1, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (wake < 0) { stage = 18; goto out; }
+    sync_s->sync.acquire_source = wl_event_loop_add_fd(
+        h->loop, wake, WL_EVENT_READABLE, wmwl_sync_acquire_fd_cb, sync_s);
+    if (!sync_s->sync.acquire_source) { close(wake); stage = 19; goto out; }
+    sync_s->sync.acquire_fd_plus_one = (uint32_t)wake + 1u;
+    tc_pump_wait(c, 5);
+    if (sync_s->sync.acquire_source || sync_s->sync.acquire_fd_plus_one ||
+        !sync_s->sync.acquire_blocked || fcntl(wake, F_GETFD) != -1) {
+        stage = 20; goto out;
     }
     /* While blocked, repeated dirty flushes must not invoke the submit (the
      * injected submit would sleep render_delay_ms and present a cleared
@@ -6905,6 +6972,24 @@ int32_t wmwl_test_key_delivery(uint64_t handle) {
     if (baseline_ms < render_delay_ms / 2u) { stage = 7; goto fail; }
 
     int mode = 0;
+    /* A slow previous frame must not swallow a tag slide. Super is a
+     * modifier, and the WM consumes Right. Exercise both the held chord
+     * and the first frame after release before testing client typing. */
+    const uint32_t chord = now_ms();
+    if (!key_source_feed(h, handle, 125u, 1, chord, &mode) || mode != 1 ||
+        !key_source_pop_verdict(h, handle, 125u, 1, 0) ||
+        !key_source_feed(h, handle, 106u, 1, chord + 1u, &mode) ||
+        !key_source_pop_verdict(h, handle, 106u, 1, 1)) { stage = 40; goto fail; }
+    h->dirty = 1;
+    if (wmwl_drm_flush(handle) != 1 || h->dirty) { stage = 41; goto fail; }
+    if (!key_source_feed(h, handle, 106u, 0, chord + 2u, &mode) ||
+        !key_source_pop_verdict(h, handle, 106u, 0, 0) ||
+        !key_source_feed(h, handle, 125u, 0, chord + 3u, &mode) ||
+        !key_source_pop_verdict(h, handle, 125u, 0, 0)) { stage = 42; goto fail; }
+    h->dirty = 1;
+    if (wmwl_drm_flush(handle) != 1 || h->dirty) { stage = 43; goto fail; }
+    if (!tc_pump(c, 4) || !key_mod_reset_log(c)) { stage = 44; goto fail; }
+
     const uint32_t t0 = now_ms() + 2000000u;
     if (!key_source_feed(h, handle, 30u, 1, t0, &mode)) { stage = 8; goto fail; }
     if (!key_source_pop_verdict(h, handle, 30u, 1, 0)) { stage = 9; goto fail; }

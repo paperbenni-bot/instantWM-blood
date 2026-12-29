@@ -1935,6 +1935,7 @@ typedef struct XwDndTarget {
     int property_missing;
     int type_list_events;
     int type_list_has_mime;
+    int probe_before_drop;
     uint8_t *data;
     size_t len;
     uint8_t fmt;
@@ -2161,6 +2162,7 @@ static int xwdnd_target_reset(XwDndTarget *t, const char *mime) {
     t->property_missing = 0;
     t->type_list_events = 0;
     t->type_list_has_mime = 0;
+    t->probe_before_drop = 0;
     return 1;
 }
 
@@ -2233,7 +2235,15 @@ static void xwdnd_target_drain(XwDndTarget *t) {
                 }
             } else if (cm->type == t->xdnd_position) {
                 t->position_events++;
-                xwdnd_target_send_status(t);
+                if (t->probe_before_drop) {
+                    if (t->position_events == 1)
+                        xcb_convert_selection(t->conn, t->win, t->xdnd_selection,
+                                              t->mime, t->prop, cm->data.data32[3]);
+                    xwdnd_target_send_message(t, t->source, t->xdnd_status,
+                                              t->win, 0, 0, 0, XCB_NONE);
+                } else {
+                    xwdnd_target_send_status(t);
+                }
             } else if (cm->type == t->xdnd_leave) {
                 t->leave_events++;
             } else if (cm->type == t->xdnd_drop) {
@@ -2268,8 +2278,9 @@ static void xwdnd_target_drain(XwDndTarget *t) {
                         t->ptype = ptype;
                     }
                 }
-                xwdnd_target_send_finished(
-                    t, t->data != NULL && !t->property_missing);
+                if (t->drop_events)
+                    xwdnd_target_send_finished(
+                        t, t->data != NULL && !t->property_missing);
             }
         }
         free(gev);
@@ -2314,6 +2325,7 @@ static int xwdnd_drop_round(WmwlHost *h, uint64_t handle, XwDndTarget *t,
     int ok = 0;
     if (!xwdnd_target_reset(t, request_mime)) return 0;
     if (!xwdnd_source_open(&s, h, first_mime, payload, payload_len)) goto out;
+    t->probe_before_drop = expect_type_list;
     s.expect_mime = request_mime;
     for (int i = 0; i < extra_count; i++)
         wl_data_source_offer(s.source, extra_mimes[i]);
@@ -2327,6 +2339,22 @@ static int xwdnd_drop_round(WmwlHost *h, uint64_t handle, XwDndTarget *t,
         if (h->drag_active == 0 || h->drag_source == NULL) goto out;
     }
     if (wmwl_test_inject_pointer(handle, 150, 150, 0u, 0) != 1) goto out;
+    /* Thunar can reject during a URI probe and accept after release. */
+    if (expect_type_list) {
+        uint64_t deadline = (uint64_t)now_ms() + 4000u;
+        while ((uint64_t)now_ms() < deadline &&
+               (!t->notify_events || !s.action_events))
+            if (!xwdnd_pump(&s, h, t)) break;
+        if (!s.action_events || s.last_action || t->notify_events != 1 ||
+            t->len != payload_len || !t->data || memcmp(t->data, payload, payload_len))
+            goto out;
+        if (wmwl_test_inject_pointer(handle, 150, 150, BTN_LEFT, 0) != 1 ||
+            h->drag_active || !h->xwl.dnd_release || h->xwl.dnd_dropped)
+            goto out;
+        if (!xwdnd_pump(&s, h, t) || s.cancelled || s.drop_performed ||
+            t->drop_events) goto out;
+        xwdnd_target_send_status(t);
+    }
     {
         uint64_t deadline = (uint64_t)now_ms() + 4000u;
         while ((uint64_t)now_ms() < deadline &&
@@ -2340,7 +2368,7 @@ static int xwdnd_drop_round(WmwlHost *h, uint64_t handle, XwDndTarget *t,
             s.last_action != WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY)
             goto out;
     }
-    if (wmwl_test_inject_pointer(
+    if (!expect_type_list && wmwl_test_inject_pointer(
             handle, 150, 150, BTN_LEFT, 0) != 1) goto out;
     {
         uint64_t deadline = (uint64_t)now_ms() + 6000u;
@@ -2362,7 +2390,7 @@ static int xwdnd_drop_round(WmwlHost *h, uint64_t handle, XwDndTarget *t,
         s.cancelled, s.action_events, s.last_action);
     if (t->enter_events != 1 || t->position_events < 1 ||
         t->drop_events != 1 || t->leave_events != 0 ||
-        t->notify_events != 1 || t->property_missing ||
+        t->notify_events != 1 + expect_type_list || t->property_missing ||
         t->status_sent < 1 || t->finished_sent != 1 ||
         t->len != payload_len || t->fmt != 8u || t->ptype != t->mime ||
         t->data == NULL || memcmp(t->data, payload, payload_len) != 0)
@@ -2375,7 +2403,7 @@ static int xwdnd_drop_round(WmwlHost *h, uint64_t handle, XwDndTarget *t,
     }
     if (s.target_events < 1 || s.target_null ||
         strcmp(s.last_target, request_mime) != 0 ||
-        s.send_events != 1 || !s.send_mime_ok ||
+        s.send_events != 1 + expect_type_list || !s.send_mime_ok ||
         s.drop_performed != 1 || s.finished != 1 || s.cancelled != 0 ||
         s.action_events < 1 ||
         s.last_action != WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY)
