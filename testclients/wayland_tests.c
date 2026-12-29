@@ -1589,6 +1589,35 @@ static int damage_px_near(const uint8_t *px, int32_t w, int32_t x, int32_t y,
         && abs((int)p[2] - b) < 12;
 }
 
+/* Model an aged back buffer with a sentinel outside the repair. Exercise
+ * the same C ABI, GLES scissor and top-down conversion as direct DRM. */
+static int damage_check_repair(WmwlHost *h) {
+    const EGLint attrs[] = { EGL_WIDTH, 64, EGL_HEIGHT, 48, EGL_NONE };
+    EGLSurface old = h->egl_surface;
+    EGLSurface pb = eglCreatePbufferSurface(h->egl_display, h->egl_config, attrs);
+    if (pb == EGL_NO_SURFACE) return 0;
+    int ok = 0;
+    if (eglMakeCurrent(h->egl_display, pb, pb, h->egl_context)) {
+        h->egl_surface = pb;
+        glDisable(GL_SCISSOR_TEST);
+        glClearColor(0, 0, 1, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        render_output_scene(h, 64, 48, 0, 0, 0, 1.0, (WmwlMirror){0},
+                            CURSOR_PASS_NONE, (WmwlRect){ 0, 4, 64, 13 });
+        uint8_t px[48][4];
+        glReadPixels(5, 0, 1, 48, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        ok = glGetError() == GL_NO_ERROR;
+        for (int y = 0; y < 48; y++) {
+            int inside = y >= 4 && y < 17;
+            if (px[47-y][inside ? 0 : 2] < 240) ok = 0;
+        }
+        h->egl_surface = old;
+        if (!eglMakeCurrent(h->egl_display, old, old, h->egl_context)) ok = 0;
+    }
+    eglDestroySurface(h->egl_display, pb);
+    return ok;
+}
+
 int32_t wmwl_test_damage_partial(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;
@@ -1615,6 +1644,8 @@ int32_t wmwl_test_damage_partial(uint64_t handle) {
     if (wmwl_test_present_read(handle, px, len) != 1) goto out;
     tc_pump(c, 2);
     if (!damage_px_near(px, h->width, 5, 5, 255, 0, 0)) goto out;
+
+    if (!damage_check_repair(h)) goto out;
 
     /* Small surface-local damage: retained FBO rebuilds once, then updates. */
     uint32_t green = 0xFF00FF00u;
@@ -1685,6 +1716,9 @@ int32_t wmwl_test_damage_partial(uint64_t handle) {
     if (wmwl_test_present_read(handle, px, len) != 1) goto out;
     tc_pump(c, 2);
     if (!damage_px_near(px, h->width, 15, 15, 255, 0, 0)) goto out;
+    WmwlSurface *overlay = wl_container_of(h->layers[3].next, overlay, link_layer);
+    if (!overlay->buffer || !overlay->buffer->tex_valid) goto out;
+    GLuint prior_texture = overlay->buffer->tex;
     for (int i = 0; i < 64 * 48; i++) memcpy(data + (size_t)i * 4u, &red, 4u);
     for (int y = 10; y < 20; y++) {
         for (int x = 10; x < 20; x++) {
@@ -1700,6 +1734,7 @@ int32_t wmwl_test_damage_partial(uint64_t handle) {
     if (wmwl_test_present_read(handle, px, len) != 1) goto out;
     tc_pump(c, 2);
     if (!damage_px_near(px, h->width, 15, 15, 0, 255, 0)) goto out;
+    if (overlay->buffer->tex != prior_texture) goto out;
     if (!damage_px_near(px, h->width, 35, 35, 255, 0, 0)) goto out;
     if (!damage_px_near(px, h->width, 7, 7, 255, 0, 0)) goto out;
 
