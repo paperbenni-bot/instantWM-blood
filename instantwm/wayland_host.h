@@ -2879,6 +2879,7 @@ int32_t wmwl_test_border_get(uint64_t handle, uint32_t win, WmwlBorderInfo *out)
 int32_t wmwl_test_color_capture(uint64_t handle);
 int32_t wmwl_test_dmabuf_capture(uint64_t handle);
 int32_t wmwl_selftest(uint64_t handle);
+int32_t wmwl_test_slow_client(uint64_t handle);
 int32_t wmwl_test_clipboard(uint64_t handle);
 int32_t wmwl_test_popup_placement(uint64_t handle, WmwlRect *out);
 int32_t wmwl_test_offset_buffer(uint64_t handle);
