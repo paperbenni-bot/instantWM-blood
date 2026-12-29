@@ -212,6 +212,7 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `MotionModel` | Animation progression, interruption and completion | Sampled positions and times |
 | `TagDragModel` | Press, leave, transfer, release and cancel | Two modeled tag cells |
 | `DragModel` | Floating move, resize, release and cursor | Bounded pointer grid |
+| `FloatFrameModel` | Late fixed hints, matching and stale size reports, hover band, move handle and edge snap | Two placements and two sizes on one monitor. Native tests cover XDG commits and animation anchors. |
 | `TitleDragModel` | Title drag armed/reorder/move phases, reorder targets and click plans | Two pointer thresholds and title/client origins |
 | `PointerCaptureModel` | Physical/runtime button tracking, authoritative backend release, CSD move/resize start gate, release/cancel and post-grab race | Two buttons, with/without backend mask, raw EWMH buttons 0/1/3/invalid; X11 pointer query, Wayland host input edges and native drags cover transport details |
 | `OverviewCardModel` | Overview card tap, upward-close and cancel gesture transitions | Two thresholds and pointer offsets |

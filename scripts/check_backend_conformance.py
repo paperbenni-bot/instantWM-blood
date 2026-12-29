@@ -197,7 +197,7 @@ def event_errors() -> list[str]:
     specific = {
         "x11": ("EV_", {"CONFIGURE_NOTIFY", "REPARENT_NOTIFY", "CREATE_NOTIFY",
                          "SELECTION_CLEAR", "SELECTION_REQUEST", "ERROR", "MAP_NOTIFY"}),
-        "wayland": ("WLEV_", {"TOUCH_BEGIN", "TOUCH_END", "TABLET_PAD_PRESS", "HOST_CLOSED", "OUTPUTS_APPLIED"}),
+        "wayland": ("WLEV_", {"TOUCH_BEGIN", "TOUCH_END", "TABLET_PAD_PRESS", "HOST_CLOSED", "OUTPUTS_APPLIED", "COMMITTED_SIZE"}),
     }
     shared = {}
     for host, (prefix, exceptions) in specific.items():
