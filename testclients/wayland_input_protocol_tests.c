@@ -15,6 +15,8 @@
 #include "../instantwm/protocols/text-input-unstable-v3-client-protocol.h"
 #include "../instantwm/protocols/input-method-unstable-v2-client-protocol.h"
 
+#include "../instantwm/protocols/virtual-keyboard-unstable-v1-client-protocol.h"
+
 #define IP_MAX_GLOBALS 128
 #define IP_NAME 80
 
@@ -1354,6 +1356,31 @@ int32_t wmwl_test_text_input(uint64_t handle) {
         }
         if (saw_key) goto out_c2;
     }
+    /* The IM's injected stream goes to c1, never back into c2's grab. */
+    stage = 15;
+    struct zwp_virtual_keyboard_manager_v1 *vkm = ip_bind(&c2,
+        "zwp_virtual_keyboard_manager_v1", &zwp_virtual_keyboard_manager_v1_interface, 1);
+    if (!vkm || !h->keymap_str) goto out_c2;
+    struct zwp_virtual_keyboard_v1 *vk =
+        zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(vkm, c2.seat);
+    int fd = memfd_create("ime-keymap", MFD_CLOEXEC);
+    if (fd < 0) goto out_c2;
+    size_t size = strlen(h->keymap_str) + 1;
+    ssize_t written = write(fd, h->keymap_str, size);
+    if (written != (ssize_t)size) { close(fd); goto out_c2; }
+    int keys = grabs.key_count, mods = grabs.modifiers_count, delivered = c1.kb_key;
+    zwp_virtual_keyboard_v1_keymap(vk, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, size);
+    close(fd);
+    zwp_virtual_keyboard_v1_modifiers(vk, 0, 0, 0, 0);
+    zwp_virtual_keyboard_v1_key(vk, 1, 31, 1);
+    zwp_virtual_keyboard_v1_key(vk, 2, 31, 0);
+    ip_pump(&c2, 6);
+    ip_pump(&c1, 6);
+    if (grabs.key_count != keys || grabs.modifiers_count != mods ||
+        c1.kb_key != delivered + 2) goto out_c2;
+    zwp_virtual_keyboard_v1_destroy(vk);
+    zwp_virtual_keyboard_manager_v1_destroy(vkm);
+    ip_pump(&c2, 4);
     zwp_input_method_keyboard_grab_v2_release(grab);
     grab = NULL;
     ip_pump(&c2, 4);

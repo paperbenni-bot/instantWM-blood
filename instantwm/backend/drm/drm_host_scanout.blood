@@ -683,11 +683,26 @@ priv fn drm_submit_copy(
     (1i32, o)
 }
 
+// Only read clocks when profiling. Keep synchronous completion and
+// buffer ownership unchanged while locating long software-render stalls.
+priv fn drm_trace_stage(trace: bool, start: u32, stage: str) -> u32 needs { DrmNative } {
+    if !trace { return 0u32 }
+    let end = DrmNative.now_ms()
+    let elapsed = end.wrapping_sub(start)
+    if elapsed >= 50u32 {
+        let line = std.bytes.of_str("instantwm DRM t=${end}ms ${stage}=${elapsed}ms\n")
+        drm_log(line.view_of())
+    }
+    end
+}
+
 priv fn drm_submit_head(
     d: u64, host: u64, mut o: DrmHostOut,
 ) -> (i32, DrmHostOut) needs {
     DrmNative, WlHeap, HostFieldAccessors, BloodGlobals, std.Unsafe,
 } {
+    let trace = drm_wget(d, ST_TRACE_SUBMIT) != 0u64
+    let start = if trace { DrmNative.now_ms() } else { 0u32 }
     let (repair, damage) = drm_backbuffer_damage(d, host, o)
     if repair.count == 0 {
         drm_draw_head(host, o, DRM_NO_REPAIR)
@@ -703,22 +718,33 @@ priv fn drm_submit_head(
         // omitted a surface whose explicit-sync acquire point is not ready.
         return (0i32, o)
     }
-    if o.route == DRM_COPY { return drm_submit_copy(d, mut o) }
+    let drawn = drm_trace_stage(trace, start, "draw")
+    if o.route == DRM_COPY {
+        let result = drm_submit_copy(d, mut o)
+        let _ = drm_trace_stage(trace, drawn, "copy-and-commit")
+        return result
+    }
     let mut_bo: u64 = 0u64
     if DrmNative.egl_swap_buffers(drm_wget(d, ST_EGL_DISPLAY), o.egl) != 0i32 {
+        let swapped = drm_trace_stage(trace, drawn, "eglSwapBuffers")
         drm_damage_record(mut o.repairs, damage)
         // The GPU must finish writing this scanout buffer before KMS can
         // present it, and before any client buffers sampled into it may be
         // released.
         DrmNative.gl_finish()
+        let finished = drm_trace_stage(trace, swapped, "glFinish")
         mut_bo = DrmNative.gbm_surface_lock_front_buffer(o.gbm)
+        let _ = drm_trace_stage(trace, finished, "gbm-lock")
     }
+    let locked = if trace { DrmNative.now_ms() } else { 0u32 }
     let fb = if mut_bo != 0u64 { drm_fb_for_bo(d, o, mut_bo) } else { 0u32 }
     let blocking = drm_submit_blocking(
         o.route, o.front != 0u64, o.needs_modeset != 0i32,
     )
     if mut_bo == 0u64 { o.repairs = DrmDamageHistory.empty() }
-    if fb != 0u32 && drm_commit_out(d, mut o, fb, blocking) != 0i32 {
+    let committed = fb != 0u32 && drm_commit_out(d, mut o, fb, blocking) != 0i32
+    let _ = drm_trace_stage(trace, locked, "framebuffer-and-commit")
+    if committed {
         if blocking {
             if o.front != 0u64 && o.gbm != 0u64 {
                 DrmNative.gbm_surface_release_buffer(o.gbm, o.front)

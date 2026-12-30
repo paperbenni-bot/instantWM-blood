@@ -937,7 +937,7 @@ int32_t wmwl_misc_test_compat_policy(uint64_t handle) {
         goto out;
     }
 
-    /* xdg-decoration always negotiates client-side on mode requests, not on
+    /* xdg-decoration honors requests and defaults to WM borders. Wait until after
      * object creation (matching wlroots and avoiding pre-initial-configure
      * client fallback races such as SDL 2.32 libdecor). */
     stage = 1;
@@ -958,12 +958,12 @@ int32_t wmwl_misc_test_compat_policy(uint64_t handle) {
                                ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
         misc_pump(&c, 6);
         if (dec_st.count <= before ||
-            dec_st.mode != ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE) goto out;
+            dec_st.mode != ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE) goto out;
         before = dec_st.count;
         wl_proxy_marshal_flags(dec, 2, NULL, wl_proxy_get_version(dec), 0);
         misc_pump(&c, 6);
         if (dec_st.count <= before ||
-            dec_st.mode != ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE) goto out;
+            dec_st.mode != ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE) goto out;
         xdg_toplevel_destroy(top);
         xdg_surface_destroy(xs);
         wl_surface_destroy(surf);

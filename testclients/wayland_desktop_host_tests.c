@@ -1075,12 +1075,15 @@ int32_t wmwl_test_desktop_host_foreign(uint64_t handle) {
     if (wlr_owner.handle_count != 1 || ext_owner.handle_count != 1 ||
         !dh_state_has(wh, ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MINIMIZED) ||
         eh->done_count != ext_done_before) goto out;
-    /* Closing the toplevel emits closed to both handles and destroys them. */
+    /* Closing the toplevel leaves inert handles for the client to destroy. */
     wl_surface_destroy(surf);
     surf = NULL; xs = NULL; tl = NULL;
     if (!dh_pump(&c, 8)) goto out;
     if (wh->closed_count != 1 || eh->closed_count != 1) goto out;
-    if (!wl_list_empty(&h->foreign_handles)) goto out;
+    if (wl_list_empty(&h->foreign_handles)) goto out;
+    zwlr_foreign_toplevel_handle_v1_destroy(wh->handle);
+    ext_foreign_toplevel_handle_v1_destroy(eh->handle);
+    if (!dh_pump(&c, 6) || !wl_list_empty(&h->foreign_handles)) goto out;
     rc = 1;
 out:
     if (tl != NULL) xdg_toplevel_destroy(tl);

@@ -369,3 +369,13 @@ driver behavior. Layout and parser fuzzing, example tests, native host parity ch
 and nested sessions complement the models. When fixing a client regression,
 record the event order, add an independent expected observation and exercise
 the corresponding host path with a real protocol client.
+
+### Tracing slow DRM frames
+
+Start the direct compositor with `INSTANTWM_TRACE_DRM=1` to log submit
+stages taking at least 50 ms to stderr. Each line contains the ending
+monotonic millisecond timestamp and duration. Compare these with the
+client commit and frame callback timestamps. The stages cover scene
+drawing, EGL swap, GL completion, GBM front buffer acquisition and KMS
+submission. The CPU copy route reports copy and submission together.
+Time in the event queue before drawing is outside these measurements.
