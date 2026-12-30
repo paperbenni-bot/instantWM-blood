@@ -339,7 +339,7 @@ typedef struct TClient {
     int selection_count;
     uint32_t last_button_serial;
     /* Input bookkeeping for the leave-once regression test. */
-    int kb_enter_count, kb_leave_count, kb_leave_null;
+    int kb_enter_count, kb_leave_count, kb_leave_null, kb_enter_alt;
     int ptr_enter_count, ptr_leave_count, ptr_leave_null;
     /* Surface of the last wl_pointer.enter: routing tests check which of two
      * same-client surfaces (menu vs shield) actually got the pointer. */
@@ -832,6 +832,9 @@ static void tc_kb_enter(void *data, struct wl_keyboard *k, uint32_t serial, stru
                         struct wl_array *keys) {
     (void)k; (void)serial; (void)s; (void)keys;
     ((TClient *)data)->kb_enter_count++;
+    uint32_t *code;
+    wl_array_for_each(code, keys)
+        if (*code == 56u) ((TClient *)data)->kb_enter_alt++;
 }
 static void tc_kb_leave(void *data, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s) {
     (void)k; (void)serial;
@@ -1480,12 +1483,17 @@ int32_t wmwl_test_layer_focus(uint64_t handle) {
     tc_get_input(c);
     wmwl_test_drm_touch_host_open();
     c->pump_drm = 1;
+    /* A delivered Alt is already held when the exclusive picker maps. */
+    h->key_state[56] = 1;
     TLayer auto_layer = { 0, 0, 0, 0 };
     if (!tc_layer_map(c, 1u, -1, 32, 3u, 1u, &auto_layer)) goto out; /* overlay, exclusive */
     tc_pump(c, 8);
     c->pump_drm = 0;
     wmwl_test_drm_touch_host_close();
-    auto_enter = c->kb_enter_count > 0;
+    auto_enter = c->kb_enter_count > 0 && c->kb_enter_alt > 0;
+    host_key(h, 56, 0);
+    if (h->key_state[56] != 0 || !tc_pump(c, 4)) goto out;
+    c->kb_key_count = 0;
     /* An exclusive layer menu owns the keyboard: the key reaches it and the
      * WM shortcut queue stays quiet (Rust ShortcutSuppression::ExclusiveLayer). */
     WmwlEvent ev;

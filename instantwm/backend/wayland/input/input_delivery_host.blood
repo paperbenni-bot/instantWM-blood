@@ -162,6 +162,29 @@ pub fn input_host_surface_focus_leave(h: u64, s: u64) {
     }
 }
 
+// Transfer held modifiers with keyboard focus. Only a delivered press
+// may acquire a new release target. Never expose withheld shortcuts.
+priv fn input_enter_modifiers(h: u64, target: u64, array: u64) needs {
+    WlServerDirect, HostFieldAccessors, InputHostCHost, std.Unsafe,
+} {
+    let states = std.ffi.MutPtr.from_raw<u8>(hostfield_addr_WmwlHost_key_state(h))
+    let targets = std.ffi.MutPtr.from_raw<u32>(hostfield_addr_WmwlHost_key_target(h))
+    let code = 0u64
+    while code < INPUT_KEY_STATE_CAP.to_u64() {
+        if states.read_at(code).to_u32() == KEY_DELIVERED {
+            let sym = InputHostCHost.xkb_raw_keysym(h, code.to_u32() + 8u32)
+            if keysym_is_modifier(sym) {
+                let ptr = WlServerDirect.array_add(array, 4u64)
+                if ptr != 0u64 {
+                    std.ffi.MutPtr.from_raw<u32>(ptr).write(code.to_u32())
+                    targets.write_at(code, ih_surface_id(target))
+                }
+            }
+        }
+        code += 1u64
+    }
+}
+
 priv fn input_keyboard_focus_update_impl(h: u64) needs {
     WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
     InputHostCHost, InputHostSymbols,
@@ -207,6 +230,7 @@ priv fn input_keyboard_focus_update_impl(h: u64) needs {
                 let keys_raw = input_host_alloc(std.mem.size_of<WlArray>())
                 if keys_raw != 0u64 {
                     WlServerDirect.array_init(keys_raw)
+                    input_enter_modifiers(h, want, keys_raw)
                     input_send_keyboard_enter(
                         kres, serial, input_surface_resource(want), keys_raw,
                     )
@@ -659,6 +683,12 @@ priv fn input_key_send_to_focus_impl(
 ) needs {
     WlServerDirect, HostFieldAccessors, InputHostCHost, InputHostXkb, BloodGlobals, std.Unsafe,
 } {
+    // Exclusive layers bypass key_result. Retire a press inherited on
+    // enter here too, or the next focus will inherit a released modifier.
+    if pressed == 0i32 && key_code_trackable(evdev_code) {
+        std.ffi.MutPtr.from_raw<u8>(hostfield_addr_WmwlHost_key_state(h)).write_at(evdev_code.to_u64(), 0u8)
+        std.ffi.MutPtr.from_raw<u32>(hostfield_addr_WmwlHost_key_target(h)).write_at(evdev_code.to_u64(), 0u32)
+    }
     let (depressed, latched, locked, group) = input_modifiers_current(h)
     input_key_send_with_mods_impl(
         h, evdev_code, pressed, time, depressed, latched, locked, group,
