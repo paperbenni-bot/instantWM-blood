@@ -1242,6 +1242,8 @@ static const struct zwp_input_method_keyboard_grab_v2_listener grab_listener = {
     .repeat_info = grab_repeat,
 };
 
+extern int32_t wmwl_drm_flush(uint64_t handle);
+
 int32_t wmwl_test_text_input(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;
@@ -1342,11 +1344,15 @@ int32_t wmwl_test_text_input(uint64_t handle) {
     if (grabs.keymap_count != 1 || grabs.modifiers_count < 1 || grabs.repeat_count != 1)
         goto out_c2;
     ip_drain_host(h);
-    wmwl_test_inject_key(handle, 30u, 1);
-    wmwl_test_inject_key(handle, 30u, 0);
+    /* The IME starts repeat on press. A dirty frame on the first
+     * (unknown-cost) DRM submit must wait for the physical release. */
+    if (!wmwl_test_drm_key_input_at(handle, 57, 1, 1000)) goto out_c2;
+    h->dirty = 1;
+    if (!wmwl_drm_flush(handle) || !h->dirty) goto out_c2;
+    if (!wmwl_test_drm_key_input_at(handle, 57, 0, 1030)) goto out_c2;
     ip_pump(&c2, 6);
     stage = 10;
-    if (grabs.key_count < 2 || grabs.last_key != 30u || grabs.last_state != 0u)
+    if (grabs.key_count < 2 || grabs.last_key != 57u || grabs.last_state != 0u)
         goto out_c2;
     {
         WmwlEvent ev;
@@ -1378,6 +1384,22 @@ int32_t wmwl_test_text_input(uint64_t handle) {
     ip_pump(&c1, 6);
     if (grabs.key_count != keys || grabs.modifiers_count != mods ||
         c1.kb_key != delivered + 2) goto out_c2;
+    /* A virtual keyboard taking focus mid-drag must not hide a
+     * physically held Ctrl from the WM's button-release snapshot. */
+    stage = 16;
+    ip_drain_host(h);
+    wmwl_test_inject_pointer(handle, 20, 10, 0x110, 1);
+    wmwl_test_drm_key_input(handle, 29, 1);
+    zwp_virtual_keyboard_v1_modifiers(vk, 0, 0, 0, 0);
+    ip_pump(&c2, 4);
+    wmwl_test_inject_pointer(handle, 100, 10, 0x110, 0);
+    wmwl_test_drm_key_input(handle, 29, 0);
+    WmwlEvent drag;
+    int saw_ctrl = 0;
+    while (pop_event(h, &drag)) {
+        if (drag.kind == WM_EVENT_BUTTON_RELEASE && (drag.mods & 4)) saw_ctrl = 1;
+    }
+    if (!saw_ctrl) goto out_c2;
     zwp_virtual_keyboard_v1_destroy(vk);
     zwp_virtual_keyboard_manager_v1_destroy(vkm);
     ip_pump(&c2, 4);
