@@ -663,7 +663,7 @@ out:
 /* --- screencopy request version/copy regression --------------------------- */
 
 typedef struct DhFrame {
-    int have_buffer, have_flags, buffer_done, ready, failed;
+    int have_buffer, have_flags, buffer_done, ready, failed, have_dma;
     uint32_t format, w, h, stride, flags;
     int damage_count;
 } DhFrame;
@@ -695,8 +695,11 @@ static void dh_frame_damage(void *data, void *proxy, uint32_t x, uint32_t y,
     ((DhFrame *)data)->damage_count++;
 }
 static void dh_frame_dmabuf(void *data, void *proxy, uint32_t format,
-                            uint32_t plane) {
-    (void)data; (void)proxy; (void)format; (void)plane;
+                            uint32_t w, uint32_t h) {
+    (void)proxy;
+    DhFrame *fr = data;
+    fr->have_dma = !fr->buffer_done && format == 0x34325258u &&
+                   w == fr->w && h == fr->h;
 }
 static void dh_frame_buffer_done(void *data, void *proxy) {
     (void)proxy;
@@ -708,7 +711,7 @@ static const struct {
     void (*ready)(void *, void *, uint32_t, uint32_t, uint32_t);
     void (*failed)(void *, void *);
     void (*damage)(void *, void *, uint32_t, uint32_t, uint32_t, uint32_t);
-    void (*linux_dmabuf)(void *, void *, uint32_t, uint32_t);
+    void (*linux_dmabuf)(void *, void *, uint32_t, uint32_t, uint32_t);
     void (*buffer_done)(void *, void *);
 } dh_frame_listener = {
     dh_frame_buffer, dh_frame_flags, dh_frame_ready, dh_frame_failed,
@@ -737,7 +740,7 @@ int32_t wmwl_test_desktop_host_screencopy(uint64_t handle) {
         if (frame == NULL) goto v2_out;
         wl_proxy_add_listener(frame, (void (**)(void))&dh_frame_listener, &fr);
         if (!dh_pump(&c, 6) || !fr.have_buffer || !fr.have_flags ||
-            fr.buffer_done || fr.format != 0u || fr.w != (uint32_t)h->width ||
+            fr.have_dma || fr.buffer_done || fr.format != 0u || fr.w != (uint32_t)h->width ||
             fr.h != (uint32_t)h->height || fr.stride != (uint32_t)(h->width * 4) ||
             fr.flags != 0u) goto v2_out;
         rc = 1;
@@ -768,7 +771,7 @@ v2_out:
             wl_proxy_get_version(mgr), 0, NULL, 0, output, 10, 20, 100, 50);
         if (frame == NULL) goto v3_out;
         wl_proxy_add_listener(frame, (void (**)(void))&dh_frame_listener, &fr);
-        if (!dh_pump(&c, 6) || !fr.have_buffer || !fr.buffer_done ||
+        if (!dh_pump(&c, 6) || !fr.have_buffer || !fr.have_dma || !fr.buffer_done ||
             fr.w != 100u || fr.h != 50u || fr.stride != 400u) goto v3_out;
         bad = dh_shm_buffer(&c, 16, 16, 64, WL_SHM_FORMAT_ARGB8888);
         if (bad == NULL) goto v3_out;

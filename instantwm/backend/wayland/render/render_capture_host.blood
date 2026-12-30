@@ -302,55 +302,98 @@ pub fn rl_capture_rgba_to_dmabuf_export(
             RL_GL_TEXTURE_2D, 0i32, RL_GL_RGBA.to_i32(), w, ht,
             0i32, RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, rgba,
         )
-        let fbo_box = HostU32Box { value: 0u32 }
-        RenderGl.gen_framebuffers(1i32, mut fbo_box)
-        let fbo = fbo_box.value
-        RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, fbo)
-        RenderGl.framebuffer_texture_2d(
-            RL_GL_FRAMEBUFFER, RL_GL_COLOR_ATTACHMENT0, RL_GL_TEXTURE_2D, dst, 0i32,
-        )
-        if RenderGl.check_framebuffer_status(RL_GL_FRAMEBUFFER) !=
-            RL_GL_FRAMEBUFFER_COMPLETE {
-            RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, 0u32)
-            rl_fbo_delete(fbo)
-            rl_tex_delete(tex)
-            return 0i32
-        }
-        let save_vp = RenderInt4 { a: 0i32, b: 0i32, c: 0i32, d: 0i32 }
-        RenderGl.get_integer_v(RL_GL_VIEWPORT, mut save_vp)
-        let blend_was = RenderGl.is_enabled(RL_GL_BLEND)
-        let save_w = hostfield_get_WmwlHost_width(h).to_u32().to_i32()
-        let save_h = hostfield_get_WmwlHost_height(h).to_u32().to_i32()
-        let save_gamma = hostfield_get_WmwlHost_gamma_draw_enabled(h).to_u32()
-        hostfield_set_WmwlHost_width(h, host_i32_bits(w))
-        hostfield_set_WmwlHost_height(h, host_i32_bits(ht))
-        hostfield_set_WmwlHost_gamma_draw_enabled(h, 0u64)
-        RenderGl.viewport(0i32, 0i32, w, ht)
-        RenderGl.disable(RL_GL_BLEND)
-        RenderGl.clear_color(0.0f32, 0.0f32, 0.0f32, 0.0f32)
-        RenderGl.clear(RL_GL_COLOR_BUFFER_BIT)
-        rl_draw_quad_uv_proj(
-            h, RenderProjection.empty(),
-            0.0f32, ht.to_f32(), w.to_f32(), -ht.to_f32(),
-            tex, RL_WM_DRAW_RGBA.to_i32(),
-            1.0f32, 1.0f32, 1.0f32, 1.0f32,
-            0.0f32, 0.0f32, 1.0f32, 1.0f32,
-            0i32, 0i32, 0i32, 0i32, 0i32,
-        )
-        RenderGl.finish()
-        if blend_was != 0u8 { RenderGl.enable(RL_GL_BLEND) }
-        hostfield_set_WmwlHost_gamma_draw_enabled(
-            h, if save_gamma != 0u32 { 1u64 } else { 0u64 },
-        )
-        hostfield_set_WmwlHost_width(h, host_i32_bits(save_w))
-        hostfield_set_WmwlHost_height(h, host_i32_bits(save_h))
-        RenderGl.viewport(save_vp.a, save_vp.b, save_vp.c, save_vp.d)
+        let ok = rl_blit_dmabuf(h, dst, w, ht, tex, 0.0f32, 0.0f32, 1.0f32, 1.0f32)
+        rl_tex_delete(tex)
+        ok
+    }
+    }
+}
+
+// Read the same frozen canvas as SHM, without a GPU-to-CPU round trip.
+// GL row zero is the bottom of the canvas and the top of the output buffer.
+@c_fn("wmwl_capture_cache_to_dmabuf")
+pub fn rl_capture_cache_to_dmabuf(
+    h: u64, b: u64, x: i32, y: i32, w: i32, ht: i32,
+) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+        RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+        BloodGlobals, std.Unsafe, std.os.Libc,
+    } {
+        if h == 0u64 || b == 0u64 ||
+            hostfield_get_WmwlBuffer_kind(b).to_u32() != RL_WM_BUF_DMABUF ||
+            hostfield_get_WmwlBuffer_w(b).to_u32().to_i32() != w ||
+            hostfield_get_WmwlBuffer_h(b).to_u32().to_i32() != ht { return 0i32 }
+        let raw = rl_state_raw()
+        if raw == 0u64 { return 0i32 }
+        let cs = rl_state_load(raw).capture
+        let cw = cs.proj.mode_w
+        let ch = cs.proj.mode_h
+        if cs.tex == 0u32 || cs.valid == 0u32 || w <= 0i32 || ht <= 0i32 ||
+            x < 0i32 || y < 0i32 || x > cw - w || y > ch - ht { return 0i32 }
+        let dst = RenderBridge.dmabuf_texture(b)
+        if dst == 0u32 { return 0i32 }
+        rl_blit_dmabuf(h, dst, w, ht, cs.tex,
+            x.to_f32() / cw.to_f32(), (ch - y).to_f32() / ch.to_f32(),
+            (x + w).to_f32() / cw.to_f32(), (ch - y - ht).to_f32() / ch.to_f32())
+    }
+    }
+}
+
+priv fn rl_blit_dmabuf(
+    h: u64, dst: u32, w: i32, ht: i32, tex: u32,
+    u0: f32, v0: f32, u1: f32, v1: f32,
+) -> i32 needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let fbo_box = HostU32Box { value: 0u32 }
+    RenderGl.gen_framebuffers(1i32, mut fbo_box)
+    let fbo = fbo_box.value
+    RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, fbo)
+    RenderGl.framebuffer_texture_2d(
+        RL_GL_FRAMEBUFFER, RL_GL_COLOR_ATTACHMENT0, RL_GL_TEXTURE_2D, dst, 0i32,
+    )
+    if RenderGl.check_framebuffer_status(RL_GL_FRAMEBUFFER) !=
+        RL_GL_FRAMEBUFFER_COMPLETE {
         RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, 0u32)
         rl_fbo_delete(fbo)
-        rl_tex_delete(tex)
-        1i32
+        return 0i32
     }
-    }
+    let save_vp = RenderInt4 { a: 0i32, b: 0i32, c: 0i32, d: 0i32 }
+    RenderGl.get_integer_v(RL_GL_VIEWPORT, mut save_vp)
+    let blend_was = RenderGl.is_enabled(RL_GL_BLEND)
+    let save_w = hostfield_get_WmwlHost_width(h).to_u32().to_i32()
+    let save_h = hostfield_get_WmwlHost_height(h).to_u32().to_i32()
+    let save_gamma = hostfield_get_WmwlHost_gamma_draw_enabled(h).to_u32()
+    hostfield_set_WmwlHost_width(h, host_i32_bits(w))
+    hostfield_set_WmwlHost_height(h, host_i32_bits(ht))
+    hostfield_set_WmwlHost_gamma_draw_enabled(h, 0u64)
+    RenderGl.viewport(0i32, 0i32, w, ht)
+    RenderGl.disable(RL_GL_BLEND)
+    RenderGl.clear_color(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    RenderGl.clear(RL_GL_COLOR_BUFFER_BIT)
+    rl_draw_quad_uv_proj(
+        h, RenderProjection.empty(),
+        0.0f32, ht.to_f32(), w.to_f32(), -ht.to_f32(),
+        tex, RL_WM_DRAW_RGBA.to_i32(),
+        1.0f32, 1.0f32, 1.0f32, 1.0f32,
+        u0, v0, u1, v1,
+        0i32, 0i32, 0i32, 0i32, 0i32,
+    )
+    RenderGl.finish()
+    if blend_was != 0u8 { RenderGl.enable(RL_GL_BLEND) }
+    hostfield_set_WmwlHost_gamma_draw_enabled(
+        h, if save_gamma != 0u32 { 1u64 } else { 0u64 },
+    )
+    hostfield_set_WmwlHost_width(h, host_i32_bits(save_w))
+    hostfield_set_WmwlHost_height(h, host_i32_bits(save_h))
+    RenderGl.viewport(save_vp.a, save_vp.b, save_vp.c, save_vp.d)
+    RenderGl.bind_framebuffer(RL_GL_FRAMEBUFFER, 0u32)
+    rl_fbo_delete(fbo)
+    1i32
 }
 
 priv fn rl_cursor_tree_textures_ready(s: u64) -> bool needs {

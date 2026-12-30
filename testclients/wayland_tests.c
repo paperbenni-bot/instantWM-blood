@@ -2192,8 +2192,8 @@ static void tc_frame_failed(void *data, struct wl_proxy *p) { (void)p; ((TFrame 
 static void tc_frame_damage(void *data, struct wl_proxy *p, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     (void)data; (void)p; (void)x; (void)y; (void)w; (void)h;
 }
-static void tc_frame_dmabuf(void *data, struct wl_proxy *p, uint32_t format, uint32_t plane) {
-    (void)data; (void)p; (void)format; (void)plane;
+static void tc_frame_dmabuf(void *data, struct wl_proxy *p, uint32_t format, uint32_t w, uint32_t h) {
+    (void)data; (void)p; (void)format; (void)w; (void)h;
 }
 static const struct {
     void (*buffer)(void *, struct wl_proxy *, uint32_t, uint32_t, uint32_t, uint32_t);
@@ -2201,12 +2201,36 @@ static const struct {
     void (*ready)(void *, struct wl_proxy *, uint32_t, uint32_t, uint32_t);
     void (*failed)(void *, struct wl_proxy *);
     void (*damage)(void *, struct wl_proxy *, uint32_t, uint32_t, uint32_t, uint32_t);
-    void (*linux_dmabuf)(void *, struct wl_proxy *, uint32_t, uint32_t);
+    void (*linux_dmabuf)(void *, struct wl_proxy *, uint32_t, uint32_t, uint32_t);
     void (*buffer_done)(void *, struct wl_proxy *);
 } tc_frame_listener = {
     tc_frame_buffer, tc_frame_flags, tc_frame_ready, tc_frame_failed,
     tc_frame_damage, tc_frame_dmabuf, tc_frame_buffer_done,
 };
+
+/* Stand in for an already imported EGLImage. Exercise the real GPU copy
+ * on software GL, including the region offset and top-down row order. */
+static int tc_capture_texture(WmwlHost *h) {
+    WmwlBuffer dst = { .kind = WM_BUF_DMABUF, .w = 16, .h = 16, .tex_valid = 1 };
+    glGenTextures(1, &dst.tex);
+    glBindTexture(GL_TEXTURE_2D, dst.tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    int ok = wmwl_capture_cache_to_dmabuf(h, &dst, 56, 4, 16, 16);
+    if (ok) {
+        GLuint fbo;
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst.tex, 0);
+        uint8_t px[16][16][4] = {0};
+        glReadPixels(0, 0, 16, 16, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        ok = px[2][2][0] > 200 && px[2][2][1] < 60 &&
+             px[2][12][0] < 60 && px[12][2][0] < 60;
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &fbo);
+    }
+    glDeleteTextures(1, &dst.tex);
+    return ok;
+}
 
 int32_t wmwl_test_screencopy(uint64_t handle) {
     WmwlHost *h = host_of(handle);
@@ -2243,7 +2267,7 @@ int32_t wmwl_test_screencopy(uint64_t handle) {
         size_t j = (20u * (size_t)fr.stride) + 5u * 4u;
         int inside = fr.data[i + 2] > 200u && fr.data[i + 1] < 60u;
         int below = fr.data[j + 2] < 60u && fr.data[j + 1] < 60u;
-        rc = (inside && below) ? 1 : 0;
+        rc = (inside && below && tc_capture_texture(h)) ? 1 : 0;
         if (rc == 0) fprintf(stderr, "instantwm[test]: screencopy pixels %02x%02x%02x / %02x%02x%02x\n",
                              fr.data[i], fr.data[i + 1], fr.data[i + 2],
                              fr.data[j], fr.data[j + 1], fr.data[j + 2]);
@@ -2332,8 +2356,8 @@ static void tc_sc_damage(void *data, struct wl_proxy *p, uint32_t x,
     f->damage_count++;
 }
 static void tc_sc_dmabuf(void *data, struct wl_proxy *p, uint32_t format,
-                         uint32_t plane) {
-    (void)data; (void)p; (void)format; (void)plane;
+                         uint32_t w, uint32_t h) {
+    (void)data; (void)p; (void)format; (void)w; (void)h;
 }
 static void tc_sc_buffer_done(void *data, struct wl_proxy *p) {
     (void)p;
@@ -2345,7 +2369,7 @@ static const struct {
     void (*ready)(void *, struct wl_proxy *, uint32_t, uint32_t, uint32_t);
     void (*failed)(void *, struct wl_proxy *);
     void (*damage)(void *, struct wl_proxy *, uint32_t, uint32_t, uint32_t, uint32_t);
-    void (*linux_dmabuf)(void *, struct wl_proxy *, uint32_t, uint32_t);
+    void (*linux_dmabuf)(void *, struct wl_proxy *, uint32_t, uint32_t, uint32_t);
     void (*buffer_done)(void *, struct wl_proxy *);
 } tc_sc_frame_listener = {
     tc_sc_buffer, tc_sc_flags, tc_sc_ready, tc_sc_failed,
