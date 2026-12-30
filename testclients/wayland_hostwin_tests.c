@@ -549,6 +549,16 @@ int32_t wmwl_test_hostwin_key_routing(uint64_t handle) {
         if (h->shortcut.code != 0u) ok = 0;
         if (pop_event(h, &ev)) ok = 0;
 
+        /* A delayed press verdict must not resurrect a released arrow. */
+        if (wmwl_set_key_policy(handle, 1) != 1) ok = 0;
+        host_key(h, 106u, 1);
+        host_key(h, 106u, 0);
+        if (!pop_event(h, &ev) || ev.kind != WM_EVENT_KEY_PRESS ||
+            wmwl_key_result(handle, 1) != 1) ok = 0;
+        shortcut_repeat(h);
+        if (!pop_event(h, &ev) || ev.kind != WM_EVENT_KEY_RELEASE ||
+            wmwl_key_result(handle, 0) != 1 || pop_event(h, &ev)) ok = 0;
+
         /* Modifier mismatch cancels instead of requeueing. */
         if (wmwl_set_key_policy(handle, 1) != 1) ok = 0;
         host_key(h, 106u, 1);

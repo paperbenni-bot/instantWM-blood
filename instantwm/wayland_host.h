@@ -448,6 +448,7 @@ enum {
     WM_PROP_ACTIVATED = 32u,
     WM_PROP_DIALOG = 64u,
     WM_PROP_HAS_DESKTOP = 128u,
+    WM_PROP_URGENT = 256u,
 };
 
 /* Property ids carried in WmwlEvent.mode for WM_EVENT_PROPERTY_NOTIFY. */
@@ -456,6 +457,8 @@ enum {
     WM_PROP_ID_APP_ID = 2,
     WM_PROP_ID_PARENT = 3,
     WM_PROP_ID_SIZE = 4,
+    WM_PROP_ID_ICON = 5,
+    WM_PROP_ID_HINTS = 6,
 };
 
 /* Configure-request kinds carried in WmwlEvent.mode. */
