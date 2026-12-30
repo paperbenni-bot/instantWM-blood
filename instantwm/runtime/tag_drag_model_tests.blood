@@ -10,9 +10,8 @@ namespace instantwm
 // `apply_tag_release_model`), and projects the answer back, so the BFS checks
 // the port rather than a re-implementation.
 //
-// Modifiers are fixed for the lifetime of one press (the runtime resolves a
-// release with the press-time mask, since releases carry none), so modifier
-// semantics are explored by pressing with each mask.
+// Ctrl can change while armed or dragging. Promotion depends on the
+// motion snapshot, while transfer vs drop depends on the release snapshot.
 //
 // Leaving the bar is not a cancel: the Rust original keeps a captured tag
 // interaction active so the pointer can leave and re-enter before release
@@ -37,8 +36,10 @@ pub struct TagModelState {
     pub extra: u8,
     /// The tracked client is the monitor's selected window.
     pub selected: bool,
-    /// Modifier bits at press: SHIFT 1, CTRL 2, ALT 4.
+    /// Current modifier bits: SHIFT 1, CTRL 2, ALT 4.
     pub mods: u8,
+    /// Record invalid promotion at the edge, before later modifier changes.
+    pub invalid_promotion: bool,
     /// Left button physically held.
     pub button: bool,
     /// 0 no interaction, 1 armed click, 2 promoted drag.
@@ -64,6 +65,7 @@ pub enum TagModelAct {
     Press(u8, u8),
     /// Move the pointer onto a cell (2 = off the bar).
     Motion(u8),
+    ToggleCtrl,
     /// Release the left button on a cell.
     Release(u8),
     /// Abandon the interaction; the button stays held until its release.
@@ -167,6 +169,7 @@ impl verify.Model<TagModelState, TagModelAct> for TagDragModel {
             extra: 1u8,
             selected: false,
             mods: 0u8,
+            invalid_promotion: false,
             button: false,
             phase: 0u8,
             target: 0u8,
@@ -194,7 +197,10 @@ impl verify.Model<TagModelState, TagModelAct> for TagDragModel {
             out.push(TagModelAct.Release(t))
             if s.phase != 0u8 { out.push(TagModelAct.Motion(t)) }
         }
-        if s.phase != 0u8 { out.push(TagModelAct.Escape) }
+        if s.phase != 0u8 {
+            out.push(TagModelAct.ToggleCtrl)
+            out.push(TagModelAct.Escape)
+        }
     }
 
     fn step(_m: Self, s: TagModelState, a: TagModelAct) -> Option<TagModelState> {
@@ -218,6 +224,11 @@ impl verify.Model<TagModelState, TagModelAct> for TagDragModel {
                     .None => Option<TagModelState>.None,
                 }
             }
+            .ToggleCtrl => {
+                let next = s
+                next.mods = s.mods ^ 2u8
+                Option<TagModelState>.Some(next)
+            }
             .Motion(t) => {
                 if s.phase == 0u8 { return Option<TagModelState>.None }
                 let core = tag_fixture_core(s)
@@ -226,6 +237,9 @@ impl verify.Model<TagModelState, TagModelAct> for TagDragModel {
                     core, drag, tag_fixture_point(t), tag_fixture_hit(t), DRAG_THRESHOLD, tag_fixture_mods(s.mods),
                 )
                 let next = s
+                if s.phase == 1u8 && moved.dragging {
+                    next.invalid_promotion = !tag_drag_can_move(core, drag, tag_fixture_mods(s.mods))
+                }
                 next.target = t
                 next.phase = if moved.dragging { 2u8 } else { 1u8 }
                 Option<TagModelState>.Some(next)
@@ -312,12 +326,14 @@ impl verify.Model<TagModelState, TagModelAct> for TagDragModel {
         if s.phase != 0u8 && !s.button {
             broken.push(verify.FailureId.invariant("drag", verify.FailureKind.Custom("button-held")))
         }
-        // A promoted drag could always move something at promotion time, and
-        // selection and modifiers cannot change while the button is held.
-        if s.phase == 2u8 {
-            let core = tag_fixture_core(s)
-            if !tag_drag_can_move(core, tag_fixture_drag(s), tag_fixture_mods(s.mods)) {
-                broken.push(verify.FailureId.invariant("drag", verify.FailureKind.Custom("can-move")))
+        if s.invalid_promotion {
+            broken.push(verify.FailureId.invariant("drag", verify.FailureKind.Custom("can-move")))
+        }
+        if s.last_drag && s.last_to != 0u8 && s.last_from != s.last_to {
+            let bulk = (s.mods & 3u8) != 0u8
+            if (s.last == TagReleaseOutcome.Transfer) != bulk ||
+                (bulk && s.last_from != s.press + 1u8) {
+                broken.push(verify.FailureId.invariant("release", verify.FailureKind.Custom("live-modifiers")))
             }
         }
         // No client is ever lost or duplicated by a release.
@@ -353,6 +369,7 @@ impl verify.Named<TagModelAct> for TagDragModel {
     fn action_name(_m: Self, a: TagModelAct) -> str {
         match a {
             TagModelAct.Press(idx, m) => "press(${idx},${m})",
+            TagModelAct.ToggleCtrl => "toggle-ctrl",
             TagModelAct.Motion(t) => "motion(${t})",
             TagModelAct.Release(t) => "release(${t})",
             TagModelAct.Escape => "escape",

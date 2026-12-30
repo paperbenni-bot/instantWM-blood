@@ -470,6 +470,15 @@ priv fn dh_screencopy_job_unit(host: u64, rec_raw: u64) -> i32 needs {
             dh_frame_put(rec_raw, rec)
             return 1i32
         }
+        let b = rec.job_buffer_record
+        if b != 0u64 && hostfield_get_WmwlBuffer_kind(b).to_u32() == WM_BUF_DMABUF {
+            if DesktopCaptureCache.to_dmabuf(host, b, rec.x, rec.y, rec.w, rec.h) == 0i32 {
+                dh_screencopy_fail_job(host, rec_raw)
+            } else {
+                dh_screencopy_finish_job(host, rec_raw, mut rec)
+            }
+            return 0i32
+        }
         let (ok, dst, stride) = dh_screencopy_buffer_dst(rec)
         if !ok {
             dh_screencopy_fail_job(host, rec_raw)
@@ -680,7 +689,8 @@ priv fn dh_screencopy_copy_common(
         0u64
     }
     let has_buffer = buffer != 0u64
-    let pool = if has_buffer {
+    let dma = has_buffer && hostfield_get_WmwlBuffer_kind(buffer).to_u32() == WM_BUF_DMABUF
+    let pool = if has_buffer && !dma {
         hostfield_get_WmwlBuffer_pool(buffer)
     } else {
         0u64
@@ -710,10 +720,21 @@ priv fn dh_screencopy_copy_common(
     } else {
         0i64
     }
-    let (next_state, action) = screencopy_copy_request(
-        frame.state, has_buffer, has_pool, has_data,
-        frame.w, frame.h, bw, bh, stride, format, offset, pool_size,
-    )
+    let (next_state, action) = if dma {
+        let supported = DesktopCaptureCache.dmabuf_supported(
+            host, format, hostfield_get_WmwlBuffer_modifier(buffer),
+        ) != 0i32
+        let valid = screencopy_dma_accept(
+            WlServerDirect.resource_get_version(res).to_u32(), supported, format,
+            frame.w, frame.h, bw, bh,
+        )
+        screencopy_copy_transition(frame.state, valid)
+    } else {
+        screencopy_copy_request(
+            frame.state, has_buffer, has_pool, has_data,
+            frame.w, frame.h, bw, bh, stride, format, offset, pool_size,
+        )
+    }
     frame.state = next_state
     dh_frame_put(rec_raw, frame)
     if action == DESKTOP_SCREENCOPY_ACT_ALREADY_USED {
@@ -801,7 +822,7 @@ priv fn dh_screencopy_start(
     x: i32, y: i32, w: i32, h: i32,
 ) needs {
     WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
-    DesktopHostSymbols, std.Unsafe,
+    DesktopHostSymbols, DesktopCaptureCache, std.Unsafe,
 } {
     let host = dh_host()
     if host == 0u64 {
@@ -882,6 +903,11 @@ priv fn dh_screencopy_start(
     )
     wl_event_uint(r, DESKTOP_SCREENCOPY_FRAME_EV_FLAGS, plan.flags)
     if plan.buffer_done != 0u32 {
+        let supported = DesktopCaptureCache.dmabuf_format_supported(host, DRM_FORMAT_XRGB8888)
+        if screencopy_dma_offer(version, supported != 0i32) is .Some(format) {
+            wl_event_triple_uint(r, DESKTOP_SCREENCOPY_FRAME_EV_LINUX_DMABUF,
+                format, plan.w.to_u32(), plan.h.to_u32())
+        }
         wl_event_empty(r, DESKTOP_SCREENCOPY_FRAME_EV_BUFFER_DONE)
     }
 }
@@ -893,7 +919,7 @@ pub fn desktop_screencopy_capture_output(
 ) {
     provide {
         WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
-        DesktopHostSymbols, std.Unsafe,
+        DesktopHostSymbols, DesktopCaptureCache, std.Unsafe,
     } {
         let host = dh_host()
         if host == 0u64 {
@@ -916,7 +942,7 @@ pub fn desktop_screencopy_capture_region(
 ) {
     provide {
         WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
-        DesktopHostSymbols, std.Unsafe,
+        DesktopHostSymbols, DesktopCaptureCache, std.Unsafe,
     } {
         dh_screencopy_start(
             client, res, id, overlay_cursor, true, x, y, w, h,

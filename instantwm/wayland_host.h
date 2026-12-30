@@ -2768,6 +2768,8 @@ int capture_scene_rgba(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht,
 int capture_surface_rgba(WmwlHost *h, WmwlSurface *s, int32_t w, int32_t ht, uint8_t *out);
 /* Write a top-down RGBA image (same layout as capture_scene_rgba) into an
  * imported client dmabuf wl_buffer through its EGLImage texture/FBO. */
+int32_t wmwl_capture_cache_to_dmabuf(WmwlHost *h, WmwlBuffer *b, int32_t x, int32_t y,
+                                     int32_t w, int32_t ht);
 int capture_rgba_to_dmabuf(WmwlHost *h, WmwlBuffer *b, int32_t w, int32_t ht,
                            const uint8_t *rgba);
 /* Render a committed cursor surface tree (shm/solid/dmabuf nodes) into an

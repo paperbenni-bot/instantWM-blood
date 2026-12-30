@@ -280,8 +280,8 @@ priv fn tray_menu_cell_width(label: str, is_separator: bool, widths: Widths) -> 
 }
 
 /// Lay the menu entries out as one row ending at `tray_start`. Slots keep the
-/// menu item index; when the row would overflow the available width every
-/// cell shrinks proportionally so the last one ends exactly at the tray.
+/// menu item index; on overflow, cap long
+/// labels equally so short actions and separators retain their natural width.
 pub fn tray_menu_geometry(menu: Menu, widths: Widths, tray_start: i32) -> BarTrayMenuHit {
     let avail = if tray_start > 0i32 { tray_start } else { 0i32 }
     let natural: Vec<i32> = Vec.with_capacity<i32>(menu.items.len())
@@ -297,20 +297,25 @@ pub fn tray_menu_geometry(menu: Menu, widths: Widths, tray_start: i32) -> BarTra
     if total <= avail {
         for w in natural.view_of() { fitted.push(w) }
     } else if avail > 0i32 {
-        let consumed: i32 = 0
-        let i: u64 = 0
-        while i < natural.len() {
-            let w = natural.get(i) ?? 0i32
-            let is_last = i + 1u64 == natural.len()
-            let raw = if is_last {
-                avail - consumed
+        // Find the largest common cap that fits. The leftover pixels
+        // belong to clipped cells only, one per cell.
+        let low = 0i32
+        let high = avail
+        while low < high {
+            let cap = low + (high - low) / 2i32 + 1i32
+            let used = 0i64
+            for w in natural.view_of() { used += min_i32(w, cap).to_i64() }
+            if used <= avail.to_i64() { low = cap } else { high = cap - 1i32 }
+        }
+        let spare = avail
+        for w in natural.view_of() { spare -= min_i32(w, low) }
+        for w in natural.view_of() {
+            if w > low && spare > 0i32 {
+                fitted.push(low + 1i32)
+                spare -= 1i32
             } else {
-                (w.to_i64() * avail.to_i64() / total.to_i64()).to_i32()
+                fitted.push(min_i32(w, low))
             }
-            let cell = if raw > 0i32 { raw } else { 0i32 }
-            fitted.push(cell)
-            consumed = bar_sat_add(consumed, cell)
-            i += 1u64
         }
     }
     let sum: i32 = 0
@@ -362,6 +367,26 @@ priv fn tray_label_fit(label: str, available: i32) -> str needs { TextMetrics } 
     "${label[0..end].clone()}..."
 }
 
+/// Abbreviate a repeated first word when it would hide the action.
+/// For example, adjacent Default Server and Default Sink stay distinct.
+priv fn tray_action_label(menu: Menu, index: u64, available: i32) -> str needs { TextMetrics } {
+    let .Some(item) = menu.items.get_view(index) else { return "" }
+    let label = item.label.clone()
+    let fit = tray_label_fit(label, available)
+    if fit == label || fit.is_empty() { return fit }
+    let words = label.split(" ")
+    if words.len() < 2u64 || words[0].is_empty() { return fit }
+    let prefix = "${words[0]} "
+    let prev = index > 0u64 && menu.items[index - 1u64].label.starts_with(prefix)
+    let next = index + 1u64 < menu.items.len() && menu.items[index + 1u64].label.starts_with(prefix)
+    if !prev && !next { return fit }
+    let end = std.text.decode_char(label, 0u64).len
+    let initial = "${label[0..end].clone()}. "
+    let short = "${initial}${label[prefix.len()..].clone()}"
+    let candidate = tray_label_fit(short, available)
+    if candidate == short || candidate.len() > initial.len() + "...".len() { candidate } else { fit }
+}
+
 /// Paint the hosted tray menu row (background, entry labels, separators and
 /// the hover accent of the selected entry).
 priv fn paint_tray_menu(
@@ -377,14 +402,13 @@ priv fn paint_tray_menu(
             let line_h = max_i32(bar_h - 8i32, 1i32)
             let line_y = (bar_h - line_h) / 2i32
             list.rect(
-                slot.start + 4i32, line_y,
-                max_i32(slot.end - slot.start - 8i32, 1i32), 1i32,
+                slot.start + (slot.end - slot.start) / 2i32, line_y, 1i32, line_h,
                 PaintColor.of(hover_color),
             )
             continue
         }
         let available = slot.end - slot.start - 2i32 * TRAY_MENU_TEXT_PADDING
-        let label = tray_label_fit(item.label, available)
+        let label = tray_action_label(menu, slot.index, available)
         let text_w = TextMetrics.text_width(label, TEXT_ROLE_TEXT)
         let lpad = max_i32((slot.end - slot.start - text_w) / 2i32, 0i32)
         bar_paint_text_cell(

@@ -767,8 +767,8 @@ static void dl_frame_damage(void *data, struct wl_proxy *p, uint32_t x,
     (void)data; (void)p; (void)x; (void)y; (void)w; (void)h;
 }
 static void dl_frame_dmabuf(void *data, struct wl_proxy *p, uint32_t format,
-                            uint32_t plane) {
-    (void)data; (void)p; (void)format; (void)plane;
+                            uint32_t w, uint32_t h) {
+    (void)data; (void)p; (void)format; (void)w; (void)h;
 }
 static void dl_frame_buffer_done(void *data, struct wl_proxy *p) {
     (void)p;
@@ -780,7 +780,7 @@ static const struct {
     void (*ready)(void *, struct wl_proxy *, uint32_t, uint32_t, uint32_t);
     void (*failed)(void *, struct wl_proxy *);
     void (*damage)(void *, struct wl_proxy *, uint32_t, uint32_t, uint32_t, uint32_t);
-    void (*linux_dmabuf)(void *, struct wl_proxy *, uint32_t, uint32_t);
+    void (*linux_dmabuf)(void *, struct wl_proxy *, uint32_t, uint32_t, uint32_t);
     void (*buffer_done)(void *, struct wl_proxy *);
 } dl_frame_listener = {
     dl_frame_buffer, dl_frame_flags, dl_frame_ready, dl_frame_failed,
