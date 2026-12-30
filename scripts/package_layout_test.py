@@ -27,7 +27,7 @@ def fixture(*, prod_sources='"prod.c"', hook_body=None,
         (root / "instantwm/backend").mkdir(parents=True)
         (root / "testclients").mkdir()
         (root / "workspace.blood").write_text(
-            f'Workspace {{ members: [{members}], toolchain: "0.0.25" }}\n')
+            f'Workspace {{ members: [{members}], toolchain: "0.0.28" }}\n')
         (root / "instantwm/package.blood").write_text(
             f'''Package {{
     name: "instantwm"
