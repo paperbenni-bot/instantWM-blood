@@ -696,14 +696,45 @@ priv fn drm_trace_stage(trace: bool, start: u32, stage: str) -> u32 needs { DrmN
     end
 }
 
+priv fn drm_swap_head(d: u64, surface: u64, changes: DrmDamage) -> i32 needs {
+    DrmNative, DrmIndirect, std.Unsafe,
+} {
+    let display = drm_wget(d, ST_EGL_DISPLAY)
+    let swap = drm_wget(d, ST_SWAP_DAMAGE)
+    if swap != 0u64 && changes.count > 0 {
+        let i = 0u64
+        while i < changes.count {
+            let r = changes.rects[i]
+            let offset = i * 16u64
+            drm_scratch_set_i32(d, offset, r.x)
+            drm_scratch_set_i32(d, offset + 4, r.y)
+            drm_scratch_set_i32(d, offset + 8, r.w)
+            drm_scratch_set_i32(d, offset + 12, r.h)
+            i += 1
+        }
+        if DrmIndirect.swap_damage(swap, display, surface, drm_scratch_addr(d),
+                                   changes.count.to_i32()) != 0i32 { return 1i32 }
+        // A driver may advertise the extension but reject this GBM surface.
+        drm_wset(d, ST_SWAP_DAMAGE, 0u64)
+    }
+    DrmNative.egl_swap_buffers(display, surface)
+}
+
 priv fn drm_submit_head(
     d: u64, host: u64, mut o: DrmHostOut,
 ) -> (i32, DrmHostOut) needs {
-    DrmNative, WlHeap, HostFieldAccessors, BloodGlobals, std.Unsafe,
+    DrmNative, DrmIndirect, WlHeap, HostFieldAccessors, BloodGlobals, std.Unsafe,
 } {
     let trace = drm_wget(d, ST_TRACE_SUBMIT) != 0u64
     let start = if trace { DrmNative.now_ms() } else { 0u32 }
     let (repair, damage) = drm_backbuffer_damage(d, host, o)
+    let changes = drm_swap_damage(repair, o.width.to_i32(), o.height.to_i32())
+    if trace {
+        let partial = changes.count > 0 && drm_wget(d, ST_SWAP_DAMAGE) != 0u64
+        let r = repair.rects[0]
+        let line = std.bytes.of_str("instantwm DRM t=${start}ms repairs=${repair.count} first=${r.w}x${r.h} partial-swap=${partial}\n")
+        drm_log(line.view_of())
+    }
     if repair.count == 0 {
         drm_draw_head(host, o, DRM_NO_REPAIR)
     } else {
@@ -725,7 +756,7 @@ priv fn drm_submit_head(
         return result
     }
     let mut_bo: u64 = 0u64
-    if DrmNative.egl_swap_buffers(drm_wget(d, ST_EGL_DISPLAY), o.egl) != 0i32 {
+    if drm_swap_head(d, o.egl, changes) != 0i32 {
         let swapped = drm_trace_stage(trace, drawn, "eglSwapBuffers")
         drm_damage_record(mut o.repairs, damage)
         // The GPU must finish writing this scanout buffer before KMS can
@@ -768,7 +799,7 @@ priv fn drm_submit_head(
 }
 
 priv fn drm_render_impl(host: u64) -> i32 needs {
-    DrmNative, WlHeap, HostFieldAccessors, BloodGlobals, std.Unsafe,
+    DrmNative, DrmIndirect, WlHeap, HostFieldAccessors, BloodGlobals, std.Unsafe,
 } {
     let d = drm_root_prod()
     if d == 0u64 { return 0i32 }

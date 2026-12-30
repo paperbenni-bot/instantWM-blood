@@ -7113,6 +7113,15 @@ int32_t wmwl_test_key_delivery(uint64_t handle) {
     if (wmwl_drm_flush(handle) != 1 || h->dirty) { stage = 43; goto fail; }
     if (!tc_pump(c, 4) || !key_mod_reset_log(c)) { stage = 44; goto fail; }
 
+    /* A quick deferred flip between the slow frame and the tap must not
+     * replace the last presentation cost. Restore the accepting submit
+     * hook without presenting another frame. */
+    if (!wmwl_test_drm_render_delay(handle, 0) ||
+        !wmwl_test_drm_frame(handle, 1, 1, 0, 0, probe) ||
+        probe[0] != 1 || probe[1] != 0 || !probe[2] ||
+        !wmwl_test_drm_frame(handle, 1, 0, 1, 0, probe) ||
+        !wmwl_test_drm_render_delay(handle, render_delay_ms)) { stage = 45; goto fail; }
+
     const uint32_t t0 = now_ms() + 2000000u;
     if (!key_source_feed(h, handle, 30u, 1, t0, &mode)) { stage = 8; goto fail; }
     if (!key_source_pop_verdict(h, handle, 30u, 1, 0)) { stage = 9; goto fail; }

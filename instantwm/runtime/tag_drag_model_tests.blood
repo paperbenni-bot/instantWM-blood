@@ -38,6 +38,9 @@ pub struct TagModelState {
     pub selected: bool,
     /// Current modifier bits: SHIFT 1, CTRL 2, ALT 4.
     pub mods: u8,
+    /// Remember the press independently of later Ctrl changes and Escape.
+    pub press_mods: u8,
+    pub bound: bool,
     /// Record invalid promotion at the edge, before later modifier changes.
     pub invalid_promotion: bool,
     /// Left button physically held.
@@ -169,6 +172,8 @@ impl verify.Model<TagModelState, TagModelAct> for TagDragModel {
             extra: 1u8,
             selected: false,
             mods: 0u8,
+            press_mods: 0u8,
+            bound: false,
             invalid_promotion: false,
             button: false,
             phase: 0u8,
@@ -197,8 +202,8 @@ impl verify.Model<TagModelState, TagModelAct> for TagDragModel {
             out.push(TagModelAct.Release(t))
             if s.phase != 0u8 { out.push(TagModelAct.Motion(t)) }
         }
+        out.push(TagModelAct.ToggleCtrl)
         if s.phase != 0u8 {
-            out.push(TagModelAct.ToggleCtrl)
             out.push(TagModelAct.Escape)
         }
     }
@@ -213,7 +218,11 @@ impl verify.Model<TagModelState, TagModelAct> for TagDragModel {
                         next.press = idx
                         next.mods = m
                         next.button = true
-                        next.phase = 1u8
+                        let binding = bar_press_for(.Tag(idx.to_u64()), 1u8, tag_fixture_mods(m))
+                        let armed = binding is .DragTag(_)
+                        next.press_mods = m
+                        next.bound = armed
+                        next.phase = if armed { 1u8 } else { 0u8 }
                         next.target = idx
                         next.last = TagReleaseOutcome.None
                         next.last_drag = false
@@ -247,7 +256,7 @@ impl verify.Model<TagModelState, TagModelAct> for TagDragModel {
             .Release(t) => {
                 if !s.button { return Option<TagModelState>.None }
                 if s.phase == 0u8 {
-                    // After Escape: letting go of the button is inert.
+                    // Escape and unbound presses both leave release inert.
                     let next = s
                     next.button = false
                     return Option<TagModelState>.Some(next)
@@ -326,6 +335,10 @@ impl verify.Model<TagModelState, TagModelAct> for TagDragModel {
         if s.phase != 0u8 && !s.button {
             broken.push(verify.FailureId.invariant("drag", verify.FailureKind.Custom("button-held")))
         }
+        let m = s.press_mods
+        if s.button && s.bound != (m == 0u8 || m == 1u8 || m == 4u8) {
+            broken.push(verify.FailureId.invariant("drag", verify.FailureKind.Custom("exact-press-binding")))
+        }
         if s.invalid_promotion {
             broken.push(verify.FailureId.invariant("drag", verify.FailureKind.Custom("can-move")))
         }
@@ -398,6 +411,8 @@ test "tag drag model: exhaustive safety over every reachable state" {
     let saw_view = false
     let saw_self_noop = false
     let saw_escape = false
+    let saw_unbound = false
+    let saw_late_ctrl = false
     let i: u64 = 0
     while i < space.states_len() {
         let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
@@ -405,7 +420,11 @@ test "tag drag model: exhaustive safety over every reachable state" {
         if s.last == TagReleaseOutcome.Drop { saw_drop = true }
         if s.last == TagReleaseOutcome.Transfer { saw_transfer = true }
         if s.last == TagReleaseOutcome.View { saw_view = true }
-        if s.button && s.phase == 0u8 { saw_escape = true }
+        if s.button && s.bound && s.phase == 0u8 { saw_escape = true }
+        if s.button && !s.bound && s.press_mods == 2u8 && s.mods == 0u8 { saw_unbound = true }
+        if s.press_mods == 0u8 && s.mods == 2u8 && s.last == TagReleaseOutcome.Transfer {
+            saw_late_ctrl = true
+        }
         if s.last_drag && s.last_from != 0u8 && s.last_from == s.last_to && s.last == TagReleaseOutcome.None { saw_self_noop = true }
         i += 1u64
     }
@@ -414,5 +433,6 @@ test "tag drag model: exhaustive safety over every reachable state" {
     assert saw_transfer
     assert saw_view
     assert saw_escape
+    assert saw_unbound && saw_late_ctrl
     assert saw_self_noop
 }

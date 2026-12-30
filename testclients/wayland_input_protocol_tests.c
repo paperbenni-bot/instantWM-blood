@@ -1243,6 +1243,8 @@ static const struct zwp_input_method_keyboard_grab_v2_listener grab_listener = {
 };
 
 extern int32_t wmwl_drm_flush(uint64_t handle);
+extern int32_t wmwl_test_drm_frame(uint64_t handle, int32_t active, int32_t dirty,
+                                   int32_t accepted, int32_t blocked, int32_t *out);
 
 int32_t wmwl_test_text_input(uint64_t handle) {
     WmwlHost *h = host_of(handle);
@@ -1344,8 +1346,11 @@ int32_t wmwl_test_text_input(uint64_t handle) {
     if (grabs.keymap_count != 1 || grabs.modifiers_count < 1 || grabs.repeat_count != 1)
         goto out_c2;
     ip_drain_host(h);
-    /* The IME starts repeat on press. A dirty frame on the first
-     * (unknown-cost) DRM submit must wait for the physical release. */
+    /* Even after a fast presentation, mapping a candidate popup between
+     * the two edges must not block delivery of a short tap to the IME. */
+    int32_t probe[3] = {0};
+    if (!wmwl_test_drm_frame(handle, 1, 1, 1, 0, probe) ||
+        probe[0] != 1 || probe[1] != 1 || probe[2] != 0) goto out_c2;
     if (!wmwl_test_drm_key_input_at(handle, 57, 1, 1000)) goto out_c2;
     h->dirty = 1;
     if (!wmwl_drm_flush(handle) || !h->dirty) goto out_c2;

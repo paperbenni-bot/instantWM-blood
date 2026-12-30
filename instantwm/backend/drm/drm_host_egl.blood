@@ -27,6 +27,12 @@ priv fn drm_egl_init(d: u64) -> i32 needs { DrmNative, WlHeap, std.Unsafe } {
     let extensions = DrmNative.egl_query_string(mut_dpy, EGL_EXTENSIONS)
     let age = dmabuf_extension_has(extensions, b"EGL_EXT_buffer_age")
     drm_wset(d, ST_BUFFER_AGE, if age { 1u64 } else { 0u64 })
+    let swap = if dmabuf_extension_has(extensions, b"EGL_KHR_swap_buffers_with_damage") {
+        DrmNative.egl_get_proc_address(c"eglSwapBuffersWithDamageKHR")
+    } else if dmabuf_extension_has(extensions, b"EGL_EXT_swap_buffers_with_damage") {
+        DrmNative.egl_get_proc_address(c"eglSwapBuffersWithDamageEXT")
+    } else { 0u64 }
+    drm_wset(d, ST_SWAP_DAMAGE, swap)
     if DrmNative.egl_bind_api(EGL_OPENGL_ES_API) == 0i32 { return 0i32 }
     let cfg_off: u64 = 256u64
     drm_scratch_set_i32(d, cfg_off + 0u64, EGL_SURFACE_TYPE)
@@ -647,6 +653,15 @@ priv fn drm_open_impl(seat_name: [u8]) -> u64 needs {
     host
 }
 
+priv fn drm_grab_held(d: u64) -> bool needs { std.Unsafe } {
+    let slot = ST_GRAB_KEYS
+    while slot < ST_WORDS {
+        if drm_wget(d, slot) != 0u64 { return true }
+        slot += 1u64
+    }
+    false
+}
+
 priv fn drm_flush_impl(handle: u64) -> i32 needs {
     DrmNative, HostFieldAccessors, BloodGlobals, std.Unsafe,
 } {
@@ -662,12 +677,10 @@ priv fn drm_flush_impl(handle: u64) -> i32 needs {
     let was_dirty = hostfield_get_WmwlHost_dirty(h).to_u32() != 0u32
     if was_dirty && submit != 0u64 {
         let now = DrmNative.now_ms().to_u64()
-        if drm_render_defer_input(
-            drm_wget(d, ST_KEYS_HELD).to_u32(),
-            drm_wget(d, ST_LAST_KEY_MS),
-            drm_wget(d, ST_LAST_RENDER_MS),
-            now,
-        ) {
+        let held = drm_wget(d, ST_KEYS_HELD).to_u32()
+        let last = drm_wget(d, ST_LAST_KEY_MS)
+        if drm_render_defer_input(held, last, drm_wget(d, ST_LAST_RENDER_MS), now) ||
+            (held != 0u32 && drm_grab_tap_pending(last, now) && drm_grab_held(d)) {
             // Keep the frame dirty, but flush clients/sync work without the
             // synchronous submit so a short key tap's release is not held
             // behind an expensive software render.
@@ -675,12 +688,14 @@ priv fn drm_flush_impl(handle: u64) -> i32 needs {
             return 1i32
         }
     }
-    let start = DrmNative.now_ms().to_u64()
+    // A successful flush may only dispatch clients while a flip is pending.
+    // Only a presentation can replace the last measured render cost.
+    let before = hostfield_get_WmwlHost_present_seq(h)
+    let start = DrmNative.now_ms()
     let ok = DrmNative.host_flush(h, submit)
-    let end = DrmNative.now_ms().to_u64()
     if was_dirty && submit != 0u64 && ok != 0i32 &&
-        hostfield_get_WmwlHost_sync_blocked(h).to_u32() == 0u32 {
-        let elapsed = if end >= start { end - start } else { 0u64 }
+        hostfield_get_WmwlHost_present_seq(h) != before {
+        let elapsed = DrmNative.now_ms().wrapping_sub(start).to_u64()
         drm_wset(d, ST_LAST_RENDER_MS, if elapsed == 0u64 { 1u64 } else { elapsed })
     }
     if ok != 0i32 { 1i32 } else { 0i32 }
