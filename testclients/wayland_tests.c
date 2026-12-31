@@ -3301,6 +3301,16 @@ int32_t wmwl_test_bar_lifecycle(uint64_t handle) {
     if (bar == 0) return 0;
     if (window_at(h, 120, 55) != bar) goto out;
     if (window_at(h, 5, 5) != 0) goto out;
+    /* The status clock maps an already visible bar before every paint.
+     * Only the bar rectangle should need repair on either back buffer. */
+    h->frame_damage_full = 0;
+    h->frame_damage_count = 0;
+    if (!wmwl_map(handle, bar) || !wmwl_draw_begin(handle, bar, 40, 10)
+        || !wmwl_draw_rect(handle, 0, 0, 40, 10, 0xFF123456u)
+        || !wmwl_draw_present(handle, bar)) goto out;
+    if (h->frame_damage_full || h->frame_damage_count != 1) goto out;
+    WmwlRect damage = h->frame_damage_rects[0];
+    if (damage.x != 100 || damage.y != 50 || damage.w != 40 || damage.h != 10) goto out;
     /* Unmapped bars are neither drawn nor hit-testable. */
     if (!wmwl_unmap(handle, bar)) goto out;
     if (window_at(h, 120, 55) != 0) goto out;
