@@ -135,7 +135,7 @@ pub fn sane_floating_spawn_rect(
     rect.w = if rect.w < 1i32 { 1i32 } else { rect.w }
     rect.h = if rect.h < 1i32 { 1i32 } else { rect.h }
     if c.is_fixed_size {
-        let size = constrain_floating_size(c, Size { w: rect.w, h: rect.h })
+        let size = Client.constrain_size(c, Size { w: rect.w, h: rect.h })
         rect.w = size.w
         rect.h = size.h
     }
@@ -193,18 +193,16 @@ pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<E
     Client.set_icon(mut c, props.icon.clone())
     c.geo = props.geo
     c.old_geo = props.geo
-    c.size_hints = props.size_hints
-    c.size_hints_valid = props.size_hints_valid
-    c.min_aspect = props.min_aspect
-    c.max_aspect = props.max_aspect
+    Client.set_size_hints(mut c, props.size_hints, props.size_hints_valid)
+    Client.set_aspect_bounds(mut c, props.min_aspect, props.max_aspect)
     // The backend only reports an explicit no-decoration request through
     // `props.border_width == 0` (0 is never the normal default). Otherwise the
     // configured window.border_width_px is authoritative for this client.
     let configured_border = if s.config.window.border_width < 0 { 0 } else { s.config.window.border_width }
     let motif_borderless = s.config.window.decor_hints && props.border_width == 0
     let own_border = if motif_borderless { 0 } else { configured_border }
-    c.border_width = own_border
-    c.old_border_width = own_border
+    Client.set_border_width(mut c, own_border)
+    Client.set_preferred_border_width(mut c, own_border)
     if motif_borderless { c.is_borderless = true }
     c.never_focus = props.never_focus
     c.is_urgent = props.urgent
@@ -564,25 +562,18 @@ pub fn push_client_border_effects(mut s: CoreState, win: u32, width: i32, mut ef
     let (focused, floating) = Model.client_border_state(s.model, win)
     let .Some(monitor) = s.model.monitors.get_view(mi) else { return }
     let .Some(c) = monitor.clients.get_view(ci) else { return }
-    let (known, old_width, old_focused, old_floating) = (
-        c.border_known, c.border_applied_width,
-        c.border_applied_focused, c.border_applied_floating,
-    )
-    let width_changed = !known || old_width != width
-    let color_changed = !known || old_focused != focused || old_floating != floating
-    if !width_changed && !color_changed { return }
-    if width_changed {
+    let want = ClientBorderState { width, focused, floating }
+    let changes = Client.border_sync_changes(c, want)
+    if changes.is_empty() { return }
+    if changes.width {
         effects.push(.SetBorder { win, width })
     }
-    if color_changed {
+    if changes.color {
         effects.push(.SetBorderColor { win, focused, floating })
     }
     let mons = std.Vec.slice_mut(mut s.model.monitors, mi, mi + 1u64)
     let clients = std.Vec.slice_mut(mut mons[0].clients, ci, ci + 1u64)
-    clients[0].border_known = true
-    clients[0].border_applied_width = width
-    clients[0].border_applied_focused = focused
-    clients[0].border_applied_floating = floating
+    Client.mark_border_applied(mut clients[0], want)
 }
 
 /// Show a logically hidden client without moving focus (Rust show_window).
@@ -709,16 +700,14 @@ pub fn monitor_presentation_effects(mut m: Model, mon_id: u64) -> Vec<Effect> {
         let .Some(c) = monitor.clients.get_view(ci) else { ci += 1; continue }
         let vert = ClientMode.protocol_maximized(c.mode, presentation_is_floating)
         let tiled = ClientMode.protocol_tiled(c.mode, presentation_is_floating)
-        let (win, known, old_max, old_tiled) =
-            (c.win, c.protocol_known, c.protocol_maximized, c.protocol_tiled)
-        if !known || old_max != vert || old_tiled != tiled {
+        let win = c.win
+        let want = ClientProtocolState { maximized: vert, tiled }
+        if Client.protocol_sync_needed(c, want) {
             out.push(.SetMaximizedAtom { win, vert, horz: vert })
             out.push(.SetTiled { win, tiled })
             let mons = std.Vec.slice_mut(mut m.monitors, mi, mi + 1u64)
             let clients = std.Vec.slice_mut(mut mons[0].clients, ci, ci + 1u64)
-            clients[0].protocol_known = true
-            clients[0].protocol_maximized = vert
-            clients[0].protocol_tiled = tiled
+            Client.mark_protocol_applied(mut clients[0], want)
         }
         ci += 1u64
     }

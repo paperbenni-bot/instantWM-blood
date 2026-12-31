@@ -282,6 +282,22 @@ pub fn WindowIcon.is_valid(icon: WindowIcon) -> bool {
 // Client
 // ---------------------------------------------------------------------------
 
+/// Desired backend border presentation for one client.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct ClientBorderState { pub width: i32, pub focused: bool, pub floating: bool }
+
+/// Desired protocol maximized/tiled projection for one client.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct ClientProtocolState { pub maximized: bool, pub tiled: bool }
+
+/// Backend border effects still owed for one client's desired border state.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct BorderSyncChanges { pub width: bool, pub color: bool }
+
+pub fn BorderSyncChanges.is_empty(c: BorderSyncChanges) -> bool {
+    !c.width && !c.color
+}
+
 pub struct Client {
     pub win: u32,
     pub title: str,
@@ -305,10 +321,11 @@ pub struct Client {
     pub old_geo: Rect,
     pub saved_float: Option<SavedFloatingGeometry>,
     pub preferred_size: Option<Size>,
-    pub size_hints: SizeHints,
-    pub size_hints_valid: bool,
+    priv size_hints: SizeHints,
+    priv size_hints_valid: bool,
     pub border_width: i32,
-    pub old_border_width: i32,
+    /// Decoration border preference (0 is an explicit no-border preference).
+    priv old_border_width: i32,
     pub tags: u32,
     pub mode: ClientMode,
     pub is_urgent: bool,
@@ -325,20 +342,20 @@ pub struct Client {
     pub transient_for: Option<u32>,
     pub is_modal: bool,
     pub is_fixed_size: bool,
-    pub min_aspect: f32,
-    pub max_aspect: f32,
+    priv min_aspect: f32,
+    priv max_aspect: f32,
     /// Last protocol maximized/tiled values emitted to the backend. Unset
     /// until the first layout/manage projection so a fresh window always
     /// advertises both states; unchanged layouts emit nothing.
-    pub protocol_known: bool,
-    pub protocol_maximized: bool,
-    pub protocol_tiled: bool,
+    priv protocol_known: bool,
+    priv protocol_maximized: bool,
+    priv protocol_tiled: bool,
     /// Last border width and focus/floating colour state emitted to the
     /// backend. Unset until the first manage/layout projection.
-    pub border_known: bool,
-    pub border_applied_width: i32,
-    pub border_applied_focused: bool,
-    pub border_applied_floating: bool,
+    priv border_known: bool,
+    priv border_applied_width: i32,
+    priv border_applied_focused: bool,
+    priv border_applied_floating: bool,
 }
 
 pub fn Client.new(win: u32) -> Client {
@@ -482,7 +499,7 @@ pub fn Client.set_scratchpad_direction(mut c: Client, dir: EdgeDirection, work: 
         let sp = sp0
         sp.direction = Option<EdgeDirection>.Some(dir)
         c.scratchpad = Option<ScratchpadData>.Some(sp)
-        c.border_width = 0
+        Client.set_border_width(mut c, 0)
         c.is_locked = true
         match dir {
             .Top | .Bottom => { c.geo.h = work.h / 3 }
@@ -544,17 +561,203 @@ pub fn Client.update_geometry(mut c: Client, rect: Rect) {
     }
 }
 
+/// Whether the client declared a usable aspect-ratio range (both bounds > 0).
+pub fn Client.has_aspect_bounds(c: Client) -> bool {
+    c.min_aspect > 0.0 && c.max_aspect > 0.0
+}
+
+/// Valid advertised size hints, or None when the client published none.
+pub fn Client.valid_size_hints(c: Client) -> Option<SizeHints> {
+    if c.size_hints_valid {
+        Option<SizeHints>.Some(c.size_hints)
+    } else {
+        Option<SizeHints>.None
+    }
+}
+
+/// Whether valid incoming hints differ from the client's stored valid hints.
+pub fn Client.size_hints_differ(c: Client, hints: SizeHints) -> bool {
+    !c.size_hints_valid || c.size_hints != hints
+}
+
+/// Replace the client's size hints and validity (manage / property refresh).
+pub fn Client.set_size_hints(mut c: Client, hints: SizeHints, valid: bool) {
+    c.size_hints = hints
+    c.size_hints_valid = valid
+}
+
+/// Replace the client's aspect-ratio bounds (0.0 disables a bound).
+pub fn Client.set_aspect_bounds(mut c: Client, min_aspect: f32, max_aspect: f32) {
+    c.min_aspect = min_aspect
+    c.max_aspect = max_aspect
+}
+
+/// Declared aspect-ratio bounds as `(min_aspect, max_aspect)`.
+pub fn Client.aspect_bounds(c: Client) -> (f32, f32) {
+    (c.min_aspect, c.max_aspect)
+}
+
+/// Clamp a width/height ratio into the declared aspect range.
+pub fn Client.clamp_aspect_ratio(c: Client, ratio: f32) -> f32 {
+    if !Client.has_aspect_bounds(c) { return ratio }
+    if ratio < c.min_aspect { c.min_aspect }
+    else if ratio > c.max_aspect { c.max_aspect }
+    else { ratio }
+}
+
+priv fn Client.size_hints_or_empty(c: Client) -> SizeHints {
+    if c.size_hints_valid { c.size_hints } else { SizeHints.empty() }
+}
+
+/// Constrain a content size to valid ICCCM hints and aspect bounds.
+/// Unconstrained clients (no valid hints and no aspect bounds) get `raw`
+/// unchanged; used by floating geometry, interactive resizes and slop.
+pub fn Client.constrain_size(c: Client, raw: Size) -> Size {
+    if !c.size_hints_valid && !Client.has_aspect_bounds(c) { return raw }
+    SizeHints.constrain_with_aspect(
+        Client.size_hints_or_empty(c), raw.w, raw.h, c.min_aspect, c.max_aspect,
+    )
+}
+
+/// Constrain a size for aspect-preserving resizes (Rust mouse resize
+/// `constrain_aspect_size` semantics). Unconstrained clients get `raw`
+/// unchanged.
+pub fn Client.constrain_aspect(c: Client, raw: Size) -> Size {
+    if !c.size_hints_valid && !Client.has_aspect_bounds(c) { return raw }
+    constrain_aspect_size(
+        Client.size_hints_or_empty(c), c.min_aspect, c.max_aspect, raw,
+    )
+}
+
+/// Constrain an interactive resize rectangle to hints and aspect bounds.
+/// Ending edges keep the origin fixed; starting edges move the origin so the
+/// opposite edge stays anchored. Unconstrained clients get `raw` unchanged.
+pub fn Client.constrain_resize_rect(c: Client, raw: Rect, edges: ResizeEdges) -> Rect {
+    if !c.size_hints_valid && !Client.has_aspect_bounds(c) { return raw }
+    let size = Client.constrain_size(c, Size { w: raw.w, h: raw.h })
+    let out = raw
+    out.w = size.w
+    out.h = size.h
+    if edges.left && !edges.right { out.x = Rect.right(raw) - size.w }
+    if edges.top && !edges.bottom { out.y = Rect.bottom(raw) - size.h }
+    out
+}
+
+/// Minimum content size for tiled sizing. `respect_hints` mirrors the
+/// `window.resize_hints` gate: without it, or without valid hints, the floor
+/// is 1x1 (borders and gaps are added by the layout caller).
+pub fn Client.min_content_size(c: Client, respect_hints: bool) -> Size {
+    let mw = if respect_hints && c.size_hints_valid && c.size_hints.min_width > 0 {
+        c.size_hints.min_width
+    } else {
+        1
+    }
+    let mh = if respect_hints && c.size_hints_valid && c.size_hints.min_height > 0 {
+        c.size_hints.min_height
+    } else {
+        1
+    }
+    Size { w: mw, h: mh }
+}
+
+/// Constrain a tiled-preview content size to valid hints: hints may shrink
+/// (increments/max) but never grow the content past the slot. `apply_hints`
+/// gates hint application; dimensions floor at 1.
+pub fn Client.hinted_size(c: Client, size: Size, apply_hints: bool) -> Size {
+    let w = if size.w < 1 { 1 } else { size.w }
+    let h = if size.h < 1 { 1 } else { size.h }
+    if apply_hints && c.size_hints_valid {
+        let constrained = SizeHints.constrain(SizeHints.sanitized(c.size_hints), w, h)
+        let cw = if constrained.w < w { constrained.w } else { w }
+        let ch = if constrained.h < h { constrained.h } else { h }
+        Size { w: if cw < 1 { 1 } else { cw }, h: if ch < 1 { 1 } else { ch } }
+    } else {
+        Size { w: w, h: h }
+    }
+}
+
 /// Preferred border: configured width for decorated windows, else 0.
 pub fn Client.decoration_border_width(c: Client, default_width: i32) -> i32 {
     if !c.is_borderless && !c.client_side_decorations { default_width } else { 0 }
 }
 
+/// Live border width currently presented for the client.
+pub fn Client.set_border_width(mut c: Client, width: i32) {
+    c.border_width = width
+}
+
+/// Decoration border preference (0 means explicitly borderless).
+pub fn Client.preferred_border_width(c: Client) -> i32 {
+    c.old_border_width
+}
+
+/// Set the decoration border preference.
+pub fn Client.set_preferred_border_width(mut c: Client, width: i32) {
+    c.old_border_width = width
+}
+
 pub fn Client.save_border_width(mut c: Client, width: i32) {
-    if width != 0 { c.old_border_width = width }
+    if width != 0 { Client.set_preferred_border_width(mut c, width) }
 }
 
 pub fn Client.restored_border_width(c: Client) -> i32 {
-    if c.old_border_width != 0 { c.old_border_width } else { c.border_width }
+    let preference = Client.preferred_border_width(c)
+    if preference != 0 { preference } else { c.border_width }
+}
+
+/// Effective border width under the arrange border rules: CSD -> 0; edge
+/// scratchpads -> 0; strip -> 0; otherwise the decoration preference
+/// (borderless preference -> 0). `default_border` is unused; the preference
+/// is initialized at manage time and updated by rules / set_border.
+pub fn Client.effective_border(
+    c: Client, default_border: i32, tiled_count: u32, presentation: TagLayoutMode,
+) -> i32 {
+    if c.client_side_decorations { return 0 }
+    // Edge scratchpads are borderless slide overlays: promotion locks them to
+    // border_width 0 and they must not resurrect old_border_width here.
+    if c.scratchpad is .Some(sp) && sp.direction.is_some() { return 0 }
+    let strip = ClientMode.is_true_fullscreen(c.mode)
+        || (!ClientMode.is_fake_fullscreen(c.mode)
+            && ClientMode.is_normal_tiling(c.mode)
+            && ((tiled_count == 1 && presentation == .Tiled) || presentation == .Maximized))
+    if strip { return 0 }
+    let _ = default_border
+    if c.is_borderless { 0 } else { Client.preferred_border_width(c) }
+}
+
+/// Compare a client's desired border state with the last state emitted to the
+/// backend. A fresh client reports both width and colour changes.
+pub fn Client.border_sync_changes(c: Client, want: ClientBorderState) -> BorderSyncChanges {
+    let known = c.border_known
+    BorderSyncChanges {
+        width: !known || c.border_applied_width != want.width,
+        color: !known || c.border_applied_focused != want.focused
+            || c.border_applied_floating != want.floating,
+    }
+}
+
+/// Record the border width and focus/floating colour state just emitted.
+pub fn Client.mark_border_applied(mut c: Client, applied: ClientBorderState) {
+    c.border_known = true
+    c.border_applied_width = applied.width
+    c.border_applied_focused = applied.focused
+    c.border_applied_floating = applied.floating
+}
+
+/// Whether a client's desired protocol maximized/tiled state still needs to
+/// be asserted. A fresh client always reports a change so both states are
+/// advertised on manage.
+pub fn Client.protocol_sync_needed(c: Client, want: ClientProtocolState) -> bool {
+    !c.protocol_known
+        || c.protocol_maximized != want.maximized
+        || c.protocol_tiled != want.tiled
+}
+
+/// Record the protocol maximized/tiled values just emitted to the backend.
+pub fn Client.mark_protocol_applied(mut c: Client, applied: ClientProtocolState) {
+    c.protocol_known = true
+    c.protocol_maximized = applied.maximized
+    c.protocol_tiled = applied.tiled
 }
 
 pub fn Client.save_floating_geometry(mut c: Client, rect: Rect, work: Rect) {

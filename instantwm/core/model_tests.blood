@@ -122,6 +122,141 @@ test "mode transitions" {
     assert ClientMode.toggle_fake(tg1) == ClientMode.default()
 }
 
+test "client border sync tracks applied width and colour state" {
+    let c = Client.new(1)
+    let first = ClientBorderState { width: 3i32, focused: true, floating: false }
+    let fresh = Client.border_sync_changes(c, first)
+    assert fresh.width && fresh.color
+    assert !fresh.is_empty()
+    Client.mark_border_applied(mut c, first)
+    assert Client.border_sync_changes(c, first).is_empty()
+    let width_only = Client.border_sync_changes(c, ClientBorderState { width: 0i32, focused: true, floating: false })
+    assert width_only.width && !width_only.color
+    let color_only = Client.border_sync_changes(c, ClientBorderState { width: 3i32, focused: false, floating: true })
+    assert !color_only.width && color_only.color
+    let both = Client.border_sync_changes(c, ClientBorderState { width: 0i32, focused: false, floating: true })
+    assert both.width && both.color
+    let last = ClientBorderState { width: 0i32, focused: false, floating: true }
+    Client.mark_border_applied(mut c, last)
+    assert Client.border_sync_changes(c, last).is_empty()
+}
+
+test "client protocol sync tracks applied maximized and tiled state" {
+    let c = Client.new(2)
+    let active = ClientProtocolState { maximized: true, tiled: true }
+    assert Client.protocol_sync_needed(c, active)
+    Client.mark_protocol_applied(mut c, active)
+    assert !Client.protocol_sync_needed(c, active)
+    assert Client.protocol_sync_needed(c, ClientProtocolState { maximized: false, tiled: false })
+    assert Client.protocol_sync_needed(c, ClientProtocolState { maximized: true, tiled: false })
+    assert Client.protocol_sync_needed(c, ClientProtocolState { maximized: false, tiled: true })
+    let inactive = ClientProtocolState { maximized: false, tiled: false }
+    Client.mark_protocol_applied(mut c, inactive)
+    assert !Client.protocol_sync_needed(c, inactive)
+}
+
+test "client size hint and aspect helpers" {
+    let c = Client.new(1)
+    let raw_size = Size { w: 500, h: 300 }
+    let raw_rect = Rect { x: 10, y: 20, w: 500, h: 300 }
+    assert !Client.has_aspect_bounds(c)
+    assert Client.valid_size_hints(c).is_none()
+    assert Client.constrain_size(c, raw_size) == raw_size
+    assert Client.constrain_aspect(c, raw_size) == raw_size
+    assert Client.constrain_resize_rect(
+        c, raw_rect, ResizeEdges { left: true, right: false, top: true, bottom: false },
+    ) == raw_rect
+    assert Client.min_content_size(c, true) == Size { w: 1, h: 1 }
+    assert Client.hinted_size(c, raw_size, true) == raw_size
+
+    let hints = SizeHints {
+        min_width: 100, min_height: 50, max_width: 300, max_height: 200,
+        base_width: 0, base_height: 0, width_inc: 0, height_inc: 0,
+    }
+    Client.set_size_hints(mut c, hints, true)
+    assert Client.valid_size_hints(c) == Option<SizeHints>.Some(hints)
+    assert !Client.size_hints_differ(c, hints)
+    assert Client.size_hints_differ(c, SizeHints.empty())
+    assert Client.constrain_size(c, raw_size) == Size { w: 300, h: 200 }
+    assert Client.min_content_size(c, true) == Size { w: 100, h: 50 }
+    assert Client.min_content_size(c, false) == Size { w: 1, h: 1 }
+    assert Client.hinted_size(c, raw_size, true) == Size { w: 300, h: 200 }
+    assert Client.hinted_size(c, Size { w: 80, h: 40 }, true) == Size { w: 80, h: 40 }
+    assert Client.hinted_size(c, Size { w: 0, h: -5 }, false) == Size { w: 1, h: 1 }
+    assert Client.constrain_resize_rect(
+        c, raw_rect, ResizeEdges { left: true, right: false, top: true, bottom: false },
+    ) == Rect { x: 210, y: 120, w: 300, h: 200 }
+
+    let a = Client.new(2)
+    Client.set_aspect_bounds(mut a, 2.0, 2.0)
+    assert Client.has_aspect_bounds(a)
+    assert Client.aspect_bounds(a) == (2.0, 2.0)
+    assert Client.clamp_aspect_ratio(a, 1.0) == 2.0
+    assert Client.clamp_aspect_ratio(a, 3.0) == 2.0
+    assert Client.clamp_aspect_ratio(a, 2.0) == 2.0
+    assert Client.constrain_size(a, Size { w: 800, h: 200 }) == Size { w: 400, h: 200 }
+    assert Client.constrain_size(a, Size { w: 300, h: 300 }) == Size { w: 300, h: 150 }
+    assert Client.constrain_aspect(a, Size { w: 300, h: 300 }) == Size { w: 300, h: 150 }
+
+    // Clearing validity makes incoming hints differ again.
+    Client.set_size_hints(mut c, hints, false)
+    assert Client.valid_size_hints(c).is_none()
+    assert Client.size_hints_differ(c, hints)
+}
+
+test "client border preference drives effective and restored width" {
+    let c = Client.new(3)
+    assert Client.preferred_border_width(c) == BORDER_PX
+    assert Client.restored_border_width(c) == BORDER_PX
+    assert Client.effective_border(c, 3, 2, .Tiled) == BORDER_PX
+    Client.set_preferred_border_width(mut c, 6)
+    assert Client.preferred_border_width(c) == 6
+    assert Client.effective_border(c, 3, 2, .Tiled) == 6
+    assert Client.effective_border(c, 3, 1, .Tiled) == 0
+    assert Client.effective_border(c, 3, 2, .Maximized) == 0
+    // A zero preference persists as effective 0 while restored width falls
+    // back to the live border width (old_border_width != 0 rule).
+    Client.set_preferred_border_width(mut c, 0)
+    assert Client.effective_border(c, 3, 2, .Tiled) == 0
+    assert Client.restored_border_width(c) == BORDER_PX
+    Client.set_border_width(mut c, 0)
+    Client.set_preferred_border_width(mut c, 4)
+    Client.save_border_width(mut c, 0)
+    assert Client.preferred_border_width(c) == 4
+    assert Client.restored_border_width(c) == 4
+    Client.save_border_width(mut c, 5)
+    assert Client.preferred_border_width(c) == 5
+    // Borderless, CSD, fullscreen strip and edge scratchpads all zero it.
+    c.is_borderless = true
+    assert Client.effective_border(c, 3, 2, .Tiled) == 0
+    c.is_borderless = false
+    c.client_side_decorations = true
+    assert Client.effective_border(c, 3, 2, .Tiled) == 0
+    c.client_side_decorations = false
+    c.mode = ClientMode.enter_real_fullscreen(ClientMode.default())
+    assert Client.effective_border(c, 3, 2, .Tiled) == 0
+    c.mode = ClientMode.default()
+    c.scratchpad = Option<ScratchpadData>.Some(ScratchpadData {
+        name: "edge",
+        direction: Option<EdgeDirection>.Some(.Top),
+        restore: ScratchpadSnapshot {
+            tags: 0u32,
+            mode: ClientMode.default(),
+            is_sticky: false,
+            is_locked: false,
+            snap: SnapPosition.None,
+            geo: Rect { x: 0, y: 0, w: 10, h: 10 },
+            old_geo: Rect { x: 0, y: 0, w: 10, h: 10 },
+            border_width: 0,
+            old_border_width: 0,
+            saved_float: Option<SavedFloatingGeometry>.None,
+            preferred_size: Option<Size>.None,
+        },
+        restore_focus: Option<u32>.None,
+    })
+    assert Client.effective_border(c, 3, 2, .Tiled) == 0
+}
+
 test "selected tags view history" {
     let monitor = Monitor.new(1, 0, "DP-1", Rect { x: 0, y: 0, w: 800, h: 600 }, [])
     assert Monitor.selected_tags(monitor) == tag_single(1)
