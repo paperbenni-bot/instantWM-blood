@@ -447,3 +447,103 @@ test "per-tag bar visibility override toggles and clears" {
     assert pt.show_bar_override().is_none()
     assert !pt.effective_show_bar(false)
 }
+
+test "overview state captures selection and reconciles card order" {
+    let rect10 = Rect { x: 10, y: 20, w: 100, h: 80 }
+    let rect11 = Rect { x: 30, y: 40, w: 120, h: 90 }
+    let rect12 = Rect { x: 50, y: 60, w: 140, h: 100 }
+    // A saved selection outside the card order falls back to the first card.
+    let order: Vec<u32> = [11u32, 10u32]
+    let geometry: Vec<(u32, Rect)> = [(11u32, rect11), (10u32, rect10)]
+    let state = OverviewState.new(
+        tag_single(3), Option<u32>.Some(99u32), move order, move geometry,
+    )
+    assert state.saved_tags() == tag_single(3)
+    assert state.saved_selected() == Option<u32>.Some(99u32)
+    assert state.window_order() == [11u32, 10u32]
+    assert state.active_window() == Option<u32>.Some(11u32)
+    assert state.last_pointer_position().is_none()
+    let restore = state.restore_geometry()
+    assert restore.len() == 2u64
+    assert restore[0] == (11u32, rect11)
+    assert restore[1] == (10u32, rect10)
+    // A saved selection still in the card order seeds the active card.
+    let picked_order: Vec<u32> = [11u32, 10u32]
+    let picked_geometry: Vec<(u32, Rect)> = []
+    let picked = OverviewState.new(
+        tag_single(1), Option<u32>.Some(10u32), move picked_order, move picked_geometry,
+    )
+    assert picked.active_window() == Option<u32>.Some(10u32)
+    // Geometry snapshots are idempotent per window.
+    assert state.remember_geometry(12u32, rect12)
+    assert !state.remember_geometry(11u32, rect10)
+    let restore2 = state.restore_geometry()
+    assert restore2.len() == 3u64
+    assert restore2[0] == (11u32, rect11)
+    assert restore2[2] == (12u32, rect12)
+    // Reconciling the order keeps a still-valid active card and otherwise
+    // falls back to the first card (or None when the order is empty).
+    state.set_active_window(Option<u32>.Some(10u32))
+    state.reconcile_order([10u32, 12u32])
+    assert state.window_order() == [10u32, 12u32]
+    assert state.active_window() == Option<u32>.Some(10u32)
+    state.reconcile_order([12u32])
+    assert state.active_window() == Option<u32>.Some(12u32)
+    state.reconcile_order([])
+    assert state.active_window().is_none()
+    state.set_active_window(Option<u32>.Some(77u32))
+    state.ensure_active()
+    assert state.active_window().is_none()
+    state.reconcile_order([12u32])
+    state.set_active_window(Option<u32>.Some(77u32))
+    state.ensure_active()
+    assert state.active_window() == Option<u32>.Some(12u32)
+    // Tag reduction masks the saved view.
+    let masked_order: Vec<u32> = []
+    let masked_geometry: Vec<(u32, Rect)> = []
+    let masked = OverviewState.new(
+        tag_single(1) | tag_single(3), Option<u32>.None, move masked_order, move masked_geometry,
+    )
+    masked.retain_tags(tag_single(3))
+    assert masked.saved_tags() == tag_single(3)
+    let empty = OverviewState.empty()
+    assert empty.saved_tags() == 0u32
+    assert empty.active_window().is_none()
+    assert empty.window_order().is_empty()
+    assert empty.restore_geometry().is_empty()
+}
+
+test "overview state hover pointer guard and follow focus" {
+    let hover_order: Vec<u32> = [10u32, 11u32]
+    let hover_geometry: Vec<(u32, Rect)> = []
+    let hover = OverviewState.new(
+        0u32, Option<u32>.None, move hover_order, move hover_geometry,
+    )
+    assert hover.active_window() == Option<u32>.Some(10u32)
+    let p = Point { x: 5, y: 6 }
+    let (changed, dirty) = hover.apply_hover(Option<u32>.Some(11u32), Option<Point>.Some(p))
+    assert changed && dirty
+    assert hover.active_window() == Option<u32>.Some(11u32)
+    assert hover.last_pointer_position() == Option<Point>.Some(p)
+    // Same physical pointer position ignores synthetic crossings.
+    let (changed2, dirty2) = hover.apply_hover(Option<u32>.Some(10u32), Option<Point>.Some(p))
+    assert !changed2 && !dirty2
+    assert hover.active_window() == Option<u32>.Some(11u32)
+    // New position over empty space records history without retargeting.
+    let empty_pt = Point { x: 7, y: 8 }
+    let (changed3, dirty3) = hover.apply_hover(Option<u32>.None, Option<Point>.Some(empty_pt))
+    assert !changed3 && dirty3
+    assert hover.active_window() == Option<u32>.Some(11u32)
+    assert hover.last_pointer_position() == Option<Point>.Some(empty_pt)
+    // No pointer sample still selects a hovered card but keeps history.
+    let (changed4, dirty4) = hover.apply_hover(Option<u32>.Some(10u32), Option<Point>.None)
+    assert changed4 && dirty4
+    assert hover.active_window() == Option<u32>.Some(10u32)
+    assert hover.last_pointer_position() == Option<Point>.Some(empty_pt)
+    // Follow focus only honors windows in the captured card order.
+    assert !hover.follow_focus(Option<u32>.Some(12u32))
+    assert hover.active_window() == Option<u32>.Some(10u32)
+    assert hover.follow_focus(Option<u32>.Some(11u32))
+    assert hover.active_window() == Option<u32>.Some(11u32)
+    assert !hover.follow_focus(Option<u32>.Some(11u32))
+}

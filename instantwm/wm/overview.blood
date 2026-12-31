@@ -167,7 +167,8 @@ priv fn eligible_order(monitor: Monitor, preferred: Vec<u32>) -> Vec<u32> {
 priv fn card_order_from_state(monitor: Monitor, state: OverviewState) -> Vec<u32> {
     let projected = overview_all_tags(monitor)
     let out: Vec<u32> = []
-    for win in state.window_order.view_of() {
+    let order = state.window_order()
+    for win in order.view_of() {
         if Monitor.client_index(monitor, win) is .Some(ci)
             && monitor.clients.get_view(ci) is .Some(c)
             && overview_eligible(c, projected) && !out.contains(win) {
@@ -190,14 +191,7 @@ priv fn card_order_from_state(monitor: Monitor, state: OverviewState) -> Vec<u32
 pub fn overview_card_order(m: Model, mon_id: u64) -> Vec<u32> {
     let .Some(i) = Model.monitor_index(m, mon_id) else { return [] }
     let .Some(monitor) = m.monitors.get_cloned(i) else { return [] }
-    let state = monitor.overview.clone() ?? OverviewState {
-        saved_tags: 0u32,
-        saved_selected: Option<u32>.None,
-        window_order: [],
-        restore_geometry: [],
-        active_window: Option<u32>.None,
-        last_pointer_position: Option<Point>.None,
-    }
+    let state = monitor.overview.clone() ?? OverviewState.empty()
     card_order_from_state(monitor, state)
 }
 
@@ -205,7 +199,7 @@ pub fn overview_card_order(m: Model, mon_id: u64) -> Vec<u32> {
 /// only when no overview session is active.
 pub fn overview_active_window(s: CoreState) -> Option<u32> {
     let .Some(monitor) = CoreState.selected_monitor(s) else { return Option<u32>.None }
-    if monitor.overview is .Some(state) { state.active_window } else { monitor.selected }
+    if monitor.overview is .Some(state) { state.active_window() } else { monitor.selected }
 }
 
 /// Columns/rows of the card grid: the aspect ratio of the work area decides
@@ -365,19 +359,11 @@ pub fn overview_arrange(mut m: Model, mon_id: u64) -> Vec<LayoutOutput> {
     // entry exactly once (Rust compute's entry().or_insert()).
     for c in monitor.clients.view_of() {
         if overview_eligible(c, projected) {
-            let known = false
-            for item in state.restore_geometry.view_of() {
-                if item.0 == c.win { known = true }
-            }
-            if !known { state.restore_geometry.push((c.win, c.geo)) }
+            let _ = OverviewState.remember_geometry(mut state, c.win, c.geo)
         }
     }
     let windows = card_order_from_state(monitor, state)
-    state.window_order = windows.clone()
-    let active_valid = state.active_window is .Some(active) && windows.contains(active)
-    if !active_valid {
-        state.active_window = windows.get_cloned(0)
-    }
+    OverviewState.reconcile_order(mut state, windows)
     if windows.is_empty() {
         let updated_monitor = monitor
         updated_monitor.overview = Option<OverviewState>.Some(state)
@@ -397,7 +383,7 @@ pub fn overview_arrange(mut m: Model, mon_id: u64) -> Vec<LayoutOutput> {
     }
     let work = Monitor.work_rect(monitor.clone())
     let active_index: u64 = 0
-    if state.active_window is .Some(active_window) {
+    if state.active_window() is .Some(active_window) {
         let i: u64 = 0
         for win in windows.view_of() {
             if win == active_window { active_index = i }
@@ -456,15 +442,15 @@ pub fn overview_focus_direction(mut s: CoreState, dir: Direction) -> Vec<Effect>
     let .Some(monitor) = s.model.monitors.get_cloned(mi) else { return [] }
     let .Some(state0) = monitor.overview.clone() else { return [] }
     let state = state0
-    let windows = eligible_order(monitor.clone(), state.window_order.clone())
-    let active = if state.active_window is .Some(win) {
+    let windows = eligible_order(monitor.clone(), state.window_order())
+    let active = if state.active_window() is .Some(win) {
         Option<u32>.Some(win)
     } else {
         monitor.selected
     }
     let target = grid_neighbor(windows, active, dir, Monitor.work_rect(monitor.clone()))
     if target is .Some(win) {
-        state.active_window = Option<u32>.Some(win)
+        OverviewState.set_active_window(mut state, Option<u32>.Some(win))
         let updated_monitor = monitor
         updated_monitor.overview = Option<OverviewState>.Some(state)
         s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, updated_monitor)
@@ -479,10 +465,10 @@ pub fn overview_focus_cycle(mut s: CoreState, forward: bool) -> Vec<Effect> {
     let .Some(monitor) = s.model.monitors.get_cloned(mi) else { return [] }
     let .Some(state0) = monitor.overview.clone() else { return [] }
     let state = state0
-    let windows = eligible_order(monitor.clone(), state.window_order.clone())
+    let windows = eligible_order(monitor.clone(), state.window_order())
     if windows.is_empty() { return [] }
     let index: i64 = -1
-    if state.active_window is .Some(active) {
+    if state.active_window() is .Some(active) {
         let i: u64 = 0
         for win in windows.view_of() {
             if win == active { index = i.to_i64() }
@@ -496,7 +482,7 @@ pub fn overview_focus_cycle(mut s: CoreState, forward: bool) -> Vec<Effect> {
         if index <= 0 { count - 1 } else { index.to_u64() - 1 }
     }
     if windows.get_cloned(next) is .Some(win) {
-        state.active_window = Option<u32>.Some(win)
+        OverviewState.set_active_window(mut state, Option<u32>.Some(win))
         let updated_monitor = monitor
         updated_monitor.overview = Option<OverviewState>.Some(state)
         s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, updated_monitor)
@@ -521,22 +507,7 @@ pub fn overview_hover_window(mut s: CoreState, hovered_window: Option<u32>, poin
         && overview_eligible(c, projected) {
         target = Option<u32>.Some(win)
     }
-    let same_position = pointer_position is .Some(p)
-        && state.last_pointer_position is .Some(last)
-        && last == p
-    let changed = false
-    let dirty = false
-    if !same_position {
-        if pointer_position is .Some(_) {
-            state.last_pointer_position = pointer_position
-            dirty = true
-        }
-        if target is .Some(_) && state.active_window != target {
-            state.active_window = target
-            changed = true
-            dirty = true
-        }
-    }
+    let (changed, dirty) = OverviewState.apply_hover(mut state, target, pointer_position)
     if dirty {
         let updated_monitor = monitor
         updated_monitor.overview = Option<OverviewState>.Some(state)
@@ -580,12 +551,9 @@ pub fn overview_hover_at(mut s: CoreState, x: i32, y: i32) -> Vec<Effect> {
 pub fn overview_apply_follow_focus(mut monitor: Monitor, focused: Option<u32>) {
     let .Some(state0) = monitor.overview.clone() else { return }
     let state = state0
-    if focused is .Some(win)
-        && state.window_order.contains(win)
-        && state.active_window != Option<u32>.Some(win) {
-        state.active_window = Option<u32>.Some(win)
+    if OverviewState.follow_focus(mut state, focused) {
+        monitor.overview = Option<OverviewState>.Some(state)
     }
-    monitor.overview = Option<OverviewState>.Some(state)
 }
 
 /// Reconcile the selected monitor's overview selection with the real focus.
@@ -594,11 +562,11 @@ pub fn overview_follow_focus(mut s: CoreState) -> bool {
     let .Some(mi) = Model.monitor_index(s.model, s.model.selected_mon) else { return false }
     let .Some(monitor) = s.model.monitors.get_cloned(mi) else { return false }
     let .Some(state_before) = monitor.overview.clone() else { return false }
-    let before = state_before.active_window
+    let before = state_before.active_window()
     let focused = monitor.selected
     overview_apply_follow_focus(mut monitor, focused)
     let .Some(state_after) = monitor.overview.clone() else { return false }
-    let after = state_after.active_window
+    let after = state_after.active_window()
     if before == after { return false }
     s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, monitor)
     true
