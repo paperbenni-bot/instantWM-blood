@@ -61,10 +61,10 @@ pub fn LayoutCommand.is_lens(l: LayoutCommand) -> bool {
 /// The command that represents the current state (lens entry if lensed,
 /// else the active slot).
 pub fn current_layout_command(pt: PerTagState) -> LayoutCommand {
-    match pt.presentation {
+    match pt.presentation() {
         .Floating => .Floating,
         .Maximized => .Maximized,
-        .Tiled => match pt.active_preset {
+        .Tiled => match pt.active_preset() {
             .MasterStack => .Tile,
             .Grid => .Grid,
             .BottomStack => .BottomStack,
@@ -104,42 +104,12 @@ pub fn set_layout(mut m: Model, mon_id: u64, cmd: LayoutCommand, work: Rect, hin
     let .Some(monitor) = m.monitors.get_cloned(mi) else { return false }
     let selected_tags = Monitor.selected_tags(monitor)
     let pt = Monitor.per_tag_for(mut monitor, selected_tags)
-    let before = current_layout_command(pt)
-    let changed = before != cmd
     if LayoutCommand.preset(cmd) is .Some(preset) {
-        let revealing_only = pt.presentation != .Tiled && pt.active_preset == preset
-        if !changed {
-            // second press resets the revealed preset
-            let order = ordered_member_windows(m, mon_id)
-            pt.tree = pt.tree.apply_preset(preset, order, pt.master_count)
-            pt.preset_activated = true
-        } else if revealing_only {
-            pt.presentation = .Tiled
-        } else {
-            // stash the current slot if it was activated by us
-            if pt.preset_activated {
-                let key = preset_key(pt.active_preset)
-                pt.stored_trees.insert(key, pt.tree.clone())
-            }
-            if pt.stored_trees.lookup(preset_key(preset)) is .Some(stored) {
-                pt.tree = stored.clone()
-                pt.preset_activated = true
-            } else {
-                let order = ordered_member_windows(m, mon_id)
-                pt.tree = pt.tree.apply_preset(preset, order, pt.master_count)
-                pt.preset_activated = true
-            }
-            pt.active_preset = preset
-            pt.presentation = .Tiled
-        }
+        let order = ordered_member_windows(m, mon_id)
+        pt.switch_preset(preset, order)
     } else {
-        // lens
         let target = if cmd == .Floating { TagLayoutMode.Floating } else { TagLayoutMode.Maximized }
-        if pt.presentation == target {
-            pt.presentation = .Tiled
-        } else {
-            pt.presentation = target
-        }
+        pt.toggle_lens(target)
     }
     let _ = work
     let _ = hints
@@ -164,10 +134,7 @@ pub fn reset_layout(mut m: Model, mon_id: u64) -> bool {
     let selected_tags = Monitor.selected_tags(monitor)
     let pt = Monitor.per_tag_for(mut monitor, selected_tags)
     let order = ordered_member_windows(m, mon_id)
-    let preset = pt.active_preset
-    pt.tree = pt.tree.apply_preset(preset, order, pt.master_count)
-    pt.presentation = .Tiled
-    pt.preset_activated = true
+    pt.reset_preset(order)
     monitor.per_tag.insert(selected_tags, pt)
     m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, monitor)
     true
@@ -184,17 +151,8 @@ pub fn inc_master_count(mut m: Model, mon_id: u64, delta: i32) -> bool {
     for c in monitor.clients.view_of() { if Client.is_tiling_tree_member(c, selected_tags) { n_tiled += 1 } }
     if n_tiled == 0 { return false }
     let pt = Monitor.per_tag_for(mut monitor, selected_tags)
-    let cur = pt.master_count
-    let min = if cur < n_tiled { cur } else { n_tiled }
-    let raw = min.to_i64() + delta.to_i64()
-    let clamped = if raw < 0 { 0 } else if raw > n_tiled.to_i64() { n_tiled } else { raw.to_u32() }
-    if clamped == cur { return false }
-    pt.master_count = clamped
     let order = ordered_member_windows(m, mon_id)
-    pt.tree = pt.tree.apply_preset(.MasterStack, order, clamped)
-    pt.active_preset = .MasterStack
-    pt.preset_activated = true
-    pt.presentation = .Tiled
+    if !pt.adjust_master_count(delta, n_tiled, order) { return false }
     monitor.per_tag.insert(selected_tags, pt)
     m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, monitor)
     true
@@ -218,10 +176,8 @@ pub fn key_resize(mut m: Model, win: u32, side: Side, step: f64, min_weight: f64
     let .Some(monitor) = m.monitors.get_cloned(mi) else { return [] }
     let selected_tags = Monitor.visible_tags(monitor)
     let pt = Monitor.per_tag_for(mut monitor, selected_tags)
-    if pt.presentation == .Tiled {
-        let before = pt.tree.leaves().len()
-        pt.tree = pt.tree.resize(win, side, step, min_weight)
-        let _ = before
+    if pt.presentation() == .Tiled {
+        pt.update_tree { move t => t.resize(win, side, step, min_weight) }
         monitor.per_tag.insert(selected_tags, pt)
         m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, monitor)
         return []
@@ -242,12 +198,12 @@ pub fn key_move(mut m: Model, win: u32, dir: Direction) -> Option<Direction> {
     let .Some(monitor) = m.monitors.get_cloned(mi) else { return .None }
     let selected_tags = Monitor.visible_tags(monitor)
     let pt = Monitor.per_tag_for(mut monitor, selected_tags)
-    match pt.presentation {
+    match pt.presentation() {
         .Tiled => {
             let work = Monitor.work_rect(monitor)
-            let before = pt.tree.leaves()
-            pt.tree = pt.tree.swap_neighbor(win, dir, work)
-            let after = pt.tree.leaves()
+            let before = pt.tree().leaves()
+            pt.update_tree { move t => t.swap_neighbor(win, dir, work) }
+            let after = pt.tree().leaves()
             monitor.per_tag.insert(selected_tags, pt)
             m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, monitor)
             // boundary detection: the window's index in the leaf order
@@ -284,16 +240,16 @@ pub fn tree_grow_shrink(mut m: Model, win: u32, grow: bool, step: f64, min_weigh
     let .Some(monitor) = m.monitors.get_cloned(mi) else { return [] }
     let selected_tags = Monitor.visible_tags(monitor)
     let pt = Monitor.per_tag_for(mut monitor, selected_tags)
-    if pt.presentation != .Tiled { return [] }
+    if pt.presentation() != .Tiled { return [] }
     // immediate parent axis: approximate with the leaf's deepest containing split
-    let axis = pt.tree.immediate_parent_axis(win) ?? .Vertical
+    let axis = pt.tree().immediate_parent_axis(win) ?? .Vertical
     let side: Side = match (axis, grow) {
         (.Vertical, true) => .Right,
         (.Vertical, false) => .Left,
         (.Horizontal, true) => .Top,
         (.Horizontal, false) => .Bottom,
     }
-    pt.tree = pt.tree.resize(win, side, step, min_weight)
+    pt.update_tree { move t => t.resize(win, side, step, min_weight) }
     monitor.per_tag.insert(selected_tags, pt)
     m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, monitor)
     []
@@ -327,8 +283,8 @@ pub fn zoom_window(mut m: Model, win: u32) {
     let .Some(monitor) = m.monitors.get_cloned(mi) else { return }
     let selected_tags = Monitor.visible_tags(monitor)
     let pt = Monitor.per_tag_for(mut monitor, selected_tags)
-    if pt.presentation != .Tiled { return }
-    pt.tree = pt.tree.promote(win)
+    if pt.presentation() != .Tiled { return }
+    pt.update_tree { move t => t.promote(win) }
     monitor.per_tag.insert(selected_tags, pt)
     m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, monitor)
 }

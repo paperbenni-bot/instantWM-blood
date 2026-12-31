@@ -962,13 +962,13 @@ pub fn Client.resolve_float_rect(c: Client, work: Rect) -> Rect {
 pub enum TagLayoutMode { Tiled, Floating, Maximized }
 
 pub struct PerTagState {
-    pub master_count: u32,
-    pub show_bar: Option<bool>,
-    pub presentation: TagLayoutMode,
-    pub tree: LayoutTree,
-    pub active_preset: Preset,
-    pub preset_activated: bool,
-    pub stored_trees: Map<u32, LayoutTree>,
+    priv master_count: u32,
+    priv show_bar: Option<bool>,
+    priv presentation: TagLayoutMode,
+    priv tree: LayoutTree,
+    priv active_preset: Preset,
+    priv preset_activated: bool,
+    priv stored_trees: Map<u32, LayoutTree>,
 }
 
 pub fn PerTagState.new() -> PerTagState {
@@ -983,8 +983,148 @@ pub fn PerTagState.new() -> PerTagState {
     }
 }
 
-pub fn preset_key(p: Preset) -> u32 {
+priv fn preset_key(p: Preset) -> u32 {
     match p { .MasterStack => 0u32, .Grid => 1u32, .BottomStack => 2u32 }
+}
+
+/// Current presentation lens for the tag view.
+pub fn PerTagState.presentation(pt: PerTagState) -> TagLayoutMode {
+    pt.presentation
+}
+
+/// Direct presentation override used by the layout transition methods and
+/// fixture/state setup.
+pub fn PerTagState.set_presentation(mut pt: PerTagState, mode: TagLayoutMode) {
+    pt.presentation = mode
+}
+
+/// The preset slot a tiled reveal returns to.
+pub fn PerTagState.active_preset(pt: PerTagState) -> Preset {
+    pt.active_preset
+}
+
+/// Master window count used by the MasterStack and BottomStack presets.
+pub fn PerTagState.master_count(pt: PerTagState) -> u32 {
+    pt.master_count
+}
+
+/// Per-tag bar visibility override; None follows the monitor default.
+pub fn PerTagState.show_bar_override(pt: PerTagState) -> Option<bool> {
+    pt.show_bar
+}
+
+/// Set (or clear) the per-tag bar visibility override.
+pub fn PerTagState.set_show_bar_override(mut pt: PerTagState, value: Option<bool>) {
+    pt.show_bar = value
+}
+
+/// Effective top-bar visibility for this tag given the monitor's default.
+pub fn PerTagState.effective_show_bar(pt: PerTagState, default_show: bool) -> bool {
+    pt.show_bar_override() ?? default_show
+}
+
+/// Flip the per-tag bar override from its current effective value.
+pub fn PerTagState.toggle_show_bar(mut pt: PerTagState, default_show: bool) {
+    let cur = pt.effective_show_bar(default_show)
+    PerTagState.set_show_bar_override(mut pt, Option<bool>.Some(!cur))
+}
+
+/// Drop the per-tag bar override so the tag follows the monitor default again.
+pub fn PerTagState.clear_show_bar_override(mut pt: PerTagState) {
+    PerTagState.set_show_bar_override(mut pt, Option<bool>.None)
+}
+
+/// Current layout tree snapshot.
+pub fn PerTagState.tree(pt: PerTagState) -> LayoutTree {
+    pt.tree.clone()
+}
+
+/// Replace the layout tree with the result of a tree operation.
+pub fn PerTagState.set_tree(mut pt: PerTagState, move tree: LayoutTree) {
+    pt.tree = move tree
+}
+
+/// Apply a pure tree transformation to the current layout tree.
+pub fn PerTagState.update_tree(mut pt: PerTagState, f: (move LayoutTree) -> LayoutTree) {
+    let old = move pt.tree
+    pt.tree = f(move old)
+}
+
+/// Exchange two tree leaves; returns whether their leaf order changed.
+pub fn PerTagState.swap_tree_windows(mut pt: PerTagState, a: u32, b: u32) -> bool {
+    let before = pt.tree.leaves()
+    let next = pt.tree.clone().swap_windows(a, b)
+    if next.leaves() == before { return false }
+    pt.tree = move next
+    true
+}
+
+/// Select a preset slot. Pressing the active tiled slot resets its preset;
+/// selecting the slot already behind a lens reveals its tree unchanged;
+/// switching slots stashes the current slot only when a preset activated it
+/// and restores a remembered tree for the target slot when present.
+pub fn PerTagState.switch_preset(mut pt: PerTagState, preset: Preset, order: Vec<u32>) {
+    let same_slot = pt.presentation == .Tiled && pt.active_preset == preset
+    let revealing_only = pt.presentation != .Tiled && pt.active_preset == preset
+    let master_count = pt.master_count()
+    if same_slot {
+        pt.tree = pt.tree.apply_preset(preset, order, master_count)
+        pt.preset_activated = true
+    } else if revealing_only {
+        PerTagState.set_presentation(mut pt, .Tiled)
+    } else {
+        if pt.preset_activated {
+            let key = preset_key(pt.active_preset)
+            pt.stored_trees.insert(key, pt.tree.clone())
+        }
+        if pt.stored_trees.lookup(preset_key(preset)) is .Some(stored) {
+            pt.tree = stored.clone()
+            pt.preset_activated = true
+        } else {
+            pt.tree = pt.tree.apply_preset(preset, order, master_count)
+            pt.preset_activated = true
+        }
+        pt.active_preset = preset
+        PerTagState.set_presentation(mut pt, .Tiled)
+    }
+}
+
+/// Toggle a lens (Floating or Maximized): selecting it enters that lens from
+/// any other state, and selecting it again returns to the Tiled presentation.
+pub fn PerTagState.toggle_lens(mut pt: PerTagState, lens: TagLayoutMode) {
+    if pt.presentation == lens {
+        PerTagState.set_presentation(mut pt, .Tiled)
+    } else {
+        PerTagState.set_presentation(mut pt, lens)
+    }
+}
+
+/// Reset the active preset to a fresh preset tree and return to Tiled.
+pub fn PerTagState.reset_preset(mut pt: PerTagState, order: Vec<u32>) {
+    let preset = pt.active_preset
+    let master_count = pt.master_count()
+    pt.tree = pt.tree.apply_preset(preset, order, master_count)
+    PerTagState.set_presentation(mut pt, .Tiled)
+    pt.preset_activated = true
+}
+
+/// Adjust the master count, clamped to [0, n_tiled]; a real change activates
+/// the MasterStack preset in the Tiled presentation.
+pub fn PerTagState.adjust_master_count(
+    mut pt: PerTagState, delta: i32, n_tiled: u32, order: Vec<u32>,
+) -> bool {
+    if delta == 0 || n_tiled == 0 { return false }
+    let cur = pt.master_count()
+    let min = if cur < n_tiled { cur } else { n_tiled }
+    let raw = min.to_i64() + delta.to_i64()
+    let clamped = if raw < 0 { 0 } else if raw > n_tiled.to_i64() { n_tiled } else { raw.to_u32() }
+    if clamped == cur { return false }
+    pt.master_count = clamped
+    pt.tree = pt.tree.apply_preset(.MasterStack, order, clamped)
+    pt.active_preset = .MasterStack
+    pt.preset_activated = true
+    PerTagState.set_presentation(mut pt, .Tiled)
+    true
 }
 
 pub struct OverviewState {
@@ -1118,12 +1258,11 @@ pub fn Monitor.has_real_fullscreen_visible(m: Monitor, selected_tags: u32) -> bo
 
 pub fn Monitor.shows_bar(m: Monitor) -> bool {
     let selected_tags = Monitor.selected_tags(m)
-    let over = if m.per_tag.get_view(selected_tags) is .Some(pt) {
-        pt.show_bar
+    let base = if m.per_tag.get_view(selected_tags) is .Some(pt) {
+        pt.effective_show_bar(m.bar_default_show)
     } else {
-        Option<bool>.None
+        m.bar_default_show
     }
-    let base = over ?? m.bar_default_show
     base && !Monitor.has_real_fullscreen_visible(m, Monitor.visible_tags(m))
 }
 
@@ -1323,7 +1462,7 @@ pub fn Model.client_border_state(m: Model, win: u32) -> (bool, bool) {
     let pt = monitor.per_tag.lookup(selected_tags) ?? PerTagState.new()
     let floating = ClientMode.is_normal_floating(c.mode)
         || ClientMode.is_maximized(c.mode)
-        || pt.presentation != .Tiled
+        || pt.presentation() != .Tiled
     (focused, floating)
 }
 
