@@ -99,15 +99,17 @@ static void frame_ready(void *data, struct wl_proxy *frame, uint32_t tv_sec_hi,
     (void)frame; (void)tv_sec_hi; (void)tv_sec_lo; (void)tv_nsec;
     ((struct FrameState *)data)->ready = 1;
 }
-static void frame_failed(void *data, struct wl_proxy *frame, uint32_t reason) {
-    (void)frame; (void)reason;
+static void frame_failed(void *data, struct wl_proxy *frame) {
+    (void)frame;
     ((struct FrameState *)data)->failed = 1;
 }
 static void frame_damage(void *data, struct wl_proxy *frame, uint32_t x, uint32_t y,
                          uint32_t w, uint32_t h) { (void)data; (void)frame; (void)x; (void)y; (void)w; (void)h; }
-static void frame_dmabuf(void *data, struct wl_proxy *frame, struct wl_buffer *buf) {
-    (void)data; (void)frame; (void)buf;
-    ((struct FrameState *)data)->failed = 1;
+/* v3 can advertise both SHM and DMA-BUF for the same frame. The latter
+ * is an alternative format offer, not a failed SHM copy. */
+static void frame_dmabuf(void *data, struct wl_proxy *frame, uint32_t format,
+                         uint32_t width, uint32_t height) {
+    (void)data; (void)frame; (void)format; (void)width; (void)height;
 }
 static void frame_buffer_done(void *data, struct wl_proxy *frame) { (void)data; (void)frame; }
 static void (*frame_listener[])(void) = {
@@ -131,10 +133,10 @@ int main(int argc, char **argv) {
         return 2;
     }
     struct FrameState f = { 0 };
-    struct wl_proxy *frame = wl_proxy_marshal_flags(manager, 1 /* capture_output_region */,
+    struct wl_proxy *frame = wl_proxy_marshal_flags(manager, 0 /* capture_output */,
                                                     &zwlr_screencopy_frame_v1_interface,
                                                     wl_proxy_get_version(manager), 0, NULL,
-                                                    0, output, 0, 0, 0, 0);
+                                                    0, output);
     if (frame == NULL) return 2;
     wl_proxy_add_listener(frame, frame_listener, &f);
     if (wl_display_roundtrip(display) < 0) return 2;

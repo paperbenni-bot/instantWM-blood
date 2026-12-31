@@ -383,3 +383,34 @@ Time in the event queue before drawing is outside these measurements.
 The same flag logs pointer releases with their evdev button, position and
 modifier mask as dequeued by the DRM backend. For a late Ctrl drag (#50),
 check for bit 4 on the BTN_LEFT release before comparing tag membership.
+
+#### Measuring terminal row updates (#39)
+
+Inside an otherwise idle direct DRM session, run Foot with a private
+client log. Use a fresh directory per run. This command assumes the
+checkout root and a display large enough for 36 columns and 10 lines.
+
+```sh
+run=$(mktemp -d)
+WAYLAND_DEBUG=client foot -o font=DejaVuSansMono:size=10 \
+    python3 "$PWD/scripts/terminal_clock.py" --write "$run/writes.csv" 2>"$run/client.log"
+grep 'damage_buffer(' "$run/client.log" | head -20
+python3 scripts/terminal_clock.py --trace "$run/client.log" --damage 0 119 1280 17
+```
+
+Replace the four integers with the recurring x, y, width and height in
+your log. Omit `--damage` to include startup, full frames and other
+surfaces. The counter starts after seven seconds and writes 100 updates
+at 300 ms intervals. Check the CSV for source scheduling gaps. The eight
+colored cells encode the counter from most to least significant bit,
+with red for one and cyan for zero.
+
+The report pairs each surface's frame requests with its next commit
+and matches callback IDs to arrivals on the same connection. It uses
+the log timestamps for both ends. The callback payload can use a
+different epoch. Use a single client and one run per log. The count
+excludes unmatched requests and a damage filter excludes coalesced
+updates with different geometry. Only a separate scanout sample can
+confirm which states were visible. Keep sampling and GL tracing out of
+the latency comparison, and repeat alternating builds in the same VM
+configuration. Record the compositor, Mesa version, mode and font.
