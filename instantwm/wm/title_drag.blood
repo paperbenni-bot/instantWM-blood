@@ -17,8 +17,8 @@ namespace instantwm
 //
 // Rust keeps this in one `PointerInteractionState` capture, which is also what
 // keeps a tag drag and a title drag from running together. The port mirrors
-// that with one owning field per gesture and a shared `pointer_gesture_active`
-// gate before any begin.
+// that with one owning field per gesture and a shared
+// `Runtime.pointer_gesture_active` gate before any begin.
 
 /// Where a title press started: a bar title cell or a client title area.
 @derive(std.Eq, std.Show, std.Copy)
@@ -181,22 +181,11 @@ priv fn title_tiled_count(mon: Monitor) -> u64 {
     n
 }
 
-/// Whether one pointer gesture already owns the pointer. Rust keeps a single
-/// captured interaction and a second begin fails, so a title press never runs
-/// next to a tag drag, tiled move, resize or a deferred draw press.
-pub fn pointer_gesture_active(rt: Runtime) -> bool {
-    rt.tag_drag.is_some() || rt.tiled_move.is_some() || rt.tiled_resize.is_some()
-        || rt.pointer.region_press.is_some() || rt.pointer.title_drag.is_some()
-        || rt.float_drag.is_some() || rt.state.sidebar_drag.is_some()
-        || rt.state.bottom_bar_drag.is_some()
-}
-
 /// Set the bar hover for one monitor, flagging a repaint when it changed.
 priv fn move_drag_set_hover(mut rt: Runtime, mon_id: u64, gesture: BarGesture, drag_active: bool) {
     let next = BarHoverState { monitor_id: mon_id, hover: BarHover { gesture, drag_active } }
-    if rt.pointer.bar_hover != Option<BarHoverState>.Some(next) {
-        rt.pointer.bar_hover = Option<BarHoverState>.Some(next)
-        rt.dirty_bar = true
+    if rt.set_bar_hover(Option<BarHoverState>.Some(next)) {
+        rt.mark_bar_dirty()
     }
 }
 
@@ -211,9 +200,8 @@ pub fn move_drag_update_hover(mut rt: Runtime, p: Point, drag_active: bool) {
             BarPosition.to_gesture(hit.2)
         }
         move_drag_set_hover(mut rt, hit.0, gesture, drag_active)
-    } else if rt.pointer.bar_hover.is_some() {
-        rt.pointer.bar_hover = Option<BarHoverState>.None
-        rt.dirty_bar = true
+    } else if rt.set_bar_hover(Option<BarHoverState>.None) {
+        rt.mark_bar_dirty()
     }
 }
 
@@ -221,22 +209,21 @@ pub fn move_drag_update_hover(mut rt: Runtime, p: Point, drag_active: bool) {
 pub fn move_drag_finish_hover(mut rt: Runtime, p: Point) {
     if bar_position_at_root_tray_menu(rt.state, rt.tray_items.clone(), rt.tray_menu.clone(), p.x, p.y) is .Some(hit) {
         move_drag_set_hover(mut rt, hit.0, BarPosition.to_gesture(hit.2), false)
-    } else if rt.pointer.bar_hover.is_some() {
-        rt.pointer.bar_hover = Option<BarHoverState>.None
-        rt.dirty_bar = true
+    } else if rt.set_bar_hover(Option<BarHoverState>.None) {
+        rt.mark_bar_dirty()
     }
 }
 
 /// Arm a title press. A press while another gesture owns the pointer is
 /// ignored, exactly like Rust's `arm_title_drag` failing on an active capture.
 pub fn title_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32) -> Vec<Effect> needs { Backend } {
-    if pointer_gesture_active(rt) { return [] }
+    if rt.pointer_gesture_active() { return [] }
     // A capture owns the pointer: the passive hover offer is invalidated
     // atomically with the start (Rust begin()).
     clear_hover_offer(mut rt)
     if title_drag_begin(rt.state, win, button, .BarTitle, Point { x, y }, false) is .Some(d) {
         rt.pointer.title_drag = Option<TitleDrag>.Some(d)
-        rt.dirty_bar = true
+        rt.mark_bar_dirty()
     }
     []
 }
@@ -275,7 +262,7 @@ priv fn title_show_and_focus(mut rt: Runtime, win: u32) -> Vec<Effect> {
 /// (Rust `hide_for_user` / `hide_with_focus`).
 priv fn title_hide(mut rt: Runtime, win: u32) -> Vec<Effect> {
     let fx = title_set_hidden(mut rt.state, win, true, mut rt.dirty_layout)
-    rt.dirty_bar = true
+    rt.mark_bar_dirty()
     fx
 }
 
@@ -289,7 +276,7 @@ priv fn title_promote(mut rt: Runtime, win: u32) -> Vec<Effect> {
         && v.1.presentation() == .Floating
     if floating_lens && ClientMode.is_normal_tiling(c.mode) { return [] }
     let fx = set_placement(mut rt.state.model, win, true)
-    rt.dirty_layout = true
+    rt.mark_layout_dirty()
     fx
 }
 
@@ -307,8 +294,8 @@ priv fn title_start_move(mut rt: Runtime, d: TitleDrag, p: Point, from_reorder: 
     if Client.is_edge_scratchpad(c) {
         if from_reorder {
             rt.pointer.title_drag = Option<TitleDrag>.None
-            rt.pointer.bar_hover = Option<BarHoverState>.None
-            rt.dirty_bar = true
+            let _ = rt.set_bar_hover(Option<BarHoverState>.None)
+            rt.mark_bar_dirty()
             return []
         }
         rt.pointer.title_drag = Option<TitleDrag>.Some(TitleDrag { last: p, phase: .Armed, ..d })
@@ -333,7 +320,7 @@ priv fn title_start_move(mut rt: Runtime, d: TitleDrag, p: Point, from_reorder: 
             rt.pointer.title_drag = Option<TitleDrag>.Some(TitleDrag {
                 phase: .Moving, move_kind: .Tiled, last: p, ..d
             })
-            rt.dirty_bar = true
+            rt.mark_bar_dirty()
             set_pointer_cursor(mut rt, CURSOR_GRABBING)
             Backend.grab_drag_pointer(CURSOR_GRABBING)
             return []
@@ -405,7 +392,7 @@ priv fn title_start_move(mut rt: Runtime, d: TitleDrag, p: Point, from_reorder: 
             set_pointer_cursor(mut rt, shape)
             Backend.grab_drag_pointer(shape)
         }
-        rt.dirty_bar = true
+        rt.mark_bar_dirty()
         return fx
     }
     let kind = if d.button == 3u8 { TitleMoveKind.Resize } else { TitleMoveKind.Free }
@@ -428,7 +415,7 @@ priv fn title_start_move(mut rt: Runtime, d: TitleDrag, p: Point, from_reorder: 
         phase: .Moving, move_kind: kind, grab_geo: geo, move_start: anchor,
         resize_edges: edges, last: p, ..d
     })
-    rt.dirty_bar = true
+    rt.mark_bar_dirty()
     // A left title drag moves; it projects the shared active move-drag
     // cursor. A right title drag resizes and keeps its resize glyph.
     let shape = if kind == .Resize { CURSOR_FLEUR } else { CURSOR_GRABBING }
@@ -529,12 +516,11 @@ pub fn update_title_drag(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs {
             if title_reorder_target(next, strip) is .Some(other) {
                 match bar_title_order_swap(mut rt.state, d.monitor_id, d.win, other) {
                     .Tree => {
-                        rt.dirty_layout = true
-                        rt.dirty_bar = true
+                        rt.mark_layout_and_bar_dirty()
                         move_drag_set_hover(mut rt, d.monitor_id, BarGesture.WinTitle(d.win), true)
                     }
                     .Stack => {
-                        rt.dirty_bar = true
+                        rt.mark_bar_dirty()
                         move_drag_set_hover(mut rt, d.monitor_id, BarGesture.WinTitle(d.win), true)
                     }
                     .Unchanged => {}
@@ -675,7 +661,7 @@ priv fn finish_move_drop(
                 fx.push(.Configure { win, rect })
             }
             let _ = Model.update_client_at(mut rt.state.model, mi, ci, move cc)
-            rt.dirty_layout = true
+            rt.mark_layout_dirty()
         }
         .Some(MoveDropTarget.Free { monitor_id }) => {
             let moved = false
@@ -684,7 +670,7 @@ priv fn finish_move_drop(
                 moved = true
             }
             save_free_drop(mut rt, win)
-            if moved { rt.dirty_layout = true }
+            if moved { rt.mark_layout_dirty() }
         }
         // A manual-tree gesture commits its own preview through tiled_move;
         // a defensive Bar/None falls back to the free restore policy.
@@ -746,7 +732,7 @@ priv fn title_apply_bar_drop(
                     fx.push(e.clone())
                 }
             }
-            rt.dirty_layout = true
+            rt.mark_layout_dirty()
         }
         .Tile { monitor_id } => {
             if Model.monitor_of_client(rt.state.model, win) != Option<u64>.Some(monitor_id) {
@@ -756,7 +742,7 @@ priv fn title_apply_bar_drop(
             if c.mode.placement == .Floating {
                 save_bar_drop_float_restore(mut rt, win, grab_start_rect)
                 for e in set_placement(mut rt.state.model, win, false).view_of() { fx.push(e.clone()) }
-                rt.dirty_layout = true
+                rt.mark_layout_dirty()
             }
         }
     }
