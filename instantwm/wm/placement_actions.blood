@@ -21,18 +21,17 @@ priv fn begin_placement(mut s: CoreState) -> Vec<Effect> {
     let center = Point { x: Rect.center_x(slot), y: Rect.center_y(slot) }
     let targets = insertion_candidates(tree, win, work, s.config.layout.pointer_edge_fraction, minimums)
     let .Some(selected) = nearest_target_index(targets, center) else { return [] }
-    s.placement = .Some(PlacementSession { source: win, monitor_id: monitor.id, tags: selected_tags, targets, selected })
+    s.placement = .Some(PlacementSession.new(
+        win, monitor.id, selected_tags, move targets, selected,
+    ))
     s.mode = .PlacementSession
     []
 }
 
 priv fn placement_select(mut s: CoreState, dir: Direction) -> Vec<Effect> {
     let .Some(sess) = s.placement.clone() else { return [] }
-    let .Some(current) = sess.targets.get_cloned(sess.selected) else { return [] }
-    let side: Side = match dir { .Left => .Left, .Right => .Right, .Up => .Top, .Down => .Bottom }
-    if best_target_in_direction(sess.targets, current.position, side) is .Some(index) {
-        sess.selected = index
-    }
+    if sess.current_target().is_none() { return [] }
+    let _ = sess.select_direction(dir)
     s.placement = .Some(sess)
     []
 }
@@ -42,95 +41,85 @@ priv fn placement_select(mut s: CoreState, dir: Direction) -> Vec<Effect> {
 /// the selected swap/insertion target (Rust placement_session preview_rect).
 pub fn placement_preview_rect(s: CoreState) -> Option<Rect> {
     let .Some(sess) = s.placement.clone() else { return Option<Rect>.None }
-    let .Some(tgt) = sess.targets.get_cloned(sess.selected) else { return Option<Rect>.None }
-    let .Some(mi) = Model.monitor_index(s.model, sess.monitor_id) else { return Option<Rect>.None }
+    let .Some(tgt) = sess.current_target() else { return Option<Rect>.None }
+    let .Some(mi) = Model.monitor_index(s.model, sess.monitor()) else { return Option<Rect>.None }
     let .Some(monitor) = s.model.monitors.get_cloned(mi) else { return Option<Rect>.None }
     let work = Monitor.work_rect(monitor)
-    let pt = monitor.per_tag_or_default(sess.tags)
+    let pt = monitor.per_tag_or_default(sess.tags())
     let minimums = arrange_minimums(
         monitor, s.config.layout.gaps(),
         s.config.window.border_width, s.config.window.resize_hints,
     )
-    target_preview(pt.tree(), sess.source, tgt, work, minimums)
+    target_preview(pt.tree(), sess.source_window(), tgt, work, minimums)
 }
 
 priv fn placement_apply(mut s: CoreState) -> Vec<Effect> {
     let .Some(sess) = s.placement.clone() else { return [] }
-    let .Some(tgt) = sess.targets.get_cloned(sess.selected) else { return [] }
-    let .Some(mi) = Model.monitor_index(s.model, sess.monitor_id) else { return [] }
+    let .Some(tgt) = sess.current_target() else { return [] }
+    let .Some(mi) = Model.monitor_index(s.model, sess.monitor()) else { return [] }
     let .Some(monitor) = s.model.monitors.get_cloned(mi) else { return [] }
-    let pt = Monitor.per_tag_for(mut monitor, sess.tags)
+    let pt = Monitor.per_tag_for(mut monitor, sess.tags())
     let work = Monitor.work_rect(monitor)
     let tree = pt.tree()
-    if Monitor.selected_tags(monitor) != sess.tags || !tree.contains(sess.source) {
+    if Monitor.selected_tags(monitor) != sess.tags() || !tree.contains(sess.source_window()) {
         return placement_cancel(mut s)
     }
     let minimums = arrange_minimums(
         monitor, s.config.layout.gaps(), s.config.window.border_width, s.config.window.resize_hints,
     )
-    let .Some(plan) = plan_insertion(tree, sess.source, tgt, work, minimums) else {
+    let .Some(plan) = plan_insertion(tree, sess.source_window(), tgt, work, minimums) else {
         return placement_cancel(mut s)
     }
     pt.set_tree(plan.candidate)
-    monitor.set_per_tag(sess.tags, pt)
+    monitor.set_per_tag(sess.tags(), pt)
     s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, monitor)
     s.placement = .None
     s.mode = .Default
-    focus_resolve_commit(mut s, sess.monitor_id, Option<u32>.Some(sess.source))
+    focus_resolve_commit(mut s, sess.monitor(), Option<u32>.Some(sess.source_window()))
 }
 
 priv fn placement_cancel(mut s: CoreState) -> Vec<Effect> {
     let .Some(sess) = s.placement.clone() else { return [] }
     s.placement = .None
     s.mode = .Default
-    focus_resolve_commit(mut s, sess.monitor_id, Option<u32>.Some(sess.source))
+    focus_resolve_commit(mut s, sess.monitor(), Option<u32>.Some(sess.source_window()))
 }
 
 priv fn placement_swap_or_resize(mut s: CoreState, dir: Direction, resize: bool) -> Vec<Effect> {
     let .Some(sess) = s.placement.clone() else { return [] }
-    let .Some(mi) = Model.monitor_index(s.model, sess.monitor_id) else { return [] }
+    let .Some(mi) = Model.monitor_index(s.model, sess.monitor()) else { return [] }
     let .Some(monitor) = s.model.monitors.get_cloned(mi) else { return [] }
-    let pt = monitor.per_tag_or_default(sess.tags)
+    let pt = monitor.per_tag_or_default(sess.tags())
     let work = Monitor.work_rect(monitor)
     let side: Side = match dir { .Left => .Left, .Right => .Right, .Up => .Top, .Down => .Bottom }
     let step = s.config.layout.keyboard_resize_step
     let minw = s.config.layout.minimum_weight
     let tree = pt.tree()
     let next = if resize {
-        tree.resize(sess.source, side, step, minw)
+        tree.resize(sess.source_window(), side, step, minw)
     } else {
-        tree.swap_neighbor(sess.source, dir, work)
+        tree.swap_neighbor(sess.source_window(), dir, work)
     }
     let updated_monitor = monitor
     let pt2 = pt
     pt2.set_tree(move next)
-    updated_monitor.set_per_tag(sess.tags, pt2)
+    updated_monitor.set_per_tag(sess.tags(), pt2)
     s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, updated_monitor)
     begin_placement(mut s)
 }
 
 priv fn placement_cycle(mut s: CoreState, forward: bool) -> Vec<Effect> {
     let .Some(sess) = s.placement.clone() else { return [] }
-    let n = sess.targets.len()
-    if n == 0 { return [] }
-    let next = if forward { (sess.selected + 1) % n } else { if sess.selected == 0 { n - 1 } else { sess.selected - 1 } }
-    let sess2 = sess
-    sess2.selected = next
-    s.placement = .Some(sess2)
+    if sess.target_count() == 0 { return [] }
+    if forward { let _ = sess.select_next() } else { let _ = sess.select_prev() }
+    s.placement = .Some(sess)
     []
 }
 
 priv fn placement_center(mut s: CoreState) -> Vec<Effect> {
     let .Some(sess) = s.placement.clone() else { return [] }
-    let .Some(current) = sess.targets.get_cloned(sess.selected) else { return [] }
-    let index = 0u64
-    for target in sess.targets.view_of() {
-        if target.target == current.target && target.side.is_none() {
-            sess.selected = index
-            break
-        }
-        index += 1u64
-    }
+    if sess.current_target().is_none() { return [] }
+    let _ = sess.select_center()
     s.placement = .Some(sess)
     []
 }
