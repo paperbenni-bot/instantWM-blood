@@ -1037,6 +1037,23 @@ pub fn render_alpha_modifier(alpha: u32) -> f64 {
     alpha.to_f64() / 65536.0f64
 }
 
+// A clipped clear can be omitted only if the opaque quad AND its window
+// scissor cover every repaired pixel. Keep this in integer output space.
+priv fn render_repair_covered(
+    p: RenderProjection, frame: Rect, quad: WmwlRect, mode: u32, alpha: u32,
+) -> bool {
+    if p.active == 0 || p.base_clip == 0 || p.transform != 0 || p.mirror != 0 ||
+        p.scale != 1.0 || p.origin_x != 0 || p.origin_y != 0 ||
+        alpha < 0x10000 || !render_draw_mode_is_opaque(mode) { return false }
+    let repair = WmwlRect {
+        x: p.base_clip_x, y: p.base_clip_y, w: p.base_clip_w, h: p.base_clip_h,
+    }
+    let scissor = WmwlRect { x: frame.x, y: frame.y, w: frame.w, h: frame.h }
+    let .Some(window) = render_rect_intersect(scissor, repair) else { return false }
+    let .Some(visible) = render_rect_intersect(quad, window) else { return false }
+    visible.w == repair.w && visible.h == repair.h
+}
+
 // Whether one surface-local opaque-region rectangle covers the whole rendered
 // content rectangle [0,w)x[0,h). The caller treats a fully covered surface as
 // opaque so its alpha channel does not let lower layers bleed through.
@@ -1154,7 +1171,7 @@ pub fn render_shm_sample_plan(
     if w.to_i64() * h.to_i64() > RENDER_MAX_BUFFER_PIXELS {
         return RENDER_SAMPLE_INVALID
     }
-    if !shm_buffer_fits(pool_size, offset, stride, h) {
+    if stride < w * 4 || !shm_buffer_fits(pool_size, offset, stride, h) {
         return RENDER_SAMPLE_INVALID
     }
     if stride == w * 4i32 { RENDER_SAMPLE_DIRECT } else { RENDER_SAMPLE_PACKED }
@@ -1177,10 +1194,17 @@ pub const RENDER_SHM_UPDATE_PARTIAL: u32 = 2u32
 pub const RENDER_SHM_UPDATE_FULL_DIRECT: u32 = 3u32
 pub const RENDER_SHM_UPDATE_FULL_PACKED: u32 = 4u32
 
+// GL_UNPACK_ROW_LENGTH counts pixels, not bytes. Zero means tightly
+// packed. A byte stride that GL cannot express needs a packed scratch copy.
+priv fn render_shm_row_length(w: i32, h: i32, stride: i32, unpack: bool) -> Option<i32> {
+    if h == 1 || stride == w * 4 { return .Some(0) }
+    if unpack && stride % 4 == 0 { return .Some(stride / 4) }
+    .None
+}
+
 // Decide how a wl_shm buffer texture reaches the current committed contents:
 // cached with no damage, a glTexSubImage2D of damaged rects, or a full upload.
-// Partial uploads require a densely packed (stride == width*4) buffer so each
-// damage row maps directly onto the sub-image rectangle.
+// Row padding affects how pixels are read, never the extent of damage.
 pub fn render_shm_update_plan(
     w: i32, h: i32, offset: i32, stride: i32, pool_size: i64,
     pool_has_data: bool, tex_valid: bool, damage_full: bool, damage_count: u32,
@@ -1193,8 +1217,7 @@ pub fn render_shm_update_plan(
         w, h, offset, stride, pool_size, pool_has_data, false,
     )
     if base == RENDER_SAMPLE_INVALID { return RENDER_SHM_UPDATE_INVALID }
-    if tex_valid && !damage_full && damage_count > 0u32 &&
-        stride == w * 4i32 {
+    if tex_valid && !damage_full && damage_count > 0u32 {
         return RENDER_SHM_UPDATE_PARTIAL
     }
     if base == RENDER_SAMPLE_DIRECT {

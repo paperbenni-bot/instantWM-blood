@@ -349,11 +349,11 @@ out:
  * texture or 4x2 left-red/right-blue texture, no protocol client needed. */
 static int setup_fake_surface(WmwlHost *h, WmwlSurface *s, WmwlBuffer *b,
                               WmwlShmPool *pool, int32_t bw, int32_t bh,
-                              int32_t transform, int layout_kind) {
+                              int32_t transform, int layout_kind, size_t padding) {
     memset(s, 0, sizeof *s);
     memset(b, 0, sizeof *b);
     memset(pool, 0, sizeof *pool);
-    size_t stride = (size_t)bw * 4u;
+    size_t stride = (size_t)bw * 4u + padding;
     size_t size = stride * (size_t)bh;
     int fd = memfd_create("instantwm-render-test", MFD_CLOEXEC);
     if (fd < 0 || ftruncate(fd, (off_t)size) != 0) {
@@ -440,7 +440,7 @@ int32_t wmwl_test_render_buffer_transform(uint64_t handle) {
         WmwlSurface s;
         WmwlBuffer b;
         WmwlShmPool pool;
-        if (!setup_fake_surface(h, &s, &b, &pool, 4, 4, t, 0)) return 0;
+        if (!setup_fake_surface(h, &s, &b, &pool, 4, 4, t, 0, 0)) return 0;
         int ok = capture_scene_rgba(h, 0, 0, 64, 64, px);
         if (!ok) {
             teardown_fake_surface(h, &s, &b, &pool);
@@ -457,6 +457,32 @@ int32_t wmwl_test_render_buffer_transform(uint64_t handle) {
             goto out;
         }
     }
+    /* Both GL row-length and byte-padded scratch paths must copy just the
+     * damage, starting at an interior pixel. Poison the rest of SHM so a
+     * full reupload or wrong row pitch is observable in the second capture. */
+    for (size_t padding = 4; padding <= 5; padding++) {
+        WmwlSurface s;
+        WmwlBuffer b;
+        WmwlShmPool pool;
+        if (!setup_fake_surface(h, &s, &b, &pool, 4, 4, 0, 0, padding)) return 0;
+        WmwlRegionRect damage = {1, 1, 1, 2};
+        int ok = capture_scene_rgba(h, 0, 0, 64, 64, px);
+        memset(pool.data, 0, pool.size);
+        for (size_t y = 1; y <= 2; y++)
+            memset((uint8_t *)pool.data + y * b.stride + 4, 255, 4);
+        b.shm_damage_rects = &damage;
+        b.shm_damage_count = 1;
+        b.shm_damage_cap = 1;
+        ok = ok && capture_scene_rgba(h, 0, 0, 64, 64, px)
+                && pixel_is(px, 64, 11, 11, 3) && pixel_is(px, 64, 11, 12, 3)
+                && pixel_is(px, 64, 10, 11, 0) && pixel_is(px, 64, 10, 12, 2)
+                && pixel_is(px, 64, 12, 11, 1) && b.shm_damage_count == 0;
+        teardown_fake_surface(h, &s, &b, &pool);
+        if (!ok) {
+            fprintf(stderr, "instantwm[render-test]: partial SHM padding %zu mismatch\n", padding);
+            goto out;
+        }
+    }
     /* Non-square buffer: logical content size swaps for 90/270 (2x4 vs 4x2).
      * Left half red, right half blue. At transform 90 the top row samples
      * buffer-left (red) and the bottom row buffer-right (blue). */
@@ -464,7 +490,7 @@ int32_t wmwl_test_render_buffer_transform(uint64_t handle) {
         WmwlSurface s;
         WmwlBuffer b;
         WmwlShmPool pool;
-        if (!setup_fake_surface(h, &s, &b, &pool, 4, 2, t == 0 ? 0 : 1, 1)) return 0;
+        if (!setup_fake_surface(h, &s, &b, &pool, 4, 2, t == 0 ? 0 : 1, 1, 0)) return 0;
         s.sx = 20; s.sy = 20;
         int ok = capture_scene_rgba(h, 0, 0, 64, 64, px);
         if (!ok) {

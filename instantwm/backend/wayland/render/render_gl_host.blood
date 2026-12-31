@@ -101,6 +101,15 @@ priv fn rl_gl_init_impl(h: u64) -> i32 needs {
     hostfield_set_WmwlHost_vbo(h, vbo_box.value.to_u64())
     RenderGl.enable(RL_GL_BLEND)
     RenderGl.blend_func(RL_GL_SRC_ALPHA, RL_GL_ONE_MINUS_SRC_ALPHA)
+    let raw = rl_state_ensure()
+    if raw != 0 {
+        let st = rl_state_load(raw)
+        let extensions = RenderGl.get_string(RL_GL_EXTENSIONS)
+        st.unpack_subimage = if dmabuf_extension_has(extensions, b"GL_EXT_unpack_subimage") {
+            1u32
+        } else { 0u32 }
+        rl_state_store(raw, st)
+    }
     rl_retained_reset_names()
     hostfield_set_WmwlHost_gl_ready(h, 1u64)
     1i32
@@ -432,6 +441,55 @@ pub fn rl_surface_render_size_export(s: u64, ow: u64, oh: u64) {
     }
 }
 
+// The buffer and rectangle are validated before computing the source
+// address. Keep pixel-store changes local, including on the fallback path.
+priv fn rl_upload_shm_rect(base: u64, stride: i32, r: WmwlRect, full: bool) -> bool needs {
+    RenderGl, RenderLibc, WlHeap, BloodGlobals, std.Unsafe,
+} {
+    let src = base + r.y.to_u64() * stride.to_u64() + r.x.to_u64() * 4
+    let row_bytes = r.w.to_u64() * 4
+    let raw = rl_state_raw()
+    let unpack = stride != r.w * 4 && raw != 0 && rl_state_load(raw).unpack_subimage != 0
+    let pixels = src
+    let row_length = 0i32
+    if render_shm_row_length(r.w, r.h, stride, unpack) is .Some(length) {
+        row_length = length
+    } else {
+        pixels = rl_malloc_bytes(row_bytes * r.h.to_u64())
+        if pixels == 0 && full { return false }
+        let row = 0i32
+        while row < r.h {
+            let from = src + row.to_u64() * stride.to_u64()
+            if pixels == 0 {
+                // Storage already exists, so partial updates can still proceed.
+                RenderGl.tex_sub_image_2d(
+                    RL_GL_TEXTURE_2D, 0, r.x, r.y + row, r.w, 1,
+                    RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, from,
+                )
+            } else {
+                RenderLibc.memcpy_raw(pixels + row.to_u64() * row_bytes, from, row_bytes)
+            }
+            row += 1
+        }
+        if pixels == 0 { return true }
+    }
+    if row_length != 0 { RenderGl.pixel_store_i(RL_GL_UNPACK_ROW_LENGTH, row_length) }
+    if full {
+        RenderGl.tex_image_2d(
+            RL_GL_TEXTURE_2D, 0, RL_GL_RGBA.to_i32(), r.w, r.h,
+            0, RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, pixels,
+        )
+    } else {
+        RenderGl.tex_sub_image_2d(
+            RL_GL_TEXTURE_2D, 0, r.x, r.y, r.w, r.h,
+            RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, pixels,
+        )
+    }
+    if row_length != 0 { RenderGl.pixel_store_i(RL_GL_UNPACK_ROW_LENGTH, 0) }
+    if pixels != src { WlHeap.free(pixels) }
+    true
+}
+
 priv fn rl_buffer_texture(b: u64) -> u32 needs {
     HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
     RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
@@ -513,96 +571,33 @@ priv fn rl_buffer_texture(b: u64) -> u32 needs {
         hostfield_set_WmwlBuffer_tex(b, tex.to_u64())
     }
     RenderGl.bind_texture(RL_GL_TEXTURE_2D, tex)
-    RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MIN_FILTER, RL_GL_NEAREST)
-    RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MAG_FILTER, RL_GL_NEAREST)
-    RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_WRAP_S, RL_GL_CLAMP_TO_EDGE)
-    RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_WRAP_T, RL_GL_CLAMP_TO_EDGE)
+    if !tex_valid {
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MIN_FILTER, RL_GL_NEAREST)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_MAG_FILTER, RL_GL_NEAREST)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_WRAP_S, RL_GL_CLAMP_TO_EDGE)
+        RenderGl.tex_parameter_i(RL_GL_TEXTURE_2D, RL_GL_TEXTURE_WRAP_T, RL_GL_CLAMP_TO_EDGE)
+    }
     RenderGl.pixel_store_i(RL_GL_UNPACK_ALIGNMENT, 1i32)
     let base = (pool_data.to_i64() + offset.to_i64()).to_u64()
     if plan == RENDER_SHM_UPDATE_PARTIAL {
-        if damage_rects != 0u64 && damage_count > 0i32 {
-            let i: i32 = 0i32
-            while i < damage_count {
-                let addr = damage_rects + i.to_u64() * 16u64
-                let rx = hostfield_get_WmwlRegionRect_x(addr).to_u32().to_i32()
-                let ry = hostfield_get_WmwlRegionRect_y(addr).to_u32().to_i32()
-                let rw = hostfield_get_WmwlRegionRect_w(addr).to_u32().to_i32()
-                let rh = hostfield_get_WmwlRegionRect_h(addr).to_u32().to_i32()
-                if rw > 0i32 && rh > 0i32 &&
-                    rx >= 0i32 && ry >= 0i32 &&
-                    rx.to_i64() + rw.to_i64() <= bw.to_i64() &&
-                    ry.to_i64() + rh.to_i64() <= bh.to_i64() {
-                    if rx == 0i32 && rw == bw {
-                        // Full-width rows are contiguous at the packed stride.
-                        let px = base + ry.to_u64() * stride.to_u64()
-                        RenderGl.tex_sub_image_2d(
-                            RL_GL_TEXTURE_2D, 0i32, rx, ry, rw, rh,
-                            RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, px,
-                        )
-                    } else {
-                        let row_bytes = rw.to_u64() * 4u64
-                        let tmp = rl_malloc_bytes(row_bytes * rh.to_u64())
-                        if tmp != 0u64 {
-                            let row: i32 = 0i32
-                            while row < rh {
-                                let src = base +
-                                    (ry + row).to_u64() * stride.to_u64() +
-                                    rx.to_u64() * 4u64
-                                let dst = tmp + row.to_u64() * row_bytes
-                                RenderLibc.memcpy_raw(dst, src, row_bytes)
-                                row += 1i32
-                            }
-                            RenderGl.tex_sub_image_2d(
-                                RL_GL_TEXTURE_2D, 0i32, rx, ry, rw, rh,
-                                RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, tmp,
-                            )
-                            WlHeap.free(tmp)
-                        } else {
-                            // No scratch: upload row by row instead.
-                            let row: i32 = 0i32
-                            while row < rh {
-                                let src = base +
-                                    (ry + row).to_u64() * stride.to_u64() +
-                                    rx.to_u64() * 4u64
-                                RenderGl.tex_sub_image_2d(
-                                    RL_GL_TEXTURE_2D, 0i32, rx, ry + row,
-                                    rw, 1i32, RL_GL_RGBA,
-                                    RL_GL_UNSIGNED_BYTE, src,
-                                )
-                                row += 1i32
-                            }
-                        }
-                    }
-                }
-                i += 1i32
+        let i = 0i32
+        while i < damage_count {
+            let addr = damage_rects + i.to_u64() * 16
+            let r = WmwlRect {
+                x: rl_u64_i32(hostfield_get_WmwlRegionRect_x(addr)),
+                y: rl_u64_i32(hostfield_get_WmwlRegionRect_y(addr)),
+                w: rl_u64_i32(hostfield_get_WmwlRegionRect_w(addr)),
+                h: rl_u64_i32(hostfield_get_WmwlRegionRect_h(addr)),
             }
-        }
-    } else if plan == RENDER_SHM_UPDATE_FULL_DIRECT || plan == RENDER_SHM_UPDATE_FULL_PACKED {
-        let packed_plan = render_shm_update_plan(
-            bw, bh, offset, stride, pool_size, true, false, true, 0u32,
-        )
-        if packed_plan == RENDER_SHM_UPDATE_FULL_DIRECT {
-            RenderGl.tex_image_2d(
-                RL_GL_TEXTURE_2D, 0i32, RL_GL_RGBA.to_i32(), bw, bh,
-                0i32, RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, base,
-            )
-        } else {
-            let row_bytes = bw.to_u64() * 4u64
-            let packed = rl_malloc_bytes(bw.to_u64() * bh.to_u64() * 4u64)
-            if packed == 0u64 { return 0u32 }
-            let row: i32 = 0i32
-            while row < bh {
-                let dst = packed + row.to_u64() * row_bytes
-                let src = base + row.to_u64() * stride.to_u64()
-                RenderLibc.memcpy_raw(dst, src, row_bytes)
-                row += 1i32
+            if r.w > 0 && r.h > 0 && r.x >= 0 && r.y >= 0 &&
+                r.x <= bw - r.w && r.y <= bh - r.h {
+                let _ = rl_upload_shm_rect(base, stride, r, false)
             }
-            RenderGl.tex_image_2d(
-                RL_GL_TEXTURE_2D, 0i32, RL_GL_RGBA.to_i32(), bw, bh,
-                0i32, RL_GL_RGBA, RL_GL_UNSIGNED_BYTE, packed,
-            )
-            WlHeap.free(packed)
+            i += 1
         }
+    } else {
+        let all = WmwlRect { x: 0, y: 0, w: bw, h: bh }
+        if !rl_upload_shm_rect(base, stride, all, true) { return 0u32 }
     }
     hostfield_set_WmwlBuffer_shm_damage_count(b, 0u64)
     hostfield_set_WmwlBuffer_shm_damage_full(b, 0u64)

@@ -186,6 +186,36 @@ priv fn rl_scene_sync_blocked(h: u64) -> bool needs {
     false
 }
 
+// Prepare the bottom window before drawing the background. On llvmpipe
+// the following texture upload can otherwise wait for that draw. Only
+// consider an existing SHM texture, and keep drawing the normal stack so
+// buffer releases, overlays and cursor composition follow the same path.
+priv fn rl_prepare_repair(h: u64, p: RenderProjection) -> bool needs {
+    HostFieldAccessors, RenderHostSymbols, RenderBridge, RenderLibc, RenderEgl,
+    RenderGl, RenderIndirect, WlServerDirect, WlProxyDirect, WlHeap,
+    BloodGlobals, std.Unsafe, std.os.Libc,
+} {
+    let head = hostfield_addr_WmwlHost_stack(h)
+    let link = ffi_list_read(head, 0u64)
+    if link == 0 || link == head { return false }
+    let s = link - hostfield_addr_WmwlSurface_link_stack(0u64)
+    let buffer = hostfield_get_WmwlSurface_buffer(s)
+    if buffer == 0 || hostfield_get_WmwlSurface_wm_mapped(s) == 0 ||
+        hostfield_get_WmwlBuffer_kind(buffer).to_u32() != RL_WM_BUF_SHM ||
+        hostfield_get_WmwlBuffer_tex_valid(buffer) == 0 ||
+        RenderBridge.sync_surface_ready(s) == 0 { return false }
+    let (w, ht) = rl_surface_render_size(s)
+    let quad = WmwlRect {
+        x: core_i32(hostfield_get_WmwlSurface_sx(s)) - RenderBridge.surface_geo_x(s),
+        y: core_i32(hostfield_get_WmwlSurface_sy(s)) - RenderBridge.surface_geo_y(s),
+        w, h: ht,
+    }
+    let alpha = hostfield_get_WmwlSurface_alpha_modifier(s).to_u32()
+    let mode = rl_surface_draw_mode(s, buffer, w, ht, alpha)
+    let tex = rl_buffer_texture(buffer)
+    tex != 0 && render_repair_covered(p, core_surface_frame(s), quad, mode, alpha)
+}
+
 priv fn rl_render_scene_run(
     h: u64, p: RenderProjection, cursors: i32,
     clip_active: i32, clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32,
@@ -210,21 +240,30 @@ priv fn rl_render_scene_run(
         )
         return
     }
+    let lock = hostfield_get_WmwlHost_session_lock(h)
+    let locked = lock != 0 && hostfield_get_WmwlSessionLock_active(lock) != 0
+    if !locked { rl_prepare_bars(h) }
     let gamma_on = rl_gamma_prepare(h)
-    if gamma_on != 0i32 {
+    let partial = !locked && clip_active != 0 && clip_w > 0 && clip_h > 0 &&
+        (clip_w < vp_w || clip_h < vp_h) &&
+        p.base_clip_x == clip_x && p.base_clip_y == clip_y &&
+        p.base_clip_w == clip_w && p.base_clip_h == clip_h
+    if gamma_on != 0 {
         rl_clear_with_clip(
             h, vp_h, 0.0f32, 0.0f32, 0.0f32, 1.0f32,
             clip_active, clip_x, clip_y, clip_w, clip_h,
         )
-        if clip_active != 0i32 {
+        rl_draw_raw_solid(
+            h, p, 0, 0, vp_w, vp_h, 0xFF171A21u32,
+            clip_active, clip_x, clip_y, clip_w, clip_h,
+        )
+    } else if partial {
+        // A scissored glClear may compile a separate clear shader on
+        // llvmpipe. Use the existing solid program for uncovered repairs.
+        if !rl_prepare_repair(h, p) {
             rl_draw_raw_solid(
-                h, p, 0i32, 0i32, vp_w, vp_h, 0xFF171A21u32,
-                1i32, clip_x, clip_y, clip_w, clip_h,
-            )
-        } else {
-            rl_draw_raw_solid(
-                h, p, 0i32, 0i32, vp_w, vp_h, 0xFF171A21u32,
-                0i32, 0i32, 0i32, 0i32, 0i32,
+                h, p, clip_x, clip_y, clip_w, clip_h, 0xFF171A21u32,
+                1, clip_x, clip_y, clip_w, clip_h,
             )
         }
     } else {
@@ -233,8 +272,7 @@ priv fn rl_render_scene_run(
             clip_active, clip_x, clip_y, clip_w, clip_h,
         )
     }
-    let lock = hostfield_get_WmwlHost_session_lock(h)
-    if lock != 0u64 && hostfield_get_WmwlSessionLock_active(lock).to_u32() != 0u32 {
+    if locked {
         let head = hostfield_addr_WmwlSessionLock_surfaces(lock)
         let link_off = hostfield_addr_WmwlLockSurface_link(0u64)
         let link = ffi_list_read(head, 1u64)
@@ -252,7 +290,6 @@ priv fn rl_render_scene_run(
         rl_draw_scene_cursor(h, p, cursors)
         return
     }
-    rl_prepare_bars(h)
     let layers_base = hostfield_addr_WmwlHost_layers(h)
     let surface_layer_off = hostfield_addr_WmwlSurface_link_layer(0u64)
     let l = 0i32
