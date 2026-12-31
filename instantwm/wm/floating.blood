@@ -165,7 +165,7 @@ pub fn commit_xdg_floating_drop(mut m: Model, win: u32, rect: Rect) -> Vec<Effec
 pub fn toggle_floating(mut m: Model, win: u32) -> Vec<Effect> {
     let .Some(c) = floating_client_by_window(m.clone(), win) else { return [] }
     if ClientMode.is_true_fullscreen(c.mode) { return [] }
-    if c.scratchpad is .Some(sp) && sp.direction.is_some() { return [] }
+    if Client.is_edge_scratchpad(c) { return [] }
     if c.mode.placement != .Floating || c.is_fixed_size {
         set_placement(mut m, win, true)
     } else {
@@ -178,7 +178,7 @@ pub fn toggle_floating(mut m: Model, win: u32) -> Vec<Effect> {
 pub fn center_window(mut m: Model, win: u32) -> Vec<Effect> {
     let .Some(c) = floating_client_by_window(m.clone(), win) else { return [] }
     if c.mode.placement != .Floating { return [] }
-    if c.scratchpad is .Some(sp) && sp.direction.is_some() { return [] }
+    if Client.is_edge_scratchpad(c) { return [] }
     let work = work_area_for_client(m.clone(), win)
     if c.geo.w >= work.w || c.geo.h >= work.h { return [] }
     let r = Rect {
@@ -596,36 +596,7 @@ pub fn scratchpad_name_valid(name: str) -> bool {
 }
 
 pub fn scratchpad_snapshot_of(c: Client, monitor_id: u64) -> ScratchpadSnapshot {
-    ScratchpadSnapshot {
-        tags: tag_from_bits(c.tags),
-        monitor_id,
-        mode: c.mode,
-        is_sticky: c.is_sticky,
-        is_locked: c.is_locked,
-        snap: c.snap,
-        geo: c.geo,
-        old_geo: c.old_geo,
-        border_width: c.border_width,
-        old_border_width: Client.preferred_border_width(c),
-        saved_float: c.saved_float,
-        preferred_size: c.preferred_size,
-    }
-}
-
-/// Restore a client's fields from a scratchpad promotion snapshot.
-priv fn apply_snapshot(move client: Client, snapshot: ScratchpadSnapshot) -> Client {
-    client.tags = snapshot.tags
-    client.mode = snapshot.mode
-    client.is_sticky = snapshot.is_sticky
-    client.is_locked = snapshot.is_locked
-    client.snap = snapshot.snap
-    client.geo = snapshot.geo
-    client.old_geo = snapshot.old_geo
-    Client.set_border_width(mut client, snapshot.border_width)
-    Client.set_preferred_border_width(mut client, snapshot.old_border_width)
-    client.saved_float = snapshot.saved_float
-    client.preferred_size = snapshot.preferred_size
-    client
+    Client.capture_scratchpad_snapshot(c, monitor_id)
 }
 
 /// Regular scratchpad geometry: centered 50% x 60% of visible content,
@@ -672,8 +643,8 @@ pub fn regular_scratchpad_rect(
 pub fn scratchpad_resize_rect(
     c: Client, content: Rect, width_percent: u32, height_percent: u32,
 ) -> Result<Rect, str> {
-    if c.scratchpad is .None { return Result.Err("window is not a scratchpad") }
-    if c.scratchpad is .Some(sp) && sp.direction is .Some(_) {
+    if !Client.is_scratchpad(c) { return Result.Err("window is not a scratchpad") }
+    if Client.is_edge_scratchpad(c) {
         return Result.Err("scratchpad is edge-anchored and cannot use percentage sizing")
     }
     regular_scratchpad_rect(content, c.border_width, width_percent, height_percent)
@@ -827,14 +798,9 @@ pub fn promote_client_to_scratchpad(
     if ClientMode.has_maximized_presentation(c.mode) {
         c.mode.presentation = .Normal
     }
-    let snap = scratchpad_snapshot_of(c, source_mon)
+    let snap = Client.capture_scratchpad_snapshot(c, source_mon)
     let is_edge = direction.is_some()
-    c.scratchpad = .Some(ScratchpadData {
-        name: name.clone(),
-        direction,
-        restore: snap,
-        restore_focus: .None,
-    })
+    c.scratchpad = .Some(ScratchpadData.new(name.clone(), direction, snap))
     c.tags = tag_scratchpad()
     c.is_sticky = false
     c.snap = .None
@@ -880,14 +846,11 @@ pub fn promote_to_scratchpad(
 }
 
 pub fn show_scratchpad_geometry(c: Client, content: Rect) -> Rect {
-    if c.scratchpad is .Some(sp) {
-        if sp.direction is .Some(d) {
-            edge_shown_rect(content, d, c.border_width)
-        } else {
-            scratchpad_regular_rect(content, c.border_width)
-        }
+    if !Client.is_scratchpad(c) { return c.geo }
+    if Client.scratchpad_direction(c) is .Some(d) {
+        edge_shown_rect(content, d, c.border_width)
     } else {
-        c.geo
+        scratchpad_regular_rect(content, c.border_width)
     }
 }
 
@@ -1009,8 +972,7 @@ pub fn hide_scratchpad_state(mut s: CoreState, win: u32) -> Vec<Effect> {
 pub fn hide_scratchpad_pending(mut s: CoreState, win: u32) -> Vec<Effect> {
     let .Some(c) = floating_client_by_window(s.model.clone(), win) else { return [] }
     if !Client.is_scratchpad(c) { return [] }
-    let dir = if c.scratchpad is .Some(sp) { sp.direction } else { Option<EdgeDirection>.None }
-    let .Some(d) = dir else { return hide_scratchpad_state(mut s, win) }
+    let .Some(d) = Client.scratchpad_direction(c) else { return hide_scratchpad_state(mut s, win) }
     if !Client.is_scratchpad_visible(c) { return [] }
     if CoreState.has_pending_scratchpad_hide(s.clone(), win) { return [] }
     let content = visible_content_for_client(s.model.clone(), win)
@@ -1057,11 +1019,11 @@ pub fn restore_scratchpad_to_tags(
     mut m: Model, win: u32, explicit_tags: Option<u32>, fallback_tags: u32, num_tags: u32,
 ) -> Vec<Effect> {
     let .Some(c) = floating_client_by_window(m.clone(), win) else { return [] }
-    let .Some(sp) = c.scratchpad.clone() else { return [] }
+    if !Client.is_scratchpad(c) { return [] }
     let was_hidden = !Client.is_scratchpad_visible(c)
-    let original_mon = sp.restore.monitor_id
-    c = apply_snapshot(move c, sp.restore.clone())
-    c.scratchpad = .None
+    let original_mon = Client.scratchpad_original_monitor(c) ?? 0u64
+    let .Some(snapshot) = Client.take_scratchpad_snapshot(mut c) else { return [] }
+    Client.apply_scratchpad_snapshot(mut c, snapshot)
     if explicit_tags is .Some(t) {
         let masked = t & tag_all(num_tags)
         c.tags = if masked == 0 { fallback_tags } else { masked }
