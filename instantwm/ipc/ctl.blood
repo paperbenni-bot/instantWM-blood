@@ -1,32 +1,1025 @@
 namespace instantwm
 
-// `instantwmctl` client logic: CLI parsing into IpcCommand, one JSON request
-// over the control socket and terminal formatting of the response.
+// `instantwmctl` client logic: std.cli command parsing into IpcCommand, one
+// JSON request over the control socket and terminal formatting of the response.
 // Ported from Rust src/bin/instantwmctl.rs and src/bin/ctl/{commands,format}.rs.
 
-pub const CTL_USAGE: str = "usage: instantwmctl [--persist] [--json] [--ignore-version-mismatches] <command>\n"
+/// CLI values for on/off settings.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum ToggleValue { On, Off }
 
-/// Largest value representable by the wire's u32 fields.
-priv const U32_MAX_U64: u64 = 4294967295u64
+impl cli.Value for ToggleValue {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> ToggleValue fails { cli.ValueError } {
+        let text = texts.get_cloned(0u64) ?? ""
+        match text.lower() {
+            "on" | "enabled" | "true" | "yes" | "1" => .On,
+            "off" | "disabled" | "false" | "no" | "0" => .Off,
+            _ => fail cli.ValueError { text, expected: "on or off" },
+        }
+    }
+    fn choices() -> Vec<str> { ["on", "off"] }
+}
 
+pub fn ToggleValue.as_bool(v: ToggleValue) -> bool {
+    match v { .On => true, .Off => false }
+}
+
+priv fn toggle_option(v: Option<ToggleValue>) -> Option<bool> {
+    if v is .Some(t) { .Some(t.as_bool()) } else { .None }
+}
+
+@derive(cli.Value, std.Eq, std.Show, std.Copy)
+pub enum CycleDirection {
+    @cli.Value(name: "next", case_insensitive: true)
+    Next,
+    @cli.Value(name: "prev", alias: "previous", case_insensitive: true)
+    Prev,
+}
+
+pub fn CycleDirection.as_str(d: CycleDirection) -> str {
+    match d { .Next => "next", .Prev => "prev" }
+}
+
+@derive(cli.Value, std.Eq, std.Show, std.Copy)
+pub enum EdgeArg {
+    @cli.Value(name: "top", case_insensitive: true)
+    Top,
+    @cli.Value(name: "right", case_insensitive: true)
+    Right,
+    @cli.Value(name: "bottom", case_insensitive: true)
+    Bottom,
+    @cli.Value(name: "left", case_insensitive: true)
+    Left,
+}
+
+pub fn EdgeArg.as_str(e: EdgeArg) -> str {
+    match e { .Top => "top", .Right => "right", .Bottom => "bottom", .Left => "left" }
+}
+
+@derive(cli.Value, std.Eq, std.Show, std.Copy)
+pub enum AccelProfileArg {
+    @cli.Value(name: "flat", case_insensitive: true)
+    Flat,
+    @cli.Value(name: "adaptive", case_insensitive: true)
+    Adaptive,
+}
+
+pub fn AccelProfileArg.as_str(a: AccelProfileArg) -> str {
+    match a { .Flat => "flat", .Adaptive => "adaptive" }
+}
+
+@derive(cli.Value, std.Eq, std.Show, std.Copy)
+pub enum CreateStatusArg {
+    @cli.Value(name: "hidden", case_insensitive: true)
+    Hidden,
+    @cli.Value(name: "shown", case_insensitive: true)
+    Shown,
+}
+
+priv fn create_status(s: CreateStatusArg) -> ScratchpadInitialStatus {
+    match s { .Hidden => .Hidden, .Shown => .Shown }
+}
+
+priv fn geometry_i32(text: str) -> Option<i32> {
+    let n = try { std.num.parse_i64(text)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if n < -2147483648i64 || n > 2147483647i64 { return .None }
+    .Some(n.to_i32())
+}
+
+impl cli.Value for TmpRuleGeometry {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> TmpRuleGeometry fails { cli.ValueError } {
+        let raw = texts.get_cloned(0u64) ?? ""
+        let parts = raw.split(",")
+        if parts.len() != 4u64 {
+            fail cli.ValueError { text: raw, expected: "X,Y,WIDTH,HEIGHT" }
+        }
+        let xtext = (parts.get_cloned(0u64) ?? "").trim()
+        let ytext = (parts.get_cloned(1u64) ?? "").trim()
+        let wtext = (parts.get_cloned(2u64) ?? "").trim()
+        let htext = (parts.get_cloned(3u64) ?? "").trim()
+        let .Some(x) = geometry_i32(xtext) else {
+            fail cli.ValueError { text: raw, expected: "X,Y,WIDTH,HEIGHT" }
+        }
+        let .Some(y) = geometry_i32(ytext) else {
+            fail cli.ValueError { text: raw, expected: "X,Y,WIDTH,HEIGHT" }
+        }
+        let .Some(width) = geometry_i32(wtext) else {
+            fail cli.ValueError { text: raw, expected: "X,Y,WIDTH,HEIGHT" }
+        }
+        let .Some(height) = geometry_i32(htext) else {
+            fail cli.ValueError { text: raw, expected: "X,Y,WIDTH,HEIGHT" }
+        }
+        if width <= 0i32 || height <= 0i32 {
+            fail cli.ValueError { text: raw, expected: "positive width and height" }
+        }
+        TmpRuleGeometry { x, y, width, height }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Client-side commands that do not round trip to the compositor.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum CtlLocal { ActionList, ConfigDefault, KeyboardAvailable, Help }
+
+/// Resolved `instantwmctl` invocation.
 pub struct CtlCli {
     pub persist: bool = false,
     pub ignore_version: bool = false,
     pub json: bool = false,
     pub command: Option<IpcCommand> = .None,
-    /// Commands the client answers alone (no compositor round trip).
-    pub local: Option<str> = .None,
+    pub local: Option<CtlLocal> = .None,
 }
 
-priv fn ctl_arg(args: Vec<str>, i: u64) -> str { args.get_cloned(i) ?? "" }
+/// Root CLI options shared by every subcommand.
+@derive(cli.Command)
+@cli.Command(
+    name: "instantwmctl",
+    about: "Control the running instantWM compositor",
+    after_help: "Examples:\n  instantwmctl status\n  instantwmctl --json monitor list\n  instantwmctl config set layout.inner_gap 12 --persist\n  instantwmctl spawn kitty -e vim",
+)
+priv struct CtlArgs {
+    /// Emit machine-readable JSON responses
+    @cli.Command(short: "j", help: "Emit machine-readable JSON responses")
+    json: bool,
+    /// Send commands even when the compositor version differs
+    @cli.Command(long: "ignore-version-mismatches", help: "Send commands despite an IPC protocol version mismatch")
+    ignore_version: bool,
+    /// Persist configuration edits to config.toml
+    @cli.Command(help: "Persist configuration edits to config.toml")
+    persist: bool,
+    /// Command to run
+    command: CtlCommand,
+}
 
-priv fn ctl_need(args: Vec<str>, i: u64, what: str) -> Result<str, str> {
-    if args.get_cloned(i) is .Some(a) {
-        Result.Ok(a)
-    } else {
-        Result.Err("missing ${what}")
+@derive(cli.Command)
+priv enum CtlCommand {
+    /// Invoke a named compositor action
+    Action {
+        /// List available actions and exit
+        @cli.Command(short: "l", conflicts: "name args", help: "List available actions and exit")
+        list: bool,
+        /// Action name
+        @cli.Command(positional: true, value_name: "ACTION", conflicts: "list", help: "Action name")
+        name: Option<str>,
+        /// Arguments passed to the action
+        @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true, value_name: "ARGS", help: "Arguments passed to the action")
+        args: Vec<str>,
+    },
+    /// Show compositor status
+    Status,
+    /// Reload configuration
+    Reload,
+    /// Inspect or configure monitors
+    Monitor(MonitorCli),
+    /// Inspect or configure windows
+    Window(WindowCli),
+    /// Inspect or configure tags
+    Tag(TagCli),
+    /// Spawn a program
+    Spawn {
+        /// Program to spawn
+        @cli.Command(positional: true, value_name: "COMMAND", help: "Program to spawn")
+        program: str,
+        /// Arguments passed to the program
+        @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true, value_name: "ARGS", help: "Arguments passed to the program")
+        args: Vec<str>,
+    },
+    /// Move focus to the next monitor
+    WarpFocus,
+    /// Send focus to another monitor
+    SendMon {
+        /// Direction (default: next)
+        @cli.Command(positional: true, default: "next", value_name: "DIRECTION", help: "Direction: next or prev")
+        direction: CycleDirection,
+    },
+    /// Follow focus on a monitor
+    FollowMon {
+        /// Direction (default: next)
+        @cli.Command(positional: true, default: "next", value_name: "DIRECTION", help: "Direction: next or prev")
+        direction: CycleDirection,
+    },
+    /// Select or inspect layouts
+    Layout(LayoutCli),
+    /// Get or set the active theme
+    Theme {
+        /// List available themes
+        @cli.Command(short: "l", conflicts: "name", help: "List available themes")
+        list: bool,
+        /// Theme name to activate
+        @cli.Command(positional: true, conflicts: "list", value_name: "NAME", help: "Theme name to activate")
+        name: Option<str>,
+    },
+    /// Set the focused window border width
+    Border {
+        /// Border width in pixels
+        @cli.Command(positional: true, value_name: "WIDTH", help: "Border width in pixels")
+        width: Option<u32>,
+    },
+    /// Manage temporary one-shot window rules
+    PendingTmpRule(PendingTmpRuleCli),
+    /// Inspect or configure keyboard layouts
+    Keyboard(KeyboardCli),
+    /// Manage scratchpad windows
+    Scratchpad(ScratchpadCli),
+    /// Configure pointer and input devices
+    @cli.Command(alias: "input")
+    Mouse(InputCli),
+    /// Select or inspect desktop modes
+    Mode(ModeCli),
+    /// Update the status bar text
+    UpdateStatus {
+        /// Status text, or `-` to stream updates from stdin
+        @cli.Command(positional: true, value_name: "TEXT", allow_hyphen_values: true, help: "Status text, or - to stream updates from stdin")
+        text: str,
+    },
+    /// Set or clear the wallpaper
+    Wallpaper {
+        /// Wallpaper image path
+        @cli.Command(positional: true, value_name: "PATH", allow_hyphen_values: true, help: "Wallpaper image path")
+        path: str,
+    },
+    /// Run unstable test-only compositor commands
+    Test(TestCli),
+    /// Inspect or modify runtime configuration
+    Config(ConfigCli),
+    /// List active keybindings
+    Keybinds,
+    /// Ask the compositor to quit
+    Quit,
+    /// Print help
+    Help,
+}
+
+@derive(cli.Command)
+priv enum MonitorCli {
+    /// List connected monitors
+    List,
+    /// Select the next monitor
+    Next {
+        /// Number of monitors to advance
+        @cli.Command(positional: true, default: "1", help: "Number of monitors to advance")
+        count: u32,
+    },
+    /// Select the previous monitor
+    Prev {
+        /// Number of monitors to move back
+        @cli.Command(positional: true, default: "1", help: "Number of monitors to move back")
+        count: u32,
+    },
+    /// List modes for a monitor
+    Modes {
+        /// Monitor name or selector
+        @cli.Command(positional: true, value_name: "IDENTIFIER", help: "Monitor identifier or selector")
+        identifier: str,
+    },
+    /// Focus a monitor selector
+    Switch {
+        /// Monitor name or selector
+        @cli.Command(positional: true, value_name: "MONITOR", help: "Monitor identifier or selector")
+        monitor: str,
+    },
+    /// Patch monitor configuration fields
+    Set {
+        /// Monitor name or selector
+        @cli.Command(positional: true, value_name: "IDENTIFIER", help: "Monitor identifier or selector")
+        identifier: str,
+        /// Fields as KEY=VALUE (scale=2.0, enable=off, vrr=on, ...)
+        @cli.Command(positional: true, value_name: "FIELD", help: "Configuration fields as KEY=VALUE")
+        fields: Vec<str>,
+    },
+}
+
+@derive(cli.Command)
+priv enum WindowCli {
+    /// List windows
+    List {
+        /// Window id (defaults to the focused window)
+        @cli.Command(positional: true, value_name: "WINDOW_ID", help: "Window id (defaults to the focused window)")
+        window_id: Option<u32>,
+    },
+    /// Show detailed information for a window
+    Info {
+        /// Window id (defaults to the focused window)
+        @cli.Command(positional: true, value_name: "WINDOW_ID", help: "Window id (defaults to the focused window)")
+        window_id: Option<u32>,
+    },
+    /// Focus a window
+    Focus {
+        /// Window id (defaults to the focused window)
+        @cli.Command(positional: true, value_name: "WINDOW_ID", help: "Window id (defaults to the focused window)")
+        window_id: Option<u32>,
+    },
+    /// Close a window
+    Close {
+        /// Window id (defaults to the focused window)
+        @cli.Command(positional: true, value_name: "WINDOW_ID", help: "Window id (defaults to the focused window)")
+        window_id: Option<u32>,
+    },
+    /// Resize (and optionally move) a window
+    Resize {
+        /// Target window id (defaults to the focused window)
+        @cli.Command(short: "w", long: "window-id", value_name: "WINDOW_ID", help: "Target window id (defaults to the focused window)")
+        window_id: Option<u32>,
+        /// Move the window to this monitor selector
+        @cli.Command(long: "monitor", value_name: "MONITOR", help: "Move the window to this monitor selector")
+        monitor: Option<str>,
+        /// X position within the target monitor
+        @cli.Command(positional: true, value_name: "X", help: "X position within the target monitor")
+        x: i32,
+        /// Y position within the target monitor
+        @cli.Command(positional: true, value_name: "Y", help: "Y position within the target monitor")
+        y: i32,
+        /// Width in pixels
+        @cli.Command(positional: true, value_name: "WIDTH", help: "Width in pixels")
+        width: i32,
+        /// Height in pixels
+        @cli.Command(positional: true, value_name: "HEIGHT", help: "Height in pixels")
+        height: i32,
+    },
+}
+
+@derive(cli.Command)
+priv enum TagCli {
+    /// Focus a tag by number
+    View {
+        /// Tag number
+        @cli.Command(positional: true, value_name: "TAG", help: "Tag number")
+        tag: u32,
+    },
+    /// List tags
+    List,
+    /// Rename a tag
+    Name {
+        /// New tag name
+        @cli.Command(positional: true, value_name: "NAME", help: "New tag name")
+        name: str,
+    },
+    /// Reset tag names
+    Reset,
+}
+
+@derive(cli.Command)
+priv enum LayoutCli {
+    /// Open the layout menu
+    Menu,
+    /// Reset layout configuration
+    Reset,
+    /// List available layouts
+    List,
+    /// Show current layout status
+    Status,
+    /// Activate a layout by name
+    Set {
+        /// Layout name
+        @cli.Command(positional: true, value_name: "LAYOUT", help: "Layout name")
+        layout: str,
+    },
+    /// Cycle to the next layout
+    Next,
+    /// Cycle to the previous layout
+    Prev,
+}
+
+@derive(cli.Command)
+priv enum PendingTmpRuleCli {
+    /// Add a temporary one-shot rule
+    Add {
+        /// Match window class
+        @cli.Command(long: "class", value_name: "CLASS", help: "Match window class")
+        class: Option<str>,
+        /// Match window instance
+        @cli.Command(long: "instance", value_name: "INSTANCE", help: "Match window instance")
+        instance: Option<str>,
+        /// Match window title
+        @cli.Command(long: "title", value_name: "TITLE", help: "Match window title")
+        title: Option<str>,
+        /// Float matched windows: on or off
+        @cli.Command(long: "floating", value_name: "ON_OFF", help: "Float matched windows: on or off")
+        is_floating: Option<ToggleValue>,
+        /// Tag that matched windows open on
+        @cli.Command(long: "tag", value_name: "TAG", help: "Tag that matched windows open on")
+        tag: Option<u32>,
+        /// Monitor selector for matched windows
+        @cli.Command(long: "on-monitor", value_name: "MONITOR", help: "Monitor selector for matched windows")
+        on_monitor: Option<str>,
+        /// Geometry as X,Y,WIDTH,HEIGHT
+        @cli.Command(long: "geometry", value_name: "X,Y,W,H", help: "Geometry as X,Y,WIDTH,HEIGHT")
+        geometry: Option<TmpRuleGeometry>,
+        /// Omit the window border
+        @cli.Command(long: "borderless", help: "Omit the window border")
+        borderless: bool,
+        /// Rule lifetime in milliseconds
+        @cli.Command(long: "timeout-ms", value_name: "MS", default: "30000", help: "Rule lifetime in milliseconds")
+        timeout_ms: u64,
+    },
+    /// List pending temporary rules
+    List,
+    /// Cancel a pending temporary rule
+    Cancel {
+        /// Rule id
+        @cli.Command(positional: true, value_name: "ID", help: "Rule id")
+        id: u64,
+    },
+}
+
+@derive(cli.Command)
+priv enum KeyboardCli {
+    /// List configured keyboard layouts
+    List,
+    /// Show current keyboard layout state
+    Status,
+    /// Switch to the next keyboard layout
+    Next,
+    /// Switch to the previous keyboard layout
+    Prev,
+    /// Replace the keyboard layout list
+    Set {
+        /// Layout names such as us or de(nodeadkeys)
+        @cli.Command(positional: true, value_name: "LAYOUT", help: "Keyboard layouts such as us or de(nodeadkeys)")
+        layouts: Vec<str>,
+    },
+    /// Add a keyboard layout
+    Add {
+        /// Layout name
+        @cli.Command(positional: true, value_name: "LAYOUT", help: "Layout name")
+        layout: str,
+    },
+    /// Remove a keyboard layout
+    Remove {
+        /// Layout name
+        @cli.Command(positional: true, value_name: "LAYOUT", help: "Layout name")
+        layout: str,
+    },
+    /// Enable or disable swapping Escape and Caps Lock
+    SwapEscape {
+        /// on or off
+        @cli.Command(positional: true, value_name: "ON_OFF", help: "Enable or disable swapping Escape and Caps Lock")
+        enabled: ToggleValue,
+    },
+    /// Check whether installed keyboard tools expose XKB layouts
+    Available,
+}
+
+@derive(cli.Command)
+priv enum ScratchpadCli {
+    /// Show scratchpad status
+    @cli.Command(alias: "list")
+    Status {
+        /// Scratchpad name
+        @cli.Command(positional: true, value_name: "NAME", help: "Scratchpad name")
+        name: Option<str>,
+    },
+    /// Show a scratchpad (or all scratchpads)
+    Show {
+        /// Scratchpad name (default: instantwm_scratchpad)
+        @cli.Command(positional: true, value_name: "NAME", conflicts: "all", help: "Scratchpad name (default: instantwm_scratchpad)")
+        name: Option<str>,
+        /// Show all scratchpads
+        @cli.Command(short: "a", conflicts: "name", help: "Show all scratchpads")
+        all: bool,
+    },
+    /// Hide a scratchpad (or all scratchpads)
+    Hide {
+        /// Scratchpad name (default: instantwm_scratchpad)
+        @cli.Command(positional: true, value_name: "NAME", conflicts: "all", help: "Scratchpad name (default: instantwm_scratchpad)")
+        name: Option<str>,
+        /// Hide all scratchpads
+        @cli.Command(short: "a", conflicts: "name", help: "Hide all scratchpads")
+        all: bool,
+    },
+    /// Toggle a scratchpad
+    Toggle {
+        /// Scratchpad name (default: instantwm_scratchpad)
+        @cli.Command(positional: true, value_name: "NAME", help: "Scratchpad name (default: instantwm_scratchpad)")
+        name: Option<str>,
+    },
+    /// Resize a scratchpad
+    Resize {
+        /// Scratchpad name (default: instantwm_scratchpad)
+        @cli.Command(positional: true, value_name: "NAME", help: "Scratchpad name (default: instantwm_scratchpad)")
+        name: Option<str>,
+        /// Width in pixels
+        @cli.Command(long: "width", value_name: "WIDTH", help: "Width in pixels")
+        width: u32,
+        /// Height in pixels
+        @cli.Command(long: "height", value_name: "HEIGHT", help: "Height in pixels")
+        height: u32,
+    },
+    /// Create a scratchpad for a window
+    @cli.Command(alias: "make")
+    Create {
+        /// Scratchpad name (default: instantwm_scratchpad)
+        @cli.Command(positional: true, value_name: "NAME", help: "Scratchpad name (default: instantwm_scratchpad)")
+        name: Option<str>,
+        /// Existing window id to adopt
+        @cli.Command(short: "w", long: "window-id", value_name: "WINDOW_ID", help: "Existing window id to adopt")
+        window_id: Option<u32>,
+        /// Initial visibility
+        @cli.Command(long: "status", value_name: "STATUS", default: "hidden", help: "Initial visibility: hidden or shown")
+        status: CreateStatusArg,
+        /// Edge to attach the scratchpad to
+        @cli.Command(long: "direction", value_name: "DIRECTION", help: "Edge to attach the scratchpad to")
+        direction: Option<EdgeArg>,
+    },
+    /// Restore a hidden scratchpad window
+    @cli.Command(alias: "unmake")
+    Restore {
+        /// Scratchpad name
+        @cli.Command(positional: true, value_name: "NAME", conflicts: "window_id", help: "Scratchpad name")
+        name: Option<str>,
+        /// Window id to restore
+        @cli.Command(short: "w", long: "window-id", value_name: "WINDOW_ID", conflicts: "name", help: "Window id to restore")
+        window_id: Option<u32>,
+    },
+}
+
+@derive(cli.Command)
+priv enum InputCli {
+    /// List input devices
+    List {
+        /// Device identifier filter
+        @cli.Command(positional: true, value_name: "IDENTIFIER", help: "Device identifier filter")
+        identifier: Option<str>,
+    },
+    /// List input devices with capabilities
+    Devices,
+    /// Set pointer acceleration
+    PointerAccel {
+        /// Acceleration value
+        @cli.Command(positional: true, value_name: "VALUE", help: "Pointer acceleration value")
+        value: f64,
+        /// Device identifier filter
+        @cli.Command(short: "i", value_name: "IDENTIFIER", help: "Device identifier filter")
+        identifier: Option<str>,
+    },
+    /// Set acceleration profile
+    AccelProfile {
+        /// Acceleration profile: flat or adaptive
+        @cli.Command(positional: true, value_name: "PROFILE", help: "Acceleration profile: flat or adaptive")
+        profile: AccelProfileArg,
+        /// Device identifier filter
+        @cli.Command(short: "i", value_name: "IDENTIFIER", help: "Device identifier filter")
+        identifier: Option<str>,
+    },
+    /// Enable or disable tap-to-click
+    Tap {
+        /// on or off
+        @cli.Command(positional: true, value_name: "ON_OFF", help: "Enable or disable tap-to-click")
+        state: ToggleValue,
+        /// Device identifier filter
+        @cli.Command(short: "i", value_name: "IDENTIFIER", help: "Device identifier filter")
+        identifier: Option<str>,
+    },
+    /// Enable or disable natural scrolling
+    NaturalScroll {
+        /// on or off
+        @cli.Command(positional: true, value_name: "ON_OFF", help: "Enable or disable natural scrolling")
+        state: ToggleValue,
+        /// Device identifier filter
+        @cli.Command(short: "i", value_name: "IDENTIFIER", help: "Device identifier filter")
+        identifier: Option<str>,
+    },
+    /// Set scroll factor
+    ScrollFactor {
+        /// Scroll factor
+        @cli.Command(positional: true, value_name: "VALUE", help: "Scroll factor")
+        value: f64,
+        /// Device identifier filter
+        @cli.Command(short: "i", value_name: "IDENTIFIER", help: "Device identifier filter")
+        identifier: Option<str>,
+    },
+    /// Enable or disable left-handed mode
+    LeftHanded {
+        /// on or off
+        @cli.Command(positional: true, value_name: "ON_OFF", help: "Enable or disable left-handed mode")
+        state: ToggleValue,
+        /// Device identifier filter
+        @cli.Command(short: "i", value_name: "IDENTIFIER", help: "Device identifier filter")
+        identifier: Option<str>,
+    },
+}
+
+@derive(cli.Command)
+priv enum ModeCli {
+    /// List available modes
+    List,
+    /// Activate a mode
+    Set {
+        /// Mode name
+        @cli.Command(positional: true, value_name: "MODE", help: "Mode name")
+        mode: str,
+    },
+    /// Toggle a mode
+    Toggle {
+        /// Mode name
+        @cli.Command(positional: true, value_name: "MODE", help: "Mode name")
+        mode: str,
+    },
+}
+
+@derive(cli.Command, std.Copy)
+priv enum TestCli {
+    /// Send a synthetic pointer motion
+    PointerMove {
+        /// X coordinate
+        @cli.Command(positional: true, value_name: "X", help: "X coordinate")
+        x: f64,
+        /// Y coordinate
+        @cli.Command(positional: true, value_name: "Y", help: "Y coordinate")
+        y: f64,
+        /// Treat X and Y as normalized 0..1 coordinates
+        @cli.Command(long: "normalized", help: "Treat X and Y as normalized 0..1 coordinates")
+        normalized: bool,
+    },
+    /// Focus a window
+    FocusWindow {
+        /// Window id
+        @cli.Command(positional: true, value_name: "WINDOW_ID", help: "Window id")
+        window_id: u32,
+    },
+    /// Move a window to a tag
+    TagWindow {
+        /// Window id
+        @cli.Command(positional: true, value_name: "WINDOW_ID", help: "Window id")
+        window_id: u32,
+        /// Tag number
+        @cli.Command(positional: true, value_name: "TAG", help: "Tag number")
+        tag: u32,
+    },
+    /// Set a window's floating state
+    SetWindowFloating {
+        /// Window id
+        @cli.Command(positional: true, value_name: "WINDOW_ID", help: "Window id")
+        window_id: u32,
+        /// on or off
+        @cli.Command(positional: true, value_name: "ON_OFF", help: "Enable or disable floating")
+        floating: ToggleValue,
+    },
+}
+
+@derive(cli.Command)
+priv enum ConfigCli {
+    /// Read a configuration key
+    Get {
+        /// Configuration key
+        @cli.Command(positional: true, value_name: "KEY", help: "Configuration key")
+        key: str,
+    },
+    /// Set a configuration key
+    Set {
+        /// Configuration key
+        @cli.Command(positional: true, value_name: "KEY", help: "Configuration key")
+        key: str,
+        /// New value
+        @cli.Command(positional: true, value_name: "VALUE", help: "New value")
+        value: str,
+    },
+    /// Apply multiple KEY=VALUE assignments
+    SetMany {
+        /// Assignments as KEY=VALUE
+        @cli.Command(positional: true, value_name: "KEY=VALUE", help: "Assignments as KEY=VALUE")
+        assignments: Vec<str>,
+    },
+    /// Reset a configuration key to its default
+    Unset {
+        /// Configuration key
+        @cli.Command(positional: true, value_name: "KEY", help: "Configuration key")
+        key: str,
+    },
+    /// Toggle a boolean configuration key
+    Toggle {
+        /// Configuration key
+        @cli.Command(positional: true, value_name: "KEY", help: "Configuration key")
+        key: str,
+    },
+    /// List configuration keys and values
+    List {
+        /// Key prefix filter
+        @cli.Command(positional: true, value_name: "PREFIX", help: "Key prefix filter")
+        prefix: Option<str>,
+    },
+    /// Print the default configuration template
+    Default,
+}
+
+priv fn scratchpad_name(move name: Option<str>) -> str {
+    match move name {
+        .Some(n) => n,
+        .None => DEFAULT_SCRATCHPAD_NAME.clone(),
     }
 }
+
+priv fn edge_option(d: Option<EdgeArg>) -> Option<str> {
+    match d {
+        .Some(e) => .Some(e.as_str()),
+        .None => .None,
+    }
+}
+
+pub fn ctl_parse(args: Vec<str>) -> Result<CtlCli, cli.Usage> {
+    let parsed = try {
+        cli.parse_versioned<CtlArgs>("instantwmctl", "instantwmctl ${WM_VERSION}", args)?
+    } catch { u => return Result.Err(u) }
+    resolve_ctl(parsed)
+}
+
+priv fn resolve_ctl(move parsed: CtlArgs) -> Result<CtlCli, cli.Usage> {
+    let json = parsed.json
+    let ignore_version = parsed.ignore_version
+    let persist = parsed.persist
+    let (command, local) = resolve_command(parsed.command)?
+    let resolved = CtlCli { persist, ignore_version, json, command, local }
+    if !resolved.persist { return Result.Ok(resolved) }
+    if resolved.local is .Some(_) {
+        return Result.Err(cli.refuse("error: --persist requires a configuration edit\n"))
+    }
+    let .Some(cmd) = resolved.command else {
+        return Result.Err(cli.refuse("error: --persist requires a configuration edit\n"))
+    }
+    let persisted = match move cmd {
+        .Config(cc) => {
+            if !config_command_is_edit(cc) {
+                return Result.Err(cli.refuse("error: --persist requires a configuration edit\n"))
+            }
+            IpcCommand.PersistConfig(move cc)
+        }
+        .Monitor(.Set { identifier, config }) => IpcCommand.PersistMonitor { identifier, config },
+        .Keyboard(kc) => {
+            if !keyboard_command_is_edit(kc) {
+                return Result.Err(cli.refuse("error: --persist requires a configuration edit\n"))
+            }
+            IpcCommand.PersistKeyboard(move kc)
+        }
+        .Input(ic) => {
+            if !input_command_is_edit(ic) {
+                return Result.Err(cli.refuse("error: --persist requires a configuration edit\n"))
+            }
+            IpcCommand.PersistInput(move ic)
+        }
+        _ => return Result.Err(cli.refuse("error: --persist requires a configuration edit\n")),
+    }
+    Result.Ok(CtlCli { persist: true, ignore_version, json, command: .Some(persisted), local: .None })
+}
+
+priv fn config_command_is_edit(cc: ConfigCommand) -> bool {
+    match cc {
+        .Set { .. } | .SetMany { .. } | .Toggle { .. } | .Unset { .. } => true,
+        .Get { .. } | .List { .. } => false,
+    }
+}
+
+priv fn keyboard_command_is_edit(kc: KeyboardCommand) -> bool {
+    match kc {
+        .Set { .. } | .Add { .. } | .Remove { .. } | .SwapEscape { .. } => true,
+        .List | .Status | .Next | .Prev => false,
+    }
+}
+
+priv fn input_command_is_edit(ic: InputCommand) -> bool {
+    match ic {
+        .PointerAccel { .. } | .AccelProfile { .. } | .Tap { .. } |
+        .NaturalScroll { .. } | .ScrollFactor { .. } | .LeftHanded { .. } => true,
+        .List { .. } | .Devices => false,
+    }
+}
+
+priv fn resolve_command(move command: CtlCommand) -> Result<(Option<IpcCommand>, Option<CtlLocal>), cli.Usage> {
+    match move command {
+        .Action { list, name, args } => {
+            if list {
+                if name.is_some() || !args.is_empty() {
+                    return Result.Err(cli.refuse("error: --list cannot be combined with an action name or arguments\n"))
+                }
+                return Result.Ok((Option<IpcCommand>.None, Option<CtlLocal>.Some(.ActionList)))
+            }
+            let .Some(action_name) = name else {
+                return Result.Err(cli.refuse("error: action requires an action name or --list\n"))
+            }
+            Result.Ok((.Some(IpcCommand.RunAction { name: action_name, args }), .None))
+        }
+        .Status => Result.Ok((.Some(IpcCommand.Status), .None)),
+        .Reload => Result.Ok((.Some(IpcCommand.Reload), .None)),
+        .Monitor(mc) => Result.Ok((.Some(IpcCommand.Monitor(resolve_monitor(mc)?)), .None)),
+        .Window(wc) => Result.Ok((.Some(IpcCommand.Window(resolve_window(wc))), .None)),
+        .Tag(tc) => Result.Ok((.Some(resolve_tag(tc)), .None)),
+        .Spawn { program, args } => {
+            let all_args: Vec<str> = [program]
+            for arg in move args { all_args.push(arg) }
+            Result.Ok((.Some(IpcCommand.RunAction { name: "spawn", args: all_args }), .None))
+        }
+        .WarpFocus => Result.Ok((.Some(IpcCommand.RunAction { name: "warp_focus", args: [] }), .None)),
+        .SendMon { direction } => Result.Ok((.Some(IpcCommand.RunAction {
+            name: "send_mon",
+            args: [direction.as_str()],
+        }), .None)),
+        .FollowMon { direction } => Result.Ok((.Some(IpcCommand.RunAction {
+            name: "follow_mon",
+            args: [direction.as_str()],
+        }), .None)),
+        .Layout(lc) => Result.Ok((.Some(resolve_layout(lc)), .None)),
+        .Theme { list, name } => {
+            if list {
+                Result.Ok((.Some(IpcCommand.ListThemes), .None))
+            } else if name is .Some(theme) {
+                Result.Ok((.Some(IpcCommand.SetTheme(theme)), .None))
+            } else {
+                Result.Ok((.Some(IpcCommand.GetTheme), .None))
+            }
+        }
+        .Border { width } => {
+            let border_args: Vec<str> = []
+            if width is .Some(w) { border_args.push(std.text.show(w)) }
+            Result.Ok((.Some(IpcCommand.RunAction { name: "set_border", args: border_args }), .None))
+        }
+        .PendingTmpRule(rule) => Result.Ok((.Some(IpcCommand.PendingTmpRule(resolve_pending_tmp_rule(rule))), .None)),
+        .Keyboard(kc) => match kc {
+            .Available => Result.Ok((Option<IpcCommand>.None, Option<CtlLocal>.Some(.KeyboardAvailable))),
+            other => Result.Ok((.Some(IpcCommand.Keyboard(resolve_keyboard(other))), .None)),
+        },
+        .Scratchpad(sc) => Result.Ok((.Some(IpcCommand.Scratchpad(resolve_scratchpad(sc))), .None)),
+        .Mouse(ic) => Result.Ok((.Some(IpcCommand.Input(resolve_input(ic))), .None)),
+        .Mode(mc) => Result.Ok((.Some(resolve_mode(mc)), .None)),
+        .UpdateStatus { text } => Result.Ok((.Some(IpcCommand.UpdateStatus(text)), .None)),
+        .Wallpaper { path } => Result.Ok((.Some(IpcCommand.Wallpaper(path)), .None)),
+        .Test(tc) => Result.Ok((.Some(IpcCommand.Test(resolve_test(tc))), .None)),
+        .Config(cc) => match cc {
+            .Default => Result.Ok((Option<IpcCommand>.None, Option<CtlLocal>.Some(.ConfigDefault))),
+            other => Result.Ok((.Some(IpcCommand.Config(resolve_config(other))), .None)),
+        },
+        .Keybinds => Result.Ok((.Some(IpcCommand.ListKeybinds), .None)),
+        .Quit => Result.Ok((.Some(IpcCommand.RunAction { name: "quit", args: [] }), .None)),
+        .Help => Result.Ok((Option<IpcCommand>.None, Option<CtlLocal>.Some(.Help))),
+    }
+}
+
+priv fn resolve_monitor(move m: MonitorCli) -> Result<MonitorCommand, cli.Usage> {
+    match move m {
+        .List => Result.Ok(MonitorCommand.List),
+        .Next { count } => Result.Ok(MonitorCommand.Next { count }),
+        .Prev { count } => Result.Ok(MonitorCommand.Prev { count }),
+        .Modes { identifier } => Result.Ok(MonitorCommand.Modes { identifier }),
+        .Switch { monitor } => Result.Ok(MonitorCommand.Switch { monitor }),
+        .Set { identifier, fields } => {
+            let config = MonitorConfig {}
+            for field in fields.view_of() {
+                if ctl_monitor_field(field, mut config) is .Err(msg) {
+                    return Result.Err(cli.refuse("error: ${msg}\n"))
+                }
+            }
+            Result.Ok(MonitorCommand.Set { identifier, config })
+        }
+    }
+}
+
+priv fn resolve_window(move wc: WindowCli) -> WindowCommand {
+    match move wc {
+        .List { window_id } => WindowCommand.List { window_id },
+        .Info { window_id } => WindowCommand.Info { window_id },
+        .Focus { window_id } => WindowCommand.Focus { window_id },
+        .Close { window_id } => WindowCommand.Close { window_id },
+        .Resize { window_id, monitor, x, y, width, height } =>
+            WindowCommand.Resize { window_id, monitor, x, y, width, height },
+    }
+}
+
+priv fn resolve_tag(move tc: TagCli) -> IpcCommand {
+    match move tc {
+        .View { tag } => IpcCommand.RunAction { name: "view_tag", args: [std.text.show(tag)] },
+        .List => IpcCommand.Tag(.List),
+        .Name { name } => IpcCommand.Tag(.Name { name }),
+        .Reset => IpcCommand.Tag(.Reset),
+    }
+}
+
+priv fn resolve_layout(move lc: LayoutCli) -> IpcCommand {
+    match move lc {
+        .Menu => IpcCommand.RunAction { name: "layout_menu", args: [] },
+        .Reset => IpcCommand.RunAction { name: "reset_layout", args: [] },
+        .List => IpcCommand.LayoutList,
+        .Status => IpcCommand.LayoutStatus,
+        .Set { layout } => IpcCommand.RunAction { name: "set_layout", args: [layout] },
+        .Next => IpcCommand.RunAction { name: "cycle_layout_next", args: [] },
+        .Prev => IpcCommand.RunAction { name: "cycle_layout_prev", args: [] },
+    }
+}
+
+priv fn resolve_pending_tmp_rule(move rule: PendingTmpRuleCli) -> PendingTmpRuleCommand {
+    match move rule {
+        .Add { class, instance, title, is_floating, tag, on_monitor, geometry, borderless, timeout_ms } =>
+            PendingTmpRuleCommand.Add {
+                class,
+                instance,
+                title,
+                is_floating: toggle_option(is_floating),
+                tag,
+                on_monitor,
+                geometry,
+                borderless,
+                timeout_ms,
+            },
+        .List => PendingTmpRuleCommand.List,
+        .Cancel { id } => PendingTmpRuleCommand.Cancel { id },
+    }
+}
+
+priv fn resolve_keyboard(move kc: KeyboardCli) -> KeyboardCommand {
+    match move kc {
+        .List => KeyboardCommand.List,
+        .Status => KeyboardCommand.Status,
+        .Next => KeyboardCommand.Next,
+        .Prev => KeyboardCommand.Prev,
+        .Set { layouts } => KeyboardCommand.Set { layouts },
+        .Add { layout } => KeyboardCommand.Add { layout },
+        .Remove { layout } => KeyboardCommand.Remove { layout },
+        .SwapEscape { enabled } => KeyboardCommand.SwapEscape { enabled: enabled.as_bool() },
+        .Available => KeyboardCommand.List,
+    }
+}
+
+priv fn resolve_scratchpad(move sc: ScratchpadCli) -> ScratchpadCommand {
+    match move sc {
+        .Status { name } => ScratchpadCommand.Status { name },
+        .Show { name, all } => ScratchpadCommand.Show { name: scratchpad_name(name), all },
+        .Hide { name, all } => ScratchpadCommand.Hide { name: scratchpad_name(name), all },
+        .Toggle { name } => ScratchpadCommand.Toggle { name: scratchpad_name(name) },
+        .Resize { name, width, height } => ScratchpadCommand.Resize {
+            name: scratchpad_name(name), width, height,
+        },
+        .Create { name, window_id, status, direction } => ScratchpadCommand.Create {
+            name: scratchpad_name(name),
+            window_id,
+            status: create_status(status),
+            direction: edge_option(direction),
+        },
+        .Restore { name, window_id } => ScratchpadCommand.Restore { name, window_id },
+    }
+}
+
+priv fn resolve_input(move ic: InputCli) -> InputCommand {
+    match move ic {
+        .List { identifier } => InputCommand.List { identifier },
+        .Devices => InputCommand.Devices,
+        .PointerAccel { value, identifier } => InputCommand.PointerAccel { value, identifier },
+        .AccelProfile { profile, identifier } => InputCommand.AccelProfile {
+            profile: profile.as_str(), identifier,
+        },
+        .Tap { state, identifier } => InputCommand.Tap { state: state.as_bool(), identifier },
+        .NaturalScroll { state, identifier } => InputCommand.NaturalScroll {
+            state: state.as_bool(), identifier,
+        },
+        .ScrollFactor { value, identifier } => InputCommand.ScrollFactor { value, identifier },
+        .LeftHanded { state, identifier } => InputCommand.LeftHanded {
+            state: state.as_bool(), identifier,
+        },
+    }
+}
+
+priv fn resolve_mode(move mc: ModeCli) -> IpcCommand {
+    match move mc {
+        .List => IpcCommand.ListModes,
+        .Set { mode } => IpcCommand.RunAction { name: "set_mode", args: [mode] },
+        .Toggle { mode } => IpcCommand.RunAction { name: "mode_toggle", args: [mode] },
+    }
+}
+
+priv fn resolve_test(move tc: TestCli) -> TestCommand {
+    match move tc {
+        .PointerMove { x, y, normalized } => TestCommand.PointerMove { x, y, normalized },
+        .FocusWindow { window_id } => TestCommand.FocusWindow { window_id },
+        .TagWindow { window_id, tag } => TestCommand.TagWindow { window_id, tag },
+        .SetWindowFloating { window_id, floating } => TestCommand.SetWindowFloating {
+            window_id, floating: floating.as_bool(),
+        },
+    }
+}
+
+priv fn resolve_config(move cc: ConfigCli) -> ConfigCommand {
+    match move cc {
+        .Get { key } => ConfigCommand.Get { key },
+        .Set { key, value } => ConfigCommand.Set { key, value },
+        .SetMany { assignments } => ConfigCommand.SetMany { assignments },
+        .Unset { key } => ConfigCommand.Unset { key },
+        .Toggle { key } => ConfigCommand.Toggle { key },
+        .List { prefix } => ConfigCommand.List { prefix },
+        .Default => ConfigCommand.List { prefix: .None },
+    }
+}
+
+/// Build the root help page (also available as `instantwmctl help`).
+pub fn ctl_help() -> str {
+    let spec = cli.with_version(cli.describe<CtlArgs>("instantwmctl"), "instantwmctl ${WM_VERSION}")
+    cli.help(spec, cli.ROOT_CMD, .Long)
+}
+
+// ---------------------------------------------------------------------------
+// Monitor field parsing
+// ---------------------------------------------------------------------------
+
+priv const U32_MAX_U64: u64 = 4294967295u64
 
 priv fn ctl_parse_u32(text: str) -> Result<u32, str> {
     let n = try { std.num.parse_u64(text)? } catch {
@@ -34,14 +1027,6 @@ priv fn ctl_parse_u32(text: str) -> Result<u32, str> {
     }
     if n > U32_MAX_U64 { return Result.Err("number out of range '${text}'") }
     Result.Ok(n.to_u32())
-}
-
-priv fn ctl_parse_i32(text: str) -> Result<i32, str> {
-    let n = try { std.num.parse_i64(text)? } catch {
-        std.Malformed { .. } | std.Overflow { .. } => return Result.Err("invalid number '${text}'")
-    }
-    if n < -2147483648i64 || n > 2147483647i64 { return Result.Err("number out of range '${text}'") }
-    Result.Ok(n.to_i32())
 }
 
 priv fn ctl_parse_f64(text: str) -> Result<f64, str> {
@@ -58,725 +1043,6 @@ priv fn ctl_parse_bool(text: str) -> Result<bool, str> {
         _ => Result.Err("invalid on/off value '${text}'"),
     }
 }
-
-priv fn ctl_parse_window_id(args: Vec<str>, i: u64) -> Result<Option<u32>, str> {
-    let .Some(text) = args.get_cloned(i) else { return Result.Ok(Option<u32>.None) }
-    Result.Ok(Option<u32>.Some(ctl_parse_u32(text)?))
-}
-
-/// Split `--flag=value` (or `-i=value`) into its name and optional inline value.
-priv fn ctl_flag_split(arg: str) -> (str, Option<str>) {
-    if !(arg.starts_with("--") || arg.starts_with("-")) {
-        return (arg.clone(), Option<str>.None)
-    }
-    let at: Option<u64> = try { .Some(arg.find("=")?) } catch { std.NotFound { .. } => .None }
-    if at is .Some(eq) {
-        (arg[0..eq].clone(), Option<str>.Some(arg[eq + 1..arg.len()].clone()))
-    } else {
-        (arg.clone(), Option<str>.None)
-    }
-}
-
-priv fn ctl_flag_arg(args: Vec<str>, i: u64, flag: str) -> Result<str, str> {
-    if args.get_cloned(i + 1) is .Some(v) {
-        Result.Ok(v)
-    } else {
-        Result.Err("missing value for ${flag}")
-    }
-}
-
-/// Value of a flag and the index of the next argument. Inline `--flag=value`
-/// advances by one; a separate value advances by two.
-priv fn ctl_flag_value(args: Vec<str>, i: u64, flag: str, inline: Option<str>) -> Result<(str, u64), str> {
-    if inline is .Some(v) {
-        Result.Ok((v.clone(), i + 1u64))
-    } else {
-        Result.Ok((ctl_flag_arg(args, i, flag)?, i + 2u64))
-    }
-}
-
-/// Rust `ToggleSetting` clap values: enabled/disabled with on/off aliases.
-priv fn ctl_parse_toggle(text: str) -> Result<bool, str> {
-    match text {
-        "enabled" | "on" => Result.Ok(true),
-        "disabled" | "off" => Result.Ok(false),
-        _ => ctl_parse_bool(text),
-    }
-}
-
-/// Rust `RuleGeometry::from_str`: X,Y,WIDTH,HEIGHT with positive size.
-priv fn ctl_parse_geometry(text: str) -> Result<TmpRuleGeometry, str> {
-    let parts = text.split(",")
-    if parts.len() != 4u64 {
-        return Result.Err("invalid geometry '${text}', expected X,Y,WIDTH,HEIGHT (e.g. 100,50,800,600)")
-    }
-    let x = ctl_parse_i32((parts.get_cloned(0u64) ?? "").trim())?
-    let y = ctl_parse_i32((parts.get_cloned(1u64) ?? "").trim())?
-    let width = ctl_parse_i32((parts.get_cloned(2u64) ?? "").trim())?
-    let height = ctl_parse_i32((parts.get_cloned(3u64) ?? "").trim())?
-    if width <= 0i32 || height <= 0i32 {
-        return Result.Err("geometry '${text}' must have positive width and height")
-    }
-    Result.Ok(TmpRuleGeometry { x, y, width, height })
-}
-
-priv fn ctl_check_persist(move cli: CtlCli) -> Result<CtlCli, str> {
-    if cli.persist { return Result.Err("--persist requires a configuration edit") }
-    Result.Ok(move cli)
-}
-
-// ---------------------------------------------------------------------------
-// CLI parsing (src/bin/ctl/commands.rs)
-// ---------------------------------------------------------------------------
-
-/// Parse argv (including the program name) into the client request.
-pub fn ctl_parse(args: Vec<str>) -> Result<CtlCli, str> {
-    ctl_parse_from(args, 1u64)
-}
-
-// std.os.args() starts at the first user argument. Callers with a complete
-// argv use ctl_parse above to skip the executable name.
-pub fn ctl_parse_from(args: Vec<str>, start: u64) -> Result<CtlCli, str> {
-    let cli = CtlCli {}
-    let i = start
-    // global flags before the subcommand
-    while i < args.len() {
-        let a = ctl_arg(args, i)
-        if a == "--persist" { cli.persist = true }
-        else if a == "--ignore-version-mismatches" { cli.ignore_version = true }
-        else if a == "--json" || a == "-j" { cli.json = true }
-        else { break }
-        i += 1
-    }
-    if i >= args.len() { return Result.Err(CTL_USAGE.clone()) }
-    let cmd = ctl_arg(args, i)
-    let rest = args.slice(i + 1, args.len())
-
-    match cmd {
-        "action" => {
-            if ctl_arg(rest, 0) == "--list" || ctl_arg(rest, 0) == "-l" {
-                cli.local = .Some("action-list")
-                return ctl_check_persist(move cli)
-            }
-            cli.command = .Some(ctl_parse_action(rest)?)
-        }
-        "status" => cli.command = .Some(IpcCommand.Status),
-        "reload" => cli.command = .Some(IpcCommand.Reload),
-        "monitor" => cli.command = .Some(ctl_parse_monitor(rest)?),
-        "window" => cli.command = .Some(ctl_parse_window(rest)?),
-        "tag" => cli.command = .Some(ctl_parse_tag(rest)?),
-        "spawn" => {
-            if rest.is_empty() { return Result.Err("missing command") }
-            cli.command = .Some(IpcCommand.RunAction { name: "spawn", args: rest })
-        }
-        "warp-focus" => cli.command = .Some(IpcCommand.RunAction { name: "warp_focus", args: [] }),
-        "send-mon" => cli.command = .Some(IpcCommand.RunAction {
-            name: "send_mon",
-            args: [ctl_direction(ctl_arg(rest, 0))?],
-        }),
-        "follow-mon" => cli.command = .Some(IpcCommand.RunAction {
-            name: "follow_mon",
-            args: [ctl_direction(ctl_arg(rest, 0))?],
-        }),
-        "layout" => cli.command = .Some(ctl_parse_layout(rest)?),
-        "theme" => cli.command = .Some(ctl_parse_theme(rest)),
-        "border" => {
-            let width = ctl_arg(rest, 0)
-            let parsed = if width.is_empty() { Option<u32>.None } else { Option<u32>.Some(ctl_parse_u32(width)?) }
-            let border_args: Vec<str> = []
-            if parsed is .Some(w) { border_args.push(std.text.show(w)) }
-            cli.command = .Some(IpcCommand.RunAction { name: "set_border", args: border_args })
-        }
-        "pending-tmp-rule" => cli.command = .Some(ctl_parse_pending_tmp_rule(rest)?),
-        "keyboard" => {
-            if ctl_arg(rest, 0) == "available" {
-                cli.local = .Some("keyboard-available")
-                return ctl_check_persist(move cli)
-            }
-            cli.command = .Some(ctl_parse_keyboard(rest)?)
-        }
-        "scratchpad" => cli.command = .Some(ctl_parse_scratchpad(rest)?),
-        "mouse" | "input" => cli.command = .Some(ctl_parse_input(rest)?),
-        "mode" => cli.command = .Some(ctl_parse_mode(rest)?),
-        "update-status" => cli.command = .Some(IpcCommand.UpdateStatus(ctl_need(rest, 0, "status text")?)),
-        "wallpaper" => cli.command = .Some(IpcCommand.Wallpaper(ctl_need(rest, 0, "wallpaper path")?)),
-        "test" => {
-            let sub = ctl_arg(rest, 0)
-            let parsed = ctl_parse_test(sub, rest.slice(1, rest.len()))?
-            let .Some(command) = parsed else { return Result.Err("unknown test command '${sub}'") }
-            cli.command = .Some(command)
-        }
-        "config" => {
-            if ctl_arg(rest, 0) == "default" {
-                cli.local = .Some("config-default")
-                return ctl_check_persist(move cli)
-            }
-            cli.command = .Some(ctl_parse_config(rest)?)
-        }
-        "keybinds" => cli.command = .Some(IpcCommand.ListKeybinds),
-        "quit" => cli.command = .Some(IpcCommand.RunAction { name: "quit", args: [] }),
-        "help" | "-h" | "--help" => {
-            cli.local = .Some("help")
-            return ctl_check_persist(move cli)
-        }
-        _ => return Result.Err("unknown command '${cmd}'"),
-    }
-    if cli.persist {
-        let .Some(cmd) = cli.command else {
-            return Result.Err("--persist requires a configuration edit")
-        }
-        let persisted = match cmd {
-            .Config(cc) => IpcCommand.PersistConfig(cc),
-            .Keyboard(kc) => IpcCommand.PersistKeyboard(kc),
-            .Input(ic) => IpcCommand.PersistInput(ic),
-            .Monitor(.Set { identifier, config }) => IpcCommand.PersistMonitor { identifier, config },
-            .Status | .Reload | .RunAction { .. } | .PendingTmpRule(_) | .UpdateStatus(_) |
-            .Monitor(_) | .Scratchpad(_) | .Tag(_) | .Window(_) | .Wallpaper(_) |
-            .LayoutList | .LayoutStatus | .ListModes | .Test(_) | .GetTheme |
-            .SetTheme(_) | .ListThemes | .ListKeybinds | .PersistConfig(_) |
-            .PersistMonitor { .. } | .PersistKeyboard(_) | .PersistInput(_) =>
-                return Result.Err("--persist requires a configuration edit"),
-        }
-        cli.command = .Some(persisted)
-    }
-    Result.Ok(cli)
-}
-
-priv fn ctl_parse_action(rest: Vec<str>) -> Result<IpcCommand, str> {
-    let name = ctl_need(rest, 0, "action name")?
-    Result.Ok(IpcCommand.RunAction { name, args: rest.slice(1, rest.len()) })
-}
-
-priv fn ctl_parse_monitor(rest: Vec<str>) -> Result<IpcCommand, str> {
-    let sub = ctl_need(rest, 0, "monitor command")?
-    let command = match sub {
-        "list" => IpcCommand.Monitor(.List),
-        "next" => IpcCommand.Monitor(.Next { count: ctl_count(rest, 1)? }),
-        "prev" => IpcCommand.Monitor(.Prev { count: ctl_count(rest, 1)? }),
-        "modes" => IpcCommand.Monitor(.Modes { identifier: ctl_need(rest, 1, "monitor identifier")? }),
-        "switch" => IpcCommand.Monitor(.Switch { monitor: ctl_need(rest, 1, "monitor")? }),
-        "set" => {
-            let identifier = ctl_need(rest, 1, "monitor identifier")?
-            let config = MonitorConfig {}
-            let j: u64 = 2
-            while j < rest.len() {
-                ctl_monitor_field(ctl_arg(rest, j), mut config)?
-                j += 1
-            }
-            IpcCommand.Monitor(.Set { identifier, config })
-        }
-        _ => return Result.Err("unknown monitor command '${sub}'"),
-    }
-    Result.Ok(command)
-}
-
-priv fn ctl_parse_window(rest: Vec<str>) -> Result<IpcCommand, str> {
-    let sub = ctl_need(rest, 0, "window command")?
-    let command = match sub {
-        "list" => IpcCommand.Window(.List { window_id: ctl_parse_window_id(rest, 1)? }),
-        "info" => IpcCommand.Window(.Info { window_id: ctl_parse_window_id(rest, 1)? }),
-        "focus" => IpcCommand.Window(.Focus { window_id: ctl_parse_window_id(rest, 1)? }),
-        "close" => IpcCommand.Window(.Close { window_id: ctl_parse_window_id(rest, 1)? }),
-        "resize" => {
-            let window_id = ctl_parse_window_id(rest, 1)?
-            IpcCommand.Window(.Resize {
-                window_id,
-                monitor: Option<str>.None,
-                x: ctl_parse_i32(ctl_need(rest, 2, "x")?)?,
-                y: ctl_parse_i32(ctl_need(rest, 3, "y")?)?,
-                width: ctl_parse_i32(ctl_need(rest, 4, "width")?)?,
-                height: ctl_parse_i32(ctl_need(rest, 5, "height")?)?,
-            })
-        }
-        _ => return Result.Err("unknown window command '${sub}'"),
-    }
-    Result.Ok(command)
-}
-
-priv fn ctl_parse_tag(rest: Vec<str>) -> Result<IpcCommand, str> {
-    let sub = ctl_arg(rest, 0)
-    let command = match sub {
-        "view" => {
-            let n = ctl_parse_u32(ctl_need(rest, 1, "tag number")?)?
-            IpcCommand.RunAction { name: "view_tag", args: [std.text.show(n)] }
-        }
-        "list" => IpcCommand.Tag(.List),
-        "name" => IpcCommand.Tag(.Name { name: ctl_need(rest, 1, "tag name")? }),
-        "reset" => IpcCommand.Tag(.Reset),
-        _ => return Result.Err("unknown tag command '${sub}'"),
-    }
-    Result.Ok(command)
-}
-
-priv fn ctl_parse_layout(rest: Vec<str>) -> Result<IpcCommand, str> {
-    let sub = ctl_arg(rest, 0)
-    let command = match sub {
-        "menu" => IpcCommand.RunAction { name: "layout_menu", args: [] },
-        "reset" => IpcCommand.RunAction { name: "reset_layout", args: [] },
-        "list" => IpcCommand.LayoutList,
-        "status" => IpcCommand.LayoutStatus,
-        "set" => IpcCommand.RunAction { name: "set_layout", args: [ctl_need(rest, 1, "layout")?] },
-        "next" => IpcCommand.RunAction { name: "cycle_layout_next", args: [] },
-        "prev" => IpcCommand.RunAction { name: "cycle_layout_prev", args: [] },
-        _ => return Result.Err("unknown layout command '${sub}'"),
-    }
-    Result.Ok(command)
-}
-
-priv fn ctl_parse_theme(rest: Vec<str>) -> IpcCommand {
-    let first = ctl_arg(rest, 0)
-    if first == "-l" || first == "--list" {
-        IpcCommand.ListThemes
-    } else if rest.is_empty() {
-        IpcCommand.GetTheme
-    } else {
-        IpcCommand.SetTheme(first)
-    }
-}
-
-priv fn ctl_parse_pending_tmp_rule(rest: Vec<str>) -> Result<IpcCommand, str> {
-    let sub = ctl_arg(rest, 0)
-    let command = match sub {
-        "add" => {
-            let args = rest.slice(1, rest.len())
-            let class: Option<str> = .None
-            let instance: Option<str> = .None
-            let title: Option<str> = .None
-            let is_floating: Option<bool> = .None
-            let tag: Option<u32> = .None
-            let on_monitor: Option<str> = .None
-            let geometry: Option<TmpRuleGeometry> = .None
-            let borderless = false
-            let timeout_ms = 30000u64
-            let j: u64 = 0
-            while j < args.len() {
-                let raw = ctl_arg(args, j)
-                let split = ctl_flag_split(raw)
-                let flag = split.0
-                let inline = split.1
-                match flag {
-                    "--class" => {
-                        let (v, next) = ctl_flag_value(args, j, flag, inline)?
-                        class = Option<str>.Some(v)
-                        j = next
-                        continue
-                    }
-                    "--instance" => {
-                        let (v, next) = ctl_flag_value(args, j, flag, inline)?
-                        instance = Option<str>.Some(v)
-                        j = next
-                        continue
-                    }
-                    "--title" => {
-                        let (v, next) = ctl_flag_value(args, j, flag, inline)?
-                        title = Option<str>.Some(v)
-                        j = next
-                        continue
-                    }
-                    "--floating" => {
-                        let (v, next) = ctl_flag_value(args, j, flag, inline)?
-                        is_floating = Option<bool>.Some(ctl_parse_bool(v)?)
-                        j = next
-                        continue
-                    }
-                    "--tag" => {
-                        let (v, next) = ctl_flag_value(args, j, flag, inline)?
-                        tag = Option<u32>.Some(ctl_parse_u32(v)?)
-                        j = next
-                        continue
-                    }
-                    "--on-monitor" => {
-                        let (v, next) = ctl_flag_value(args, j, flag, inline)?
-                        on_monitor = Option<str>.Some(v)
-                        j = next
-                        continue
-                    }
-                    "--geometry" => {
-                        let (v, next) = ctl_flag_value(args, j, flag, inline)?
-                        geometry = Option<TmpRuleGeometry>.Some(ctl_parse_geometry(v)?)
-                        j = next
-                        continue
-                    }
-                    "--borderless" => { borderless = true }
-                    "--timeout-ms" => {
-                        let (v, next) = ctl_flag_value(args, j, flag, inline)?
-                        timeout_ms = try { std.num.parse_u64(v)? } catch {
-                            std.Malformed { .. } | std.Overflow { .. } => return Result.Err("invalid timeout-ms")
-                        }
-                        j = next
-                        continue
-                    }
-                    _ => return Result.Err("unknown pending-tmp-rule option '${raw}'"),
-                }
-                j += 1
-            }
-            IpcCommand.PendingTmpRule(.Add {
-                class, instance, title, is_floating, tag, on_monitor, geometry, borderless, timeout_ms,
-            })
-        }
-        "list" => IpcCommand.PendingTmpRule(.List),
-        "cancel" => IpcCommand.PendingTmpRule(.Cancel {
-            id: try { std.num.parse_u64(ctl_need(rest, 1, "rule id")?)? } catch {
-                std.Malformed { .. } | std.Overflow { .. } => return Result.Err("invalid rule id"),
-            },
-        }),
-        _ => return Result.Err("unknown pending-tmp-rule command '${sub}'"),
-    };
-    Result.Ok(command)
-}
-
-priv fn ctl_parse_keyboard(rest: Vec<str>) -> Result<IpcCommand, str> {
-    let sub = ctl_arg(rest, 0)
-    let command = match sub {
-        "list" => IpcCommand.Keyboard(.List),
-        "status" => IpcCommand.Keyboard(.Status),
-        "next" => IpcCommand.Keyboard(.Next),
-        "prev" => IpcCommand.Keyboard(.Prev),
-        "set" => IpcCommand.Keyboard(.Set { layouts: rest.slice(1, rest.len()) }),
-        "add" => IpcCommand.Keyboard(.Add { layout: ctl_need(rest, 1, "layout")? }),
-        "remove" => IpcCommand.Keyboard(.Remove { layout: ctl_need(rest, 1, "layout")? }),
-        "swap-escape" => IpcCommand.Keyboard(.SwapEscape {
-            enabled: ctl_parse_bool(ctl_need(rest, 1, "on/off")?)?,
-        }),
-        _ => return Result.Err("unknown keyboard command '${sub}'"),
-    }
-    Result.Ok(command)
-}
-
-priv fn ctl_parse_scratchpad(rest: Vec<str>) -> Result<IpcCommand, str> {
-    let sub = ctl_arg(rest, 0)
-    let extra = rest.slice(1, rest.len())
-    let command = match sub {
-        "status" | "list" => {
-            let name = ctl_arg(extra, 0)
-            IpcCommand.Scratchpad(.Status {
-                name: if name.is_empty() { Option<str>.None } else { Option<str>.Some(name) },
-            })
-        }
-        "show" | "hide" => return ctl_parse_scratchpad_show_hide(sub, extra),
-        "toggle" => {
-            let name = ctl_arg(extra, 0)
-            IpcCommand.Scratchpad(.Toggle {
-                name: if name.is_empty() { DEFAULT_SCRATCHPAD_NAME.clone() } else { name },
-            })
-        }
-        "resize" => return ctl_parse_scratchpad_resize(extra),
-        "create" | "make" => return ctl_parse_scratchpad_create(extra),
-        "restore" | "unmake" => return ctl_parse_scratchpad_restore(extra),
-        _ => return Result.Err("unknown scratchpad command '${sub}'"),
-    };
-    Result.Ok(command)
-}
-
-priv fn ctl_parse_scratchpad_show_hide(sub: str, args: Vec<str>) -> Result<IpcCommand, str> {
-    let name = DEFAULT_SCRATCHPAD_NAME.clone()
-    let all = false
-    let named = false
-    let j: u64 = 0
-    while j < args.len() {
-        let raw = ctl_arg(args, j)
-        let flag = ctl_flag_split(raw).0
-        match flag {
-            "-a" | "--all" => { all = true }
-            _ => {
-                if flag.starts_with("-") {
-                    return Result.Err("unknown scratchpad option '${flag}'")
-                }
-                if named { return Result.Err("unexpected argument '${raw}'") }
-                name = raw.clone()
-                named = true
-            }
-        }
-        j += 1
-    }
-    if all && named { return Result.Err("--all conflicts with a scratchpad name") }
-    if sub == "show" {
-        Result.Ok(IpcCommand.Scratchpad(.Show { name, all }))
-    } else {
-        Result.Ok(IpcCommand.Scratchpad(.Hide { name, all }))
-    }
-}
-
-priv fn ctl_parse_scratchpad_resize(args: Vec<str>) -> Result<IpcCommand, str> {
-    let name = DEFAULT_SCRATCHPAD_NAME.clone()
-    let width: Option<u32> = .None
-    let height: Option<u32> = .None
-    let pos: Vec<str> = []
-    let j: u64 = 0
-    while j < args.len() {
-        let raw = ctl_arg(args, j)
-        let split = ctl_flag_split(raw)
-        let flag = split.0
-        let inline = split.1
-        match flag {
-            "--width" => {
-                let (v, next) = ctl_flag_value(args, j, flag, inline)?
-                width = Option<u32>.Some(ctl_parse_u32(v)?)
-                j = next
-                continue
-            }
-            "--height" => {
-                let (v, next) = ctl_flag_value(args, j, flag, inline)?
-                height = Option<u32>.Some(ctl_parse_u32(v)?)
-                j = next
-                continue
-            }
-            _ => {
-                if flag.starts_with("-") {
-                    return Result.Err("unknown scratchpad option '${flag}'")
-                }
-                pos.push(raw.clone())
-            }
-        }
-        j += 1
-    }
-    let w = if width is .Some(w) && height is .Some(h) {
-        if pos.len() == 1u64 { name = pos[0].clone() }
-        (w, h)
-    } else {
-        if pos.len() != 3u64 {
-            return Result.Err("resize needs --width and --height")
-        }
-        name = pos[0].clone()
-        (ctl_parse_u32(pos[1].clone())?, ctl_parse_u32(pos[2].clone())?)
-    }
-    Result.Ok(IpcCommand.Scratchpad(.Resize { name, width: w.0, height: w.1 }))
-}
-
-priv fn ctl_parse_scratchpad_create(args: Vec<str>) -> Result<IpcCommand, str> {
-    let name = DEFAULT_SCRATCHPAD_NAME.clone()
-    let window_id: Option<u32> = .None
-    let status = ScratchpadInitialStatus.Hidden
-    let direction: Option<str> = .None
-    let named = false
-    let j: u64 = 0
-    while j < args.len() {
-        let raw = ctl_arg(args, j)
-        let split = ctl_flag_split(raw)
-        let flag = split.0
-        let inline = split.1
-        match flag {
-            "-w" | "--window-id" => {
-                let (v, next) = ctl_flag_value(args, j, flag, inline)?
-                window_id = Option<u32>.Some(ctl_parse_u32(v)?)
-                j = next
-                continue
-            }
-            "--status" => {
-                let (v, next) = ctl_flag_value(args, j, flag, inline)?
-                status = match v {
-                    "hidden" => ScratchpadInitialStatus.Hidden,
-                    "shown" => ScratchpadInitialStatus.Shown,
-                    _ => return Result.Err("invalid scratchpad status '${v}'"),
-                }
-                j = next
-                continue
-            }
-            "--direction" => {
-                let (v, next) = ctl_flag_value(args, j, flag, inline)?
-                if EdgeDirection.parse(v).is_none() {
-                    return Result.Err("invalid edge direction '${v}'")
-                }
-                direction = Option<str>.Some(v)
-                j = next
-                continue
-            }
-            _ => {
-                if flag.starts_with("-") {
-                    return Result.Err("unknown scratchpad option '${flag}'")
-                }
-                if named { return Result.Err("unexpected argument '${raw}'") }
-                name = raw.clone()
-                named = true
-            }
-        }
-        j += 1
-    }
-    Result.Ok(IpcCommand.Scratchpad(.Create { name, window_id, status, direction }))
-}
-
-priv fn ctl_parse_scratchpad_restore(args: Vec<str>) -> Result<IpcCommand, str> {
-    let name: Option<str> = .None
-    let window_id: Option<u32> = .None
-    let j: u64 = 0
-    while j < args.len() {
-        let raw = ctl_arg(args, j)
-        let split = ctl_flag_split(raw)
-        let flag = split.0
-        let inline = split.1
-        match flag {
-            "-w" | "--window-id" => {
-                let (v, next) = ctl_flag_value(args, j, flag, inline)?
-                window_id = Option<u32>.Some(ctl_parse_u32(v)?)
-                j = next
-                continue
-            }
-            _ => {
-                if flag.starts_with("-") {
-                    return Result.Err("unknown scratchpad option '${flag}'")
-                }
-                if name.is_some() { return Result.Err("unexpected argument '${raw}'") }
-                // Keep the existing positional `restore ID` form.
-                let as_id: Option<u32> = ctl_parse_u32(raw).ok()
-                if as_id is .Some(id) && window_id.is_none() {
-                    window_id = Option<u32>.Some(id)
-                } else {
-                    name = Option<str>.Some(raw.clone())
-                }
-            }
-        }
-        j += 1
-    }
-    if name.is_some() && window_id.is_some() {
-        return Result.Err("scratchpad name conflicts with --window-id")
-    }
-    Result.Ok(IpcCommand.Scratchpad(.Restore { name, window_id }))
-}
-
-priv fn ctl_parse_input(rest: Vec<str>) -> Result<IpcCommand, str> {
-    let sub = ctl_arg(rest, 0)
-    let args = rest.slice(1, rest.len())
-    let command = match sub {
-        "list" => {
-            let identifier = ctl_arg(args, 0)
-            IpcCommand.Input(.List {
-                identifier: if identifier.is_empty() { Option<str>.None } else { Option<str>.Some(identifier) },
-            })
-        }
-        "devices" => IpcCommand.Input(.Devices),
-        "pointer-accel" | "accel-profile" | "tap" | "natural-scroll" | "scroll-factor" | "left-handed" => {
-            let identifier: Option<str> = .None
-            let pos: Vec<str> = []
-            let j: u64 = 0
-            while j < args.len() {
-                let raw = ctl_arg(args, j)
-                let split = ctl_flag_split(raw)
-                let flag = split.0
-                let inline = split.1
-                match flag {
-                    "-i" | "--identifier" => {
-                        let (v, next) = ctl_flag_value(args, j, flag, inline)?
-                        identifier = Option<str>.Some(v)
-                        j = next
-                        continue
-                    }
-                    _ => {
-                        if flag.starts_with("-") {
-                            return Result.Err("unknown input option '${flag}'")
-                        }
-                        pos.push(raw.clone())
-                    }
-                }
-                j += 1
-            }
-            if pos.is_empty() { return Result.Err("missing value for ${sub}") }
-            if pos.len() > 1u64 { return Result.Err("unexpected argument '${pos[1]}'") }
-            let v = pos[0].clone()
-            match sub {
-                "pointer-accel" => IpcCommand.Input(.PointerAccel {
-                    value: ctl_parse_f64(v)?, identifier,
-                }),
-                "scroll-factor" => IpcCommand.Input(.ScrollFactor {
-                    value: ctl_parse_f64(v)?, identifier,
-                }),
-                "accel-profile" => {
-                    let profile = v.lower()
-                    if profile != "flat" && profile != "adaptive" {
-                        return Result.Err("invalid acceleration profile '${v}'")
-                    }
-                    IpcCommand.Input(.AccelProfile { profile, identifier })
-                }
-                "tap" => IpcCommand.Input(.Tap {
-                    state: ctl_parse_toggle(v)?, identifier,
-                }),
-                "natural-scroll" => IpcCommand.Input(.NaturalScroll {
-                    state: ctl_parse_toggle(v)?, identifier,
-                }),
-                _ => IpcCommand.Input(.LeftHanded {
-                    state: ctl_parse_toggle(v)?, identifier,
-                }),
-            }
-        }
-        _ => return Result.Err("unknown input command '${sub}'"),
-    };
-    Result.Ok(command)
-}
-
-priv fn ctl_parse_mode(rest: Vec<str>) -> Result<IpcCommand, str> {
-    let sub = ctl_arg(rest, 0)
-    let command = match sub {
-        "list" => IpcCommand.ListModes,
-        "set" => IpcCommand.RunAction { name: "set_mode", args: [ctl_need(rest, 1, "mode")?] },
-        "toggle" => IpcCommand.RunAction { name: "mode_toggle", args: [ctl_need(rest, 1, "mode")?] },
-        _ => return Result.Err("unknown mode command '${sub}'"),
-    }
-    Result.Ok(command)
-}
-
-priv fn ctl_parse_config(rest: Vec<str>) -> Result<IpcCommand, str> {
-    let sub = ctl_arg(rest, 0)
-    let command = match sub {
-        "get" => IpcCommand.Config(.Get { key: ctl_need(rest, 1, "key")? }),
-        "set" => IpcCommand.Config(.Set {
-            key: ctl_need(rest, 1, "key")?,
-            value: ctl_need(rest, 2, "value")?,
-        }),
-        "set-many" => IpcCommand.Config(.SetMany { assignments: rest.slice(1, rest.len()) }),
-        "unset" => IpcCommand.Config(.Unset { key: ctl_need(rest, 1, "key")? }),
-        "toggle" => IpcCommand.Config(.Toggle { key: ctl_need(rest, 1, "key")? }),
-        "list" => {
-            let prefix = ctl_arg(rest, 1)
-            IpcCommand.Config(.List {
-                prefix: if prefix.is_empty() { Option<str>.None } else { Option<str>.Some(prefix) },
-            })
-        }
-        _ => return Result.Err("unknown config command '${sub}'"),
-    };
-    Result.Ok(command)
-}
-
-/// Remote unstable test commands. The client-side pointer-path and
-/// wait-windows helpers are not ported here.
-priv fn ctl_parse_test(sub: str, args: Vec<str>) -> Result<Option<IpcCommand>, str> {
-    let command = match sub {
-        "pointer-move" => {
-            let x = ctl_parse_f64(ctl_need(args, 0, "x")?)?
-            let y = ctl_parse_f64(ctl_need(args, 1, "y")?)?
-            let normalized = ctl_arg(args, 2) == "--normalized"
-            IpcCommand.Test(.PointerMove { x, y, normalized })
-        }
-        "focus-window" => IpcCommand.Test(.FocusWindow { window_id: ctl_parse_u32(ctl_need(args, 0, "window id")?)? }),
-        "tag-window" => IpcCommand.Test(.TagWindow {
-            window_id: ctl_parse_u32(ctl_need(args, 0, "window id")?)?,
-            tag: ctl_parse_u32(ctl_need(args, 1, "tag")?)?,
-        }),
-        "set-window-floating" => IpcCommand.Test(.SetWindowFloating {
-            window_id: ctl_parse_u32(ctl_need(args, 0, "window id")?)?,
-            floating: ctl_parse_bool(ctl_need(args, 1, "on/off")?)?,
-        }),
-        _ => return Result.Ok(Option<IpcCommand>.None),
-    }
-    Result.Ok(Option<IpcCommand>.Some(command))
-}
-
-priv fn ctl_count(args: Vec<str>, i: u64) -> Result<u32, str> {
-    let text = ctl_arg(args, i)
-    if text.is_empty() { return Result.Ok(1u32) }
-    ctl_parse_u32(text)
-}
-
-priv fn ctl_direction(text: str) -> Result<str, str> {
-    if text.is_empty() { return Result.Ok("next") }
-    let .Some(direction) = MonitorDirection.parse(text) else {
-        return Result.Err("invalid direction '${text}' (next or prev)")
-    }
-    match direction {
-        .Next => Result.Ok("next"),
-        .Previous => Result.Ok("prev"),
-    }
-}
-
-// -- monitor set field parsing ----------------------------------------------
 
 /// Parse one `key=value` into the MonitorConfig it names. MonitorConfig is the
 /// only monitor field table on the client side (the server merges it into
@@ -1284,25 +1550,24 @@ pub fn ctl() -> u8 needs { std.sys.Host } {
 /// The whole `instantwmctl` program body: parse, connect, send, format.
 /// Returns the process exit code (0 ok, 1 server/transport error, 2 usage).
 pub fn ctl_main(args: Vec<str>) -> u8 needs { std.sys.Host } {
-    let cli = match ctl_parse_from(args, 0u64) {
+    let cli = match ctl_parse(args) {
         .Ok(c) => c,
-        .Err(msg) => {
-            ctl_write_err("instantwmctl: ${msg}\n")
-            return 2u8
-        }
+        .Err(u) => return cli.report(u),
     }
-    if cli.local is .Some(name) {
-        if name == "help" { let _ = ctl_write(CTL_USAGE.clone()); return 0u8 }
-        if name == "action-list" { let _ = ctl_write(format_action_list()); return 0u8 }
-        if name == "config-default" { let _ = ctl_write(config_template()); return 0u8 }
-        if name == "keyboard-available" {
-            match ctl_keyboard_available() {
-                .Ok(text) => { let _ = ctl_write(text); return 0u8 }
-                .Err(msg) => {
-                    ctl_write_err("instantwmctl: ${msg}\n")
-                    return 1u8
+    if cli.local is .Some(local) {
+        match local {
+            .ActionList => { let _ = ctl_write(format_action_list()) }
+            .ConfigDefault => { let _ = ctl_write(config_template()) }
+            .KeyboardAvailable => {
+                match ctl_keyboard_available() {
+                    .Ok(text) => { let _ = ctl_write(text) }
+                    .Err(msg) => {
+                        ctl_write_err("instantwmctl: ${msg}\n")
+                        return 1u8
+                    }
                 }
             }
+            .Help => { let _ = ctl_write(ctl_help()) }
         }
         return 0u8
     }
@@ -1314,10 +1579,7 @@ pub fn ctl_main(args: Vec<str>) -> u8 needs { std.sys.Host } {
             return 0u8
         }
         .Some(c) => c,
-        .None => {
-            ctl_write_err(CTL_USAGE.clone())
-            return 2u8
-        }
+        .None => return 2u8,
     }
     let uid = std.os.current_euid() ?? 0u32
     let socket = socket_path(uid, std.sys.Env.var("INSTANTWM_SOCKET"))
