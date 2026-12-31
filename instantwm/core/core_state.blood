@@ -39,12 +39,12 @@ pub struct CoreState {
     /// `finish_scratchpad_hides` (floating.blood).
     pub pending_scratchpad_hides: Vec<u32>,
     /// Runtime-added one-shot window rules, dropped lazily on expiry.
-    pub pending_tmp_rules: Vec<PendingTmpRule>,
+    priv pending_tmp_rules: Vec<PendingTmpRule>,
     /// Next id handed to a pending tmp rule (starts at 1, never reused).
-    pub next_tmp_rule_id: u64,
+    priv next_tmp_rule_id: u64,
     /// Recent launches keyed by DESKTOP_STARTUP_ID / spawned pid, consumed
     /// when the first matching window is managed (Rust `pending_launches`).
-    pub pending_launches: Vec<PendingLaunch>,
+    priv pending_launches: Vec<PendingLaunch>,
     /// Environment pairs exported around monitor-hook actions (Rust
     /// `hook_env`); applied to every process spawned while the hook runs.
     pub hook_env: Vec<(str, str)>,
@@ -301,6 +301,103 @@ pub fn CoreState.exit_overview(mut s: CoreState, how: OverviewExit) -> Vec<Effec
         for e in z_order_sync_effects(s.model.clone()).view_of() { out.push(e.clone()) }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Pending one-shot rules and launch contexts
+// ---------------------------------------------------------------------------
+//
+// Pure timeout/prune/match transitions stay in wm/rules.blood next to the
+// Rule/PendingTmpRule/PendingLaunch types (their timing models test those
+// functions directly). CoreState owns the queues, id allocation and lazy
+// mutation so callers never touch the fields.
+
+/// Queue a runtime one-shot rule and return its fresh id. Ids start at 1 and
+/// are never reused. Expired entries are not pruned here: List, Cancel and
+/// the manage-time take prune lazily. Callers validate `timeout_ms > 0`.
+pub fn CoreState.queue_pending_tmp_rule(
+    mut s: CoreState, rule: Rule, timeout_ms: u64, now_ms: u64,
+) -> u64 {
+    let id = s.next_tmp_rule_id
+    s.next_tmp_rule_id += 1u64
+    s.pending_tmp_rules.push(PendingTmpRule {
+        id,
+        rule: rule.clone(),
+        deadline_ms: now_ms + timeout_ms,
+    })
+    id
+}
+
+/// Drop pending tmp rules whose deadline has passed (deadline > now is live).
+pub fn CoreState.prune_pending_tmp_rules(mut s: CoreState, now_ms: u64) {
+    let current = std.mem.take(mut s.pending_tmp_rules)
+    s.pending_tmp_rules = pending_tmp_prune(current, now_ms)
+}
+
+/// Read-only snapshot of the queued rules in insertion order. Expired entries
+/// remain until a prune/list/cancel/take operation drops them.
+pub fn CoreState.pending_tmp_rules_snapshot(s: CoreState) -> Vec<PendingTmpRule> {
+    s.pending_tmp_rules.clone()
+}
+
+/// Prune expired rules, then remove the entry with `id`. Returns whether a
+/// live rule was cancelled; order of the remaining entries is preserved.
+pub fn CoreState.cancel_pending_tmp_rule(mut s: CoreState, id: u64, now_ms: u64) -> bool {
+    // Sweep expired entries first so cancelling an already-expired id
+    // reports "not found" rather than a spurious success.
+    CoreState.prune_pending_tmp_rules(mut s, now_ms)
+    let kept: Vec<PendingTmpRule> = []
+    let removed = false
+    let old = std.mem.take(mut s.pending_tmp_rules)
+    for p in move old {
+        if p.id == id { removed = true } else { kept.push(p) }
+    }
+    s.pending_tmp_rules = move kept
+    removed
+}
+
+/// Drop expired rules and consume the first rule matching the window,
+/// returning it. Expired entries are dropped even when nothing matches.
+pub fn CoreState.take_pending_tmp_rule(
+    mut s: CoreState, class_name: str, instance: str, title: str,
+    sandbox: SandboxMeta, now_ms: u64,
+) -> Option<Rule> {
+    let current = std.mem.take(mut s.pending_tmp_rules)
+    let (remaining, found) = pending_tmp_take_meta(
+        current, class_name, instance, title, sandbox, now_ms,
+    )
+    s.pending_tmp_rules = move remaining
+    found
+}
+
+/// Record a spawned process's launch context, pruning expired launches and
+/// keeping at most MAX_PENDING_LAUNCHES newest entries.
+pub fn CoreState.record_pending_launch(
+    mut s: CoreState, startup_id: Option<str>, pid: u32,
+    context: LaunchContext, now_ms: u64,
+) {
+    let current = std.mem.take(mut s.pending_launches)
+    s.pending_launches = pending_launch_record(
+        current, startup_id, pid, context, now_ms,
+    )
+}
+
+/// Prune expired launches and consume the first matching entry: startup id
+/// takes precedence over an exact spawned pid. Returns its launch context.
+pub fn CoreState.take_pending_launch(
+    mut s: CoreState, now_ms: u64, startup_id: Option<str>, pid: u32,
+) -> Option<LaunchContext> {
+    let current = std.mem.take(mut s.pending_launches)
+    let (remaining, found) = pending_launch_take(
+        current, now_ms, startup_id, pid,
+    )
+    s.pending_launches = move remaining
+    found
+}
+
+/// Read-only snapshot of queued launches in recording order.
+pub fn CoreState.pending_launches_snapshot(s: CoreState) -> Vec<PendingLaunch> {
+    s.pending_launches.clone()
 }
 
 // ---------------------------------------------------------------------------

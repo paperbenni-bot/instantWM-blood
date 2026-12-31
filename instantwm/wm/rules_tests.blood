@@ -394,8 +394,8 @@ test "pending launch startup id selects monitor tags and is consumed once" {
     let context = LaunchContext {
         monitor_id: 1u64, tags: tag_single(2), floating: true,
     }
-    s.pending_launches = pending_launch_record(
-        [], .Some("instantwm-99"), 4242u32, context, 1000u64,
+    CoreState.record_pending_launch(
+        mut s, Option<str>.Some("instantwm-99"), 4242u32, context, 1000u64,
     )
     let p = rt_props(20u32, "SomeApp")
     p.startup_id = .Some("instantwm-99")
@@ -408,7 +408,7 @@ test "pending launch startup id selects monitor tags and is consumed once" {
     assert c.tags == tag_single(2)
     assert c.mode.placement == .Floating
     // One-shot: the record was consumed.
-    assert s.pending_launches.is_empty()
+    assert CoreState.pending_launches_snapshot(s).is_empty()
 }
 
 test "pending launch pid match and expiry" {
@@ -416,25 +416,29 @@ test "pending launch pid match and expiry" {
     let context = LaunchContext {
         monitor_id: 1u64, tags: tag_single(2), floating: false,
     }
-    s.pending_launches = pending_launch_record(
-        [], .None, 777u32, context, 1000u64,
+    CoreState.record_pending_launch(
+        mut s, Option<str>.None, 777u32, context, 1000u64,
     )
     // A mismatched pid leaves the record; the matching pid consumes it.
-    let (rest, miss) = pending_launch_take(
-        s.pending_launches.clone(), 1500u64, Option<str>.None, 888u32,
+    let miss = CoreState.take_pending_launch(
+        mut s, 1500u64, Option<str>.None, 888u32,
     )
     assert miss.is_none()
-    assert rest.len() == 1u64
-    let (rest2, hit) = pending_launch_take(rest, 1500u64, Option<str>.None, 777u32)
-    assert rest2.is_empty()
+    assert CoreState.pending_launches_snapshot(s.clone()).len() == 1u64
+    let hit = CoreState.take_pending_launch(
+        mut s, 1500u64, Option<str>.None, 777u32,
+    )
     assert hit == Option<LaunchContext>.Some(context)
+    assert CoreState.pending_launches_snapshot(s.clone()).is_empty()
     // Past the recorded TTL the record is pruned and cannot match.
-    let expired = pending_launch_record([], .Some("instantwm-old"), 5u32, context, 1000u64)
-    let (rest3, late) = pending_launch_take(
-        expired, 1000u64 + LAUNCH_TTL_MS, .Some("instantwm-old"), 5u32,
+    CoreState.record_pending_launch(
+        mut s, Option<str>.Some("instantwm-old"), 5u32, context, 1000u64,
+    )
+    let late = CoreState.take_pending_launch(
+        mut s, 1000u64 + LAUNCH_TTL_MS, Option<str>.Some("instantwm-old"), 5u32,
     )
     assert late.is_none()
-    assert rest3.is_empty()
+    assert CoreState.pending_launches_snapshot(s).is_empty()
 }
 
 test "wayland props peer pid matches a pending launch context" {
@@ -443,8 +447,8 @@ test "wayland props peer pid matches a pending launch context" {
         monitor_id: 1u64, tags: tag_single(2), floating: true,
     }
     // Runtime spawned pid 4242; the xdg toplevel's SO_PEERCRED reports it.
-    s.pending_launches = pending_launch_record(
-        [], .Some("instantwm-4242"), 4242u32, context, 1000u64,
+    CoreState.record_pending_launch(
+        mut s, Option<str>.Some("instantwm-4242"), 4242u32, context, 1000u64,
     )
     let raw = WmwlProps.zero()
     raw.win = 30u32
@@ -459,7 +463,7 @@ test "wayland props peer pid matches a pending launch context" {
     let c = CoreState.client(s, 30u32) ?? return
     assert c.tags == tag_single(2)
     assert c.mode.placement == .Floating
-    assert s.pending_launches.is_empty()
+    assert CoreState.pending_launches_snapshot(s).is_empty()
 }
 
 test "xwayland startup id matches a pending launch context" {
@@ -467,8 +471,8 @@ test "xwayland startup id matches a pending launch context" {
     let context = LaunchContext {
         monitor_id: 1u64, tags: tag_single(2), floating: true,
     }
-    s.pending_launches = pending_launch_record(
-        [], .Some("instantwm-xterm-7"), 0u32, context, 1000u64,
+    CoreState.record_pending_launch(
+        mut s, Option<str>.Some("instantwm-xterm-7"), 0u32, context, 1000u64,
     )
     // XWayland reports _NET_WM_PID/_NET_STARTUP_ID; the startup id wins
     // even when the pid differs from the spawned wrapper.
@@ -490,7 +494,7 @@ test "xwayland startup id matches a pending launch context" {
     assert Model.client_location(s.model, 31u32) == .Some((0, 0))
     let c = CoreState.client(s, 31u32) ?? return
     assert c.mode.placement == .Floating
-    assert s.pending_launches.is_empty()
+    assert CoreState.pending_launches_snapshot(s).is_empty()
 }
 
 test "manage consumes matching pending tmp rule before config rules" {
@@ -502,12 +506,11 @@ test "manage consumes matching pending tmp rule before config rules" {
     let tmp = Rule.new()
     tmp.class_name = .Some("TmpApp")
     tmp.float = .Some(.Float)
-    let tmp_rule = PendingTmpRule { id: 7u64, rule: tmp, deadline_ms: 5000u64 }
-    s.pending_tmp_rules = [move tmp_rule]
+    CoreState.queue_pending_tmp_rule(mut s, tmp, 5000u64, 0u64)
     let _ = manage_client(mut s, rt_props(21u32, "TmpApp"), 1000u64)
     let c = CoreState.client(s, 21u32) ?? return
     assert c.mode.placement == .Floating
-    assert s.pending_tmp_rules.is_empty()
+    assert CoreState.pending_tmp_rules_snapshot(s).is_empty()
 }
 
 test "expired pending tmp rule is dropped and config rule applies" {
@@ -518,13 +521,12 @@ test "expired pending tmp rule is dropped and config rule applies" {
     let tmp = Rule.new()
     tmp.class_name = .Some("TmpApp")
     tmp.float = .Some(.Float)
-    let tmp_rule = PendingTmpRule { id: 8u64, rule: tmp, deadline_ms: 1000u64 }
-    s.pending_tmp_rules = [move tmp_rule]
+    CoreState.queue_pending_tmp_rule(mut s, tmp, 1000u64, 0u64)
     let _ = manage_client(mut s, rt_props(22u32, "TmpApp"), 1000u64)
     let c = CoreState.client(s, 22u32) ?? return
     // Pending entry expired at the deadline; config tiled rule applied.
     assert c.mode.placement == .Tiling
-    assert s.pending_tmp_rules.is_empty()
+    assert CoreState.pending_tmp_rules_snapshot(s).is_empty()
 }
 
 test "explicit initial rule tags replace launch tags and preserve multiple bits" {

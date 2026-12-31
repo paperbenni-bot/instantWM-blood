@@ -16,8 +16,103 @@ test "pending scratchpad hides queue once and cancel" {
 
 test "pending tmp rule store starts empty with ids at one" {
     let s = fixture_state_default_cfg(2u32, FX_RECT_800)
-    assert s.pending_tmp_rules.is_empty()
-    assert s.next_tmp_rule_id == 1
+    assert CoreState.pending_tmp_rules_snapshot(s.clone()).is_empty()
+    let rule = Rule.new()
+    rule.class_name = .Some("first")
+    let first_id = CoreState.queue_pending_tmp_rule(mut s, rule.clone(), 5000u64, 1000u64)
+    let second_id = CoreState.queue_pending_tmp_rule(mut s, rule, 5000u64, 1000u64)
+    assert first_id == 1u64
+    assert second_id == 2u64
+    let entries = CoreState.pending_tmp_rules_snapshot(s)
+    assert entries.len() == 2u64
+    assert entries[0].id == 1u64
+    assert entries[0].rule.class_name == Option<str>.Some("first")
+    assert entries[0].deadline_ms == 6000u64
+    assert entries[1].id == 2u64
+}
+
+test "pending tmp rule prune cancel and take preserve lazy expiry" {
+    let s = fixture_state_default_cfg(2u32, FX_RECT_800)
+    let fire = Rule.new()
+    fire.class_name = .Some("fire")
+    fire.float = .Some(.Float)
+    let other = Rule.new()
+    other.class_name = .Some("other")
+    let id1 = CoreState.queue_pending_tmp_rule(mut s, fire.clone(), 1000u64, 0u64)
+    let id2 = CoreState.queue_pending_tmp_rule(mut s, other.clone(), 2000u64, 0u64)
+    // Snapshot is read-only: expired entries stay until a prune/list/cancel/take.
+    assert CoreState.pending_tmp_rules_snapshot(s.clone()).len() == 2u64
+    // At 1000 the first rule is exactly at its deadline (expired).
+    CoreState.prune_pending_tmp_rules(mut s, 1000u64)
+    let after_prune = CoreState.pending_tmp_rules_snapshot(s.clone())
+    assert after_prune.len() == 1u64
+    assert after_prune[0].id == 2u64
+    // Cancelling an already-expired/unknown id reports not found; a live id succeeds.
+    assert !CoreState.cancel_pending_tmp_rule(mut s, id1, 1000u64)
+    assert CoreState.cancel_pending_tmp_rule(mut s, id2, 1000u64)
+    assert CoreState.pending_tmp_rules_snapshot(s.clone()).is_empty()
+    // Cancel prunes expired entries itself and ids are never reused.
+    let id3 = CoreState.queue_pending_tmp_rule(mut s, fire.clone(), 1000u64, 3000u64)
+    assert id3 == 3u64
+    assert !CoreState.cancel_pending_tmp_rule(mut s, id3, 4000u64)
+    assert CoreState.pending_tmp_rules_snapshot(s.clone()).is_empty()
+    // Take consumes the first match (and ids keep increasing).
+    let id4 = CoreState.queue_pending_tmp_rule(mut s, fire.clone(), 1000u64, 5000u64)
+    let id5 = CoreState.queue_pending_tmp_rule(mut s, fire.clone(), 1000u64, 5000u64)
+    assert id4 == 4u64 && id5 == 5u64
+    match CoreState.take_pending_tmp_rule(
+        mut s, "firefox", "", "", SandboxMeta.none(), 5500u64,
+    ) {
+        .Some(r) => {
+            assert r.class_name == Option<str>.Some("fire")
+            assert r.float == Option<RuleFloat>.Some(.Float)
+        }
+        .None => assert false,
+    }
+    let rest = CoreState.pending_tmp_rules_snapshot(s.clone())
+    assert rest.len() == 1u64
+    assert rest[0].id == id5
+    // Take drops expired entries even when nothing matches, but keeps live ones.
+    let id6 = CoreState.queue_pending_tmp_rule(mut s, fire.clone(), 1000u64, 6000u64)
+    let id7 = CoreState.queue_pending_tmp_rule(mut s, other.clone(), 5000u64, 6000u64)
+    assert id6 == 6u64 && id7 == 7u64
+    assert CoreState.take_pending_tmp_rule(
+        mut s, "missing", "", "", SandboxMeta.none(), 7000u64,
+    ).is_none()
+    // id5 expired at 6000, id6 exactly at its 7000 deadline, id7 stays live.
+    let remaining = CoreState.pending_tmp_rules_snapshot(s)
+    assert remaining.len() == 1u64
+    assert remaining[0].id == id7
+}
+
+test "pending launch record and take through CoreState" {
+    let s = fixture_state_default_cfg(2u32, FX_RECT_800)
+    let context = LaunchContext { monitor_id: 1u64, tags: tag_single(2), floating: true }
+    CoreState.record_pending_launch(
+        mut s, Option<str>.Some("instantwm-1"), 11u32, context, 1000u64,
+    )
+    CoreState.record_pending_launch(
+        mut s, Option<str>.None, 22u32, context, 1000u64,
+    )
+    assert CoreState.pending_launches_snapshot(s.clone()).len() == 2u64
+    // A mismatched query leaves live entries untouched.
+    assert CoreState.take_pending_launch(
+        mut s, 1500u64, Option<str>.Some("nope"), 99u32,
+    ).is_none()
+    assert CoreState.pending_launches_snapshot(s.clone()).len() == 2u64
+    // Startup id wins over a matching pid.
+    let ctx1 = CoreState.take_pending_launch(
+        mut s, 1500u64, Option<str>.Some("instantwm-1"), 22u32,
+    )
+    assert ctx1 == Option<LaunchContext>.Some(context)
+    let remaining = CoreState.pending_launches_snapshot(s.clone())
+    assert remaining.len() == 1u64
+    assert remaining[0].pid == 22u32
+    // Expired launches are pruned before matching, including on record.
+    assert CoreState.take_pending_launch(
+        mut s, 1000u64 + LAUNCH_TTL_MS, Option<str>.None, 22u32,
+    ).is_none()
+    assert CoreState.pending_launches_snapshot(s).is_empty()
 }
 
 // ---------------------------------------------------------------------------
