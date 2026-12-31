@@ -1169,7 +1169,7 @@ pub struct Monitor {
     pub z_order: Vec<u32>,
     pub selected: Option<u32>,
     pub focus_history: Map<u32, Vec<u32>>,
-    pub per_tag: Map<u32, PerTagState>,
+    priv per_tag: Map<u32, PerTagState>,
     pub overview: Option<OverviewState>,
     pub bar_win: u32,
     pub bottom_bar_win: u32,
@@ -1266,6 +1266,22 @@ pub fn Monitor.shows_bar(m: Monitor) -> bool {
     base && !Monitor.has_real_fullscreen_visible(m, Monitor.visible_tags(m))
 }
 
+/// Root-space rectangle of the top bar window (rect-based).
+pub fn Monitor.bar_top_rect(m: Monitor) -> Rect {
+    Rect { x: m.rect.x, y: m.rect.y, w: m.rect.w, h: m.bar_height }
+}
+
+/// Root-space rectangle of the bottom bar window (rect-based). Unlike
+/// `bottom_bar_y`, its y is measured from `rect` without `available` clamping.
+pub fn Monitor.bar_bottom_rect(m: Monitor) -> Rect {
+    Rect {
+        x: m.rect.x,
+        y: m.rect.y + m.rect.h - m.bottom_bar_height,
+        w: m.rect.w,
+        h: m.bottom_bar_height,
+    }
+}
+
 /// Rust `Monitor::bar_contains_y`: root y inside the visible top bar.
 pub fn Monitor.bar_contains_y(m: Monitor, root_y: i32) -> bool {
     let h = if m.bar_height > 1 { m.bar_height } else { 1 }
@@ -1304,7 +1320,7 @@ pub fn Monitor.work_rect(m: Monitor) -> Rect {
     if Monitor.shows_bar(m) {
         r = Rect { x: r.x, y: r.y + m.bar_height, w: r.w, h: r.h - m.bar_height }
     }
-    if m.show_bottom_bar {
+    if Monitor.bottom_bar_visible(m) {
         r = Rect { x: r.x, y: r.y, w: r.w, h: r.h - m.bottom_bar_height }
     }
     if r.w < 1 { r.w = 1 }
@@ -1334,6 +1350,91 @@ pub fn Monitor.record_focus(mut m: Monitor, mask: u32, win: u32) {
     hist.retain { x => x != win }
     hist.push(win)
     m.focus_history.insert(mask, move hist)
+}
+
+/// Rust Monitor::retain_tag_count: discard stored views that reference tags
+/// removed by a config reload. The active view is checked by the caller.
+pub fn Monitor.retain_tag_count(mut m: Monitor, count: u32) {
+    let allowed = tag_all(count)
+    let active = Monitor.selected_tags(m.clone())
+    let i: u64 = 0
+    while i < 2 {
+        let view = m.tag_set[i] & allowed
+        m.tag_set[i] = if view == 0 { active } else { view }
+        i += 1
+    }
+    if m.prev_tag is .Some(t) && t > count { m.prev_tag = .None }
+    let per_tag: Map<u32, PerTagState> = Map.new()
+    m.per_tag.for_each { (mask: u32, state: PerTagState) -> () =>
+        if mask & tag_complement(allowed) == 0 { per_tag.insert(mask, state.clone()) }
+    }
+    m.per_tag = move per_tag
+    let history: Map<u32, Vec<u32>> = Map.new()
+    m.focus_history.for_each { (mask: u32, wins: Vec<u32>) -> () =>
+        if mask & tag_complement(allowed) == 0 { history.insert(mask, wins.clone()) }
+    }
+    m.focus_history = move history
+    let selected_overview = std.mem.take(mut m.overview)
+    if move selected_overview is .Some(ov) {
+        let ov2 = ov
+        ov2.saved_tags = ov2.saved_tags & allowed
+        m.overview = .Some(ov2)
+    }
+}
+
+/// Stored per-tag state for `mask`, if one exists.
+pub fn Monitor.per_tag_lookup(m: Monitor, mask: u32) -> Option<PerTagState> {
+    m.per_tag.lookup(mask)
+}
+
+/// Snapshot of the per-tag state for `mask`, or a fresh default state.
+pub fn Monitor.per_tag_or_default(m: Monitor, mask: u32) -> PerTagState {
+    Monitor.per_tag_lookup(m, mask) ?? PerTagState.new()
+}
+
+/// Snapshot of the selected tag view's state, or a fresh default.
+pub fn Monitor.selected_per_tag(m: Monitor) -> PerTagState {
+    Monitor.per_tag_or_default(m, Monitor.selected_tags(m))
+}
+
+/// Whether the monitor stores per-tag state for `mask`.
+pub fn Monitor.has_per_tag(m: Monitor, mask: u32) -> bool {
+    m.per_tag.contains(mask)
+}
+
+/// Presentation lens for `mask`, defaulting to Tiled when no state is stored.
+pub fn Monitor.per_tag_presentation(m: Monitor, mask: u32) -> TagLayoutMode {
+    if m.per_tag.get_view(mask) is .Some(pt) {
+        pt.presentation()
+    } else {
+        TagLayoutMode.Tiled
+    }
+}
+
+/// Layout tree snapshot for `mask`, defaulting to an empty tree when no
+/// state is stored.
+pub fn Monitor.per_tag_tree(m: Monitor, mask: u32) -> LayoutTree {
+    if m.per_tag.get_view(mask) is .Some(pt) {
+        pt.tree()
+    } else {
+        LayoutTree.new()
+    }
+}
+
+/// Replace the stored per-tag state for `mask`.
+pub fn Monitor.set_per_tag(mut m: Monitor, mask: u32, move pt: PerTagState) {
+    m.per_tag.insert(mask, move pt)
+}
+
+/// Clear every per-tag bar visibility override while preserving layout state.
+pub fn Monitor.clear_per_tag_bar_overrides(mut m: Monitor) {
+    let per_tag: Map<u32, PerTagState> = Map.new()
+    m.per_tag.for_each { (mask: u32, pt: PerTagState) -> () =>
+        let pt2 = pt.clone()
+        PerTagState.clear_show_bar_override(mut pt2)
+        per_tag.insert(mask, pt2)
+    }
+    m.per_tag = move per_tag
 }
 
 pub fn Monitor.per_tag_for(mut m: Monitor, mask: u32) -> PerTagState {
@@ -1383,6 +1484,33 @@ pub fn Monitor.move_client_in_stack(mut m: Monitor, win: u32, dir: StackDirectio
         k += 1
     }
     m.stack = move out2
+    true
+}
+
+/// Exchange two positions of a monitor's focus stack (title-strip drag).
+pub fn Monitor.swap_stack_entries(mut m: Monitor, first: u32, second: u32) -> bool {
+    let i: i64 = -1
+    let j: i64 = -1
+    let k: u64 = 0
+    for w in m.stack.view_of() {
+        if w == first { i = k.to_i64() }
+        if w == second { j = k.to_i64() }
+        k += 1u64
+    }
+    if i < 0 || j < 0 { return false }
+    let ii = i.to_u64()
+    let jj = j.to_u64()
+    if ii == jj { return false }
+    let old = std.mem.take(mut m.stack)
+    let out: Vec<u32> = []
+    let n: u64 = 0
+    for w in move old {
+        if n == ii { out.push(second) }
+        else if n == jj { out.push(first) }
+        else { out.push(w) }
+        n += 1u64
+    }
+    m.stack = move out
     true
 }
 
@@ -1459,10 +1587,10 @@ pub fn Model.client_border_state(m: Model, win: u32) -> (bool, bool) {
     let .Some(c) = monitor.clients.get_view(ci) else { return (false, false) }
     let focused = monitor.selected == Option<u32>.Some(win)
     let selected_tags = Monitor.visible_tags(monitor.clone())
-    let pt = monitor.per_tag.lookup(selected_tags) ?? PerTagState.new()
+    let presentation = Monitor.per_tag_presentation(monitor, selected_tags)
     let floating = ClientMode.is_normal_floating(c.mode)
         || ClientMode.is_maximized(c.mode)
-        || pt.presentation() != .Tiled
+        || presentation != .Tiled
     (focused, floating)
 }
 

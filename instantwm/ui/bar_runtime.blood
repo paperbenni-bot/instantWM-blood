@@ -126,21 +126,14 @@ pub fn bar_title_icons(s: CoreState, mon: Monitor) -> Vec<Option<WindowIcon>> {
     out
 }
 
-priv fn bar_monitor_per_tag(mon: Monitor) -> PerTagState {
-    mon.per_tag.lookup(Monitor.selected_tags(mon)) ?? PerTagState.new()
-}
-
 /// BarInputs for one monitor: tag masks, layout symbol, titles and status.
 pub fn bar_inputs_for_monitor(s: CoreState, mon: Monitor) -> BarInputs {
     let is_selected = mon.id == s.model.selected_mon
     let selected_tags = Monitor.selected_tags(mon)
-    let pt = bar_monitor_per_tag(mon)
+    let pt = mon.selected_per_tag()
     let layout = current_layout_command(pt)
 
-    let inputs = BarInputs.new(
-        mon.id,
-        Rect { x: mon.rect.x, y: mon.rect.y, w: mon.rect.w, h: mon.bar_height },
-    )
+    let inputs = BarInputs.new(mon.id, mon.bar_top_rect())
     inputs.output_scale = mon.scale
     inputs.fonts = s.config.fonts.clone()
     inputs.is_selected_monitor = is_selected
@@ -569,7 +562,7 @@ pub fn bar_position_on_monitor_tray_menu_xembed(
     s: CoreState, mon: Monitor, is_bottom: bool, tray: Vec<StatusNotifierItem>,
     tray_menu: Option<Menu>, x: i32, y: i32, xembed_width: i32,
 ) -> BarPosition {
-    let rect = if is_bottom { bar_bottom_rect(mon) } else { bar_top_rect(mon) }
+    let rect = if is_bottom { mon.bar_bottom_rect() } else { mon.bar_top_rect() }
     let local = bar_local_point(mon, is_bottom, x, y)
     let visible = systray_visible(s, mon)
     let snap = bar_snapshot_for_monitor_tray_xembed(
@@ -595,13 +588,13 @@ pub fn bar_position_at_root_tray_menu_xembed(
 ) -> Option<(u64, bool, BarPosition)> {
     let p = Point { x, y }
     for mon in s.model.monitors.view_of() {
-        if s.config.bar.show && Monitor.shows_bar(mon) && Rect.contains_point(bar_top_rect(mon), p) {
+        if s.config.bar.show && Monitor.shows_bar(mon) && Rect.contains_point(mon.bar_top_rect(), p) {
             let pos = bar_position_on_monitor_tray_menu_xembed(
                 s, mon, false, tray, tray_menu, x, y, xembed_width,
             )
             return Option<(u64, bool, BarPosition)>.Some((mon.id, false, pos))
         }
-        if s.config.bar.show && mon.show_bottom_bar && Rect.contains_point(bar_bottom_rect(mon), p) {
+        if s.config.bar.show && Monitor.bottom_bar_visible(mon) && Rect.contains_point(mon.bar_bottom_rect(), p) {
             let pos = bar_position_on_monitor_tray_menu_xembed(
                 s, mon, true, tray, tray_menu, x, y, xembed_width,
             )
@@ -670,7 +663,7 @@ pub fn title_hit_slot(ranges: Vec<BarHitSlot>, x: i32) -> Option<u64> {
 /// hidden or the point is elsewhere (Rust `bar_local_x_on_monitor`).
 pub fn bar_local_x_on_monitor(mon: Monitor, p: Point) -> Option<i32> {
     if !Monitor.shows_bar(mon) { return Option<i32>.None }
-    let r = bar_top_rect(mon)
+    let r = mon.bar_top_rect()
     if p.y < r.y || p.y >= r.y + r.h { return Option<i32>.None }
     if p.x < mon.rect.x || p.x >= Rect.right(mon.rect) { return Option<i32>.None }
     Option<i32>.Some(p.x - r.x)
@@ -685,7 +678,7 @@ pub fn title_strip_target(
     let .Some(mon) = monitor_by_id(s.model, mon_id) else { return Option<u32>.None }
     let .Some(local_x) = bar_local_x_on_monitor(mon, p) else { return Option<u32>.None }
     let order = bar_client_order(s.model, mon_id)
-    let rect = bar_top_rect(mon)
+    let rect = mon.bar_top_rect()
     let snap = bar_snapshot_for_monitor_tray_xembed(s, mon, rect, tray, 0i32)
     let ranges = bar_title_ranges(snap, mon.bar_widths)
     // A bar whose rendered range count no longer matches the live order has
@@ -702,33 +695,6 @@ pub fn title_strip_target(
 /// the tiled layout tree updated.
 pub enum TitleSwap { Unchanged, Stack, Tree }
 
-/// Exchange two positions of a monitor's focus stack.
-priv fn monitor_swap_stack(mut mon: Monitor, first: u32, second: u32) -> bool {
-    let i: i64 = -1
-    let j: i64 = -1
-    let k: u64 = 0
-    for w in mon.stack.view_of() {
-        if w == first { i = k.to_i64() }
-        if w == second { j = k.to_i64() }
-        k += 1u64
-    }
-    if i < 0 || j < 0 { return false }
-    let ii = i.to_u64()
-    let jj = j.to_u64()
-    if ii == jj { return false }
-    let old = std.mem.take(mut mon.stack)
-    let out: Vec<u32> = []
-    let n: u64 = 0
-    for w in move old {
-        if n == ii { out.push(second) }
-        else if n == jj { out.push(first) }
-        else { out.push(w) }
-        n += 1u64
-    }
-    mon.stack = move out
-    true
-}
-
 /// Exchange two entries of the bar title strip on `mon_id`
 /// (Rust `swap_bar_titles`): a maximized tiled pair swaps tree leaves, every
 /// other pair swaps focus-stack positions. Order changes commit immediately.
@@ -738,15 +704,15 @@ pub fn bar_title_order_swap(mut s: CoreState, mon_id: u64, first: u32, second: u
     let .Some(mi) = Model.monitor_index(s.model, mon_id) else { return .Unchanged }
     let .Some(mon) = s.model.monitors.get_cloned(mi) else { return .Unchanged }
     let sel = Monitor.selected_tags(mon.clone())
-    let pt = mon.per_tag.lookup(sel) ?? PerTagState.new()
+    let pt = mon.per_tag_or_default(sel)
     let tree_order = tiled_tree_order(s.model, mon_id)
     if pt.presentation() == .Maximized && tree_order.contains(first) && tree_order.contains(second) {
         if !pt.swap_tree_windows(first, second) { return .Unchanged }
-        mon.per_tag.insert(sel, move pt)
+        mon.set_per_tag(sel, pt)
         let _ = Model.update_monitor_at(mut s.model, mi, move mon)
         return .Tree
     }
-    if monitor_swap_stack(mut mon, first, second) {
+    if mon.swap_stack_entries(first, second) {
         let _ = Model.update_monitor_at(mut s.model, mi, move mon)
         return .Stack
     }
@@ -878,23 +844,10 @@ pub fn bar_paint_list_for_monitor_hover(
 // Backend painting
 // ---------------------------------------------------------------------------
 
-pub fn bar_top_rect(mon: Monitor) -> Rect {
-    Rect { x: mon.rect.x, y: mon.rect.y, w: mon.rect.w, h: mon.bar_height }
-}
-
-pub fn bar_bottom_rect(mon: Monitor) -> Rect {
-    Rect {
-        x: mon.rect.x,
-        y: mon.rect.y + mon.rect.h - mon.bottom_bar_height,
-        w: mon.rect.w,
-        h: mon.bottom_bar_height,
-    }
-}
-
 /// Root coordinates translated into a bar's local space (origin top-left of
 /// that bar).
 pub fn bar_local_point(mon: Monitor, is_bottom: bool, x: i32, y: i32) -> Point {
-    let bar = if is_bottom { bar_bottom_rect(mon) } else { bar_top_rect(mon) }
+    let bar = if is_bottom { mon.bar_bottom_rect() } else { mon.bar_top_rect() }
     Point { x: x - bar.x, y: y - bar.y }
 }
 
@@ -920,7 +873,7 @@ pub fn paint_bars_tray_xembed(
         let .Some(mon) = s.model.monitors.get_cloned(i) else { break }
         let mon_hover = if mon.id == hover_mon { hover } else { BarHover.new(.None) }
 
-        let top = bar_top_rect(mon)
+        let top = mon.bar_top_rect()
         if s.config.bar.show && Monitor.shows_bar(mon) {
             if mon.bar_win == 0 {
                 mon.bar_win = Backend.create_bar(mon.id, top)
@@ -942,8 +895,8 @@ pub fn paint_bars_tray_xembed(
             Backend.apply(.UnmapWin(mon.bar_win))
         }
 
-        let bottom = bar_bottom_rect(mon)
-        if s.config.bar.show && mon.show_bottom_bar {
+        let bottom = mon.bar_bottom_rect()
+        if s.config.bar.show && Monitor.bottom_bar_visible(mon) {
             if mon.bottom_bar_win == 0 {
                 mon.bottom_bar_win = Backend.create_bar(mon.id, bottom)
                 mon.bottom_bar_rect = bottom
