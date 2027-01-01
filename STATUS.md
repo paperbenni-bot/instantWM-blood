@@ -1,7 +1,7 @@
 # instantWM in Blood — implementation status
 
 Rewrite of instantWM (Rust, `../instantWM`) in Blood. Package: `instantwm/`
-(entry `instantwm.main`). Built with Blood 0.0.28; `BLOOD_CC=clang-19`
+(entry `instantwm.main`). Built with Blood 0.0.30; `BLOOD_CC=clang-19`
 (debug native linking currently needs `--release`; VM tests work in debug).
 Current evidence lives in `docs/architecture/PARITY.md`, `docs/architecture/PROTOCOLS.md`,
 `docs/TESTING.md`, `docs/BACKEND-CONFORMANCE.md` and `docs/BACKLOG.md`; layout and
@@ -112,7 +112,7 @@ by subsystem; dated audits live in `docs/archive/`.
 
 ## Verification
 
-Built with Blood 0.0.28, clang-19 and `BLOOD_JOBS=1`. The current test
+Built with Blood 0.0.30, clang-19 and `BLOOD_JOBS=6`. The current test
 inventory and model count are printed by `python3 scripts/check_test_boundaries.py`;
 run `just check`, `just test`, and `just test-native` for the current
 pass/refusal matrix. Engine refusals are expected and reported separately

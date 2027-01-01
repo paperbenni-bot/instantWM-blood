@@ -27,18 +27,22 @@ def fixture(*, prod_sources='"prod.c"', hook_body=None,
         (root / "instantwm/backend").mkdir(parents=True)
         (root / "testclients").mkdir()
         (root / "workspace.blood").write_text(
-            f'Workspace {{ members: [{members}], toolchain: "0.0.28" }}\n')
+            f'Workspace {{ members: [{members}], toolchain: "0.0.30" }}\n')
         (root / "instantwm/package.blood").write_text(
             f'''Package {{
     name: "instantwm"
     entry: "instantwm.main"
     ffi: Ffi {{
-        common: Link {{ include_dirs: ["."] }}
-        linux: Link {{
-            c_sources: [{prod_sources}]
-            c_flags: ["-std=c11", "-Wall", "-Wextra"]
-            libs: ["m"]
-        }}
+        links: [
+            Link {{ include_dirs: ["."] }}
+            Link {{
+                target: "linux"
+                c_sources: [{prod_sources}]
+                c_flags: ["-std=c11", "-Wall", "-Wextra"]
+                libs: ["m"]
+            }}
+            Link {{ target: "linux-x64", c_flags: ["-I/x64"] }}
+        ]
     }}
     batches: [
         Batch {{ name: "instantwm", include: ["instantwm/*.blood"], exclude: ["instantwm/*_tests.blood", "instantwm/*_test_hooks.blood"] }}
@@ -57,12 +61,16 @@ def fixture(*, prod_sources='"prod.c"', hook_body=None,
             '''Package {
     name: "testclients"
     ffi: Ffi {
-        common: Link { include_dirs: ["."] }
-        linux: Link {
-            c_sources: ["wayland_tests.c"]
-            c_flags: ["-std=c11", "-Wall", "-Wextra"]
-            libs: ["m"]
-        }
+        links: [
+            Link { include_dirs: ["."] }
+            Link {
+                target: "linux"
+                c_sources: ["wayland_tests.c"]
+                c_flags: ["-std=c11", "-Wall", "-Wextra"]
+                libs: ["m"]
+            }
+            Link { target: "linux-x64", c_flags: ["-I/x64"] }
+        ]
     }
 }
 ''')
@@ -84,6 +92,12 @@ class TestPackageLayout(unittest.TestCase):
     def test_valid_layout(self):
         with fixture() as root:
             self.assertEqual(run_check(root), [])
+
+    def test_target_specific_flags_on_wrong_architecture_rejected(self):
+        with fixture() as root:
+            path = root / "testclients/package.blood"
+            path.write_text(path.read_text().replace("linux-x64", "linux-arm64"))
+            self.assertTrue(any("c_flags" in error for error in run_check(root)))
 
     def test_production_test_sources_rejected(self):
         with fixture(prod_sources='"prod.c", "wayland_tests.c"') as root:

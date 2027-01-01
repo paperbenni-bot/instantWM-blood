@@ -25,16 +25,20 @@ def string_list(text):
     return re.findall(r'"([^"]+)"', text)
 
 
-def parse_list_field(path, field):
-    text = path.read_text()
-    match = re.search(r"\b" + re.escape(field) + r":\s*\[(.*?)\]", text, re.S)
-    if not match:
+def link_lists(path, field):
+    entries = []
+    for link in blocks(path.read_text(), r"\bLink\s*\{"):
+        match = re.search(r"\b" + re.escape(field) + r":\s*\[(.*?)\]", link, re.S)
+        if match:
+            target = re.search(r'\btarget:\s*"([^"]+)"', link)
+            entries.append((target[1] if target else None, string_list(match[1])))
+    if not entries:
         raise SystemExit(f"{path}: no {field} list")
-    return string_list(match.group(1))
+    return entries
 
 
 def parse_c_sources(path):
-    return parse_list_field(path, "c_sources")
+    return [src for _, sources in link_lists(path, "c_sources") for src in sources]
 
 
 def blocks(text, pattern):
@@ -109,8 +113,8 @@ def check():
             "testclients/package.blood c_sources do not match testclients/*_tests.c: "
             f"listed={sorted(test_sources)} disk={disk_tests}"
         )
-    for field in ("c_flags", "libs"):
-        if parse_list_field(PKG, field) != parse_list_field(TEST_PKG, field):
+    for field in ("include_dirs", "c_flags", "libs"):
+        if link_lists(PKG, field) != link_lists(TEST_PKG, field):
             errors.append(
                 f"instantwm and testclients package.blood {field} lists diverge"
             )
