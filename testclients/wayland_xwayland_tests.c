@@ -760,9 +760,10 @@ int32_t wmwl_test_xwayland_xwm_lifecycle(uint64_t handle) {
     uint32_t desk = 0u;
     xcb_change_property(cc, XCB_PROP_MODE_REPLACE, w1, net_wm_desktop, XCB_ATOM_CARDINAL,
                         32, 1, &desk);
-    uint32_t hints[9] = { 0x30u, 0, 0, 0, 0, 111u, 222u, 333u, 444u };
+    uint32_t hints[18] = { 0x170u, 0, 0, 0, 0, 111u, 222u, 333u, 444u,
+                           6, 13, 0, 0, 0, 0, 4, 4, 0 };
     xcb_change_property(cc, XCB_PROP_MODE_REPLACE, w1, normal_hints,
-                        xwtest_intern(cc, "WM_SIZE_HINTS"), 32, 9, hints);
+                        xwtest_intern(cc, "WM_SIZE_HINTS"), 32, 18, hints);
     xcb_atom_t state_atoms[2] = { fs, max_v };
     xcb_change_property(cc, XCB_PROP_MODE_REPLACE, w1, net_wm_state, XCB_ATOM_ATOM, 32,
                         2, state_atoms);
@@ -790,6 +791,8 @@ int32_t wmwl_test_xwayland_xwm_lifecycle(uint64_t handle) {
         if (strcmp((const char *)props.app_id, "Class") != 0) goto out;
         if (strcmp((const char *)props.startup_id, "startup-xwm") != 0) goto out;
         if (props.pid != 4242u || props.min_w != 111 || props.max_h != 444) goto out;
+        if (props.base_width != 4 || props.base_height != 4 ||
+            props.width_inc != 6 || props.height_inc != 13) goto out;
         uint32_t need = WM_PROP_MAPPED | WM_PROP_CONFIGURED | WM_PROP_FULLSCREEN
             | WM_PROP_TRANSIENT | WM_PROP_HAS_DESKTOP;
         if ((props.flags & need) != need) goto out;

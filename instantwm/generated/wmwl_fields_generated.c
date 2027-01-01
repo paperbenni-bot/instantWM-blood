@@ -13324,6 +13324,78 @@ uint64_t wmwl_field_offset_WmwlProps_desktop_hint(void) {
     WM_FFI_FIELD_TALLY(3u);
     return (uint64_t)offsetof(WmwlProps, desktop_hint);
 }
+uint64_t wmwl_field_get_WmwlProps_base_width(const WmwlProps *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->base_width, sizeof p->base_width < 8u ? sizeof p->base_width : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlProps_base_width(WmwlProps *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->base_width, &v, sizeof p->base_width < 8u ? sizeof p->base_width : 8u);
+}
+uint64_t wmwl_field_addr_WmwlProps_base_width(WmwlProps *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->base_width;
+}
+uint64_t wmwl_field_offset_WmwlProps_base_width(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlProps, base_width);
+}
+uint64_t wmwl_field_get_WmwlProps_base_height(const WmwlProps *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->base_height, sizeof p->base_height < 8u ? sizeof p->base_height : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlProps_base_height(WmwlProps *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->base_height, &v, sizeof p->base_height < 8u ? sizeof p->base_height : 8u);
+}
+uint64_t wmwl_field_addr_WmwlProps_base_height(WmwlProps *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->base_height;
+}
+uint64_t wmwl_field_offset_WmwlProps_base_height(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlProps, base_height);
+}
+uint64_t wmwl_field_get_WmwlProps_width_inc(const WmwlProps *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->width_inc, sizeof p->width_inc < 8u ? sizeof p->width_inc : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlProps_width_inc(WmwlProps *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->width_inc, &v, sizeof p->width_inc < 8u ? sizeof p->width_inc : 8u);
+}
+uint64_t wmwl_field_addr_WmwlProps_width_inc(WmwlProps *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->width_inc;
+}
+uint64_t wmwl_field_offset_WmwlProps_width_inc(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlProps, width_inc);
+}
+uint64_t wmwl_field_get_WmwlProps_height_inc(const WmwlProps *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->height_inc, sizeof p->height_inc < 8u ? sizeof p->height_inc : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlProps_height_inc(WmwlProps *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->height_inc, &v, sizeof p->height_inc < 8u ? sizeof p->height_inc : 8u);
+}
+uint64_t wmwl_field_addr_WmwlProps_height_inc(WmwlProps *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->height_inc;
+}
+uint64_t wmwl_field_offset_WmwlProps_height_inc(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlProps, height_inc);
+}
 uint64_t wmwl_field_size_WmwlProps(void) {
     WM_FFI_FIELD_TALLY(4u);
     return (uint64_t)sizeof(WmwlProps);
@@ -14865,6 +14937,78 @@ uint64_t wmwl_field_addr_XwlWindow_startup_id(XwlWindow *p) {
 uint64_t wmwl_field_offset_XwlWindow_startup_id(void) {
     WM_FFI_FIELD_TALLY(3u);
     return (uint64_t)offsetof(XwlWindow, startup_id);
+}
+uint64_t wmwl_field_get_XwlWindow_base_width(const XwlWindow *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->base_width, sizeof p->base_width < 8u ? sizeof p->base_width : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindow_base_width(XwlWindow *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->base_width, &v, sizeof p->base_width < 8u ? sizeof p->base_width : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindow_base_width(XwlWindow *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->base_width;
+}
+uint64_t wmwl_field_offset_XwlWindow_base_width(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(XwlWindow, base_width);
+}
+uint64_t wmwl_field_get_XwlWindow_base_height(const XwlWindow *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->base_height, sizeof p->base_height < 8u ? sizeof p->base_height : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindow_base_height(XwlWindow *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->base_height, &v, sizeof p->base_height < 8u ? sizeof p->base_height : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindow_base_height(XwlWindow *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->base_height;
+}
+uint64_t wmwl_field_offset_XwlWindow_base_height(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(XwlWindow, base_height);
+}
+uint64_t wmwl_field_get_XwlWindow_width_inc(const XwlWindow *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->width_inc, sizeof p->width_inc < 8u ? sizeof p->width_inc : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindow_width_inc(XwlWindow *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->width_inc, &v, sizeof p->width_inc < 8u ? sizeof p->width_inc : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindow_width_inc(XwlWindow *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->width_inc;
+}
+uint64_t wmwl_field_offset_XwlWindow_width_inc(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(XwlWindow, width_inc);
+}
+uint64_t wmwl_field_get_XwlWindow_height_inc(const XwlWindow *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->height_inc, sizeof p->height_inc < 8u ? sizeof p->height_inc : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindow_height_inc(XwlWindow *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->height_inc, &v, sizeof p->height_inc < 8u ? sizeof p->height_inc : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindow_height_inc(XwlWindow *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->height_inc;
+}
+uint64_t wmwl_field_offset_XwlWindow_height_inc(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(XwlWindow, height_inc);
 }
 uint64_t wmwl_field_size_XwlWindow(void) {
     WM_FFI_FIELD_TALLY(4u);

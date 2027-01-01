@@ -387,6 +387,7 @@ typedef struct WmwlProps {
     uint8_t app_id[128];
     uint8_t startup_id[256];   /* XWayland _NET_STARTUP_ID / launch token context */
     uint32_t desktop_hint;     /* XWayland _NET_WM_DESKTOP value when present */
+    int32_t base_width, base_height, width_inc, height_inc;
 } WmwlProps;
 
 /* Output wire record mirrored by WmwlOutput in backend/wayland/core/wayland.blood. */
@@ -1319,9 +1320,10 @@ typedef struct XwlWindow {
     char title[256];
     char app_id[128];
     char startup_id[128];
+    int32_t base_width, base_height, width_inc, height_inc;
 } XwlWindow;
 
-_Static_assert(sizeof(XwlWindow) == 632, "XwlWindow mirror layout");
+_Static_assert(sizeof(XwlWindow) == 648, "XwlWindow mirror layout");
 _Static_assert(offsetof(XwlWindow, surface) == 8, "XwlWindow surface offset");
 _Static_assert(offsetof(XwlWindow, policy) == 32, "XwlWindow policy offset");
 _Static_assert(offsetof(XwlWindow, policy.presentation_hidden) == 56,
