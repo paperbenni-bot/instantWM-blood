@@ -77,7 +77,7 @@ hooks live in `instantwm/**/*_test_hooks.blood` and are excluded from
 production builds by the `test_hooks` batch.
 
 The two main selections overlap. Run both for complete coverage. Blood 0.0.30 reports host effects for
-`std.cli` parsing, so the client parser tests run on native. Other host-effect
+`std.cli` parsing, so both binaries’ parser tests run on native. Other host-effect
 and large-allocation model explorations that need the native engine still
 carry the native tag. The VM tag selects the 13 tape tests unsupported by
 native execution. Recheck these choices on toolchain upgrades.
