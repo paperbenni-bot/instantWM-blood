@@ -976,13 +976,33 @@ int32_t wmwl_misc_test_compat_policy(uint64_t handle) {
         struct wl_proxy *dev = wl_proxy_marshal_flags(
             c.cursor_shape, 1, &wp_cursor_shape_device_v1_interface,
             wl_proxy_get_version(c.cursor_shape), 0, NULL, ptr);
+        struct wl_surface *surf = wl_compositor_create_surface(c.compositor);
+        misc_pump(&c, 6);
+        if (wl_list_empty(&h->pointer_resources) || wl_list_empty(&h->surfaces)) goto out;
+        WmwlPtr *p = wl_container_of(h->pointer_resources.next, p, link);
+        WmwlSurface *surface = wl_container_of(h->surfaces.next, surface, link);
+        p->focused = surface;
+        p->has_enter = 1;
+        p->enter_serial = 17;
         wl_proxy_marshal_flags(dev, 1, NULL, wl_proxy_get_version(dev), 0,
-                               0u, (uint32_t)WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER);
+                               17u, (uint32_t)WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER);
         misc_pump(&c, 6);
         if (h->app_cursor_shape != 3u || h->app_cursor_kind != 6u) goto out;
-        wl_proxy_marshal_flags(dev, 1, NULL, wl_proxy_get_version(dev), 0, 0u, 999u);
+        wl_proxy_marshal_flags(dev, 1, NULL, wl_proxy_get_version(dev), 0, 17u, 999u);
         misc_pump(&c, 6);
         if (h->app_cursor_shape != 0u || h->app_cursor_kind != 0u) goto out;
+        wl_proxy_marshal_flags(dev, 1, NULL, wl_proxy_get_version(dev), 0,
+                               17u, (uint32_t)WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT);
+        misc_pump(&c, 6);
+        if (!h->app_cursor_kind) goto out;
+        pointer_focus_update(h, 0);
+        if (p->focused || h->app_cursor_kind || h->cursor_kind) goto out;
+        /* A delayed request carrying the old enter serial cannot undo leave. */
+        wl_proxy_marshal_flags(dev, 1, NULL, wl_proxy_get_version(dev), 0,
+                               17u, (uint32_t)WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT);
+        misc_pump(&c, 6);
+        if (h->app_cursor_kind || h->cursor_kind) goto out;
+        wl_surface_destroy(surf);
         wl_pointer_release(ptr);
     }
 
