@@ -10,7 +10,9 @@ namespace instantwm
 priv const DH_COPY_PUMP_FLAG: u8 = 1u8
 priv const DH_COPY_MAX_UNITS: i32 = 8i32
 priv const DH_COPY_BUDGET_NS: u64 = 2000000u64
-priv const DH_COPY_READ_CHUNK_BYTES: u64 = 65536u64
+// Bound synchronization and staging while avoiding a readback and event
+// loop turn for every dozen rows on wide outputs.
+priv const DH_COPY_READ_CHUNK_BYTES: u64 = 262144u64
 
 priv fn dh_capture_size(host: u64) -> (i32, i32) needs { HostFieldAccessors } {
     let width = dh_host_width(host)
@@ -356,7 +358,9 @@ priv fn dh_screencopy_job_unit(host: u64, rec_raw: u64) -> i32 needs {
     // surfaces, even when another consumer has already cleared the damage.
     let revision = hostfield_get_WmwlHost_scene_revision(host)
     if rec.job_phase < DH_COPY_PHASE_READ && rec.job_revision != revision {
-        if rec.job_phase != DH_COPY_PHASE_PREPARE { rec.job_restarts += 1u32 }
+        // The snapshot is already stale even if the request was queued
+        // behind another reader and has not started its first band yet.
+        rec.job_restarts += 1u32
         rec.job_revision = revision
         rec.job_phase = DH_COPY_PHASE_PREPARE
         rec.job_progress = 0i32
@@ -393,7 +397,7 @@ priv fn dh_screencopy_job_unit(host: u64, rec_raw: u64) -> i32 needs {
         }
         dh_frame_put(rec_raw, rec)
         // Do not yield again between preparation and the final attempt.
-        if rec.job_restarts < 2u32 { return 1i32 }
+        if rec.job_restarts == 0u32 { return 1i32 }
     }
     if rec.job_phase == DH_COPY_PHASE_FULL {
         let (cw, ch) = dh_capture_size(host)
@@ -405,12 +409,9 @@ priv fn dh_screencopy_job_unit(host: u64, rec_raw: u64) -> i32 needs {
             dh_screencopy_fail_job(host, rec_raw)
             return 0i32
         }
-        // Continuous animation must not starve a recorder. After two
-        // interrupted passes submit one coherent draw, still reading the
-        // resulting texture in bounded chunks on subsequent turns.
-        let band = if rec.job_restarts >= 2u32 {
-            rec.job_canvas_h
-        } else { render_capture_band_height(rec.job_canvas_w) }
+        // On the first revision change freeze one coherent frame before
+        // yielding again. Readback stays interruptible for keyboard input.
+        let band = render_capture_band_rows(rec.job_canvas_w, rec.job_canvas_h, rec.job_restarts)
         let y = rec.job_progress
         let mut_bh = if y + band > rec.job_canvas_h {
             rec.job_canvas_h - y
