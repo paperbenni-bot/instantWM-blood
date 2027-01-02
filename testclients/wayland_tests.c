@@ -1524,6 +1524,12 @@ int32_t wmwl_test_layer_focus(uint64_t handle) {
     c->pump_drm = 0;
     wmwl_test_drm_touch_host_close();
     auto_enter = c->kb_enter_count > 0 && c->kb_enter_alt > 0;
+    WmwlEvent hover_event;
+    while (pop_event(h, &hover_event)) {}
+    host_pointer_motion_full(h, 99.0, 99.0, 1, 1, 1, 1, 1);
+    while (pop_event(h, &hover_event)) {
+        if (hover_event.kind == WM_EVENT_MOTION || hover_event.kind == WM_EVENT_ENTER) goto out;
+    }
     /* The menu has submitted its real size while the bootstrap frame
      * is in flight. Its next read must include a live configure, even
      * when it has already destroyed the bootstrap buffer proxy. */
@@ -5659,6 +5665,10 @@ int32_t wmwl_test_scene_build(uint64_t handle) {
     popup->sy = 30;
     xdg_surface_set_window_geometry(pxs, 0, 0, 32, 24);
     if (!tc_attach_commit(c, psurf, 32, 24) || surface_at(h, 66, 49) != popup) return 0;
+    popup->popup_parent->wm_presentation_hidden = 1;
+    if (surface_at(h, 66, 49) == popup) return 0;
+    popup->popup_parent->wm_presentation_hidden = 0;
+    if (surface_at(h, 66, 49) != popup) return 0;
     xdg_surface_set_window_geometry(pxs, 0, 0, 16, 16);
     if (!tc_attach_commit(c, psurf, 16, 16) || surface_at(h, 66, 49) == popup) return 0;
     top->border_w = 2;
