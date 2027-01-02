@@ -278,6 +278,7 @@ typedef struct WmwlLayerInfo {
     int32_t exclusive;    /* exclusive zone: >0 fixed, <0 surface size */
     int32_t w, h;         /* logical surface size */
     int32_t margin_top, margin_bottom, margin_left, margin_right;
+    uint32_t connector_index;
 } WmwlLayerInfo;
 
 /* Layer-surface policy fields exchanged with backend/wayland/desktop/desktop_host_policy.blood.
@@ -765,6 +766,10 @@ struct WmwlSurface {
     struct wl_list link_stack; /* host->stack (toplevels) */
     int in_stack;
     uint32_t pending_layer_plus_one; /* zero when no set_layer is pending */
+    uint32_t layer_connector_index;
+    uint32_t layer_auto_width;
+    uint32_t layer_auto_height;
+    uint32_t layer_reservation_dirty;
     struct wl_list link_popup;  /* host->popups */
     struct wl_list link_layer;  /* host->layers[layer] */
     uint32_t layer;

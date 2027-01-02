@@ -1459,7 +1459,31 @@ int32_t wmwl_test_layer_zone(uint64_t handle, WmwlLayerInfo *out, size_t out_len
     TLayer top = { 0 };
     TLayer bottom = { 0 };
     if (!tc_layer_map(c, 1u, 20, 20, 2u, 0u, &top)) goto out;      /* top edge, 20px */
+    if (c->other_output) c->output = c->other_output;
     if (!tc_layer_map(c, 2u, 30, 30, 1u, 0u, &bottom)) goto out;   /* bottom edge, 30px */
+    if (c->other_output) {
+        if (top.w != 640 || bottom.w != 400) goto out;
+        WmwlSurface *hit = surface_at(h, 840, 585);
+        if (!hit || hit->role != WM_ROLE_LAYER || hit->sx != 640 || hit->sy != 570) goto out;
+    }
+    /* wvkbd supplies its layer parent between popup creation and commit. */
+    struct wl_surface *child = wl_compositor_create_surface(c->compositor);
+    struct xdg_surface *xs = xdg_wm_base_get_xdg_surface(c->xdg, child);
+    xdg_surface_add_listener(xs, &tc_xs_listener, NULL);
+    struct xdg_positioner *pos = xdg_wm_base_create_positioner(c->xdg);
+    xdg_positioner_set_size(pos, 20, 20);
+    xdg_positioner_set_anchor_rect(pos, 0, 0, 8, 8);
+    TPopup popup = {0};
+    struct xdg_popup *pop = xdg_surface_get_popup(xs, NULL, pos);
+    xdg_popup_add_listener(pop, &tc_popup_listener, &popup);
+    wl_proxy_marshal_flags(bottom.proxy, LAYER_GET_POPUP, NULL, 1, 0, pop);
+    wl_surface_commit(child);
+    tc_pump(c, 6);
+    if (!popup.configured || wl_display_get_error(c->display)) goto out;
+    xdg_popup_destroy(pop);
+    xdg_positioner_destroy(pos);
+    xdg_surface_destroy(xs);
+    wl_surface_destroy(child);
     tc_pump(c, 6);
     rc = (int32_t)wmwl_layer_infos(handle, out, out_len);
     if (rc == 0) fprintf(stderr, "instantwm[test]: layer infos empty\n");

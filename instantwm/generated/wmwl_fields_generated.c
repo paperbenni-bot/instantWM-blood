@@ -6776,6 +6776,78 @@ uint64_t wmwl_field_offset_WmwlSurface_pending_layer_plus_one(void) {
     WM_FFI_FIELD_TALLY(3u);
     return (uint64_t)offsetof(WmwlSurface, pending_layer_plus_one);
 }
+uint64_t wmwl_field_get_WmwlSurface_layer_connector_index(const WmwlSurface *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->layer_connector_index, sizeof p->layer_connector_index < 8u ? sizeof p->layer_connector_index : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSurface_layer_connector_index(WmwlSurface *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->layer_connector_index, &v, sizeof p->layer_connector_index < 8u ? sizeof p->layer_connector_index : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSurface_layer_connector_index(WmwlSurface *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->layer_connector_index;
+}
+uint64_t wmwl_field_offset_WmwlSurface_layer_connector_index(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlSurface, layer_connector_index);
+}
+uint64_t wmwl_field_get_WmwlSurface_layer_auto_width(const WmwlSurface *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->layer_auto_width, sizeof p->layer_auto_width < 8u ? sizeof p->layer_auto_width : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSurface_layer_auto_width(WmwlSurface *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->layer_auto_width, &v, sizeof p->layer_auto_width < 8u ? sizeof p->layer_auto_width : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSurface_layer_auto_width(WmwlSurface *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->layer_auto_width;
+}
+uint64_t wmwl_field_offset_WmwlSurface_layer_auto_width(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlSurface, layer_auto_width);
+}
+uint64_t wmwl_field_get_WmwlSurface_layer_auto_height(const WmwlSurface *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->layer_auto_height, sizeof p->layer_auto_height < 8u ? sizeof p->layer_auto_height : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSurface_layer_auto_height(WmwlSurface *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->layer_auto_height, &v, sizeof p->layer_auto_height < 8u ? sizeof p->layer_auto_height : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSurface_layer_auto_height(WmwlSurface *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->layer_auto_height;
+}
+uint64_t wmwl_field_offset_WmwlSurface_layer_auto_height(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlSurface, layer_auto_height);
+}
+uint64_t wmwl_field_get_WmwlSurface_layer_reservation_dirty(const WmwlSurface *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->layer_reservation_dirty, sizeof p->layer_reservation_dirty < 8u ? sizeof p->layer_reservation_dirty : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlSurface_layer_reservation_dirty(WmwlSurface *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->layer_reservation_dirty, &v, sizeof p->layer_reservation_dirty < 8u ? sizeof p->layer_reservation_dirty : 8u);
+}
+uint64_t wmwl_field_addr_WmwlSurface_layer_reservation_dirty(WmwlSurface *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->layer_reservation_dirty;
+}
+uint64_t wmwl_field_offset_WmwlSurface_layer_reservation_dirty(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlSurface, layer_reservation_dirty);
+}
 uint64_t wmwl_field_get_WmwlSurface_link_popup(const WmwlSurface *p) {
     WM_FFI_FIELD_TALLY(0u);
     uint64_t v = 0u;

@@ -27,7 +27,17 @@ priv fn dh_layer_role_reset(surface: u64) needs { HostFieldAccessors } {
     hostfield_set_WmwlSurface_sy(surface, 0u64)
 }
 
-priv fn dh_layer_bar_bottom(host: u64) -> i32 needs { HostFieldAccessors } {
+priv fn layer_output_rect(host: u64, surface: u64) -> Rect needs {
+    HostFieldAccessors, std.Unsafe,
+} {
+    let index = hostfield_get_WmwlSurface_layer_connector_index(surface)
+    let out = connector_output(host, index)
+    let (w, h) = core_output_logical_size(out.width, out.height, out.transform.to_i32(),
+        out.scale_milli.to_i32(), core_output_scale_wl_int(host))
+    Rect { x: out.x, y: out.y, w, h }
+}
+
+priv fn dh_layer_bar_bottom(host: u64, output: Rect) -> i32 needs { HostFieldAccessors } {
     let bar_bottom: i32 = 0i32
     let count = dh_u64_to_i32(hostfield_get_WmwlHost_bar_count(host))
     if count > 0i32 {
@@ -41,7 +51,10 @@ priv fn dh_layer_bar_bottom(host: u64) -> i32 needs { HostFieldAccessors } {
             let bw = dh_u64_to_i32(hostfield_get_WmwlBar_w(bar))
             let bh = dh_u64_to_i32(hostfield_get_WmwlBar_h(bar))
             let by = dh_u64_to_i32(hostfield_get_WmwlBar_y(bar))
-            bar_bottom = layer_bar_bottom_candidate(bw, bh, by, bar_bottom)
+            let bx = dh_u64_to_i32(hostfield_get_WmwlBar_x(bar))
+            if bx >= output.x && bx < output.x + output.w && by >= output.y && by < output.y + output.h {
+                bar_bottom = layer_bar_bottom_candidate(bw, bh, by - output.y, bar_bottom)
+            }
             i += 1i32
         }
     }
@@ -49,9 +62,11 @@ priv fn dh_layer_bar_bottom(host: u64) -> i32 needs { HostFieldAccessors } {
 }
 
 priv fn dh_layer_place_update(
-    surface: u64, st: LayerHostState, width: i32, height: i32, bar_bottom: i32,
+    surface: u64, st: LayerHostState, output: Rect, bar_bottom: i32,
 ) needs { HostFieldAccessors } {
-    let next = layer_host_place(st, width, height, bar_bottom)
+    let next = layer_host_place(st, output.w, output.h, bar_bottom)
+    next.sx = sat_add_i32(next.sx, output.x)
+    next.sy = sat_add_i32(next.sy, output.y)
     if next.sx != st.sx { hostfield_set_WmwlSurface_sx(surface, host_i32_bits(next.sx)) }
     if next.sy != st.sy { hostfield_set_WmwlSurface_sy(surface, host_i32_bits(next.sy)) }
 }
@@ -64,11 +79,6 @@ pub fn desktop_layer_arrange(host: u64) {
         if host == 0u64 { return }
         let head = hostfield_addr_WmwlHost_surfaces(host)
         let link_offset = hostfield_addr_WmwlSurface_link(0u64)
-        // Share output geometry across mapped layers, without scanning bars
-        // on ticks with no mapped layers.
-        let width = dh_host_width(host)
-        let height = dh_host_height(host)
-        let bar_bottom = -1i32
         let cur = dh_list_first(head)
         while cur != head && cur != 0u64 {
             let next = dh_list_next(cur)
@@ -77,7 +87,11 @@ pub fn desktop_layer_arrange(host: u64) {
             if role == DESKTOP_WM_ROLE_LAYER &&
                 hostfield_get_WmwlSurface_layer_surface(surface) != 0u64 {
                 let st = dh_layer_state_read(surface)
-                let (next_st, actions) = layer_host_arrange(st, width, height)
+                let output = layer_output_rect(host, surface)
+                let requested = st
+                if hostfield_get_WmwlSurface_layer_auto_width(surface) != 0u64 { requested.sw = 0 }
+                if hostfield_get_WmwlSurface_layer_auto_height(surface) != 0u64 { requested.sh = 0 }
+                let (next_st, actions) = layer_host_arrange(requested, output.w, output.h)
                 // Publish resolved sizes before configure. The sender owns
                 // configure bookkeeping, so placement only writes coordinates.
                 if next_st.sw != st.sw {
@@ -90,8 +104,7 @@ pub fn desktop_layer_arrange(host: u64) {
                     DesktopHostCHost.layer_surface_configure_send(surface)
                 }
                 if (actions & DESKTOP_LAYER_HOST_ACT_PLACE) != 0u32 {
-                    if bar_bottom < 0i32 { bar_bottom = dh_layer_bar_bottom(host) }
-                    dh_layer_place_update(surface, next_st, width, height, bar_bottom)
+                    dh_layer_place_update(surface, next_st, output, dh_layer_bar_bottom(host, output))
                 }
             }
             cur = next
@@ -110,6 +123,11 @@ pub fn desktop_layer_set_size(
         if raw == 0u64 { return }
         let st = dh_layer_state_read(raw)
         let next = layer_host_set_size(st, w, h)
+        hostfield_set_WmwlSurface_layer_auto_width(raw, dh_bool_u64(w == 0u32))
+        hostfield_set_WmwlSurface_layer_auto_height(raw, dh_bool_u64(h == 0u32))
+        if st.exclusive != 0i32 || next.exclusive != 0i32 {
+            hostfield_set_WmwlSurface_layer_reservation_dirty(raw, 1u64)
+        }
         dh_layer_state_write(raw, next)
     }
 }
@@ -132,6 +150,9 @@ pub fn desktop_layer_set_anchor(
             )
             return
         }
+        if st.exclusive != 0i32 || next.exclusive != 0i32 {
+            hostfield_set_WmwlSurface_layer_reservation_dirty(raw, 1u64)
+        }
         dh_layer_state_write(raw, next)
     }
 }
@@ -147,6 +168,9 @@ pub fn desktop_layer_set_exclusive_zone(
         if raw == 0u64 { return }
         let st = dh_layer_state_read(raw)
         let next = layer_host_set_exclusive(st, zone)
+        if st.exclusive != 0i32 || next.exclusive != 0i32 {
+            hostfield_set_WmwlSurface_layer_reservation_dirty(raw, 1u64)
+        }
         dh_layer_state_write(raw, next)
     }
 }
@@ -163,6 +187,9 @@ pub fn desktop_layer_set_margin(
         if raw == 0u64 { return }
         let st = dh_layer_state_read(raw)
         let next = layer_host_set_margin(st, top, right, bottom, left)
+        if st.exclusive != 0i32 || next.exclusive != 0i32 {
+            hostfield_set_WmwlSurface_layer_reservation_dirty(raw, 1u64)
+        }
         dh_layer_state_write(raw, next)
     }
 }
@@ -292,9 +319,9 @@ pub fn desktop_layer_surface_commit(surface: u64) {
         }
         hostfield_set_WmwlSurface_layer(surface, next_layer.to_u64())
         if was_mapped {
+            let output = layer_output_rect(host, surface)
             dh_layer_place_update(
-                surface, dh_layer_state_read(surface),
-                dh_host_width(host), dh_host_height(host), dh_layer_bar_bottom(host),
+                surface, dh_layer_state_read(surface), output, dh_layer_bar_bottom(host, output),
             )
             let layers_addr = hostfield_addr_WmwlHost_layers(host)
             let head = layers_addr + next_layer.to_u64() * DESKTOP_WL_LIST_SIZE
@@ -327,7 +354,7 @@ pub fn desktop_layer_surface_destroyed(res: WireResource) {
 @c_fn("wmwl_desktop_layer_get_layer_surface")
 pub fn desktop_layer_get_layer_surface(
     client: WireClient, res: WireResource, id: u32,
-    surface_res: u64, _output_res: u64, layer: u32, _namespace: u64,
+    surface_res: u64, output_res: u64, layer: u32, _namespace: u64,
 ) {
     provide {
         WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
@@ -386,6 +413,13 @@ pub fn desktop_layer_get_layer_surface(
         }
         dh_surface_set_role(surface, DESKTOP_WM_ROLE_LAYER)
         dh_layer_role_reset(surface)
+        let bound = if output_res == 0u64 { 0u64 }
+            else { WlServerDirect.resource_get_user_data(wire_resource_of(output_res)) }
+        let index = if bound == 0u64 { 0u64 } else { hostfield_get_WmwlOutputRes_connector_index(bound) }
+        hostfield_set_WmwlSurface_layer_connector_index(surface, index)
+        hostfield_set_WmwlSurface_layer_auto_width(surface, 1u64)
+        hostfield_set_WmwlSurface_layer_auto_height(surface, 1u64)
+        hostfield_set_WmwlSurface_layer_reservation_dirty(surface, 0u64)
         let win_id = dh_host_next_win_inc(host)
         hostfield_set_WmwlSurface_id(surface, win_id.to_u64())
         hostfield_set_WmwlSurface_layer(surface, layer.to_u64())
