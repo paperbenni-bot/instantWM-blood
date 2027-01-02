@@ -1627,7 +1627,14 @@ int32_t wmwl_test_adv_scale(uint64_t handle) {
         ok = ok && st.count >= 2 && st.last == 240u;
         (void)wmwl_apply_output_config(handle, 1, 320, 240, 60000, 0, 0, 0, 1);
         adv_pump(c, 2);
+        int sent = st.count;
         wl_surface_destroy(surf);
+        ok = ok && adv_pump(c, 4);
+        (void)wmwl_apply_output_config(handle, 1, 320, 240, 60000, 0, 0, 0, 2);
+        ok = ok && adv_pump(c, 4) && st.count == sent;
+        wl_proxy_marshal_flags(fs, 0, NULL, wl_proxy_get_version(fs), WL_MARSHAL_FLAG_DESTROY);
+        ok = ok && adv_pump(c, 4) && wl_display_get_error(c->display) == 0;
+        (void)wmwl_apply_output_config(handle, 1, 320, 240, 60000, 0, 0, 0, 1);
         adv_kill(c);
         if (!ok) { fprintf(stderr, "instantwm[adv]: fractional preferred scale failed last=%u count=%d\n", st.last, st.count); return 0; }
     }
@@ -3434,7 +3441,7 @@ int32_t wmwl_test_adv_toplevel_icon(uint64_t handle) {
         adv_kill(c);
         if (!ok) return 0;
     }
-    /* b) Oversized buffer (600x600 > 512) -> invalid_buffer. */
+    /* b) A valid square Electron icon may exceed the compositor cache budget. */
     {
         AdvClient *c = adv_open(h, handle);
         if (c == NULL) return 0;
@@ -3443,11 +3450,10 @@ int32_t wmwl_test_adv_toplevel_icon(uint64_t handle) {
                      &xdg_toplevel_icon_manager_v1_interface, 1);
         struct xdg_toplevel_icon_v1 *icon = xdg_toplevel_icon_manager_v1_create_icon(mgr);
         AdvBuf b;
-        if (!adv_buf_new(c, &b, 600, 600, 0xFF112233u)) { adv_close(c); return 0; }
+        if (!adv_buf_new(c, &b, 1024, 1024, 0xFF112233u)) { adv_close(c); return 0; }
         xdg_toplevel_icon_v1_add_buffer(icon, b.buffer, 1);
-        int ok = adv_expect_error(c, &xdg_toplevel_icon_v1_interface,
-                                  XDG_TOPLEVEL_ICON_V1_ERROR_INVALID_BUFFER,
-                                  "icon oversized buffer");
+        xdg_toplevel_icon_v1_destroy(icon);
+        int ok = adv_pump(c, 6) && wl_display_get_error(c->display) == 0;
         adv_buf_unmap(&b);
         adv_kill(c);
         if (!ok) return 0;
