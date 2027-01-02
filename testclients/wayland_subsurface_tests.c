@@ -637,10 +637,8 @@ int32_t wmwl_test_subsurface_stack(uint64_t handle) {
     uint8_t *px = calloc(1, 120u * 100u * 4u);
     if (px == NULL) goto out;
     SubTop top;
-    if (!sub_map_toplevel(c, 0, 0, 120, 100, &top)) goto out;
-    /* Small 40x40 opaque blue parent buffer inside a 120x100 WM rect lets a
-     * child placed below the parent remain visible outside the parent buffer
-     * while being covered where the parent is opaque. */
+    /* Both the assigned frame and the buffer are smaller than the child tree. */
+    if (!sub_map_toplevel(c, 0, 0, 40, 40, &top)) goto out;
     SubShm *root_shm = sub_shm_create(c, 40, 40);
     SubShm *red = sub_shm_create(c, 30, 30);
     SubShm *green = sub_shm_create(c, 30, 30);
@@ -671,6 +669,17 @@ int32_t wmwl_test_subsurface_stack(uint64_t handle) {
         || !sub_px_is(px, 120, 10, 10, 255, 0, 0, 14)
         || !sub_px_is(px, 120, 45, 45, 0, 255, 0, 14))
         goto out;
+
+    /* Half-red premultiplied over opaque blue. */
+    SubShm *half = sub_shm_create(c, 30, 30);
+    if (!half) goto out;
+    sub_shm_fill(half, 128, 0, 0, 128);
+    if (!sub_attach_commit(c, a, half, 0, 0)) goto out;
+    sub_surface_commit(c, top.surface);
+    if (!sub_capture(h, px, 120, 100) || !sub_px_is(px, 120, 10, 10, 128, 0, 127, 10))
+        goto out;
+    if (!sub_attach_commit(c, a, red, 0, 0)) goto out;
+    sub_surface_commit(c, top.surface);
 
     /* place_below(B, A): B moves under A, remains visible outside A. */
     wl_subsurface_place_below(sb, a);
@@ -764,6 +773,17 @@ int32_t wmwl_test_subsurface_hit(uint64_t handle) {
     wl_subsurface_set_position(sub1, 10, 5); /* screen origin (30,25) */
     if (!sub_attach_commit(c, child1, green, 0, 0)) goto out;
     sub_surface_commit(c, top.surface); /* sync child commit applied */
+    sub_pump(c, 4);
+
+    wl_subsurface_set_position(sub1, 75, 5);
+    sub_surface_commit(c, top.surface);
+    sub_pump(c, 4);
+    wmwl_test_inject_pointer(handle, 110, 30, 0, 0);
+    sub_pump(c, 6);
+    if (c->ptr_focus != child1 || wl_fixed_to_int(c->enter_x) != 15) goto out;
+    wmwl_test_inject_pointer(handle, 150, 110, 0, 0);
+    wl_subsurface_set_position(sub1, 10, 5);
+    sub_surface_commit(c, top.surface);
     sub_pump(c, 4);
 
     /* Pointer enters the actual child surface with child-local coordinates. */

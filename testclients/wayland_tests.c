@@ -4349,10 +4349,24 @@ static int32_t test_presentation_with_flush(uint64_t handle, int32_t (*flush)(ui
     wp_fifo_v1_wait_barrier(fifo);
     wl_surface_attach(mw.surf, buf, 0, 0);
     wl_surface_commit(mw.surf);
+    /* A state-only commit must not supersede the held content. */
+    wl_surface_commit(mw.surf);
     tc_pump(c, 6);
     flush(handle);
     tc_pump(c, 6);
     if (p.done || p.discarded || !h->dirty) goto out;
+    flush(handle);
+    tc_pump(c, 6);
+    if (!p.done || p.discarded) goto out;
+    p.done = 0;
+    fb = wp_presentation_feedback(pres, mw.surf);
+    wp_presentation_feedback_add_listener(fb, &tp_listener, &p);
+    wp_fifo_v1_set_barrier(fifo);
+    wl_surface_attach(mw.surf, buf, 0, 0);
+    wl_surface_commit(mw.surf);
+    wp_fifo_v1_wait_barrier(fifo);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 6);
     flush(handle);
     tc_pump(c, 6);
     wp_fifo_v1_destroy(fifo);
@@ -5579,6 +5593,10 @@ int32_t wmwl_test_scene_build(uint64_t handle) {
     if (!top) return 0;
     popup->sx = 40;
     popup->sy = 30;
+    xdg_surface_set_window_geometry(pxs, 0, 0, 32, 24);
+    if (!tc_attach_commit(c, psurf, 32, 24) || surface_at(h, 66, 49) != popup) return 0;
+    xdg_surface_set_window_geometry(pxs, 0, 0, 16, 16);
+    if (!tc_attach_commit(c, psurf, 16, 16) || surface_at(h, 66, 49) == popup) return 0;
     top->border_w = 2;
     if (wmwl_border_ring_surface_at(h, 19, 38) != top || surface_at(h, 24, 38) != top) return 0;
     /* Rounded floating geometry moves the ring inward without changing
