@@ -472,8 +472,12 @@ int32_t wmwl_test_touch_focus_lock(uint64_t handle) {
         wl_fixed_to_int(a.motion_y) != tt_local_y(h, a.top.win, 40) ||
         b.touch_motion != 0 || c.touch_motion != 0 || b.touch_down != 0)
         goto out;
+    int frames_before_up = a.touch_frame;
     host_touch_up(h, 11, 1020u);
+    host_touch_frame(h);
+    host_touch_frame(h);
     tt_pump_pair(&a, &b);
+    if (a.touch_frame != frames_before_up + 1 || b.touch_frame != 0) goto out;
     if (a.touch_up != 1 || a.up_time != 1020u || b.touch_up != 0) goto out;
 
     /* Stale motion/up after release do not reach the client again. */
@@ -561,13 +565,14 @@ int32_t wmwl_test_touch_wm_delivery(uint64_t handle) {
         goto out;
     host_touch_motion(h, 20, 1010u, 90.0, 75.0);
     host_touch_up(h, 20, 1020u);
+    host_touch_frame(h);
     (void)tt_pump(&a, 4);
     if (a.touch_down != 0 || a.touch_motion != 0 || a.touch_up != 0) goto out;
     stage = 3;
     if (!wmwl_touch_verdict(handle, 20, 0)) goto out;
-    host_touch_frame(h);
+
     (void)tt_pump(&a, 6);
-    if (a.touch_down != 1 || a.touch_motion != 1 || a.touch_up != 1 ||
+    if (a.touch_frame != 1 || a.touch_down != 1 || a.touch_motion != 1 || a.touch_up != 1 ||
         a.touch_id != 20 || a.touch_surface != a.top.surface ||
         a.down_time != 1000u || a.motion_time != 1010u || a.up_time != 1020u ||
         wl_fixed_to_int(a.down_x) != tt_local_x(h, a.top.win, 80) ||

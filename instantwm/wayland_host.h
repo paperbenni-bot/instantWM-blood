@@ -1007,6 +1007,7 @@ typedef struct WmwlAxisBatch {
 typedef struct WmwlTouch {
     struct wl_resource *resource;
     struct wl_list link;
+    uint32_t frame_pending;
 } WmwlTouch;
 
 /* One seat resource bound by an inner client: seat capability changes
@@ -1022,7 +1023,7 @@ typedef struct WmwlSeatRes {
  * explicit allocation sizes for the C-visible resource records). */
 _Static_assert(sizeof(WmwlKbd) == 32u, "WmwlKbd layout");
 _Static_assert(sizeof(WmwlPtr) == 64u, "WmwlPtr layout");
-_Static_assert(sizeof(WmwlTouch) == 24u, "WmwlTouch layout");
+_Static_assert(sizeof(WmwlTouch) == 32u, "WmwlTouch layout");
 _Static_assert(sizeof(WmwlSeatRes) == 32u, "WmwlSeatRes layout");
 
 /* Active touch point tracked across down/motion/up/frame/cancel. The surface

@@ -70,6 +70,7 @@ pub struct TouchResourceRecord {
     pub resource: u64,
     pub link_prev: u64,
     pub link_next: u64,
+    pub frame_pending: u32,
 }
 
 // Mirrors struct wl_touch_interface in wayland-server-protocol.h: release
@@ -472,6 +473,7 @@ priv fn touch_send_native_impl(
         let res = touch_touch_resource(rec)
         if res != 0u64 &&
             WlServerDirect.resource_get_client(wire_resource_of(res)) == cl {
+            hostfield_set_WmwlTouch_frame_pending(rec, 1u64)
             if event_kind == TOUCH_SEND_NATIVE_DOWN {
                 let args: [WlArgumentWord; 6] = [
                     WlArgumentWord { word: touch_word_u32(serial) },
@@ -527,6 +529,7 @@ priv fn touch_shape_send_impl(
                 wire_resource_of(res),
             )
             if touch_shape_version_ok(version.to_u32()) {
+                hostfield_set_WmwlTouch_frame_pending(rec, 1u64)
                 let args: [WlArgumentWord; 3] = [
                     WlArgumentWord { word: host_i32_bits(id) },
                     WlArgumentWord { word: host_i32_bits(major) },
@@ -559,6 +562,7 @@ priv fn touch_orientation_send_impl(
                 wire_resource_of(res),
             )
             if touch_shape_version_ok(version.to_u32()) {
+                hostfield_set_WmwlTouch_frame_pending(rec, 1u64)
                 let args: [WlArgumentWord; 2] = [
                     WlArgumentWord { word: host_i32_bits(id) },
                     WlArgumentWord { word: host_i32_bits(orientation) },
@@ -969,38 +973,21 @@ priv fn host_touch_up_impl(host: u64, id: i32, time: u32) needs {
     }
 }
 
-priv fn touch_client_has_active_point(host: u64, state: TouchDeliveryState, cl: u64)
-    -> bool needs { HostFieldAccessors, TouchHostCHost, std.Unsafe } {
-    let i = 0u32
-    while i < TOUCH_MAX_POINTS {
-        let pt = state.points[i.to_u64()]
-        if touch_point_frame_eligible(pt) {
-            let s = TouchHostCHost.surface_by_id(host, pt.surface_id)
-            if s != 0u64 && TouchHostCHost.surface_client(s) == cl {
-                return true
-            }
-        }
-        i += 1u32
-    }
-    false
-}
-
+// A release can retire the last contact before the frame. Track actual
+// recipients, including shape/orientation and deferred WM decisions.
 priv fn host_touch_frame_impl(host: u64) needs {
     WlServerDirect, HostFieldAccessors, TouchHostCHost, std.Unsafe,
 } {
     if host == 0u64 { return }
-    let state = touch_state_at(host)
     let head = touch_touch_list_head(host)
     let link_off = touch_touch_link_offset()
     let cur = touch_list_first(head)
     while cur != 0u64 && cur != head {
         let rec = cur - link_off
         let res = touch_touch_resource(rec)
-        if res != 0u64 {
-            let cl = WlServerDirect.resource_get_client(wire_resource_of(res))
-            if touch_client_has_active_point(host, state, cl) {
-                touch_post_empty(res, TOUCH_EV_FRAME)
-            }
+        if res != 0u64 && hostfield_get_WmwlTouch_frame_pending(rec) != 0u64 {
+            hostfield_set_WmwlTouch_frame_pending(rec, 0u64)
+            touch_post_empty(res, TOUCH_EV_FRAME)
         }
         cur = touch_list_next(cur)
     }
@@ -1078,6 +1065,7 @@ priv fn host_touch_cancel_impl(host: u64) needs {
                 if res != 0u64 && WlServerDirect.resource_get_client(
                     wire_resource_of(res),
                 ) == clients[c.to_u64()] {
+                    hostfield_set_WmwlTouch_frame_pending(rec, 0u64)
                     touch_post_empty(res, TOUCH_EV_CANCEL)
                 }
                 cur = touch_list_next(cur)
@@ -1089,7 +1077,10 @@ priv fn host_touch_cancel_impl(host: u64) needs {
         while cur != 0u64 && cur != head {
             let rec = cur - link_off
             let res = touch_touch_resource(rec)
-            if res != 0u64 { touch_post_empty(res, TOUCH_EV_CANCEL) }
+            if res != 0u64 {
+                hostfield_set_WmwlTouch_frame_pending(rec, 0u64)
+                touch_post_empty(res, TOUCH_EV_CANCEL)
+            }
             cur = touch_list_next(cur)
         }
     }
@@ -1173,6 +1164,7 @@ priv fn touch_surface_gone_impl(host: u64, surface: u64) needs {
             if res != 0u64 && WlServerDirect.resource_get_client(
                 wire_resource_of(res),
             ) == cl {
+                hostfield_set_WmwlTouch_frame_pending(rec, 0u64)
                 touch_post_empty(res, TOUCH_EV_CANCEL)
             }
             cur = touch_list_next(cur)
@@ -1297,6 +1289,10 @@ priv fn wmwl_touch_verdict_impl(handle: u64, slot_id: i32, outcome: i32) -> i32 
         touch_execute_pseudo_release_impl(
             host, decision.slot, decision.code,
         )
+    }
+    if decision.mode == TOUCH_MODE_NATIVE &&
+        (decision.action & (TOUCH_ACT_DELIVER_DOWN | TOUCH_ACT_SEND_MOTION | TOUCH_ACT_SEND_UP)) != 0u32 {
+        host_touch_frame_impl(host)
     }
     if (decision.action & TOUCH_ACT_MARK_DIRTY) != 0u32 {
         TouchHostCHost.mark_dirty(host)

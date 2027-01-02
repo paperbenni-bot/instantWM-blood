@@ -10938,6 +10938,24 @@ uint64_t wmwl_field_offset_WmwlTouch_link(void) {
     WM_FFI_FIELD_TALLY(3u);
     return (uint64_t)offsetof(WmwlTouch, link);
 }
+uint64_t wmwl_field_get_WmwlTouch_frame_pending(const WmwlTouch *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->frame_pending, sizeof p->frame_pending < 8u ? sizeof p->frame_pending : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlTouch_frame_pending(WmwlTouch *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->frame_pending, &v, sizeof p->frame_pending < 8u ? sizeof p->frame_pending : 8u);
+}
+uint64_t wmwl_field_addr_WmwlTouch_frame_pending(WmwlTouch *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->frame_pending;
+}
+uint64_t wmwl_field_offset_WmwlTouch_frame_pending(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlTouch, frame_pending);
+}
 uint64_t wmwl_field_size_WmwlTouch(void) {
     WM_FFI_FIELD_TALLY(4u);
     return (uint64_t)sizeof(WmwlTouch);
