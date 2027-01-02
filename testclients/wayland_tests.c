@@ -322,7 +322,8 @@ typedef struct TClient {
     struct wl_seat *seat;
     struct wl_pointer *pointer;
     struct wl_keyboard *keyboard;
-    struct wl_output *output;
+    struct wl_output *output, *other_output;
+    struct wl_proxy *scale_manager;
     int output_count;
     struct wl_data_device_manager *ddm;
     struct wl_data_device *data_device;
@@ -465,9 +466,12 @@ static void tc_registry_global(void *data, struct wl_registry *reg, uint32_t nam
         }
         tc->seat_version = sv;
         tc->seat = wl_registry_bind(reg, name, &wl_seat_interface, sv);
+    } else if (strcmp(iface, wp_fractional_scale_manager_v1_interface.name) == 0) {
+        tc->scale_manager = wl_registry_bind(reg, name, &wp_fractional_scale_manager_v1_interface, 1);
     } else if (strcmp(iface, wl_output_interface.name) == 0) {
         tc->output_count++;
         if (tc->output == NULL) tc->output = wl_registry_bind(reg, name, &wl_output_interface, version < 2 ? version : 2);
+        else if (!tc->other_output) tc->other_output = wl_registry_bind(reg, name, &wl_output_interface, 1);
     } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
         tc->ddm = wl_registry_bind(reg, name, &wl_data_device_manager_interface, version < 3 ? version : 3);
     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
@@ -2066,6 +2070,14 @@ static const struct {
     void (*configure)(void *, struct wl_proxy *, uint32_t, uint32_t, uint32_t);
 } tc_lock_surface_listener = { tc_lock_surface_configure };
 
+static void tc_preferred_scale(void *data, struct wl_proxy *proxy, uint32_t scale) {
+    (void)proxy;
+    *(uint32_t *)data = scale;
+}
+static const struct {
+    void (*preferred)(void *, struct wl_proxy *, uint32_t);
+} tc_preferred_listener = {tc_preferred_scale};
+
 int32_t wmwl_test_session_lock(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;
@@ -2090,7 +2102,35 @@ int32_t wmwl_test_session_lock(uint64_t handle) {
     tc_pump(c, 8);
     /* The lock surface covers the output and owns keyboard focus; WM focus
      * requests are rejected while locked. */
-    if (!ls.configured || ls.w != (uint32_t)h->width || ls.h != (uint32_t)h->height) goto out_surface;
+    if (!ls.configured) goto out_surface;
+    if (h->connector_count == 2) {
+        if (ls.w != 640 || ls.h != 480 || !c->other_output) goto out_surface;
+        struct wl_surface *other = wl_compositor_create_surface(c->compositor);
+        TLockSurface second = {0};
+        struct wl_proxy *ls2 = wl_proxy_marshal_flags(lk, LOCK_GET_SURFACE,
+            &ext_session_lock_surface_v1_interface, wl_proxy_get_version(lk), 0,
+            NULL, other, c->other_output);
+        wl_proxy_add_listener(ls2, (void (**)(void))&tc_lock_surface_listener, &second);
+        tc_pump(c, 8);
+        if (!second.configured || second.w != 400 || second.h != 600 ||
+            wl_display_get_error(c->display)) goto out_surface;
+        if (!c->scale_manager) goto out_surface;
+        uint32_t preferred = 0;
+        struct wl_proxy *fs = wl_proxy_marshal_flags(c->scale_manager, 1, &wp_fractional_scale_v1_interface,
+                                                     1, 0, NULL, other);
+        wl_proxy_add_listener(fs, (void (**)(void))&tc_preferred_listener, &preferred);
+        tc_pump(c, 4);
+        if (preferred != 180) goto out_surface;
+        wl_proxy_marshal_flags(fs, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+        wl_surface_destroy(other);
+        tc_pump(c, 4);
+    } else {
+        if (ls.w != (uint32_t)h->width || ls.h != (uint32_t)h->height) goto out_surface;
+        uint32_t first = ls.serial;
+        if (!wmwl_apply_output_config(handle, 1, 800, 600, 60000, 0, 0, 0, 2)) goto out_surface;
+        tc_pump(c, 8);
+        if (ls.serial == first || ls.w != 400 || ls.h != 300) goto out_surface;
+    }
     if (h->lock_focus == NULL || h->lock_focus->role != WM_ROLE_LOCK) goto out_surface;
     if (wmwl_focus(handle, 12345u) != 0) goto out_surface;
     rc = 1;

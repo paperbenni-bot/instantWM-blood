@@ -50,11 +50,7 @@ priv fn dh_lock_state_snapshot(host: u64) -> LockState needs {
     state
 }
 
-priv fn dh_lock_update_focus(host: u64) needs {
-    WlServerDirect, BloodGlobals, HostFieldAccessors,
-    DesktopHostCHost, std.Unsafe,
-} {
-    let candidate: u64 = 0u64
+priv fn dh_lock_candidate(host: u64) -> u64 needs { HostFieldAccessors, std.Unsafe } {
     let lock = hostfield_get_WmwlHost_session_lock(host)
     if lock != 0u64 &&
         hostfield_get_WmwlSessionLock_active(lock).to_u32() != 0u32 {
@@ -64,12 +60,19 @@ priv fn dh_lock_update_focus(host: u64) needs {
         while cur != head && cur != 0u64 {
             let ls = cur - link_offset
             if dh_lock_surface_usable(ls) {
-                candidate = hostfield_get_WmwlLockSurface_surface(ls)
-                break
+                return hostfield_get_WmwlLockSurface_surface(ls)
             }
             cur = dh_list_next(cur)
         }
     }
+    0u64
+}
+
+priv fn dh_lock_update_focus(host: u64) needs {
+    WlServerDirect, BloodGlobals, HostFieldAccessors,
+    DesktopHostCHost, std.Unsafe,
+} {
+    let candidate = dh_lock_candidate(host)
     let state = dh_lock_state_snapshot(host)
     let (focused, _) = lock_transition(
         state, DESKTOP_LOCK_EV_FOCUS, 0u64, false, 0u32, 0u32,
@@ -204,32 +207,69 @@ pub fn desktop_lock_surface_destroyed(res: WireResource) {
     }
 }
 
+// Keep output identity on the role, independent of the lifetime of the
+// client's wl_output binding. Connector slots use desktop logical origins.
+priv fn dh_lock_configure_output(host: u64, ls: u64) needs {
+    HostFieldAccessors, WlServerDirect, DesktopHostCHost, std.Unsafe,
+} {
+    let surface = hostfield_get_WmwlLockSurface_surface(ls)
+    if surface == 0u64 { return }
+    let index = hostfield_get_WmwlLockSurface_connector_index(ls)
+    let out = connector_output(host, index)
+    if index >= connector_count(host) ||
+        (hostfield_get_WmwlHost_connector_count(host) != 0u64 && out.enabled == 0u32) {
+        hostfield_set_WmwlLockSurface_configured(ls, 0u64)
+        hostfield_set_WmwlLockSurface_logical_width(ls, 0u64)
+        return
+    }
+    let (w, ht) = core_output_logical_size(out.width, out.height, out.transform.to_i32(),
+        out.scale_milli.to_i32(), core_output_scale_wl_int(host))
+    hostfield_set_WmwlSurface_sx(surface, host_i32_bits(out.x))
+    hostfield_set_WmwlSurface_sy(surface, host_i32_bits(out.y))
+    if hostfield_get_WmwlLockSurface_logical_width(ls) == w.to_u64() &&
+        hostfield_get_WmwlLockSurface_logical_height(ls) == ht.to_u64() { return }
+    hostfield_set_WmwlLockSurface_logical_width(ls, w.to_u64())
+    hostfield_set_WmwlLockSurface_logical_height(ls, ht.to_u64())
+    let serial = WlServerDirect.display_next_serial(hostfield_get_WmwlHost_display(host))
+    DesktopHostCHost.track_serial(surface, serial)
+    hostfield_set_WmwlLockSurface_serial(ls, serial.to_u64())
+    wl_event_triple_uint(wire_resource_of(hostfield_get_WmwlLockSurface_resource(ls)),
+        DESKTOP_LOCK_SURFACE_EV_CONFIGURE, serial, w.to_u32(), ht.to_u32())
+}
+
+priv fn dh_lock_refresh_outputs(host: u64) needs {
+    HostFieldAccessors, WlServerDirect, DesktopHostCHost, std.Unsafe,
+} {
+    let lock = hostfield_get_WmwlHost_session_lock(host)
+    if lock == 0u64 { return }
+    let head = dh_lock_surfaces_head(lock)
+    let cur = dh_list_first(head)
+    while cur != head && cur != 0u64 {
+        dh_lock_configure_output(host, cur - dh_lock_surface_link_offset())
+        cur = dh_list_next(cur)
+    }
+}
+
 @c_fn("wmwl_desktop_lock_surface_ack")
 pub fn desktop_lock_surface_ack(
     _client: WireClient, res: WireResource, serial: u32,
 ) {
     provide {
-        WlServerDirect, HostFieldAccessors, DesktopHostSymbols, std.Unsafe,
+        WlServerDirect, HostFieldAccessors, DesktopHostSymbols, DesktopHostCHost, std.Unsafe,
     } {
         let ls = WlServerDirect.resource_get_user_data(res)
         if ls == 0u64 { return }
-        let state = LockSurfaceState.empty()
-        state.serial = hostfield_get_WmwlLockSurface_serial(ls).to_u32()
-        state.configured = if hostfield_get_WmwlLockSurface_configured(ls).to_u32() != 0u32 {
-            1u32
-        } else {
-            0u32
-        }
-        let (next, action) = lock_surface_ack(state, serial)
-        hostfield_set_WmwlLockSurface_configured(
-            ls, dh_bool_u64(next.configured != 0u32),
-        )
-        if action == LOCK_SURFACE_ACT_ERR_INVALID_SERIAL {
+        let surface = hostfield_get_WmwlLockSurface_surface(ls)
+        if surface == 0u64 { return }
+        if DesktopHostCHost.consume_serial(surface, serial) == 0i32 {
             WlServerDirect.resource_post_error(
                 res, DESKTOP_LOCK_SURFACE_ERROR_INVALID_SERIAL,
                 c"invalid configure serial",
             )
             return
+        }
+        if hostfield_get_WmwlLockSurface_logical_width(ls) != 0u64 {
+            hostfield_set_WmwlLockSurface_configured(ls, 1u64)
         }
     }
 }
@@ -237,7 +277,7 @@ pub fn desktop_lock_surface_ack(
 @c_fn("wmwl_desktop_lock_get_surface")
 pub fn desktop_lock_get_surface(
     client: WireClient, res: WireResource, id: u32,
-    surface_res: u64, _output_res: u64,
+    surface_res: u64, output_res: u64,
 ) {
     provide {
         WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
@@ -255,6 +295,22 @@ pub fn desktop_lock_get_surface(
             0u64
         }
         let state = dh_lock_state_snapshot(host)
+        let bound = WlServerDirect.resource_get_user_data(wire_resource_of(output_res))
+        if bound == 0u64 { return }
+        let index = hostfield_get_WmwlOutputRes_connector_index(bound)
+        state.has_surface = 0u32
+        if state.active != 0u32 && state.token == lock {
+            let head = dh_lock_surfaces_head(lock)
+            let cur = dh_list_first(head)
+            while cur != head && cur != 0u64 {
+                let other = cur - dh_lock_surface_link_offset()
+                if hostfield_get_WmwlLockSurface_connector_index(other) == index {
+                    state.has_surface = 1u32
+                    break
+                }
+                cur = dh_list_next(cur)
+            }
+        }
         let token = lock
         let role_free = surface == 0u64 ||
             dh_surface_role(surface) == DESKTOP_WM_ROLE_NONE
@@ -292,7 +348,7 @@ pub fn desktop_lock_get_surface(
             return
         }
         let r = wire_resource_of(raw)
-        let ls_size = hostfield_addr_WmwlLockSurface_configured(0u64) + 4u64
+        let ls_size = hostfield_size_WmwlLockSurface()
         let ls = dh_alloc(ls_size)
         if ls == 0u64 {
             WlServerDirect.resource_destroy(r)
@@ -312,21 +368,8 @@ pub fn desktop_lock_get_surface(
             r, dh_state_at(dh_state_raw()).session_lock_surface_impl, ls,
             DesktopHostSymbols.lock_surface_destroyed().raw(),
         )
-        let display = hostfield_get_WmwlHost_display(host)
-        let serial = WlServerDirect.display_next_serial(display)
-        let ss = LockSurfaceState.empty()
-        ss.serial = serial
-        let configured = lock_surface_configure(ss, serial)
-        hostfield_set_WmwlLockSurface_serial(ls, configured.serial.to_u64())
-        hostfield_set_WmwlLockSurface_configured(
-            ls, if configured.configured != 0u32 { 1u64 } else { 0u64 },
-        )
-        let width = hostfield_get_WmwlHost_width(host).to_u32()
-        let height = hostfield_get_WmwlHost_height(host).to_u32()
-        wl_event_triple_uint(
-            r, DESKTOP_LOCK_SURFACE_EV_CONFIGURE,
-            configured.serial, width, height,
-        )
+        hostfield_set_WmwlLockSurface_connector_index(ls, index)
+        dh_lock_configure_output(host, ls)
         dh_lock_update_focus(host)
     }
 }

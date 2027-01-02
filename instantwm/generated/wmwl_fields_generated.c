@@ -10804,6 +10804,60 @@ uint64_t wmwl_field_offset_WmwlLockSurface_surface(void) {
     WM_FFI_FIELD_TALLY(3u);
     return (uint64_t)offsetof(WmwlLockSurface, surface);
 }
+uint64_t wmwl_field_get_WmwlLockSurface_connector_index(const WmwlLockSurface *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->connector_index, sizeof p->connector_index < 8u ? sizeof p->connector_index : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlLockSurface_connector_index(WmwlLockSurface *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->connector_index, &v, sizeof p->connector_index < 8u ? sizeof p->connector_index : 8u);
+}
+uint64_t wmwl_field_addr_WmwlLockSurface_connector_index(WmwlLockSurface *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->connector_index;
+}
+uint64_t wmwl_field_offset_WmwlLockSurface_connector_index(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlLockSurface, connector_index);
+}
+uint64_t wmwl_field_get_WmwlLockSurface_logical_width(const WmwlLockSurface *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->logical_width, sizeof p->logical_width < 8u ? sizeof p->logical_width : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlLockSurface_logical_width(WmwlLockSurface *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->logical_width, &v, sizeof p->logical_width < 8u ? sizeof p->logical_width : 8u);
+}
+uint64_t wmwl_field_addr_WmwlLockSurface_logical_width(WmwlLockSurface *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->logical_width;
+}
+uint64_t wmwl_field_offset_WmwlLockSurface_logical_width(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlLockSurface, logical_width);
+}
+uint64_t wmwl_field_get_WmwlLockSurface_logical_height(const WmwlLockSurface *p) {
+    WM_FFI_FIELD_TALLY(0u);
+    uint64_t v = 0u;
+    memcpy(&v, &p->logical_height, sizeof p->logical_height < 8u ? sizeof p->logical_height : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlLockSurface_logical_height(WmwlLockSurface *p, uint64_t v) {
+    WM_FFI_FIELD_TALLY(1u);
+    memcpy(&p->logical_height, &v, sizeof p->logical_height < 8u ? sizeof p->logical_height : 8u);
+}
+uint64_t wmwl_field_addr_WmwlLockSurface_logical_height(WmwlLockSurface *p) {
+    WM_FFI_FIELD_TALLY(2u);
+    return (uint64_t)(uintptr_t)&p->logical_height;
+}
+uint64_t wmwl_field_offset_WmwlLockSurface_logical_height(void) {
+    WM_FFI_FIELD_TALLY(3u);
+    return (uint64_t)offsetof(WmwlLockSurface, logical_height);
+}
 uint64_t wmwl_field_get_WmwlLockSurface_serial(const WmwlLockSurface *p) {
     WM_FFI_FIELD_TALLY(0u);
     uint64_t v = 0u;

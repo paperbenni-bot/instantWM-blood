@@ -628,6 +628,9 @@ typedef struct WmwlLockSurface {
     struct wl_resource *resource;
     struct wl_list link;
     WmwlSurface *surface;
+    uint32_t connector_index;
+    uint32_t logical_width;
+    uint32_t logical_height;
     uint32_t serial;
     int configured;
 } WmwlLockSurface;
