@@ -621,12 +621,52 @@ pub fn tiled_move_begin(s: CoreState, win: u32, button: u8, start: Point) -> Opt
     )
 }
 
-/// Plan the insertion under the pointer: enumerate targets for this drag
-/// once per tree snapshot, pick the one nearest the pointer and project its
-/// resulting source slot when the selection actually changed.
+/// Resolve the pointer against the containing slot before selecting a band.
+/// Keyboard targets can omit topology duplicates and the source centre.
+priv fn tiled_pointer_target(
+    tree: LayoutTree, work: Rect, minimums: Map<u32, Size>, targets: Vec<InsertionTarget>,
+    fraction: f64, p: Point,
+) -> Option<InsertionTarget> {
+    let (bounds, _) = soft_constrained_bounds(tree, work, minimums)
+    for win in tree.leaves().view_of() {
+        let .Some(slot) = bounds.lookup(win) else { continue }
+        if !Rect.contains_point(slot, p) { continue }
+        let .Some((index, distance)) = hitbox_side_at(slot, sane_edge_fraction(fraction), p) else {
+            return .Some(InsertionTarget { target: win, side: .None, candidate_index: 0u64, position: Rect.center(slot) })
+        }
+        let sides = [Side.Left, Side.Right, Side.Top, Side.Bottom]
+        let side = sides[index]
+        let count = 1u64
+        for t in targets.view_of() {
+            if t.target == win && t.side == .Some(side) && t.candidate_index >= count {
+                count = t.candidate_index + 1u64
+            }
+        }
+        let depth = edge_depth(if index < 2 { slot.w } else { slot.h }, sane_edge_fraction(fraction))
+        return .Some(InsertionTarget { target: win, side: .Some(side),
+            candidate_index: edge_band_plan_index(depth, count, distance), position: p })
+    }
+    .None
+}
+
+/// Include the incoming client's minimums in both preview and commit.
+priv fn tiled_drop_view(s: CoreState, d: TiledMoveDrag) -> Option<(Monitor, PerTagState)> {
+    let .Some(dest) = monitor_id_under_point(s.model, d.last) else { return .None }
+    let .Some((mon, pt)) = drag_view_of(s, dest) else { return .None }
+    if dest != d.monitor_id {
+        let .Some(c) = managed_client_of(s.model, d.win) else { return .None }
+        c.tags = Monitor.selected_tags(mon)
+        mon.clients.push(move c)
+        let minimums = arrange_minimums(mon, s.config.layout.gaps(),
+            s.config.window.border_width, s.config.window.resize_hints)
+        pt.set_tree(pt.tree().insert_auto(d.win, Monitor.work_rect(mon), minimums))
+    }
+    .Some((mon, pt))
+}
+
 pub fn tiled_move_plan(s: CoreState, move d: TiledMoveDrag, p: Point) -> TiledMoveDrag {
     d.last = p
-    let .Some((mon, pt)) = drag_view_of(s, d.monitor_id) else {
+    let .Some((mon, pt)) = tiled_drop_view(s, d) else {
         d.target = Option<InsertionTarget>.None
         d.preview = Option<Rect>.None
         return d
@@ -652,13 +692,18 @@ pub fn tiled_move_plan(s: CoreState, move d: TiledMoveDrag, p: Point) -> TiledMo
             s.config.layout.pointer_edge_fraction, minimums.clone(),
         )
     };
-    if target_at_point(targets.clone(), p) is .Some(t) {
+    if tiled_pointer_target(tree, work, minimums, targets, s.config.layout.pointer_edge_fraction, p) is .Some(t) {
         let selection_same = cache_hit && d.target == Option<InsertionTarget>.Some(t)
         d.target = Option<InsertionTarget>.Some(t)
         // Projecting the preview is another full tree plan; it can only
         // change when the selected target or the tree did.
         if !selection_same {
-            d.preview = target_preview(tree, d.win, t, work, minimums)
+            if t.target == d.win && t.side.is_none() && mon.id != d.monitor_id {
+                let (bounds, _) = soft_constrained_bounds(tree, work, minimums)
+                d.preview = bounds.lookup(d.win)
+            } else {
+                d.preview = target_preview(tree, d.win, t, work, minimums)
+            }
         }
     } else {
         d.target = Option<InsertionTarget>.None
@@ -673,23 +718,26 @@ pub fn tiled_move_plan(s: CoreState, move d: TiledMoveDrag, p: Point) -> TiledMo
 /// changed (a cancelled or self-centre drop is a no-op).
 pub fn tiled_move_apply(mut s: CoreState, d: TiledMoveDrag) -> bool {
     let .Some(target) = d.target else { return false }
-    if target.target == d.win && target.side.is_none() { return false }
-    let .Some((mon, pt)) = drag_view_of(s, d.monitor_id) else { return false }
-    let work = Monitor.work_rect(mon.clone())
-    let minimums = arrange_minimums(
-        mon, s.config.layout.gaps(),
-        s.config.window.border_width, s.config.window.resize_hints,
-    )
+    let .Some((mon, pt)) = tiled_drop_view(s, d) else { return false }
+    let transfer = mon.id != d.monitor_id
     let current = pt.tree()
-    if plan_insertion(current, d.win, target, work, minimums) is .Some(_) {
-        let next_id = current.next_split_id
-        let tree = apply_insertion(current, d.win, target, next_id)
-        pt.set_tree(move tree)
-        let _ = store_per_tag_tree(mut s.model, d.monitor_id, d.tags, move pt)
-        true
+    if target.target == d.win && target.side.is_none() {
+        if !transfer { return false }
     } else {
-        false
+        let minimums = arrange_minimums(mon, s.config.layout.gaps(),
+            s.config.window.border_width, s.config.window.resize_hints)
+        if plan_insertion(current, d.win, target, Monitor.work_rect(mon), minimums).is_none() { return false }
+        pt.set_tree(apply_insertion(current, d.win, target, current.next_split_id))
     }
+    if transfer {
+        let .Some((src, old)) = drag_view_of(s, d.monitor_id) else { return false }
+        if !old.tree().contains(d.win) || Monitor.selected_tags(src) != d.tags { return false }
+        if Model.move_client_to_monitor(mut s.model, d.win, mon.id).is_none() { return false }
+        old.set_tree(old.tree().remove(d.win))
+        let _ = store_per_tag_tree(mut s.model, d.monitor_id, d.tags, move old)
+        s.model.selected_mon = mon.id
+    }
+    store_per_tag_tree(mut s.model, mon.id, Monitor.selected_tags(mon), move pt)
 }
 
 /// Advance the active tiled move: re-plan under the pointer, show or hide the
@@ -742,8 +790,15 @@ priv fn finish_tiled_gesture(
         move_drag_finish_hover(mut rt, p);
         fx
     } else {
-        let _ = finish_tiled_move(mut rt, button);
-        move_drag_finish_hover(mut rt, p);
+        update_tiled_move(mut rt, p.x, p.y)
+        let previous = CoreState.selected_window(rt.state)
+        let source = Model.monitor_of_client(rt.state.model, win)
+        let _ = finish_tiled_move(mut rt, button)
+        move_drag_finish_hover(mut rt, p)
+        let dest = rt.state.model.selected_mon
+        if source != .Some(dest) && Model.monitor_of_client(rt.state.model, win) == .Some(dest) {
+            return focus_commit_with_previous(mut rt.state, dest, previous, .Some(win))
+        }
         []
     }
 }
